@@ -47,6 +47,9 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.
 - **Offline-safe Obsidian personal vault (`~/vault`):**
   - `vault-log` (lock-safe daily log appender), `vault-recall <topic>` (one-call < 8 KB recall), `vault-sync` (offline-safe commit/rebase/push that catches up unpushed flight/train commits), Stop/AfterAgent nudge hook, and `systemd --user` 30-min backup timer.
+- **Personal Voice Profile (`Projects/Voice Profile.md` + `voice-refresh` skill):**
+  - Seeds `~/vault/Projects/Voice Profile.md` (never overwrites an existing profile) and skips it during unrelated `vault-recall` queries (`recall_skip_pages`).
+  - Agents read it before drafting external text (GitHub comments, Discord, mod portal posts, email), present paste-ready fenced drafts, and append your edits to `## Corrections log`; `voice-refresh` folds repeated lessons offline and can refresh from pasted samples or hand-written GitHub comments via `gh`.
 - **Tokenmaxxing & < 2 ms hook fast-paths:**
   - Lean `AGENTS.md` (zero work/cloud bloat -> small startup context).
   - POSIX shell fast-path wrappers (`wait-guard.sh`, `review-gate.sh`, `helper-hint.sh`) skip Python startup on 95%+ of Bash calls (< 2 ms on Ubuntu `dash` vs ~80 ms each).

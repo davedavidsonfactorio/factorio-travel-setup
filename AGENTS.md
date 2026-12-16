@@ -45,3 +45,8 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 - After milestones: append terse `- ` bullets (no em dashes) with `vault-log "<Topic>" "<tags>"`. Never overwrite `Log/YYYY-MM-DD.md` directly. Run `vault-sync` to commit/push safely across offline/online travel.
 - Keep `Projects/<Topic>.md` dated status line + `## Next session (start here)` block current, and `Open Threads.md` items `- [ ] text ([[YYYY-MM-DD]])`.
 - Periodically check `memory-stale` to keep Claude Code's `MEMORY.md` lean and accurate.
+
+## Writing in your voice
+
+- Before drafting anything to send under your name (GitHub PR/issue comments, Discord, mod portal posts, forums, email), read `~/vault/Projects/Voice Profile.md` (`wbconf get voice_profile`). Present drafts paste-ready in a plain fenced code block (no `>` markers, no lead-in line inside it). Show drafts; never post without an explicit yes.
+- When you edit a draft or say it sounds off, append a dated line (`YYYY-MM-DD | the draft said | you wanted | lesson`) to the profile's `## Corrections log`. Never put secrets or personal data of others in the profile.

@@ -111,10 +111,14 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert (tmp_path / ".local" / "bin" / "orca-install-ubuntu").is_file()
     assert (tmp_path / ".local" / "bin" / "wt").is_file()
     assert (tmp_path / ".claude" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
+    assert (tmp_path / ".claude" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "cross-review" / "SKILL.md").is_file()
+    assert (tmp_path / ".agents" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     # Isolated gemini_home gets skills in <gemini_home>/.gemini/skills too
     assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
+    assert (iso_gemini / ".gemini" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     assert (tmp_path / "vault" / "Open Threads.md").is_file()
+    assert (tmp_path / "vault" / "Projects" / "Voice Profile.md").is_file()
 
     # Legacy .py hook replaced with fast-path .sh wrapper
     s_inst = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -132,6 +136,8 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert ru.returncode == 0, ru.stdout + ru.stderr
     assert not (tmp_path / ".local" / "bin" / "cross-review").exists()
     assert not (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev").exists()
+    assert not (iso_gemini / ".gemini" / "skills" / "voice-refresh").exists()
+    assert (tmp_path / "vault" / "Projects" / "Voice Profile.md").is_file()
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").strip() == "# My personal notes"
     assert (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Gemini user notes"
     s = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
@@ -752,3 +758,69 @@ def test_orca_check_rejects_gnome_screen_reader_and_accepts_orca_ide(tmp_path: P
     assert "[OK  ] orca" in rc2.stdout, rc2.stdout
     ws2 = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert "orca:ok" in ws2.stdout, ws2.stdout
+
+def test_voice_profile_config_recall_and_preservation(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+
+    vp = tmp_path / "vault" / "Projects" / "Voice Profile.md"
+    assert vp.is_file()
+
+    # wbconf get voice_profile resolves to <vault_dir>/Projects/Voice Profile.md
+    r_cfg = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "wbconf"), "get", "voice_profile"],
+        env=env, capture_output=True, text=True,
+    )
+    assert r_cfg.returncode == 0, r_cfg.stderr
+    assert Path(r_cfg.stdout.strip()) == vp
+
+    # User edits to Voice Profile.md survive re-install
+    custom = "# Voice Profile" + NL + NL + "Last refreshed: 2026-12-16 manual seed" + NL + NL + "Unique token: xylophone_voice_marker" + NL
+    vp.write_text(custom, encoding="utf-8")
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    assert vp.read_text(encoding="utf-8") == custom
+
+    # vault-recall skips Voice Profile on indirect token queries, returns it when named directly
+    vr = str(tmp_path / ".local" / "bin" / "vault-recall")
+    r_skip = subprocess.run([vr, "xylophone_voice_marker"], env=env, capture_output=True, text=True)
+    assert r_skip.returncode == 0
+    assert "Projects/Voice Profile.md" not in r_skip.stdout
+    r_exact = subprocess.run([vr, "Voice Profile"], env=env, capture_output=True, text=True)
+    assert r_exact.returncode == 0
+    assert "Projects/Voice Profile.md" in r_exact.stdout
+
+    # wb-status reports voice status and does not count Voice Profile as a project page
+    st = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert st.returncode == 0, st.stderr
+    assert "0 projects" in st.stdout
+    assert "voice    : present (2026-12-16 manual seed)" in st.stdout
+
+    # VAULT_DIR override stays consistent between wbconf get voice_profile and wb-status
+    alt_vault = tmp_path / "alt-vault"
+    (alt_vault / "Projects").mkdir(parents=True)
+    alt_vp = alt_vault / "Projects" / "Voice Profile.md"
+    alt_vp.write_text("# Voice Profile" + NL + "Last refreshed: 2026-12-17 alt vault" + NL, encoding="utf-8")
+    env_alt = dict(env, VAULT_DIR=str(alt_vault))
+    r_alt_cfg = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "wbconf"), "get", "voice_profile"],
+        env=env_alt, capture_output=True, text=True,
+    )
+    assert Path(r_alt_cfg.stdout.strip()) == alt_vp
+    st_alt = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env_alt, capture_output=True, text=True)
+    assert "voice    : present (2026-12-17 alt vault)" in st_alt.stdout
+
+    # Custom configured voice_profile path is seeded by install.sh and reported by wb-status
+    custom_vp = tmp_path / "nested" / "dir" / "custom-voice.md"
+    cfg_path = tmp_path / ".config" / "factorio-workbench" / "config.json"
+    cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_data["voice_profile"] = str(custom_vp)
+    cfg_path.write_text(json.dumps(cfg_data, indent=2) + NL, encoding="utf-8")
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    assert custom_vp.is_file()
+    r_cust = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "wbconf"), "get", "voice_profile"],
+        env=env, capture_output=True, text=True,
+    )
+    assert Path(r_cust.stdout.strip()) == custom_vp
+    st_cust = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert "voice    : present (never" in st_cust.stdout

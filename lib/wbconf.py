@@ -30,7 +30,7 @@ DEFAULTS: Dict[str, Any] = {
     "review_ttl_minutes": 45,
 }
 
-_PATH_KEYS = ("code_dir", "vault_dir", "gemini_home", "factorio_bin")
+_PATH_KEYS = ("code_dir", "vault_dir", "gemini_home", "factorio_bin", "voice_profile")
 
 
 def config_path() -> str:
@@ -47,10 +47,14 @@ def load(path: Optional[str] = None) -> Dict[str, Any]:
             cfg.update(user)
     except (OSError, ValueError):
         pass
+    if os.environ.get("VAULT_DIR"):
+        cfg["vault_dir"] = os.environ["VAULT_DIR"]
     for key in _PATH_KEYS:
         val = cfg.get(key)
         if isinstance(val, str) and val:
             cfg[key] = os.path.expanduser(val)
+    if not cfg.get("voice_profile"):
+        cfg["voice_profile"] = os.path.join(cfg["vault_dir"], "Projects", "Voice Profile.md")
     return cfg
 
 

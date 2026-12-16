@@ -82,7 +82,7 @@ def section_tools() -> List[str]:
 
 
 def section_vault(cfg: dict) -> List[str]:
-    vault = os.path.expanduser(os.environ.get("VAULT_DIR") or cfg["vault_dir"])
+    vault = cfg["vault_dir"]
     lines = [f"## Vault ({vault})"]
     if not os.path.isdir(vault):
         lines.append("  MISSING (run install.sh)")
@@ -90,7 +90,11 @@ def section_vault(cfg: dict) -> List[str]:
 
     logs = sorted(glob.glob(os.path.join(vault, "Log", "20*.md")))
     latest_log = os.path.basename(logs[-1])[:-3] if logs else "none"
-    projects = sorted(glob.glob(os.path.join(vault, "Projects", "*.md")))
+    skip = {p.lower() for p in (cfg.get("recall_skip_pages") or [])}
+    projects = [
+        p for p in sorted(glob.glob(os.path.join(vault, "Projects", "*.md")))
+        if os.path.basename(p)[:-3].lower() not in skip
+    ]
 
     open_count = 0
     ot = os.path.join(vault, "Open Threads.md")
@@ -101,6 +105,21 @@ def section_vault(cfg: dict) -> List[str]:
         except OSError:
             pass
     lines.append(f"  notes    : {len(projects)} projects, latest log {latest_log}, {open_count} open threads")
+
+    vp = cfg["voice_profile"]
+    if os.path.isfile(vp):
+        refreshed = "unknown"
+        try:
+            with open(vp, encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    if ln.startswith("Last refreshed:"):
+                        refreshed = ln.split(":", 1)[1].strip()[:70]
+                        break
+        except OSError:
+            pass
+        lines.append(f"  voice    : present ({refreshed})")
+    else:
+        lines.append("  voice    : missing (run install.sh to seed Projects/Voice Profile.md)")
 
     if os.path.isdir(os.path.join(vault, ".git")):
         dirty = _run_line(["git", "-C", vault, "status", "--porcelain"])

@@ -202,7 +202,7 @@ CLAUDE_ALLOW = [
 ]
 
 
-def seed_vault(vault_dir: Path, dry: bool) -> None:
+def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) -> None:
     tmpl = REPO / "vault-template"
     for sub in ("Log", "Projects", "Plans", "Templates"):
         d = vault_dir / sub
@@ -215,6 +215,9 @@ def seed_vault(vault_dir: Path, dry: bool) -> None:
         dst = vault_dir / rel
         if not dst.exists():
             _place(tmpl / rel, dst, symlink=False, executable=False, dry=dry)
+    vp_dst = voice_profile or (vault_dir / "Projects" / "Voice Profile.md")
+    if not vp_dst.exists():
+        _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
 
 
 def cmd_install(args) -> int:
@@ -296,7 +299,8 @@ def cmd_install(args) -> int:
         _save_json(gd / "settings.json", gs, args.dry_run)
 
     vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
-    seed_vault(vault_dir, args.dry_run)
+    voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
+    seed_vault(vault_dir, args.dry_run, voice_profile=voice_profile)
 
     systemd_installed: List[str] = []
     if args.systemd:
