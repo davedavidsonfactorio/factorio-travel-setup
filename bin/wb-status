@@ -2,6 +2,7 @@
 """wb-status: personal travel workbench cockpit (tools, GPU, vault sync, worktrees, hooks, reviews)."""
 from __future__ import annotations
 
+import functools
 import glob
 import json
 import os
@@ -37,6 +38,22 @@ def _run_line(cmd: List[str], timeout: float = 3.0) -> Optional[str]:
     return None
 
 
+@functools.lru_cache(maxsize=1)
+def orca_cli() -> Optional[str]:
+    """Never send worktree commands to the GNOME screen reader."""
+    for name in ("orca", "orca-ide"):
+        cli = shutil.which(name)
+        if cli:
+            try:
+                r = subprocess.run([cli, "--help"], capture_output=True, text=True, timeout=3)
+                help_text = (r.stdout + r.stderr).lower()
+                if "worktree" in help_text or "agent-context" in help_text:
+                    return cli
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return None
+
+
 def section_tools(cfg: Optional[dict] = None) -> List[str]:
     lines = ["## Tools & GPU"]
     frun = shutil.which("factorio-run")
@@ -63,17 +80,7 @@ def section_tools(cfg: Optional[dict] = None) -> List[str]:
 
     def _has_tool(name: str) -> bool:
         if name == "orca":
-            # Stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca; Orca's Linux .deb names its
-            # CLI orca-ide (/usr/bin/orca-ide), which orca-install-ubuntu links to ~/.local/bin/orca.
-            for cand in [c for c in (shutil.which("orca"), shutil.which("orca-ide")) if c]:
-                try:
-                    r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=3)
-                    out_low = ((r.stdout or "") + (r.stderr or "")).lower()
-                    if "worktree" in out_low or "agent-context" in out_low:
-                        return True
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            return False
+            return bool(orca_cli())
         return bool(shutil.which(name))
 
     harnesses = (cfg or {}).get("harnesses") or ["antigravity", "codex"]
@@ -159,12 +166,33 @@ def section_worktrees() -> List[str]:
             cards = json.load(f)
     except (OSError, ValueError):
         cards = {}
+    # Include local Orca worktrees and linked checkouts opened as folders.
+    cli = orca_cli()
+    if cli:
+        try:
+            result = subprocess.run([cli, "worktree", "list", "--json"], timeout=4,
+                                    check=True, capture_output=True, text=True)
+            for item in json.loads(result.stdout)["result"]["worktrees"]:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
+                    continue
+                path = os.path.realpath(item["path"])
+                if item.get("hostId") != "local" or not os.path.isfile(os.path.join(path, ".git")):
+                    continue
+                key = next((k for k, v in cards.items() if v.get("path") and os.path.realpath(v["path"]) == path), path)
+                card = cards.setdefault(key, {})
+                card.update(path=path, orca=True)
+                card["branch"] = (item.get("branch") or card.get("branch") or "").removeprefix("refs/heads/")
+                card["comment"] = item.get("comment") or card.get("comment") or ""
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            pass
     lines = [f"## Worktrees ({len(cards)})"]
     if not cards:
         lines.append("  none tracked (use `wt create <repo> <task>` or `orca worktree create`)")
         return lines
     for name, c in sorted(cards.items()):
         path = c.get("path", "")
+        if c.get("orca"):
+            name = "Orca " + os.path.basename(path)
         if not os.path.isdir(path):
             state = "MISSING"
         else:

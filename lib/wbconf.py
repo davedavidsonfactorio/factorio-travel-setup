@@ -136,3 +136,26 @@ def prune_old(directory: str, suffixes: Tuple[str, ...], max_age_days: int) -> N
                 continue
     except OSError:
         pass
+
+
+def review_scope() -> str:
+    """Pair Antigravity hooks and shells without a shared conversation ID."""
+    import hashlib
+
+    pane = os.environ.get("ORCA_PANE_KEY")
+    if pane:
+        return "pane-" + hashlib.sha256(pane.encode()).hexdigest()[:48]  # Keep the marker under the gate’s 64-character limit.
+    pid = os.getppid()
+    for _ in range(32):
+        if pid <= 1:
+            break
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                name, _, tail = f.read().rpartition(")")
+            fields = tail.split()
+            if name.partition("(")[2] == "agy":
+                return f"agy-{pid}-{fields[19]}"
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""

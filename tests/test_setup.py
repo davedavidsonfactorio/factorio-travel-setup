@@ -568,6 +568,22 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
         env=env, capture_output=True, text=True,
     )
     assert unblocked.stdout == ""
+    other = subprocess.run(
+        [rg], input=json.dumps({"session_id": "rev2", "tool_name": "Bash",
+                               "tool_input": {"command": "gh " + "pr create"}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert "deny" in other.stdout
+
+    pane_env = dict(env, GEMINI_SESSION_ID="inherited", ORCA_PANE_KEY="pane-A", WB_HOOK_ADAPTER="antigravity")
+    subprocess.run([cr, "--kind", "plan", "--goal", "check", "--file", str(sample)],
+                   env=pane_env, capture_output=True, check=True)
+    payload = json.dumps({"hookEventName": "PreToolUse", "conversationId": "conv",
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": "gh " + "pr create"}}})
+    for pane, allowed in [("pane-A", True), ("pane-B", False)]:
+        gate = subprocess.run([rg], input=payload, env=dict(pane_env, ORCA_PANE_KEY=pane),
+                              capture_output=True, text=True, check=True)
+        assert (gate.stdout == "") if allowed else json.loads(gate.stdout)["decision"] == "deny"
 
 
 def test_factorio_run_lua_check_traceback_and_timeout(tmp_path: Path):
@@ -910,6 +926,8 @@ def test_orca_check_rejects_gnome_screen_reader_and_accepts_orca_ide(tmp_path: P
     orca_bin = fake_bin / "orca"
     orca_bin.write_text("#!/bin/sh\necho 'Usage: orca [OPTION...] GNOME screen reader'\n", encoding="utf-8")
     orca_bin.chmod(0o755)
+    # Mask any fallback CLI inherited from the host.
+    (fake_bin / "orca-ide").symlink_to(orca_bin)
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
 
     rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
@@ -918,11 +936,19 @@ def test_orca_check_rejects_gnome_screen_reader_and_accepts_orca_ide(tmp_path: P
     assert "orca:-" in ws.stdout, ws.stdout
 
     # Replace with stub Orca IDE CLI (`--help` lists `worktree`)
-    orca_bin.write_text("#!/bin/sh\necho 'Usage: orca <command>\n  worktree list'\n", encoding="utf-8")
+    checkout = tmp_path / "detached"
+    checkout.mkdir()
+    (checkout / ".git").touch()
+    response = json.dumps({"result": {"worktrees": [
+        {"hostId": "local", "path": str(checkout) + "/", "branch": None}
+    ]}})
+    orca_bin.write_text("#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'worktree list'; "
+                        f"else echo '{response}'; fi\n", encoding="utf-8")
     rc2 = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert "[OK  ] orca" in rc2.stdout, rc2.stdout
     ws2 = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert "orca:ok" in ws2.stdout, ws2.stdout
+    assert "Orca detached" in ws2.stdout
 
 def test_voice_profile_config_recall_and_preservation(tmp_path: Path):
     env = _env(tmp_path)

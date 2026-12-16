@@ -300,12 +300,13 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
     names = {"latest"}
     # Codex hooks pass ThreadId (CODEX_THREAD_ID) as session_id while shell env also exposes CODEX_SESSION_ID:
     # write markers for every present id so review-gate always finds the matching session marker.
-    # Antigravity exports no session id to its shells; its hooks find the "latest" marker instead.
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
         raw = os.environ.get(key) or ""
         cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
         if cleaned:
             names.add(cleaned)
+    if scope := wbconf.review_scope():
+        names.add(scope)
     payload = {
         "ts": time.time(),
         "reviewer": reviewer,
