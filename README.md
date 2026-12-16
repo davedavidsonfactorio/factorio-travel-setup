@@ -39,7 +39,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
   - `factorio-run test-load <mod-dir>` & `factorio-run bench <mod-dir> --save <file.zip>`: isolated sandbox `--create` and `--benchmark` (never touches real saves/mods; auto-disables DLC when `! space-age`).
   - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
-  - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` for 2x–3x faster sprite sheets.
+  - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
 - **Workspaces (`orca` + `wt` fallback):**
   - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`) and links the `orca` CLI into `~/.local/bin/orca`.
   - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.

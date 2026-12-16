@@ -153,17 +153,15 @@ def _kill_group(proc: subprocess.Popen, sig: int) -> None:
 
 
 def _run_with_timeout(cmd: List[str], timeout_s: int) -> Tuple[int, str, bool]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
+    proc: Optional[subprocess.Popen] = None
     sig_count = [0]
+    received_sig = [0]
 
     def _forward(signum, _frame):
         sig_count[0] += 1
+        received_sig[0] = signum
+        if proc is None:
+            return
         if sig_count[0] == 1:
             _kill_group(proc, signum)
         elif sig_count[0] == 2:
@@ -176,10 +174,19 @@ def _run_with_timeout(cmd: List[str], timeout_s: int) -> Tuple[int, str, bool]:
     signal.signal(signal.SIGINT, _forward)
     signal.signal(signal.SIGTERM, _forward)
     try:
+        if received_sig[0]:
+            return 128 + received_sig[0], f"INTERRUPTED{NL}", False
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
         try:
             out, _ = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
-            if sig_count[0] > 0:
-                return 130, (out or "") + f"{NL}INTERRUPTED{NL}", False
+            if received_sig[0]:
+                return 128 + received_sig[0], (out or "") + f"{NL}INTERRUPTED{NL}", False
             return proc.returncode, out or "", False
         except subprocess.TimeoutExpired:
             _kill_group(proc, signal.SIGTERM)
@@ -190,7 +197,7 @@ def _run_with_timeout(cmd: List[str], timeout_s: int) -> Tuple[int, str, bool]:
                 out, _ = proc.communicate()
             return 124, (out or "") + f"{NL}TIMEOUT: killed after {timeout_s}s{NL}", True
     finally:
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             _kill_group(proc, signal.SIGKILL)
             try:
                 proc.wait(timeout=2)
@@ -486,7 +493,29 @@ def _parse_isolated_args(argv: List[str], allow_bench: bool) -> dict:
     return opts
 
 
-def _setup_sandbox(mod_dirs: List[str], disable: Optional[List[str]]) -> Tuple[str, str, str, str]:
+def _factorio_read_data(exe: Optional[str]) -> str:
+    """Resolve <install>/data for Linux headless tarballs and macOS .app bundles.
+
+    __PATH__system-read-data__ falls back to /usr/share/factorio on Linux when -c config.ini is passed,
+    which breaks portable ~/.local/opt/factorio headless tarballs unless read-data is explicit.
+    """
+    if exe:
+        real = os.path.realpath(exe)
+        if ".app/Contents/MacOS" in real:
+            root = os.path.dirname(os.path.dirname(real))
+        else:
+            root = os.path.dirname(os.path.dirname(os.path.dirname(real)))
+        data = os.path.join(root, "data")
+        if os.path.isdir(data):
+            return data
+    return "__PATH__system-read-data__"
+
+
+def _setup_sandbox(
+    mod_dirs: List[str],
+    disable: Optional[List[str]],
+    exe: Optional[str] = None,
+) -> Tuple[str, str, str, str]:
     work = tempfile.mkdtemp(prefix="factorio-sandbox-")
     data_dir = os.path.join(work, "data")
     mods_dir = os.path.join(work, "mods")
@@ -510,9 +539,10 @@ def _setup_sandbox(mod_dirs: List[str], disable: Optional[List[str]]) -> Tuple[s
     with open(os.path.join(mods_dir, "mod-list.json"), "w", encoding="utf-8") as f:
         json.dump({"mods": entries}, f, indent=2)
 
+    read_data = _factorio_read_data(exe)
     cfg_path = os.path.join(work, "config.ini")
     with open(cfg_path, "w", encoding="utf-8") as f:
-        f.write(f"[path]{NL}read-data=__PATH__system-read-data__{NL}write-data={data_dir}{NL}")
+        f.write(f"[path]{NL}read-data={read_data}{NL}write-data={data_dir}{NL}")
     return work, cfg_path, mods_dir, data_dir
 
 
@@ -523,7 +553,7 @@ def cmd_isolated(argv: List[str], bench: bool) -> int:
         return 1
     try:
         opts = _parse_isolated_args(argv, allow_bench=bench)
-        work, cfg_path, mods_dir, data_dir = _setup_sandbox(opts["mods"], opts["disable"])
+        work, cfg_path, mods_dir, data_dir = _setup_sandbox(opts["mods"], opts["disable"], exe=exe)
     except (ValueError, OSError, json.JSONDecodeError) as e:
         print(f"factorio-run: {e}", file=sys.stderr)
         return 2
@@ -547,11 +577,13 @@ def cmd_isolated(argv: List[str], bench: bool) -> int:
             if rc != 0:
                 return rc
             saves_dir = os.path.join(data_dir, "saves")
-            zips = sorted(
-                (os.path.join(saves_dir, f) for f in os.listdir(saves_dir) if f.endswith(".zip")),
-                key=os.path.getmtime,
-                reverse=True,
-            ) if os.path.isdir(saves_dir) else []
+            found_zips: List[str] = []
+            if os.path.isdir(saves_dir):
+                for root_d, _, files in os.walk(saves_dir):
+                    for fn in files:
+                        if fn.endswith(".zip"):
+                            found_zips.append(os.path.join(root_d, fn))
+            zips = sorted(found_zips, key=os.path.getmtime, reverse=True)
             if not zips:
                 print("factorio-run: --scenario2map produced no save file", file=sys.stderr)
                 return 1

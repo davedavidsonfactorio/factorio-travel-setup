@@ -47,6 +47,7 @@ def test_shell_scripts_syntax():
         REPO / "bin" / "factorio-fetch-headless",
         REPO / "bin" / "blender-gpu-check",
         REPO / "bin" / "orca-install-ubuntu",
+        REPO / "bin" / "lab",
         REPO / "hooks" / "daily-log-stop.sh",
     ]
     for s in bash_scripts:
@@ -673,3 +674,51 @@ def test_vault_sync_sets_upstream_on_first_push(tmp_path: Path):
     assert "pushed" in r.stdout
     up = subprocess.run(["git", "-C", str(vault), "rev-parse", "--abbrev-ref", "@{u}"], capture_output=True, text=True)
     assert up.returncode == 0 and up.stdout.strip() == "origin/main"
+
+
+def test_blender_gpu_explicit_cpu_and_glass_safe_bounces(monkeypatch):
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(REPO / "lib"))
+    import blender_gpu
+
+    dev_gpu = SimpleNamespace(type="OPTIX", name="RTX", use=False)
+    dev_cpu = SimpleNamespace(type="CPU", name="CPU", use=True)
+    prefs = SimpleNamespace(compute_device_type="", devices=[dev_gpu, dev_cpu], get_devices=lambda: None)
+    fake_bpy = SimpleNamespace(
+        context=SimpleNamespace(preferences=SimpleNamespace(addons={"cycles": SimpleNamespace(preferences=prefs)}))
+    )
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+
+    def make_scene():
+        return SimpleNamespace(
+            render=SimpleNamespace(engine="", film_transparent=False, use_persistent_data=False),
+            cycles=SimpleNamespace(
+                samples=0, use_adaptive_sampling=False, adaptive_threshold=0.0,
+                use_denoising=False, denoising_input_passes="", device="", denoiser="",
+                max_bounces=12, diffuse_bounces=4, glossy_bounces=4,
+                transmission_bounces=12, transparent_max_bounces=8, volume_bounces=0,
+            ),
+        )
+
+    sc_cpu = make_scene()
+    assert blender_gpu.configure_cycles(sc_cpu, prefer=(), sprite_bounces=True) == "CPU"
+    assert sc_cpu.cycles.device == "CPU" and dev_gpu.use is False
+    assert sc_cpu.cycles.max_bounces == 8 and sc_cpu.cycles.transmission_bounces == 8
+    assert sc_cpu.cycles.diffuse_bounces == 2 and sc_cpu.cycles.glossy_bounces == 2
+
+    sc_gpu = make_scene()
+    assert blender_gpu.configure_cycles(sc_gpu, prefer=("OPTIX",), sprite_bounces=True) == "OPTIX"
+    assert sc_gpu.cycles.device == "GPU" and dev_gpu.use is True and dev_cpu.use is False
+
+
+def test_factorio_run_read_data_resolves_headless_tarball(tmp_path: Path):
+    fr_mod = _load_script("factorio_run_rd", REPO / "bin" / "factorio-run")
+    root = tmp_path / "opt" / "factorio"
+    exe = root / "bin" / "x64" / "factorio"
+    data = root / "data"
+    exe.parent.mkdir(parents=True)
+    data.mkdir(parents=True)
+    exe.write_text("#!/bin/sh" + chr(10), encoding="utf-8")
+    assert fr_mod._factorio_read_data(str(exe)) == str(data.resolve())
+    assert fr_mod._factorio_read_data(None) == "__PATH__system-read-data__"
