@@ -1,13 +1,14 @@
 ---
 name: cross-review
-description: Second-opinion review by the opposite model family using your personal Claude Code and Gemini CLI subscriptions ($0 API). Use before presenting a design doc/plan, before opening a PR (`gh pr create`), or when asked for a second opinion.
+description: Second-opinion review by the opposite model family using your personal Claude Code and Codex CLI subscriptions ($0 API). Use before presenting a design doc/plan, before opening a PR (`gh pr create`), or when asked for a second opinion.
 ---
 
 # Cross-Family Review Loop
 
 Another model family reviews your work before the user sees it:
-- From **Claude Code**: runs headless `gemini -p --approval-mode plan --skip-trust -e none` in an empty temp dir, no extensions or MCP servers (your personal Gemini subscription).
-- From **Gemini CLI**: runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks (your personal Claude subscription).
+- From **Claude Code**: runs headless `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` in an empty temp dir, no user config/MCP servers, shell tools, or execpolicy rules (your personal ChatGPT/Codex subscription).
+- From **Codex CLI**: runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks (your personal Claude subscription). Because Codex's default `workspace-write` sandbox disables network and writes outside the workspace, run `cross-review` with escalated permissions outside the sandbox (or enable network + `writable_roots` for `~/.claude` and `~/.local/share/factorio-workbench/state`).
+- Explicit override: pass `--reviewer codex|claude|gemini` if needed.
 
 ## When to run
 

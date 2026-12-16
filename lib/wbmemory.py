@@ -1,4 +1,4 @@
-"""wbmemory: SQLite FTS5 memory index + on-disk cache for Claude Code / Gemini CLI memory files.
+"""wbmemory: SQLite FTS5 memory index + on-disk cache for Claude Code / Codex CLI / Gemini CLI memory files.
 
 Stdlib only, Python 3.9+.
 """

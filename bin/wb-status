@@ -37,7 +37,7 @@ def _run_line(cmd: List[str], timeout: float = 3.0) -> Optional[str]:
     return None
 
 
-def section_tools() -> List[str]:
+def section_tools(cfg: Optional[dict] = None) -> List[str]:
     lines = ["## Tools & GPU"]
     frun = shutil.which("factorio-run")
     fbin = _run_line([frun, "which"]) if frun else None
@@ -74,8 +74,13 @@ def section_tools() -> List[str]:
                 return False
         return True
 
+    harnesses = (cfg or {}).get("harnesses") or ["claude", "codex"]
+    tools = ["claude", "codex"]
+    if "gemini" in harnesses or _has_tool("gemini"):
+        tools.append("gemini")
+    tools += ["gh", "lua5.2", "luac5.2", "luacheck", "rg", "orca", "tmux"]
     cli_parts = []
-    for tool in ("claude", "gemini", "gh", "lua5.2", "luac5.2", "luacheck", "rg", "orca", "tmux"):
+    for tool in tools:
         cli_parts.append(f"{tool}:{'ok' if _has_tool(tool) else '-'}")
     lines.append("  clis     : " + "  ".join(cli_parts))
     return lines
@@ -207,7 +212,7 @@ def section_runtime(cfg: dict) -> List[str]:
 def main() -> int:
     cfg = wbconf.load()
     print(f"# factorio-travel-setup status ({time.strftime('%Y-%m-%d %H:%M')})")
-    for block in (section_tools(), section_vault(cfg), section_worktrees(), section_runtime(cfg)):
+    for block in (section_tools(cfg), section_vault(cfg), section_worktrees(), section_runtime(cfg)):
         print("")
         print(NL.join(block))
     return 0

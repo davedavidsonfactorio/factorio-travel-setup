@@ -1,10 +1,11 @@
-"""Harness adapters for Claude Code and Gemini CLI."""
+"""Harness adapters for Claude Code, Codex CLI, and Gemini CLI."""
 from __future__ import annotations
 
-from adapters import claude, gemini
+from adapters import claude, codex, gemini
 
 _REGISTRY = {
     "claude": claude,
+    "codex": codex,
     "gemini": gemini,
 }
 

@@ -1,10 +1,10 @@
 # factorio-travel-setup
 
-Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Claude Code** + **Gemini CLI** subscriptions (zero API keys, zero macOS/work dependencies).
+Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Claude Code** + **Codex CLI** subscriptions (zero API keys, zero macOS/work dependencies).
 
 ## One-command full Ubuntu setup
 
-Run this on your Ubuntu laptop and everything — **Orca**, **Claude Code**, **Gemini CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
+Run this on your Ubuntu laptop and everything — **Orca**, **Claude Code**, **Codex CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
 
 ```bash
 git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
@@ -24,7 +24,7 @@ git clone git@github.com:davedavidsonfactorio/factorio-vault.git ~/vault
 Or if packages/CLIs are already installed and you only want the hooks, helpers, and skills:
 
 ```bash
-./install.sh            # install for Claude Code + Gemini CLI
+./install.sh            # install for Claude Code + Codex CLI
 ./install.sh check      # verify tools, vault, Factorio binary, cross-review
 ./install.sh uninstall  # cleanly revert everything (keeps ~/vault & config)
 ```
@@ -32,8 +32,10 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 ## What you get
 
 - **Cross-family second-opinion reviews (`cross-review` + `review-gate`) — $0 API cost:**
-  - From Claude Code -> runs headless `gemini -p --approval-mode plan --skip-trust -e none` in an empty temp dir, no extensions or MCP servers (refuses, never runs unsandboxed, on a CLI too old for these flags) on your personal Gemini subscription.
-  - From Gemini CLI -> runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks on your personal Claude subscription.
+  - From Claude Code -> runs headless `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` in an empty temp dir, no user config/MCP servers, shell tools, or execpolicy rules (refuses, never runs unsandboxed, on a CLI too old for these flags) on your personal ChatGPT/Codex subscription.
+  - From Codex CLI -> runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks on your personal Claude subscription (run `cross-review` with escalated permissions outside Codex's default no-network sandbox).
+  - Switching an existing install from Gemini to Codex: run `./install.sh --harnesses claude,codex`.
+  - Optional Gemini CLI support (`"harnesses": ["claude", "gemini"]` / `--reviewer gemini`) remains available if desired.
   - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create` / `gh issue create`.
 - **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
@@ -57,9 +59,9 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 
 ## Personal subscriptions
 
-Works seamlessly with either pairing ($0 API keys):
-- **Google AI Ultra + Claude Pro:** Gemini CLI as your primary driver, Claude Code as `$0`-API `cross-review` reviewer.
-- **Claude Max 5x + Google AI Pro:** Claude Code as your primary driver, Gemini CLI as `$0`-API `cross-review` reviewer.
+Works seamlessly with either direction ($0 API keys):
+- **Claude Max / Pro + ChatGPT Plus / Pro:** Claude Code as your primary driver, Codex CLI as `$0`-API `cross-review` reviewer (or vice versa).
+- **Codex one-time hook trust:** After `./install.sh`, run `/hooks` once inside `codex` to review and trust `~/.codex/hooks.json` (Codex scans `~/.agents/skills` and `~/.codex/AGENTS.md` automatically).
 
 ## Factorio Agent Lab
 

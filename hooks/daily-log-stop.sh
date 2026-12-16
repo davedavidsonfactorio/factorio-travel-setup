@@ -4,7 +4,7 @@
 set -u
 
 MIN_TOOL_CALLS=8
-[ "${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-}" = "1" ] || [ "${GEMINI_CLI_DISABLE_AUTO_MEMORY:-}" = "1" ] && exit 0
+[ "${CLAUDE_CODE_DISABLE_AUTO_MEMORY:-}" = "1" ] || [ "${CODEX_DISABLE_AUTO_MEMORY:-}" = "1" ] || [ "${GEMINI_CLI_DISABLE_AUTO_MEMORY:-}" = "1" ] || [ "${WB_HEADLESS:-}" = "1" ] && exit 0
 
 INPUT=$(cat) || exit 0
 TODAY=$(date +%F)
@@ -46,23 +46,48 @@ try:
         else:
             with open(path, encoding="utf-8", errors="replace") as f:
                 for line in f:
-                    if "tool_use" not in line:
+                    if not any(k in line for k in ("tool_use", "function_call", "custom_tool_call", "local_shell_call")):
                         continue
                     try:
                         obj = json.loads(line)
                     except ValueError:
                         continue
-                    content = (obj.get("message") or {}).get("content") if isinstance(obj, dict) else None
-                    if not isinstance(content, list):
+                    if not isinstance(obj, dict):
                         continue
-                    for item in content:
-                        if not isinstance(item, dict) or item.get("type") != "tool_use":
-                            continue
+                    # Claude Code transcript lines
+                    content = (obj.get("message") or {}).get("content")
+                    if isinstance(content, list):
+                        for item in content:
+                            if not isinstance(item, dict) or item.get("type") != "tool_use":
+                                continue
+                            calls += 1
+                            name = item.get("name")
+                            if name in ("Edit", "Write", "NotebookEdit"):
+                                writes = True
+                            elif name == "Bash" and MUTATING.search(str((item.get("input") or {}).get("command", ""))):
+                                writes = True
+                    # Codex rollout JSONL lines (wrapped under payload or top-level)
+                    entry = obj.get("payload") if obj.get("type") == "response_item" and isinstance(obj.get("payload"), dict) else obj
+                    etype = entry.get("type")
+                    if etype in ("function_call", "custom_tool_call"):
                         calls += 1
-                        name = item.get("name")
-                        if name in ("Edit", "Write", "NotebookEdit"):
+                        name = str(entry.get("name") or "")
+                        if name in ("apply_patch", "Edit", "Write"):
                             writes = True
-                        elif name == "Bash" and MUTATING.search(str((item.get("input") or {}).get("command", ""))):
+                        elif name in ("exec_command", "shell", "shell_command", "Bash"):
+                            raw_args = entry.get("arguments") or entry.get("input") or ""
+                            if isinstance(raw_args, dict):
+                                cmd_text = str(raw_args.get("cmd") or raw_args.get("command") or "")
+                            else:
+                                cmd_text = str(raw_args)
+                            if MUTATING.search(cmd_text):
+                                writes = True
+                    elif etype == "local_shell_call":
+                        calls += 1
+                        action = entry.get("action") if isinstance(entry.get("action"), dict) else {}
+                        cmd_val = action.get("command")
+                        cmd_text = " ".join(str(x) for x in cmd_val) if isinstance(cmd_val, list) else str(cmd_val or "")
+                        if MUTATING.search(cmd_text):
                             writes = True
         if calls < int(os.environ["MIN"]) and not writes:
             trivial = "true"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""cross-review: zero-API-cost second-opinion review using your personal Claude & Gemini CLIs."""
+"""cross-review: zero-API-cost second-opinion review using your personal Claude & Codex (or Gemini) CLIs."""
 from __future__ import annotations
 
 import argparse
@@ -72,10 +72,18 @@ def check_secrets(label: str, text: str) -> Optional[str]:
     return None
 
 
-def pick_reviewer(explicit: Optional[str], env: dict) -> str:
+def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None) -> str:
     if explicit:
         return explicit
-    return "claude" if env.get("GEMINI_CLI") == "1" else "gemini"
+    if any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI")):
+        return "claude"
+    if env.get("GEMINI_CLI") == "1":
+        return "claude"
+    loaded = cfg if cfg is not None else wbconf.load()
+    for h in loaded.get("harnesses") or ["claude", "codex"]:
+        if h in ("codex", "gemini"):
+            return h
+    return "codex"
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -139,11 +147,37 @@ def read_diff(repo: str, diff_range: str) -> Tuple[str, str]:
 
 def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], dict]:
     env = dict(os.environ)
+    env["WB_HEADLESS"] = "1"
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    env["CODEX_DISABLE_AUTO_MEMORY"] = "1"
     env["GEMINI_CLI_DISABLE_AUTO_MEMORY"] = "1"
-    # Strip nesting guards so `claude -p` works cleanly even when invoked inside a Claude Code session.
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    # Strip nesting/session guards so a headless reviewer works cleanly when invoked inside an agent session.
+    for k in (
+        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI",
+    ):
+        env.pop(k, None)
+    if reviewer == "codex":
+        exe = shutil.which("codex")
+        if not exe:
+            raise FileNotFoundError("codex CLI not found on PATH")
+        cmd = [
+            exe, "exec",
+            "--sandbox", "read-only",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            # Skip $CODEX_HOME/config.toml (no user MCP servers) and execpolicy rules; disable shell tools so
+            # a prompt-injected diff cannot read ~/.ssh or ~/vault. Auth still uses CODEX_HOME.
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-c", "features.shell_tool=false",
+            "-c", "features.unified_exec=false",
+            "--color", "never",
+        ]
+        if model:
+            cmd += ["-m", model]
+        cmd.append("-")
+        return cmd, env
     if reviewer == "gemini":
         exe = shutil.which("gemini")
         if not exe:
@@ -183,46 +217,64 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
     raise ValueError(f"unknown reviewer: {reviewer}")
 
 
-def diagnose_failure(msg: str) -> str:
+def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dict] = None) -> str:
     low = msg.lower()
+    env = env if env is not None else os.environ
+    in_codex_sandbox = bool(env.get("CODEX_SANDBOX"))
     if any(k in low for k in ("enotfound", "eai_again", "network", "fetch failed", "connection refused", "timed out")):
+        if in_codex_sandbox:
+            return " (Codex sandbox blocks network: re-run cross-review with escalated permissions outside the sandbox)"
         return " (looks offline/network unreachable; use REVIEW_SKIP='offline' if needed)"
+    if in_codex_sandbox and any(k in low for k in ("permission denied", "read-only file system", "eperm", "erofs")):
+        return " (Codex sandbox blocked state/config writes: re-run cross-review with escalated permissions outside the sandbox)"
     if any(k in low for k in ("rate limit", "quota", "429", "resource_exhausted", "overloaded")):
         return " (subscription rate limit/quota hit; retry later or switch --reviewer)"
     if any(k in low for k in ("login", "auth", "credential", "unauthenticated", "401")):
-        return " (CLI not signed in; run `claude` or `gemini` interactively once)"
+        target = f"`{reviewer}`" if reviewer else "`claude` or `codex`"
+        return f" (CLI not signed in; run {target} interactively once)"
     return ""
 
 
-def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -> str:
-    state = wbconf.state_dir("cross-review")
-    sid = re.sub(
-        r"[^A-Za-z0-9_-]",
-        "",
-        os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("GEMINI_SESSION_ID") or "latest",
-    )[:64]
+def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -> Optional[str]:
+    names = {"latest"}
+    # Codex hooks pass ThreadId (CODEX_THREAD_ID) as session_id while shell env also exposes CODEX_SESSION_ID:
+    # write markers for every present id so review-gate always finds the matching session marker.
+    for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
+        raw = os.environ.get(key) or ""
+        cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
+        if cleaned:
+            names.add(cleaned)
     payload = {
         "ts": time.time(),
         "reviewer": reviewer,
         "kind": kind,
         "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
     }
-    for name in {sid, "latest"}:
-        path = os.path.join(state, f"{name}.json")
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-        os.replace(tmp, path)
-    last_path = os.path.join(state, "last-review.md")
-    tmp_md = f"{last_path}.{os.getpid()}.tmp"
-    with open(tmp_md, "w", encoding="utf-8") as f:
-        f.write(review_text.strip() + NL)
-    os.replace(tmp_md, last_path)
-    return last_path
+    try:
+        state = wbconf.state_dir("cross-review")
+        for name in sorted(names):
+            path = os.path.join(state, f"{name}.json")
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            os.replace(tmp, path)
+        last_path = os.path.join(state, "last-review.md")
+        tmp_md = f"{last_path}.{os.getpid()}.tmp"
+        with open(tmp_md, "w", encoding="utf-8") as f:
+            f.write(review_text.strip() + NL)
+        os.replace(tmp_md, last_path)
+        return last_path
+    except OSError as exc:
+        print(
+            f"cross-review: warning: could not write review marker ({exc}); "
+            f"review-gate will not see this review unless cross-review runs outside a read-only/workspace sandbox.",
+            file=sys.stderr,
+        )
+        return None
 
 
 def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Claude/Gemini CLIs.")
+    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Claude/Codex (or Gemini) CLIs.")
     ap.add_argument("--kind", choices=("plan", "code", "doc"), required=True)
     ap.add_argument("--goal", required=True, help="What was asked and its constraints")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
@@ -230,7 +282,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--diff", default=None, help="Git diff range (e.g. auto, origin/main...HEAD, or HEAD)")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
-    ap.add_argument("--reviewer", choices=("gemini", "claude"), default=None)
+    ap.add_argument("--reviewer", choices=("codex", "claude", "gemini"), default=None)
     ap.add_argument("--model", default=None, help="Optional explicit model override for reviewer CLI")
     ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer and prompt size without calling CLI")
     args = ap.parse_args(argv)
@@ -288,12 +340,22 @@ def main(argv: List[str]) -> int:
 
     if r.returncode != 0:
         err_low = ((r.stderr or "") + (r.stdout or "")).lower()
-        if "unknown argument" in err_low or "invalid values" in err_low or "unknown option" in err_low:
+        if (
+            "unknown argument" in err_low
+            or "unexpected argument" in err_low
+            or "invalid values" in err_low
+            or "unknown option" in err_low
+        ):
             # Never retry without the read-only flags: an old CLI gets refused, not run unconstrained.
+            pkg = {
+                "codex": "@openai/codex",
+                "claude": "@anthropic-ai/claude-code",
+                "gemini": "@google/gemini-cli",
+            }.get(reviewer, reviewer)
             detail = (r.stderr or r.stdout or "").strip()[:300]
             print(
                 f"cross-review unavailable: {reviewer} CLI rejected a sandbox flag or --model value; upgrade it "
-                f"(npm install -g {'@google/gemini-cli' if reviewer == 'gemini' else '@anthropic-ai/claude-code'}): "
+                f"(npm install -g {pkg}): "
                 f"{detail}",
                 file=sys.stderr,
             )
@@ -302,16 +364,22 @@ def main(argv: List[str]) -> int:
     elapsed = time.monotonic() - t0
     if r.returncode != 0:
         msg = (r.stderr or r.stdout or "").strip()[:500]
-        hint = diagnose_failure(msg)
+        hint = diagnose_failure(msg, reviewer)
         print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}{hint}", file=sys.stderr)
         return 4
 
+    out_err = check_secrets("reviewer output", r.stdout)
+    if out_err:
+        print(f"cross-review: {out_err} (review output withheld)", file=sys.stderr)
+        return 3
+
     saved = write_marker(args.file, reviewer, args.kind, r.stdout)
     print(r.stdout.strip())
+    saved_label = saved if saved else "not-saved"
     print(
         NL + "---" + NL
         + f"cross-review: reviewer={reviewer} round={args.round} elapsed={elapsed:.1f}s "
-        + f"saved={saved} (personal subscription, $0 API)"
+        + f"saved={saved_label} (personal subscription, $0 API)"
     )
     return 0
 

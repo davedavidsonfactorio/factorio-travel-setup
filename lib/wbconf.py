@@ -21,7 +21,8 @@ DEFAULTS: Dict[str, Any] = {
     "name": "Dave",
     "code_dir": "~/code",
     "vault_dir": "~/vault",
-    "harnesses": ["claude", "gemini"],
+    "harnesses": ["claude", "codex"],
+    "codex_home": "",
     "gemini_home": "",
     "factorio_bin": "",
     "recall_skip_pages": ["Voice Profile"],
@@ -30,7 +31,7 @@ DEFAULTS: Dict[str, Any] = {
     "review_ttl_minutes": 45,
 }
 
-_PATH_KEYS = ("code_dir", "vault_dir", "gemini_home", "factorio_bin", "voice_profile")
+_PATH_KEYS = ("code_dir", "vault_dir", "codex_home", "gemini_home", "factorio_bin", "voice_profile")
 
 
 def config_path() -> str:

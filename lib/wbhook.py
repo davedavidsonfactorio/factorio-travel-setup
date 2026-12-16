@@ -1,7 +1,7 @@
-"""Neutral hook runtime for Claude Code and Gemini CLI, with microsecond timing log.
+"""Neutral hook runtime for Claude Code, Codex CLI, and Gemini CLI, with microsecond timing log.
 
 A hook script exposes `handle(event)` -> None or {"decision": "deny"|"ask"|"context"|"block", "reason", "context"}.
-Claude Code runs hook scripts directly; Gemini CLI sets WB_HOOK_ADAPTER=gemini (or invokes via `wb-hook`).
+Claude Code runs hook scripts directly; Codex/Gemini set WB_HOOK_ADAPTER=codex|gemini (or invoke via `wb-hook`).
 Stdlib only, Python 3.9+.
 """
 from __future__ import annotations

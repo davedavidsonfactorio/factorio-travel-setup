@@ -22,8 +22,9 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     for k in (
         "FACTORIO_WB_CONFIG", "FACTORIO_WB_STATE", "FACTORIO_WB_MEMORY_DIR",
         "GEMINI_CLI", "GEMINI_CLI_HOME", "VAULT_DIR",
-        "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "GEMINI_CLI_DISABLE_AUTO_MEMORY",
-        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CODEX_DISABLE_AUTO_MEMORY", "GEMINI_CLI_DISABLE_AUTO_MEMORY",
+        "WB_HEADLESS", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_HOME", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI",
     ):
         env.pop(k, None)
     if extra:
@@ -96,13 +97,24 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
         }),
         encoding="utf-8",
     )
-    iso_gemini = tmp_path / "iso-gemini"
-    (iso_gemini / ".gemini").mkdir(parents=True)
-    (iso_gemini / ".gemini" / "GEMINI.md").write_text("# Gemini user notes" + NL, encoding="utf-8")
-    env["GEMINI_CLI_HOME"] = str(iso_gemini)
+    iso_codex = tmp_path / "iso-codex"
+    iso_codex.mkdir(parents=True)
+    (iso_codex / "AGENTS.md").write_text("# Codex user notes" + NL, encoding="utf-8")
+    (iso_codex / "hooks.json").write_text(
+        json.dumps({
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "apply_patch", "hooks": [{"type": "command", "command": "echo user-codex"}]},
+                ]
+            },
+        }),
+        encoding="utf-8",
+    )
+    env["CODEX_HOME"] = str(iso_codex)
 
     r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+    assert "/hooks" in r.stdout
 
     assert (tmp_path / ".local" / "bin" / "cross-review").is_file()
     assert (tmp_path / ".local" / "bin" / "vault-log").is_file()
@@ -114,13 +126,10 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert (tmp_path / ".claude" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "cross-review" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "voice-refresh" / "SKILL.md").is_file()
-    # Isolated gemini_home gets skills in <gemini_home>/.gemini/skills too
-    assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
-    assert (iso_gemini / ".gemini" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     assert (tmp_path / "vault" / "Open Threads.md").is_file()
     assert (tmp_path / "vault" / "Projects" / "Voice Profile.md").is_file()
 
-    # Legacy .py hook replaced with fast-path .sh wrapper
+    # Legacy .py hook replaced with fast-path .sh wrapper in Claude
     s_inst = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
     pre_cmds = [h["command"] for g in s_inst["hooks"]["PreToolUse"] for h in g["hooks"]]
     assert str(hooks_dir / "review-gate.sh") in pre_cmds
@@ -128,21 +137,43 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert str(hooks_dir / "wait-guard.sh") in pre_cmds
     assert str(hooks_dir / "helper-hint.sh") in pre_cmds
 
+    # Codex AGENTS.md block and hooks.json entries installed alongside user's hook
+    assert "<!-- factorio-workbench: begin -->" in (iso_codex / "AGENTS.md").read_text(encoding="utf-8")
+    c_inst = json.loads((iso_codex / "hooks.json").read_text(encoding="utf-8"))
+    c_pre = [h["command"] for g in c_inst["hooks"]["PreToolUse"] for h in g["hooks"]]
+    assert f"WB_HOOK_ADAPTER=codex {hooks_dir / 'review-gate.sh'}" in c_pre
+    assert f"WB_HOOK_ADAPTER=codex {hooks_dir / 'wait-guard.sh'}" in c_pre
+    assert f"WB_HOOK_ADAPTER=codex {hooks_dir / 'helper-hint.sh'}" in c_pre
+    assert "echo user-codex" in c_pre
+    assert any(
+        h["command"] == str(hooks_dir / "daily-log-stop.sh")
+        for g in c_inst["hooks"]["Stop"] for h in g["hooks"]
+    )
+
     rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc.returncode == 0, rc.stdout + rc.stderr
+    assert "[OK  ] codex-config" in rc.stdout
     assert "[OK  ] cross-review" in rc.stdout
+
+    # AGENTS.override.md produces a warning in check
+    (iso_codex / "AGENTS.override.md").write_text("# override" + NL, encoding="utf-8")
+    rc_ov = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[WARN] codex-override" in rc_ov.stdout
+    (iso_codex / "AGENTS.override.md").unlink()
 
     ru = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
     assert ru.returncode == 0, ru.stdout + ru.stderr
     assert not (tmp_path / ".local" / "bin" / "cross-review").exists()
-    assert not (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev").exists()
-    assert not (iso_gemini / ".gemini" / "skills" / "voice-refresh").exists()
     assert (tmp_path / "vault" / "Projects" / "Voice Profile.md").is_file()
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").strip() == "# My personal notes"
-    assert (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Gemini user notes"
+    assert (iso_codex / "AGENTS.md").read_text(encoding="utf-8").strip() == "# Codex user notes"
     s = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert s["customKey"] is True
     assert len(s["hooks"]["PreToolUse"]) == 1
+    cs = json.loads((iso_codex / "hooks.json").read_text(encoding="utf-8"))
+    assert len(cs["hooks"]["PreToolUse"]) == 1
+    assert cs["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "echo user-codex"
+    assert "Stop" not in cs["hooks"]
     assert (tmp_path / "vault" / "Open Threads.md").is_file()
 
 
@@ -152,7 +183,7 @@ def test_vault_log_recall_and_offline_sync(tmp_path: Path):
 
     vault = tmp_path / "vault"
     bare = tmp_path / "vault-remote.git"
-    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], check=True)
     subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], check=True)
     subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], check=True)
@@ -409,10 +440,25 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
         env=env, capture_output=True, text=True,
     )
     assert rd_auto.returncode == 0, rd_auto.stderr
-    assert "reviewer=gemini" in rd_auto.stdout
+    assert "reviewer=codex" in rd_auto.stdout
 
-    # Test CLAUDECODE stripping in reviewer_command
+    # Routing from inside Codex or Gemini selects Claude
+    rd_from_codex = subprocess.run(
+        [cr, "--kind", "doc", "--goal", "test", "--file", str(sample), "--dry-run"],
+        env=dict(env, CODEX_THREAD_ID="thread-1"), capture_output=True, text=True,
+    )
+    assert rd_from_codex.returncode == 0 and "reviewer=claude" in rd_from_codex.stdout
+    rd_from_gemini = subprocess.run(
+        [cr, "--kind", "doc", "--goal", "test", "--file", str(sample), "--dry-run"],
+        env=dict(env, GEMINI_CLI="1"), capture_output=True, text=True,
+    )
+    assert rd_from_gemini.returncode == 0 and "reviewer=claude" in rd_from_gemini.stdout
+
+    # Test nesting/session env stripping and sandbox flags in reviewer_command
     cr_mod = _load_script("cross_review_mod", REPO / "bin" / "cross-review")
+    stub_x = tmp_path / ".local" / "bin" / "codex"
+    stub_x.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
+    stub_x.chmod(stub_x.stat().st_mode | stat.S_IXUSR)
     stub_g = tmp_path / ".local" / "bin" / "gemini"
     stub_g.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
     stub_g.chmod(stub_g.stat().st_mode | stat.S_IXUSR)
@@ -421,15 +467,31 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     stub_c.chmod(stub_c.stat().st_mode | stat.S_IXUSR)
 
     os.environ["CLAUDECODE"] = "1"
+    os.environ["CODEX_THREAD_ID"] = "thread-nested"
     try:
         old_path = os.environ["PATH"]
         os.environ["PATH"] = env["PATH"]
         try:
             cmd_c, env_c = cr_mod.reviewer_command("claude", None)
             assert "CLAUDECODE" not in env_c
+            assert "CODEX_THREAD_ID" not in env_c
+            assert env_c["WB_HEADLESS"] == "1"
             assert "--disable-slash-commands" in cmd_c
             assert "--strict-mcp-config" in cmd_c
             assert cmd_c[cmd_c.index("--setting-sources") + 1] == ""
+            cmd_x, env_x = cr_mod.reviewer_command("codex", "o4-mini")
+            assert env_x["CODEX_DISABLE_AUTO_MEMORY"] == "1"
+            assert "CODEX_THREAD_ID" not in env_x
+            assert cmd_x[1] == "exec"
+            assert cmd_x[cmd_x.index("--sandbox") + 1] == "read-only"
+            assert "--ephemeral" in cmd_x
+            assert "--skip-git-repo-check" in cmd_x
+            assert "--ignore-user-config" in cmd_x
+            assert "--ignore-rules" in cmd_x
+            assert "features.shell_tool=false" in cmd_x
+            assert "features.unified_exec=false" in cmd_x
+            assert cmd_x[cmd_x.index("-m") + 1] == "o4-mini"
+            assert cmd_x[-1] == "-"
             cmd_g, _ = cr_mod.reviewer_command("gemini", None)
             assert cmd_g[cmd_g.index("--approval-mode") + 1] == "plan"
             assert cmd_g[cmd_g.index("-e") + 1] == "none" and "--skip-trust" in cmd_g
@@ -437,6 +499,7 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
             os.environ["PATH"] = old_path
     finally:
         os.environ.pop("CLAUDECODE", None)
+        os.environ.pop("CODEX_THREAD_ID", None)
 
     rrun = subprocess.run(
         [cr, "--kind", "plan", "--goal", "check", "--file", str(sample)],
@@ -643,6 +706,8 @@ def test_bootstrap_apt_line_continues():
         if "apt-get" in line and not line.lstrip().startswith(("#", "echo")):
             assert "DPkg::Lock::Timeout" in line, line
     assert "factorio-agent-lab.git" in text
+    assert "@anthropic-ai/claude-code" in text
+    assert "@openai/codex" in text
 
 
 def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: Path):
@@ -675,12 +740,37 @@ def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: P
     sample = tmp_path / "doc.md"
     sample.write_text("# Doc" + NL + "Hello" + NL, encoding="utf-8")
     r = subprocess.run(
-        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "test", "--file", str(sample)],
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--reviewer", "gemini", "--kind", "doc", "--goal", "test", "--file", str(sample)],
         env=env, capture_output=True, text=True,
     )
     assert r.returncode == 4, r.stderr
     assert "rejected a sandbox flag" in r.stderr
     assert not marker.exists()
+
+    # Stub codex that rejects --ignore-user-config (clap's "unexpected argument"): must refuse, never rerun unsandboxed.
+    c_marker = tmp_path / "codex-ran-unsandboxed"
+    stub_x = tmp_path / ".local" / "bin" / "codex"
+    stub_x.write_text(
+        NL.join([
+            "#!/bin/sh",
+            'case "$*" in',
+            '  *--ignore-user-config*) echo "error: unexpected argument \'--ignore-user-config\' found" >&2; exit 2 ;;',
+            "esac",
+            f"touch {c_marker}",
+            "cat >/dev/null",
+            'echo "Verdict: OK"',
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    stub_x.chmod(stub_x.stat().st_mode | stat.S_IXUSR)
+    rx = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "test", "--file", str(sample)],
+        env=env, capture_output=True, text=True,
+    )
+    assert rx.returncode == 4, rx.stderr
+    assert "rejected a sandbox flag" in rx.stderr and "@openai/codex" in rx.stderr
+    assert not c_marker.exists()
 
 
 def test_vault_sync_sets_upstream_on_first_push(tmp_path: Path):
@@ -879,3 +969,229 @@ def test_vault_seed_ships_gitignore_and_respects_skip(tmp_path: Path):
     (tmp_path / "h2").mkdir()
     subprocess.run([str(REPO / "install.sh")], env=env2, check=True, capture_output=True)
     assert not (tmp_path / "h2" / "vault").exists()
+
+
+def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    hooks = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
+    c_env = dict(env, WB_HOOK_ADAPTER="codex")
+
+    # memory-inject on UserPromptSubmit & PreToolUse Bash under codex adapter
+    mem_dir = tmp_path / "mem"
+    mem_dir.mkdir()
+    c_env["FACTORIO_WB_MEMORY_DIR"] = str(mem_dir)
+    (mem_dir / "feedback_codex.md").write_text(
+        NL.join([
+            "---",
+            "name: Codex factorio tip",
+            "description: Always run lua-check first",
+            "type: feedback",
+            "metadata:",
+            r'  triggers: "factorio\s+--test"',
+            "---",
+            "Run factorio-run lua-check before factorio --test.",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    r_mem = subprocess.run(
+        [str(hooks / "memory-inject.py")],
+        input=json.dumps({
+            "hook_event_name": "PreToolUse",
+            "session_id": "cs1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "factorio --test-scenario mod/s1"},
+        }),
+        env=c_env, capture_output=True, text=True,
+    )
+    assert r_mem.returncode == 0
+    out_mem = json.loads(r_mem.stdout)
+    assert out_mem["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert "lua-check" in out_mem["hookSpecificOutput"]["additionalContext"]
+
+    # wait-guard denies foreground sleep >= 20s using Codex PreToolUse schema
+    r_wg = subprocess.run(
+        [str(hooks / "wait-guard.sh")],
+        input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "sleep 30"}}),
+        env=c_env, capture_output=True, text=True,
+    )
+    assert r_wg.returncode == 0
+    assert json.loads(r_wg.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # review-gate blocks gh pr create, then unblocks after cross-review with CODEX_SESSION_ID
+    r_rg1 = subprocess.run(
+        [str(hooks / "review-gate.sh")],
+        input=json.dumps({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-sess-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh pr create --title x"},
+        }),
+        env=c_env, capture_output=True, text=True,
+    )
+    assert json.loads(r_rg1.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    stub_c = tmp_path / ".local" / "bin" / "claude"
+    stub_c.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
+    stub_c.chmod(stub_c.stat().st_mode | stat.S_IXUSR)
+    doc = tmp_path / "plan.md"
+    doc.write_text("# Plan" + NL + "Ship feature." + NL, encoding="utf-8")
+    # When both CODEX_SESSION_ID and CODEX_THREAD_ID are set and differ, markers are written for BOTH
+    # so Codex hooks (which send ThreadId as session_id) unblock cleanly.
+    r_cr = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "plan", "--goal", "ship", "--file", str(doc)],
+        env=dict(env, CODEX_SESSION_ID="codex-sess-other", CODEX_THREAD_ID="codex-sess-1"),
+        capture_output=True, text=True,
+    )
+    assert r_cr.returncode == 0 and "reviewer=claude" in r_cr.stdout, r_cr.stderr
+    cr_state = tmp_path / ".local" / "share" / "factorio-workbench" / "state" / "cross-review"
+    assert (cr_state / "codex-sess-1.json").is_file()
+    assert (cr_state / "codex-sess-other.json").is_file()
+
+    r_rg2 = subprocess.run(
+        [str(hooks / "review-gate.sh")],
+        input=json.dumps({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-sess-1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh pr create --title x"},
+        }),
+        env=c_env, capture_output=True, text=True,
+    )
+    assert r_rg2.returncode == 0 and r_rg2.stdout == ""
+
+    # Reviewer output containing a secret is withheld (exit 3) and never saved
+    stub_leak = tmp_path / ".local" / "bin" / "codex"
+    stub_leak.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'leaked ghp_1234567890abcdefghijklmno'" + NL, encoding="utf-8")
+    stub_leak.chmod(stub_leak.stat().st_mode | stat.S_IXUSR)
+    r_leak = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--reviewer", "codex", "--kind", "plan", "--goal", "ship", "--file", str(doc)],
+        env=env, capture_output=True, text=True,
+    )
+    assert r_leak.returncode == 3
+    assert "ghp_" not in r_leak.stdout
+    assert "ghp_" not in (cr_state / "last-review.md").read_text(encoding="utf-8")
+
+    # Non-writable state dir makes write_marker warn cleanly without crashing
+    ro_state = tmp_path / "ro-state"
+    ro_state.write_text("not a dir", encoding="utf-8")
+    r_ro = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--reviewer", "claude", "--kind", "plan", "--goal", "ship", "--file", str(doc)],
+        env=dict(env, FACTORIO_WB_STATE=str(ro_state)), capture_output=True, text=True,
+    )
+    assert r_ro.returncode == 0 and "Verdict: OK" in r_ro.stdout
+    assert "could not write review marker" in r_ro.stderr
+
+    # Codex adapter must fail closed on "ask" via deny + confirm prompt (never unsupported permissionDecision="ask")
+    sys.path.insert(0, str(REPO / "lib"))
+    from adapters import codex as codex_adapter
+    ev_ask = codex_adapter.hook_event({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "x"}}, "pre_tool")
+    out_ask, err_ask, rc_ask = codex_adapter.hook_output(ev_ask, {"decision": "ask", "reason": "check first"})
+    parsed_ask = json.loads(out_ask)
+    assert rc_ask == 0 and err_ask == ""
+    assert parsed_ask["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "Confirm with the user" in parsed_ask["hookSpecificOutput"]["permissionDecisionReason"]
+
+    # daily-log-stop.sh understands Codex rollout JSONL transcripts
+    stop_hook = str(hooks / "daily-log-stop.sh")
+    t_codex_triv = tmp_path / "codex-triv.jsonl"
+    t_codex_triv.write_text(
+        json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command", "arguments": '{"cmd":"ls"}'}}) + NL,
+        encoding="utf-8",
+    )
+    rs0 = subprocess.run(
+        [stop_hook],
+        input=json.dumps({"hook_event_name": "Stop", "session_id": "cdx1", "transcript_path": str(t_codex_triv)}),
+        env=env, capture_output=True, text=True,
+    )
+    assert rs0.returncode == 0 and rs0.stdout == ""
+
+    t_codex_write = tmp_path / "codex-write.jsonl"
+    t_codex_write.write_text(
+        json.dumps({"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Begin Patch"}}) + NL,
+        encoding="utf-8",
+    )
+    rs1 = subprocess.run(
+        [stop_hook],
+        input=json.dumps({"hook_event_name": "Stop", "session_id": "cdx1", "transcript_path": str(t_codex_write)}),
+        env=env, capture_output=True, text=True,
+    )
+    assert json.loads(rs1.stdout)["decision"] == "block"
+
+    # Headless env skips stop nudge
+    rs_hl = subprocess.run(
+        [stop_hook],
+        input=json.dumps({"hook_event_name": "Stop", "session_id": "cdx2", "transcript_path": str(t_codex_write)}),
+        env=dict(env, CODEX_DISABLE_AUTO_MEMORY="1"), capture_output=True, text=True,
+    )
+    assert rs_hl.returncode == 0 and rs_hl.stdout == ""
+
+    # wb-status lists codex CLI
+    st = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert st.returncode == 0 and "codex:" in st.stdout
+
+    # Clean uninstall removes hooks.json entirely when it has no user hooks
+    ru = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
+    assert ru.returncode == 0
+    assert not (tmp_path / ".codex" / "hooks.json").exists()
+
+
+def test_optional_gemini_harness_still_supported(tmp_path: Path):
+    env = _env(tmp_path)
+    cfg_dir = tmp_path / ".config" / "factorio-workbench"
+    cfg_dir.mkdir(parents=True)
+    iso_gemini = tmp_path / "iso-gemini"
+    (iso_gemini / ".gemini").mkdir(parents=True)
+    (iso_gemini / ".gemini" / "GEMINI.md").write_text("# Gemini user notes" + NL, encoding="utf-8")
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"harnesses": ["claude", "gemini"], "gemini_home": str(iso_gemini)}),
+        encoding="utf-8",
+    )
+
+    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
+    assert "<!-- factorio-workbench: begin -->" in (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+
+    # cross-review auto-picks gemini when configured as the non-claude harness
+    doc = tmp_path / "d.md"
+    doc.write_text("# D" + NL + "text" + NL, encoding="utf-8")
+    rd = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "g", "--file", str(doc), "--dry-run"],
+        env=env, capture_output=True, text=True,
+    )
+    assert rd.returncode == 0 and "reviewer=gemini" in rd.stdout
+
+    ru = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
+    assert ru.returncode == 0
+    assert not (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev").exists()
+    assert (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Gemini user notes"
+
+
+def test_codex_check_validates_hook_entries_and_harness_upgrade(tmp_path: Path):
+    env = _env(tmp_path)
+    cfg_dir = tmp_path / ".config" / "factorio-workbench"
+    cfg_dir.mkdir(parents=True)
+    # Simulate an existing travel bench still configured for claude + gemini, with codex on PATH
+    (cfg_dir / "config.json").write_text(json.dumps({"harnesses": ["claude", "gemini"]}), encoding="utf-8")
+    stub_x = tmp_path / ".local" / "bin" / "codex"
+    stub_x.parent.mkdir(parents=True, exist_ok=True)
+    stub_x.write_text("#!/bin/sh" + NL + "exit 0" + NL, encoding="utf-8")
+    stub_x.chmod(stub_x.stat().st_mode | stat.S_IXUSR)
+
+    r_old = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_old.returncode == 0
+    assert "--harnesses claude,codex" in r_old.stderr
+
+    # Upgrade in place with --harnesses claude,codex
+    r_up = subprocess.run([str(REPO / "install.sh"), "--harnesses", "claude,codex"], env=env, capture_output=True, text=True)
+    assert r_up.returncode == 0, r_up.stdout + r_up.stderr
+    assert json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))["harnesses"] == ["claude", "codex"]
+    assert (tmp_path / ".codex" / "hooks.json").is_file()
+
+    # Overwriting hooks.json with an unrelated user hook must make `install.sh check` fail codex-config
+    (tmp_path / ".codex" / "hooks.json").write_text(json.dumps({"hooks": {"Stop": []}}), encoding="utf-8")
+    rc_bad = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_bad.returncode == 1
+    assert "[FAIL] codex-config" in rc_bad.stdout

@@ -2,7 +2,7 @@
 """Portable installer for factorio-travel-setup (Ubuntu/Linux + macOS).
 
 Usage:
-  ./install.sh [install] [--symlink] [--systemd] [--dry-run]
+  ./install.sh [install] [--harnesses claude,codex] [--symlink] [--systemd] [--dry-run]
   ./install.sh check
   ./install.sh uninstall
 """
@@ -25,6 +25,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 import wbconf
 from adapters import claude as claude_adapter
+from adapters import codex as codex_adapter
 from adapters import gemini as gemini_adapter
 
 BLOCK_BEGIN = "<!-- factorio-workbench: begin -->"
@@ -61,6 +62,11 @@ def lab_dir(cfg: dict) -> Path:
     if explicit:
         return Path(os.path.expanduser(explicit))
     return Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code"))) / "factorio-agent-lab"
+
+
+def codex_dir(cfg: dict) -> Path:
+    ch = cfg.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex"
+    return Path(os.path.expanduser(str(ch)))
 
 
 def gemini_dir(cfg: dict) -> Path:
@@ -166,6 +172,17 @@ def _claude_legacy_hooks(hooks_dir: Path) -> List[tuple]:
     ]
 
 
+def _codex_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
+        ("UserPromptSubmit", "", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'memory-inject.py'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'memory-inject.py'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'helper-hint.sh'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'wait-guard.sh'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'review-gate.sh'}"),
+        ("Stop", "", str(hooks_dir / "daily-log-stop.sh")),
+    ]
+
+
 def _gemini_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("BeforeAgent", "", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
@@ -224,12 +241,54 @@ def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) ->
         _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
 
 
+VALID_HARNESSES = ("claude", "codex", "gemini")
+
+
+def _harness_warnings(harnesses: List[str]) -> List[str]:
+    warns: List[str] = []
+    if shutil.which("codex") and "codex" not in harnesses:
+        warns.append(
+            f"codex CLI is on PATH but not in config.json harnesses ({harnesses}); "
+            "run `./install.sh --harnesses claude,codex` to switch."
+        )
+    if "gemini" in harnesses and not shutil.which("gemini") and "codex" not in harnesses:
+        warns.append(
+            "config.json still lists 'gemini' (not on PATH) without 'codex'; "
+            "run `./install.sh --harnesses claude,codex` to switch existing installs to Codex."
+        )
+    return warns
+
+
+def _hooks_present(doc: dict, expected: List[tuple]) -> bool:
+    for ev, matcher, cmd in expected:
+        groups = (doc.get("hooks") or {}).get(ev) or []
+        found = any(
+            (g.get("matcher") or "") == (matcher or "")
+            and any(h.get("command") == cmd for h in (g.get("hooks") or []))
+            for g in groups
+            if isinstance(g, dict)
+        )
+        if not found:
+            return False
+    return True
+
+
 def cmd_install(args) -> int:
     p = install_paths()
     if not p["config"].exists():
         _place(REPO / "config.example.json", p["config"], symlink=False, executable=False, dry=args.dry_run)
+    if getattr(args, "harnesses", None):
+        chosen = [x.strip().lower() for x in args.harnesses.split(",") if x.strip()]
+        invalid = [x for x in chosen if x not in VALID_HARNESSES]
+        if not chosen or invalid:
+            print(f"Invalid --harnesses {args.harnesses!r}; choose from {', '.join(VALID_HARNESSES)}", file=sys.stderr)
+            return 2
+        cur = _load_json(p["config"]) if p["config"].exists() else dict(wbconf.DEFAULTS)
+        cur["harnesses"] = chosen
+        _save_json(p["config"], cur, args.dry_run)
     cfg = wbconf.load(str(p["config"]))
-    harnesses = cfg.get("harnesses") or ["claude", "gemini"]
+    harnesses = cfg.get("harnesses") or ["claude", "codex"]
+    cd = codex_dir(cfg)
     gd = gemini_dir(cfg)
 
     installed_files: List[str] = []
@@ -293,6 +352,13 @@ def cmd_install(args) -> int:
                 allow.append(rule)
         _save_json(p["claude_settings"], s, args.dry_run)
 
+    if "codex" in harnesses:
+        _upsert_block(cd / "AGENTS.md", rules, args.dry_run)
+        cs = _load_json(cd / "hooks.json")
+        for ev, matcher, cmd in _codex_hooks(p["hooks"]):
+            codex_adapter.add_hook(cs, ev, matcher, cmd)
+        _save_json(cd / "hooks.json", cs, args.dry_run)
+
     if "gemini" in harnesses:
         _upsert_block(gd / "GEMINI.md", rules, args.dry_run)
         gs = _load_json(gd / "settings.json")
@@ -326,6 +392,7 @@ def cmd_install(args) -> int:
                 "files": installed_files,
                 "skills": installed_skills,
                 "harnesses": harnesses,
+                "codex_dir": str(cd),
                 "gemini_dir": str(gd),
                 "systemd": systemd_installed,
             },
@@ -333,6 +400,10 @@ def cmd_install(args) -> int:
         )
 
     print("Installed factorio-travel-setup.")
+    if "codex" in harnesses:
+        print(f"Note: Codex requires one-time hook approval: run /hooks inside codex to review & trust {cd / 'hooks.json'}.")
+    for w in _harness_warnings(harnesses):
+        print(f"WARN: {w}", file=sys.stderr)
     if str(p["bin"]) not in os.environ.get("PATH", "").split(os.pathsep):
         print('Tip: add ~/.local/bin to PATH: export PATH="$HOME/.local/bin:$PATH"')
     return 0
@@ -364,6 +435,17 @@ def cmd_uninstall(_args) -> int:
         if isinstance(allow, list):
             s["permissions"]["allow"] = [r for r in allow if r not in CLAUDE_ALLOW]
         _save_json(p["claude_settings"], s, dry=False)
+
+    cd = Path(manifest.get("codex_dir") or str(codex_dir(cfg)))
+    _remove_block(cd / "AGENTS.md")
+    if (cd / "hooks.json").exists():
+        cs = _load_json(cd / "hooks.json")
+        for ev, matcher, cmd in _codex_hooks(p["hooks"]):
+            codex_adapter.remove_hook(cs, ev, matcher, cmd)
+        if cs:
+            _save_json(cd / "hooks.json", cs, dry=False)
+        else:
+            (cd / "hooks.json").unlink()
 
     gd = Path(manifest.get("gemini_dir") or str(gemini_dir(cfg)))
     _remove_block(gd / "GEMINI.md")
@@ -407,11 +489,15 @@ def cmd_check(_args) -> int:
     vault = Path(os.path.expanduser(cfg["vault_dir"]))
     line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
 
+    harnesses = cfg.get("harnesses") or ["claude", "codex"]
+    harness_tools = [(h, False) for h in ("claude", "codex", "gemini") if h in harnesses]
     for tool, required in (
-        ("git", True), ("claude", False), ("gemini", False), ("gh", False),
-        ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
-        ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
-        ("orca", False), ("tmux", False),
+        [("git", True)] + harness_tools + [
+            ("gh", False),
+            ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
+            ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
+            ("orca", False), ("tmux", False),
+        ]
     ):
         found = shutil.which(tool)
         if tool == "orca" and found:
@@ -434,6 +520,31 @@ def cmd_check(_args) -> int:
     lab = lab_dir(cfg)
     line((lab / "workbench" / "lab.py").is_file(), "factorio-agent-lab", str(lab), warn_only=True)
 
+    for w in _harness_warnings(harnesses):
+        line(False, "harnesses", w, warn_only=True)
+
+    if "codex" in harnesses:
+        cd = codex_dir(cfg)
+        agents_md = cd / "AGENTS.md"
+        hooks_json = cd / "hooks.json"
+        has_rules = agents_md.is_file() and BLOCK_BEGIN in agents_md.read_text(encoding="utf-8", errors="replace")
+        has_hooks = hooks_json.is_file() and _hooks_present(_load_json(hooks_json), _codex_hooks(p["hooks"]))
+        line(has_rules and has_hooks, "codex-config", f"{agents_md} + {hooks_json}")
+        override = cd / "AGENTS.override.md"
+        if override.is_file() and override.read_text(encoding="utf-8", errors="replace").strip():
+            line(False, "codex-override", f"{override} exists and overrides AGENTS.md in Codex", warn_only=True)
+        if platform.system() == "Linux" and shutil.which("codex"):
+            try:
+                sr = subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, text=True, timeout=5)
+                line(
+                    sr.returncode == 0,
+                    "codex-sandbox",
+                    "linux sandbox ok" if sr.returncode == 0 else f"failed (Ubuntu AppArmor/bubblewrap?): {(sr.stderr or sr.stdout).strip()[:120]}",
+                    warn_only=True,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                line(False, "codex-sandbox", str(exc)[:120], warn_only=True)
+
     cr = p["bin"] / "cross-review"
     if cr.exists():
         r = subprocess.run(
@@ -450,6 +561,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("action", nargs="?", default="install", choices=("install", "check", "uninstall"))
     ap.add_argument("--symlink", action="store_true", help="Symlink files into repo instead of copying")
     ap.add_argument("--systemd", action="store_true", help="Enable systemd --user vault-backup.timer on Linux")
+    ap.add_argument("--harnesses", default=None, help="Comma-separated harnesses to save in config.json (e.g. claude,codex)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without changing anything")
     args = ap.parse_args(argv)
     if args.action == "check":

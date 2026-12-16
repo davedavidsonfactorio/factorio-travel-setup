@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot Ubuntu bootstrap for Factorio 2.1 agentic mod development.
-# Installs EVERYTHING by default: base tools, Node 22 + Claude Code + Gemini CLI, Orca (.deb),
+# Installs EVERYTHING by default: base tools, Node 22 + Claude Code + Codex CLI, Orca (.deb),
 # official Blender (NVIDIA OptiX/CUDA), Factorio 2.1 headless, factorio-agent-lab, workbench hooks/skills,
 # and systemd vault timer.
 #
@@ -55,6 +55,7 @@ BASE_PKGS=(
 
 # Optional packages (not present in every minimal apt mirror)
 "${APT[@]}" install -y -qq luacheck 2>/dev/null || true
+"${APT[@]}" install -y -qq bubblewrap 2>/dev/null || true
 if ! command -v gh >/dev/null 2>&1; then
   "${APT[@]}" install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
 fi
@@ -70,7 +71,7 @@ export PATH="$HOME/.local/bin:$PATH"
 done
 export PATH="$HOME/.local/bin:$PATH"
 
-echo "==> [2/7] Setting up Node.js + Claude Code + Gemini CLI..."
+echo "==> [2/7] Setting up Node.js + Claude Code + Codex CLI..."
 if [ "$WITH_NODE" = "1" ]; then
   NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
   if [ "${NODE_MAJOR:-0}" -lt 20 ]; then
@@ -97,11 +98,11 @@ if [ "$WITH_NODE" = "1" ]; then
         FAILED_STEPS+=("claude-code")
       fi
     fi
-    if ! command -v gemini >/dev/null 2>&1; then
-      echo "    Installing Gemini CLI..."
-      if ! npm install -g @google/gemini-cli; then
-        echo "WARN: gemini install failed; retry with 'npm install -g @google/gemini-cli'" >&2
-        FAILED_STEPS+=("gemini-cli")
+    if ! command -v codex >/dev/null 2>&1; then
+      echo "    Installing Codex CLI..."
+      if ! npm install -g @openai/codex; then
+        echo "WARN: codex install failed; retry with 'npm install -g @openai/codex'" >&2
+        FAILED_STEPS+=("codex-cli")
       fi
     fi
   else
@@ -215,7 +216,7 @@ else
   echo "Remaining sign-in steps:"
 fi
 echo "  1. Personal Claude Code:  claude"
-echo "  2. Personal Gemini CLI:   gemini"
+echo "  2. Personal Codex CLI:    codex  (sign in with ChatGPT, then run /hooks once to trust hooks)"
 echo "  3. GitHub (+ vault-sync): gh auth login && gh auth setup-git   (or SSH key)"
 echo "  4. Launch Orca desktop:   open Orca from your app launcher (or use 'orca' / 'wt' from terminal)"
 echo "  5. Check the lab:         lab test --all"
