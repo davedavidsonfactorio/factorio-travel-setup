@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""memory-stale: list stale/undated memories and MEMORY.md index drift or bloat."""
+import datetime
+import glob
+import os
+import re
+import sys
+
+NL = chr(10)
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+import wbmemory
+
+AGE_DAYS = 30
+INDEX_LINES, INDEX_BYTES = 200, 25000
+LINK = re.compile(r"\[\[([^\]|#]+)")
+MD_LINK = re.compile(r"\]\(([^()\s]+)\)")
+LOG_FILE = re.compile(r"(20\d\d-\d\d-\d\d)\.md$")
+STALE_TYPES = ("project", "reference", "feedback")
+
+
+def links(text):
+    out = set()
+    for target in LINK.findall(text):
+        name = target.strip().rsplit("/", 1)[-1]
+        out.add(name[:-3] if name.endswith(".md") else name)
+    return out
+
+
+def log_sections(log_dir):
+    out = []
+    for path in sorted(glob.glob(os.path.join(log_dir, "*.md"))):
+        m = LOG_FILE.search(os.path.basename(path))
+        if not m:
+            continue
+        try:
+            day = datetime.date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        rel = "Log/" + os.path.basename(path)
+        current = None
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for n, line in enumerate(f, 1):
+                if line.startswith("## "):
+                    current = [day, rel, n, line.rstrip(NL), links(line)]
+                    out.append(current)
+                elif current is not None:
+                    current[4].update(links(line))
+    return out
+
+
+def _norm_words(text):
+    return {wbmemory._norm(p) for w in wbmemory.content_words(text) for p in re.split(r"[._-]+", w) if p}
+
+
+def main(argv):
+    today = datetime.date.today()
+    if "--today" in argv:
+        idx = argv.index("--today")
+        today = datetime.date.fromisoformat(argv[idx + 1])
+    cfg = wbconf.load()
+    mem_dir = wbconf.memory_dir(cfg)
+    vault_dir = os.environ.get("VAULT_DIR") or cfg["vault_dir"]
+    memories = wbmemory.load_memories(mem_dir, today=today)
+    print(f"# memory-stale ({today.isoformat()})" + NL)
+
+    log_dir = os.path.join(vault_dir, "Log")
+    stale = []
+    if os.path.isdir(log_dir):
+        projects = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(vault_dir, "Projects", "*.md"))}
+        secs = log_sections(log_dir)
+        for m in memories:
+            if m.type not in STALE_TYPES or not m.as_of or (today - m.as_of).days <= AGE_DAYS:
+                continue
+            need = {wbmemory._norm(w) for w in wbmemory.name_words(m)}
+            linked = links(m.body) & projects
+            newer = [s for s in secs if s[0] > m.as_of and ((need and need <= _norm_words(s[3])) or (linked & s[4]))]
+            if newer:
+                s = max(newer, key=lambda x: (x[0], x[2]))
+                stale.append(f"- {m.name} (as of {m.as_of}): newer {s[1]}:{s[2]} {s[3]}")
+    print("## May be out of date")
+    print(NL.join(stale) if stale else "none")
+
+    undated = [f"- {m.name}: undated" for m in memories if m.type in ("project", "reference") and not m.as_of]
+    print(NL + "## Undated")
+    print(NL.join(undated) if undated else "none")
+
+    idx_path = os.path.join(mem_dir, "MEMORY.md")
+    print(NL + "## Index")
+    if not os.path.exists(idx_path):
+        print(f"MEMORY.md missing at {idx_path}")
+        return 0
+    text = open(idx_path, encoding="utf-8", errors="replace").read()
+    linked_files = {
+        t.split("#", 1)[0].removeprefix("./")
+        for t in MD_LINK.findall(text)
+        if "://" not in t and t.split("#", 1)[0].endswith(".md") and "/" not in t.split("#", 1)[0].removeprefix("./")
+    }
+    actual = {os.path.basename(m.path) for m in memories}
+    for f in sorted(linked_files - actual):
+        print(f"- in MEMORY.md, missing file: {f}")
+    for f in sorted(actual - linked_files):
+        print(f"- unlinked memory file: {f}")
+    nl, nb = len(text.splitlines()), len(text.encode("utf-8"))
+    print(f"MEMORY.md: {nl} lines, {nb} bytes (limit {INDEX_LINES} lines / {INDEX_BYTES} bytes)")
+    if nl >= 0.8 * INDEX_LINES or nb >= 0.8 * INDEX_BYTES:
+        print("WARNING: over 80% of index limit")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Portable installer for factorio-travel-setup (Ubuntu/Linux + macOS).
+
+Usage:
+  ./install.sh [install] [--symlink] [--systemd] [--dry-run]
+  ./install.sh check
+  ./install.sh uninstall
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List
+
+NL = chr(10)
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / "lib"))
+
+import wbconf
+from adapters import claude as claude_adapter
+from adapters import gemini as gemini_adapter
+
+BLOCK_BEGIN = "<!-- factorio-workbench: begin -->"
+BLOCK_END = "<!-- factorio-workbench: end -->"
+
+
+def home() -> Path:
+    return Path(os.path.expanduser("~"))
+
+
+def install_paths() -> Dict[str, Path]:
+    h = home()
+    share = h / ".local" / "share" / "factorio-workbench"
+    return {
+        "bin": h / ".local" / "bin",
+        "share": share,
+        "lib": share / "lib",
+        "hooks": share / "hooks",
+        "state": share / "state",
+        "manifest": share / "install-state.json",
+        "config": Path(wbconf.config_path()),
+        "claude_dir": h / ".claude",
+        "claude_md": h / ".claude" / "CLAUDE.md",
+        "claude_settings": h / ".claude" / "settings.json",
+        "claude_skills": h / ".claude" / "skills",
+        "agents_skills": h / ".agents" / "skills",
+        "systemd_user": h / ".config" / "systemd" / "user",
+    }
+
+
+def gemini_dir(cfg: dict) -> Path:
+    gh = cfg.get("gemini_home") or os.environ.get("GEMINI_CLI_HOME") or "~"
+    return Path(os.path.expanduser(str(gh))) / ".gemini"
+
+
+def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> None:
+    if dry:
+        print(f"  [dry] {'link' if symlink else 'copy'} {dst} <- {src}")
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.is_symlink() or dst.exists():
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    if symlink:
+        dst.symlink_to(src)
+    elif src.is_dir():
+        shutil.copytree(src, dst)
+    else:
+        shutil.copy2(src, dst)
+        if executable:
+            dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _upsert_block(path: Path, body: str, dry: bool) -> None:
+    block = BLOCK_BEGIN + NL + body.rstrip() + NL + BLOCK_END + NL
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    if BLOCK_BEGIN in existing and BLOCK_END in existing:
+        pre, rest = existing.split(BLOCK_BEGIN, 1)
+        _, post = rest.split(BLOCK_END, 1)
+        updated = pre + block + post.lstrip(NL)
+    else:
+        if not existing:
+            sep = ""
+        elif existing.endswith(NL + NL):
+            sep = ""
+        elif existing.endswith(NL):
+            sep = NL
+        else:
+            sep = NL + NL
+        updated = existing + sep + block
+    if dry:
+        print(f"  [dry] update marked block in {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(updated, encoding="utf-8")
+
+
+def _remove_block(path: Path) -> None:
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    if BLOCK_BEGIN not in text or BLOCK_END not in text:
+        return
+    pre, rest = text.split(BLOCK_BEGIN, 1)
+    _, post = rest.split(BLOCK_END, 1)
+    cleaned = (pre.rstrip() + NL + NL + post.lstrip()).strip()
+    if cleaned:
+        path.write_text(cleaned + NL, encoding="utf-8")
+    else:
+        path.unlink()
+
+
+def _load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _save_json(path: Path, data: dict, dry: bool) -> None:
+    if dry:
+        print(f"  [dry] write {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + NL, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _claude_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
+        ("UserPromptSubmit", "", str(hooks_dir / "memory-inject.py")),
+        ("PreToolUse", "Bash", str(hooks_dir / "memory-inject.py")),
+        ("PreToolUse", "Bash", str(hooks_dir / "helper-hint.py")),
+        ("PreToolUse", "Bash|Monitor", str(hooks_dir / "wait-guard.py")),
+        ("PreToolUse", "Bash", str(hooks_dir / "review-gate.py")),
+        ("Stop", "", str(hooks_dir / "daily-log-stop.sh")),
+    ]
+
+
+def _gemini_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
+        ("BeforeAgent", "", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
+        ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
+        ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'helper-hint.py'}"),
+        ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.py'}"),
+        ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.py'}"),
+        ("AfterAgent", "", str(hooks_dir / "daily-log-stop.sh")),
+    ]
+
+
+CLAUDE_ALLOW = [
+    "Bash(wbconf *)",
+    "Bash(vault-recall *)",
+    "Bash(vault-log *)",
+    "Bash(memory-stale*)",
+    "Bash(hook-timings*)",
+    "Bash(wait-for *)",
+    "Bash(cross-review *)",
+    "Bash(factorio-run *)",
+    "Bash(wt *)",
+]
+
+
+def seed_vault(vault_dir: Path, dry: bool) -> None:
+    tmpl = REPO / "vault-template"
+    for sub in ("Log", "Projects", "Plans", "Templates"):
+        d = vault_dir / sub
+        if not d.exists():
+            if dry:
+                print(f"  [dry] mkdir {d}")
+            else:
+                d.mkdir(parents=True, exist_ok=True)
+    for rel in ("Open Threads.md", "Templates/Project.md"):
+        dst = vault_dir / rel
+        if not dst.exists():
+            _place(tmpl / rel, dst, symlink=False, executable=False, dry=dry)
+
+
+def cmd_install(args) -> int:
+    p = install_paths()
+    if not p["config"].exists():
+        _place(REPO / "config.example.json", p["config"], symlink=False, executable=False, dry=args.dry_run)
+    cfg = wbconf.load(str(p["config"]))
+    harnesses = cfg.get("harnesses") or ["claude", "gemini"]
+
+    installed_files: List[str] = []
+
+    for src in sorted((REPO / "lib").rglob("*.py")):
+        rel = src.relative_to(REPO / "lib")
+        dst = p["lib"] / rel
+        _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
+        installed_files.append(str(dst))
+
+    for src in sorted((REPO / "hooks").iterdir()):
+        if src.is_file():
+            dst = p["hooks"] / src.name
+            _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
+            installed_files.append(str(dst))
+
+    for src in sorted((REPO / "bin").iterdir()):
+        if src.is_file():
+            dst = p["bin"] / src.name
+            _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
+            installed_files.append(str(dst))
+
+    skill_names = sorted(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
+    installed_skills: List[str] = []
+    for name in skill_names:
+        src = REPO / "skills" / name
+        for root in (p["agents_skills"], p["claude_skills"]):
+            dst = root / name
+            _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
+            installed_skills.append(str(dst))
+
+    rules = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+
+    if "claude" in harnesses:
+        _upsert_block(p["claude_md"], rules, args.dry_run)
+        s = _load_json(p["claude_settings"])
+        for ev, matcher, cmd in _claude_hooks(p["hooks"]):
+            claude_adapter.add_hook(s, ev, matcher, cmd)
+        allow = s.setdefault("permissions", {}).setdefault("allow", [])
+        for rule in CLAUDE_ALLOW:
+            if rule not in allow:
+                allow.append(rule)
+        _save_json(p["claude_settings"], s, args.dry_run)
+
+    gd = gemini_dir(cfg)
+    if "gemini" in harnesses:
+        _upsert_block(gd / "GEMINI.md", rules, args.dry_run)
+        gs = _load_json(gd / "settings.json")
+        for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
+            gemini_adapter.add_hook(gs, ev, matcher, cmd)
+        _save_json(gd / "settings.json", gs, args.dry_run)
+
+    vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
+    seed_vault(vault_dir, args.dry_run)
+
+    systemd_installed: List[str] = []
+    if args.systemd:
+        if platform.system() != "Linux":
+            print("Note: --systemd skipped (not Linux).")
+        else:
+            for fname in ("vault-backup.service", "vault-backup.timer"):
+                dst = p["systemd_user"] / fname
+                _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
+                systemd_installed.append(str(dst))
+            if not args.dry_run and shutil.which("systemctl"):
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+                subprocess.run(["systemctl", "--user", "enable", "--now", "vault-backup.timer"], check=False)
+
+    if not args.dry_run:
+        _save_json(
+            p["manifest"],
+            {
+                "files": installed_files,
+                "skills": installed_skills,
+                "harnesses": harnesses,
+                "gemini_dir": str(gd),
+                "systemd": systemd_installed,
+            },
+            dry=False,
+        )
+
+    print("Installed factorio-travel-setup.")
+    if str(p["bin"]) not in os.environ.get("PATH", "").split(os.pathsep):
+        print('Tip: add ~/.local/bin to PATH: export PATH="$HOME/.local/bin:$PATH"')
+    return 0
+
+
+def cmd_uninstall(_args) -> int:
+    p = install_paths()
+    manifest = _load_json(p["manifest"])
+    cfg = wbconf.load(str(p["config"]))
+
+    for f in manifest.get("files", []):
+        fp = Path(f)
+        if fp.is_symlink() or fp.is_file():
+            fp.unlink()
+
+    for sdir in manifest.get("skills", []):
+        sp = Path(sdir)
+        if sp.is_symlink():
+            sp.unlink()
+        elif sp.is_dir():
+            shutil.rmtree(sp)
+
+    _remove_block(p["claude_md"])
+    if p["claude_settings"].exists():
+        s = _load_json(p["claude_settings"])
+        for ev, matcher, cmd in _claude_hooks(p["hooks"]):
+            claude_adapter.remove_hook(s, ev, matcher, cmd)
+        allow = (s.get("permissions") or {}).get("allow")
+        if isinstance(allow, list):
+            s["permissions"]["allow"] = [r for r in allow if r not in CLAUDE_ALLOW]
+        _save_json(p["claude_settings"], s, dry=False)
+
+    gd = Path(manifest.get("gemini_dir") or str(gemini_dir(cfg)))
+    _remove_block(gd / "GEMINI.md")
+    if (gd / "settings.json").exists():
+        gs = _load_json(gd / "settings.json")
+        for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
+            gemini_adapter.remove_hook(gs, ev, matcher, cmd)
+        _save_json(gd / "settings.json", gs, dry=False)
+
+    if manifest.get("systemd"):
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "disable", "--now", "vault-backup.timer"], check=False)
+        for sf in manifest["systemd"]:
+            sp = Path(sf)
+            if sp.exists():
+                sp.unlink()
+
+    if p["manifest"].exists():
+        p["manifest"].unlink()
+    print("Uninstalled factorio-travel-setup (kept ~/vault and config).")
+    return 0
+
+
+def cmd_check(_args) -> int:
+    p = install_paths()
+    cfg = wbconf.load(str(p["config"]))
+    problems = 0
+
+    def line(ok: bool, label: str, detail: str, warn_only: bool = False):
+        nonlocal problems
+        tag = "OK  " if ok else ("WARN" if warn_only else "FAIL")
+        if not ok and not warn_only:
+            problems += 1
+        print(f"[{tag}] {label:18} {detail}")
+
+    line(sys.version_info >= (3, 9), "python3", platform.python_version())
+    in_path = str(p["bin"]) in os.environ.get("PATH", "").split(os.pathsep)
+    line(in_path, "PATH", f"{p['bin']} {'on PATH' if in_path else 'NOT on PATH'}", warn_only=True)
+    line(p["manifest"].exists(), "installed", str(p["manifest"]))
+
+    vault = Path(os.path.expanduser(cfg["vault_dir"]))
+    line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
+
+    for tool, required in (("git", True), ("claude", False), ("gemini", False), ("gh", False),
+                           ("blender", False), ("orca", False), ("tmux", False)):
+        found = shutil.which(tool)
+        line(bool(found), tool, found or "not installed", warn_only=not required)
+
+    frun = p["bin"] / "factorio-run"
+    if frun.exists():
+        r = subprocess.run([str(frun), "which"], capture_output=True, text=True)
+        line(r.returncode == 0, "factorio", (r.stdout or r.stderr).strip(), warn_only=True)
+
+    cr = p["bin"] / "cross-review"
+    if cr.exists():
+        r = subprocess.run(
+            [str(cr), "--kind", "doc", "--goal", "healthcheck", "--file", str(REPO / "AGENTS.md"), "--dry-run"],
+            capture_output=True, text=True,
+        )
+        line(r.returncode == 0, "cross-review", (r.stdout or r.stderr).strip())
+
+    return 1 if problems else 0
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(description="Install, check, or uninstall factorio-travel-setup.")
+    ap.add_argument("action", nargs="?", default="install", choices=("install", "check", "uninstall"))
+    ap.add_argument("--symlink", action="store_true", help="Symlink files into repo instead of copying")
+    ap.add_argument("--systemd", action="store_true", help="Enable systemd --user vault-backup.timer on Linux")
+    ap.add_argument("--dry-run", action="store_true", help="Print actions without changing anything")
+    args = ap.parse_args(argv)
+    if args.action == "check":
+        return cmd_check(args)
+    if args.action == "uninstall":
+        return cmd_uninstall(args)
+    return cmd_install(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

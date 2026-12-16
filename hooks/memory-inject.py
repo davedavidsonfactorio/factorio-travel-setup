@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Prompt + shell hook: injects up to 3 matching memories (< 3,000 chars, once per session)."""
+from __future__ import annotations
+
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import sys
+import time
+
+NL = chr(10)
+TAB = chr(9)
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+import wbhook
+import wbmemory
+
+HITS_CAP = 1 << 20
+SESSION_DAYS = 14
+
+
+def _session(event):
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(event.get("session_id") or ""))[:64] or "none"
+
+
+def _read_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {x for x in data.get("injected") or [] if isinstance(x, str)}
+    except (OSError, ValueError, TypeError):
+        return set()
+
+
+def _write_state(path, injected):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"injected": sorted(injected)}, f)
+    os.replace(tmp, path)
+
+
+@contextlib.contextmanager
+def _locked(state, session):
+    with open(os.path.join(state, session + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def decide(event, cfg, state, now):
+    if event.get("headless"):
+        return None
+    ev = event.get("event")
+    if ev == "prompt":
+        kind, raw = "prompt", event.get("prompt") or ""
+    elif ev in ("pre_tool", "after_tool") and event.get("tool") == "shell":
+        kind, raw = "bash", event.get("command") or ""
+    else:
+        return None
+    if not raw.strip():
+        return None
+
+    mem_dir = wbconf.memory_dir(cfg)
+    if not os.path.isdir(mem_dir):
+        return None
+
+    session = _session(event)
+    with _locked(state, session):
+        started = time.monotonic()
+        path = os.path.join(state, session + ".json")
+        already = _read_state(path)
+        cache_path = os.path.join(state, "fts-cache.sqlite")
+        memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
+        try:
+            if not memories:
+                return None
+            trig_all = wbmemory.triggered(memories, raw, set())
+            trig_new = [(m, s) for m, s in trig_all if m.stem not in already]
+
+            if kind == "bash" and trig_all and cfg.get("memory_trigger_ask"):
+                text, _ = wbmemory.render(trig_all, cfg.get("name") or "User", subject="command")
+                if text:
+                    return {"decision": "ask", "reason": text}
+
+            q = wbmemory.query_text(kind, raw, os.path.expanduser("~"))
+            personal = set(cfg.get("inject_skip_memories") or [])
+            if kind == "prompt":
+                _, scored = wbmemory.pick(
+                    memories, q, already, personal,
+                    min_score=wbmemory.MIN_SCORE, types=set(wbmemory.GUIDANCE_TYPES),
+                    named_any=True, cache=cache,
+                )
+            else:
+                _, scored = wbmemory.pick(
+                    memories, q, already, personal,
+                    min_score=wbmemory.MIN_SCORE_ACTION, types={"feedback"},
+                    named_any=False, cache=cache,
+                )
+
+            seen = set()
+            hits = []
+            for m, s in trig_new + scored:
+                if m.stem not in seen:
+                    seen.add(m.stem)
+                    hits.append((m, s))
+            hits = hits[:wbmemory.MAX_HITS]
+            if not hits:
+                return None
+
+            subj = "prompt" if kind == "prompt" else "command"
+            text, kept = wbmemory.render(hits, cfg.get("name") or "User", subject=subj)
+            if not text or not kept:
+                return None
+            already.update(m.stem for m, _ in kept)
+            _write_state(path, already)
+            ms = (time.monotonic() - started) * 1000.0
+            stems = ",".join(f"{m.stem}:{s:.1f}" for m, s in kept)
+            row = TAB.join([
+                now.strftime("%Y-%m-%dT%H:%M:%S"), session, str(len(raw)),
+                stems, str(len(text)), f"{ms:.1f}", kind,
+            ]) + NL
+            wbconf.append_capped(os.path.join(state, "hits.tsv"), row, HITS_CAP)
+            wbconf.prune_old(state, (".json", ".lock"), SESSION_DAYS)
+            return {"decision": "context", "context": text}
+        finally:
+            if cache is not None:
+                try:
+                    cache.db.close()
+                except Exception:
+                    pass
+
+
+def handle(event):
+    return decide(event, wbconf.load(), wbconf.state_dir("memory-inject"), datetime.datetime.now())
+
+
+if __name__ == "__main__":
+    wbhook.main(handle, "prompt", fail_open=True)

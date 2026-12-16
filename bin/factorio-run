@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""factorio-run: quiet, token-efficient wrapper for Factorio headless and Blender renders.
+
+Saves full stdout/stderr to a temp log and prints only concise PASS/FAIL, timing, and Error lines
+so agent sessions don't burn thousands of tokens on verbose engine/Cycles logs.
+
+Usage:
+  factorio-run which                              # print resolved Factorio binary path
+  factorio-run factorio [factorio args...]        # run Factorio quietly, summarize output
+  factorio-run blender [blender args...]          # run Blender -b quietly, summarize output
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+
+KEEP_FACTORIO = re.compile(
+    r"(PASS|FAIL|Error|Failed|Warning|avg:\s*[\d.]+\s*ms|Performed \d+ updates|non-recoverable|finish_test)",
+    re.I,
+)
+KEEP_BLENDER = re.compile(r"(Saved:|Error|Traceback|Exception|sheet |frame |Time:)", re.I)
+
+
+def find_factorio() -> str | None:
+    cfg = wbconf.load()
+    candidates = [
+        os.environ.get("FACTORIO_BIN"),
+        cfg.get("factorio_bin"),
+        shutil.which("factorio"),
+        os.path.expanduser("~/.local/opt/factorio/bin/x64/factorio"),
+        os.path.expanduser("~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio"),
+        "/opt/factorio/bin/x64/factorio",
+        os.path.expanduser(
+            "~/Library/Application Support/Steam/steamapps/common/Factorio/factorio.app/Contents/MacOS/factorio"
+        ),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def run_quiet(cmd: list[str], pattern: re.Pattern, tag: str) -> int:
+    fd, log_path = tempfile.mkstemp(prefix=f"{tag}-", suffix=".log")
+    os.close(fd)
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write(r.stdout)
+    lines = [ln for ln in r.stdout.splitlines() if pattern.search(ln)]
+    if r.returncode != 0 and not lines:
+        lines = r.stdout.splitlines()[-30:]
+    for ln in lines[:60]:
+        print(ln)
+    if len(lines) > 60:
+        print(f"... ({len(lines) - 60} more matching lines in {log_path})")
+    print(f"RESULT: {tag} exit={r.returncode} full_log={log_path}")
+    return r.returncode
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    sub = argv[0]
+    if sub == "which":
+        exe = find_factorio()
+        if not exe:
+            print("factorio not found (set FACTORIO_BIN or run factorio-fetch-headless)", file=sys.stderr)
+            return 1
+        print(exe)
+        return 0
+    if sub == "factorio":
+        exe = find_factorio()
+        if not exe:
+            print("factorio not found (set FACTORIO_BIN or run factorio-fetch-headless)", file=sys.stderr)
+            return 1
+        return run_quiet([exe] + argv[1:], KEEP_FACTORIO, "factorio")
+    if sub == "blender":
+        exe = shutil.which("blender")
+        if not exe:
+            print("blender not found on PATH", file=sys.stderr)
+            return 1
+        return run_quiet([exe] + argv[1:], KEEP_BLENDER, "blender")
+    print(f"factorio-run: unknown subcommand {sub}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

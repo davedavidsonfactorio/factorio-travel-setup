@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""cross-review: zero-API-cost second-opinion review using your personal Claude & Gemini CLIs."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import List, Optional, Tuple
+
+NL = chr(10)
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+
+MAX_CHARS = 350_000
+REVIEW_TIMEOUT_S = 600
+DIFF_EXCLUDES = [
+    ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml",
+    ":(exclude)*.min.js", ":(exclude)*.min.css", ":(exclude)*.png", ":(exclude)*.gif",
+]
+
+SECRET_PATTERNS = [
+    ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ("GitHub token", r"\b(?:gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})"),
+    ("GitLab token", r"\bgl(?:pat|rt|dt|ptt|ft|imt|oas|agent|cbt|soat)-[0-9A-Za-z_-]{20,}"),
+    ("API key sk-", r"\bsk-[A-Za-z0-9_-]{20,}"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("Google OAuth token", r"\bya29\.[0-9A-Za-z_-]{20,}"),
+    ("JWT", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+]
+
+SYSTEM_PROMPT = """You are a senior engineer giving a second-opinion review on work produced by another AI coding agent
+(primarily Factorio 2.1 mod/scenario development, Python tooling, Lua scripting, Blender sprite pipelines, and GitHub CI).
+Find the problems that actually matter; skip style nitpicks and praise.
+
+Focus on:
+- Does it miss what was asked, or over-build beyond the ask?
+- Wrong assumptions about Factorio 2.1 API, headless mode, Lua 5.2, Blender, or Linux/Ubuntu.
+- Correctness bugs, UPS/performance traps, unhandled edge cases, security or data-loss risks.
+- A clearly simpler way to reach the same goal.
+
+Format:
+- Start with `Verdict: OK` or `Verdict: ISSUES`.
+- Group findings by severity: `Blocker`, `Major`, `Minor`, `Question`.
+- Every finding names its exact location (file:line or section), why it matters, and a concrete fix.
+- If you find nothing worth fixing, say `Verdict: OK` and stop."""
+
+
+def check_secrets(label: str, text: str) -> Optional[str]:
+    for kind, rx in SECRET_PATTERNS:
+        if re.search(rx, text):
+            return f"refused: {kind} detected in {label}"
+    return None
+
+
+def pick_reviewer(explicit: Optional[str], env: dict) -> str:
+    if explicit:
+        return explicit
+    return "claude" if env.get("GEMINI_CLI") == "1" else "gemini"
+
+
+def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
+    chunks = [
+        SYSTEM_PROMPT,
+        NL + "---" + NL + f"Review kind: {args.kind} (round {args.round})",
+        f"Goal: {args.goal}",
+    ]
+    if args.notes:
+        with open(os.path.expanduser(args.notes), encoding="utf-8", errors="replace") as f:
+            notes = f.read()
+        err = check_secrets(args.notes, notes)
+        if err:
+            raise ValueError(err)
+        chunks.append(NL + f"## Notes from previous round ({args.notes})" + NL + notes)
+    for label, text in parts:
+        chunks.append(NL + f"## {label}" + NL + text)
+    full = NL.join(chunks)
+    if len(full) > MAX_CHARS:
+        full = full[:MAX_CHARS] + NL + NL + "... [truncated at 350k chars]"
+    return full
+
+
+def read_diff(repo: str, diff_range: str) -> str:
+    cmd = ["git", "-C", repo, "--no-pager", "diff", diff_range, "--"] + DIFF_EXCLUDES
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError(f"git diff failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], dict]:
+    env = dict(os.environ)
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    env["GEMINI_CLI_DISABLE_AUTO_MEMORY"] = "1"
+    if reviewer == "gemini":
+        exe = shutil.which("gemini")
+        if not exe:
+            raise FileNotFoundError("gemini CLI not found on PATH")
+        cmd = [exe, "-p", "Review the material provided on stdin and follow the instructions exactly."]
+        if model:
+            cmd += ["-m", model]
+        return cmd, env
+    if reviewer == "claude":
+        exe = shutil.which("claude")
+        if not exe:
+            raise FileNotFoundError("claude CLI not found on PATH")
+        cmd = [exe, "-p", "--tools", "", "--no-session-persistence", "--output-format", "text"]
+        if model:
+            cmd += ["--model", model]
+        return cmd, env
+    raise ValueError(f"unknown reviewer: {reviewer}")
+
+
+def write_marker(files: List[str], reviewer: str, kind: str) -> None:
+    state = wbconf.state_dir("cross-review")
+    sid = re.sub(
+        r"[^A-Za-z0-9_-]",
+        "",
+        os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("GEMINI_SESSION_ID") or "latest",
+    )[:64]
+    payload = {
+        "ts": time.time(),
+        "reviewer": reviewer,
+        "kind": kind,
+        "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
+    }
+    for name in {sid, "latest"}:
+        path = os.path.join(state, f"{name}.json")
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Claude/Gemini CLIs.")
+    ap.add_argument("--kind", choices=("plan", "code", "doc"), required=True)
+    ap.add_argument("--goal", required=True, help="What was asked and its constraints")
+    ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
+    ap.add_argument("--repo", default=".", help="Git repo for --diff")
+    ap.add_argument("--diff", default=None, help="Git diff range (e.g. origin/main...HEAD or HEAD)")
+    ap.add_argument("--round", type=int, default=1)
+    ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
+    ap.add_argument("--reviewer", choices=("gemini", "claude"), default=None)
+    ap.add_argument("--model", default=None, help="Optional explicit model override for reviewer CLI")
+    ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer and prompt size without calling CLI")
+    args = ap.parse_args(argv)
+
+    parts: List[Tuple[str, str]] = []
+    for fpath in args.file:
+        real = os.path.expanduser(fpath)
+        with open(real, encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        err = check_secrets(fpath, content)
+        if err:
+            print(f"cross-review: {err}", file=sys.stderr)
+            return 3
+        parts.append((f"File: {fpath}", content))
+
+    if args.diff:
+        diff_text = read_diff(os.path.expanduser(args.repo), args.diff)
+        err = check_secrets(f"diff {args.diff}", diff_text)
+        if err:
+            print(f"cross-review: {err}", file=sys.stderr)
+            return 3
+        parts.append((f"Git diff ({args.diff})", diff_text or "(empty diff)"))
+
+    if not parts:
+        print("cross-review: pass at least one --file or --diff", file=sys.stderr)
+        return 2
+
+    reviewer = pick_reviewer(args.reviewer, os.environ)
+    prompt = build_prompt(args, parts)
+
+    if args.dry_run:
+        print(f"DRY-RUN reviewer={reviewer} chars={len(prompt)} files={len(args.file)} diff={bool(args.diff)}")
+        return 0
+
+    try:
+        cmd, env = reviewer_command(reviewer, args.model)
+    except FileNotFoundError as e:
+        print(f"cross-review unavailable: {e}", file=sys.stderr)
+        return 4
+
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=REVIEW_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
+        return 4
+
+    elapsed = time.monotonic() - t0
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or "").strip()[:500]
+        print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}", file=sys.stderr)
+        return 4
+
+    write_marker(args.file, reviewer, args.kind)
+    print(r.stdout.strip())
+    print(NL + "---" + NL + f"cross-review: reviewer={reviewer} round={args.round} elapsed={elapsed:.1f}s (personal subscription, $0 API)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

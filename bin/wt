@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""wt: lightweight git worktree + tmux + status-card manager (Ubuntu fallback when Orca isn't installed).
+
+Usage:
+  wt create <repo-path> <task-name> [--base origin/main]
+  wt list
+  wt set <task-name> [--comment "..."] [--pr <url>]
+  wt attach <task-name>
+  wt rm <task-name> [--force]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+
+
+def cards_path() -> str:
+    return os.path.join(wbconf.state_dir("wt"), "cards.json")
+
+
+def load_cards() -> dict:
+    try:
+        with open(cards_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cards(cards: dict) -> None:
+    p = cards_path()
+    tmp = f"{p}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cards, f, indent=2, sort_keys=True)
+    os.replace(tmp, p)
+
+
+def slug(name: str) -> str:
+    s = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+    if not s:
+        raise ValueError(f"invalid task name: {name!r}")
+    return s
+
+
+def cmd_create(args) -> int:
+    repo = os.path.abspath(os.path.expanduser(args.repo))
+    name = slug(args.name)
+    wt_root = os.path.join(os.path.dirname(repo), ".worktrees", os.path.basename(repo))
+    os.makedirs(wt_root, exist_ok=True)
+    dest = os.path.join(wt_root, name)
+    branch = f"wt/{name}"
+    subprocess.run(["git", "-C", repo, "fetch", "--quiet", "origin"], check=False)
+    base = args.base
+    if not base:
+        r = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                           capture_output=True, text=True)
+        base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "HEAD"
+    r = subprocess.run(["git", "-C", repo, "worktree", "add", "-b", branch, dest, base], capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr.strip(), file=sys.stderr)
+        return r.returncode
+    cards = load_cards()
+    cards[name] = {
+        "repo": repo,
+        "path": dest,
+        "branch": branch,
+        "comment": "created",
+        "pr": "",
+        "created": time.strftime("%Y-%m-%d"),
+    }
+    save_cards(cards)
+    print(dest)
+    return 0
+
+
+def cmd_list(_args) -> int:
+    cards = load_cards()
+    if not cards:
+        print("No tracked worktrees.")
+        return 0
+    for name, c in sorted(cards.items()):
+        exists = "" if os.path.isdir(c["path"]) else " [MISSING]"
+        pr = f"  PR: {c['pr']}" if c.get("pr") else ""
+        print(f"- {name:24} {c['branch']:26} {c.get('comment', '')}{pr}{exists}")
+        print(f"    {c['path']}")
+    return 0
+
+
+def cmd_set(args) -> int:
+    cards = load_cards()
+    name = slug(args.name)
+    if name not in cards:
+        print(f"wt: unknown worktree {name}", file=sys.stderr)
+        return 1
+    if args.comment is not None:
+        cards[name]["comment"] = args.comment
+    if args.pr is not None:
+        cards[name]["pr"] = args.pr
+    save_cards(cards)
+    print(f"updated {name}: {cards[name]['comment']}")
+    return 0
+
+
+def cmd_attach(args) -> int:
+    cards = load_cards()
+    name = slug(args.name)
+    if name not in cards:
+        print(f"wt: unknown worktree {name}", file=sys.stderr)
+        return 1
+    if not shutil.which("tmux"):
+        print(f"tmux not installed; cd {cards[name]['path']}", file=sys.stderr)
+        return 1
+    sess = f"wt-{name}"
+    r = subprocess.run(["tmux", "has-session", "-t", sess], stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        subprocess.run(["tmux", "new-session", "-d", "-s", sess, "-c", cards[name]["path"]], check=True)
+    os.execvp("tmux", ["tmux", "attach-session", "-t", sess])
+    return 0
+
+
+def cmd_rm(args) -> int:
+    cards = load_cards()
+    name = slug(args.name)
+    if name not in cards:
+        print(f"wt: unknown worktree {name}", file=sys.stderr)
+        return 1
+    c = cards[name]
+    cmd = ["git", "-C", c["repo"], "worktree", "remove"] + (["--force"] if args.force else []) + [c["path"]]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0 and os.path.isdir(c["path"]):
+        print(r.stderr.strip(), file=sys.stderr)
+        return r.returncode
+    del cards[name]
+    save_cards(cards)
+    print(f"removed {name}")
+    return 0
+
+
+def main(argv) -> int:
+    ap = argparse.ArgumentParser(description="Lightweight git worktree + tmux card manager.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_c = sub.add_parser("create")
+    p_c.add_argument("repo")
+    p_c.add_argument("name")
+    p_c.add_argument("--base", default=None)
+    p_c.set_defaults(fn=cmd_create)
+
+    p_l = sub.add_parser("list")
+    p_l.set_defaults(fn=cmd_list)
+
+    p_s = sub.add_parser("set")
+    p_s.add_argument("name")
+    p_s.add_argument("--comment", default=None)
+    p_s.add_argument("--pr", default=None)
+    p_s.set_defaults(fn=cmd_set)
+
+    p_a = sub.add_parser("attach")
+    p_a.add_argument("name")
+    p_a.set_defaults(fn=cmd_attach)
+
+    p_r = sub.add_parser("rm")
+    p_r.add_argument("name")
+    p_r.add_argument("--force", action="store_true")
+    p_r.set_defaults(fn=cmd_rm)
+
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

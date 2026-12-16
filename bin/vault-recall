@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""vault-recall: what the personal vault knows about a topic, in one read-only call (< 8 KB)."""
+import datetime
+import glob
+import math
+import os
+import re
+import subprocess
+import sys
+
+NL = chr(10)
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+
+STOP = set(
+    """a an the and or of on in at to for from with by about is are was be it this that these those we our
+    my me i you he she they what where which who how when why do does did done current currently status state
+    check stuff thing things still left next now new there here any some all can could should would""".split()
+)
+DATE = re.compile(r"(20\d\d-\d\d-\d\d)")
+CAP_TOTAL = 8192
+CAPS = {"status": 1500, "start-here": 2500, "since": 1800, "earlier": 600, "threads": 1200}
+
+
+def valid_date(d):
+    try:
+        datetime.date.fromisoformat(d)
+        return True
+    except ValueError:
+        return False
+
+
+def dates_in(text, until):
+    return [d for d in DATE.findall(text) if d <= until and valid_date(d)]
+
+
+def tokens(topic):
+    out = []
+    for w in re.findall(r"[a-z0-9][a-z0-9._-]*", topic.lower()):
+        if w in STOP or len(w) < 2:
+            continue
+        out.append(w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def word_rx(w):
+    return re.compile(r"(?<![a-z0-9])" + re.escape(w), re.I)
+
+
+def last_edit(vault, path):
+    ts = os.path.getmtime(path)
+    try:
+        r = subprocess.run(
+            ["git", "-C", vault, "log", "-1", "--format=%ct", "--", os.path.relpath(path, vault)],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.stdout.strip():
+            ts = max(ts, int(r.stdout.strip()))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return datetime.datetime.fromtimestamp(ts)
+
+
+def ref_time(day, edit):
+    d = datetime.date.fromisoformat(day)
+    return edit if d == edit.date() else datetime.datetime.combine(d, datetime.time(23, 59, 59))
+
+
+def load_pages(vault):
+    pages = {}
+    for p in sorted(glob.glob(os.path.join(vault, "Projects", "*.md"))):
+        try:
+            pages[os.path.basename(p)[:-3]] = (p, open(p, encoding="utf-8", errors="replace").read())
+        except OSError:
+            continue
+    return pages
+
+
+def rank_pages(pages, topic, words, skip):
+    exact = [n for n in pages if n.lower() == topic.strip().lower()]
+    cand = {n: v for n, v in pages.items() if n.lower() not in skip or n in exact}
+    if not words:
+        return exact
+    n_docs = len(cand) or 1
+    rxs = {w: word_rx(w) for w in words}
+    df = {w: sum(1 for n, (_, t) in cand.items() if rxs[w].search(n) or rxs[w].search(t)) for w in words}
+    scored = []
+    for n, (_, t) in cand.items():
+        name_toks = re.findall(r"[a-z0-9]+", n.lower())
+        name_hit = {w: any(tok.startswith(w) for tok in name_toks) or (len(w) >= 4 and w in n.lower()) for w in words}
+        content_hit = {w: bool(rxs[w].search(t)) for w in words}
+        if not any(name_hit.values()) and not any(content_hit.values()):
+            continue
+        idf = {w: math.log((n_docs + 1) / (df[w] + 1)) + 0.1 for w in words}
+        score = sum(idf[w] * (content_hit[w] + 2 * name_hit[w]) for w in words)
+        lines = sum(1 for line in t.splitlines() if any(rxs[w].search(line) for w in words))
+        scored.append(((n in exact, all(name_hit.values()), round(score, 6), lines), n))
+    scored.sort(reverse=True)
+    return [n for _, n in scored]
+
+
+def status_line(text):
+    best, other = None, 0
+    for line in text.splitlines():
+        m = re.match(r"^\s*(\*\*)?(Prior )?Status\b", line, re.I)
+        if m:
+            d = [x for x in DATE.findall(line[:80]) if valid_date(x)]
+            key = (not m.group(2), d[0] if d else "")
+            if best is None or key > best[0]:
+                best = (key, line.strip())
+            other += 1
+    return (best[1], best[0][1], other - 1) if best else ("", "", 0)
+
+
+def start_here(text, today):
+    m = re.search(r"^## Next session \(start here\)([^\x0a]*)\x0a(.*?)(?=^## |\Z)", text, re.S | re.M | re.I)
+    if not m:
+        return None, []
+    heading_date = max(dates_in(m.group(1), today), default="")
+    block = m.group(2).strip(NL)
+    lines = [l for l in block.splitlines() if l.strip()]
+    own = [max(dates_in(l, today), default="") for l in lines]
+    dated = [d for d in own if d] + ([heading_date] if heading_date else [])
+    items, current = [], max(dated) if dated else ""
+    for line, d in zip(lines, own):
+        current = d or current
+        items.append((line, current))
+    if heading_date and not items:
+        items = [("", heading_date)]
+    return block, items
+
+
+def log_sections(vault, since, until):
+    out = []
+    for p in sorted(glob.glob(os.path.join(vault, "Log", "20*.md"))):
+        day = os.path.basename(p)[:10]
+        if not DATE.fullmatch(day) or not valid_date(day) or day < since or day > until:
+            continue
+        head, start, body = None, 0, []
+        with open(p, encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f, 1):
+                if line.startswith("## "):
+                    if head:
+                        out.append((day, head, start, "".join(body), p))
+                    head, start, body = line.strip(), i, []
+                elif head:
+                    body.append(line)
+        if head:
+            out.append((day, head, start, "".join(body), p))
+    return out
+
+
+def section_dt(day, head):
+    m = re.match(r"^## (\d\d):(\d\d)", head)
+    h, mi = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    t = datetime.time(h, mi) if h < 24 and mi < 60 else datetime.time(0, 0)
+    return datetime.datetime.combine(datetime.date.fromisoformat(day), t)
+
+
+def link_rx(page):
+    return re.compile(r"\[\[(?:Projects/)?" + re.escape(page) + r"(?:\.md)?[\]|#]", re.I)
+
+
+def on_topic(section, page, words):
+    _, head, _, body, _ = section
+    if page and link_rx(page).search(head + body):
+        return True
+    h = re.sub(r"\[\[[^\]]*\]\]", " ", head).lower()
+    if page and page.lower() in h:
+        return True
+    return bool(words) and all(word_rx(w).search(h) for w in words)
+
+
+def bullets(body, n=6, width=220):
+    lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+    out = [l if len(l) <= width else l[:width] + "..." for l in lines[:n]]
+    if len(lines) > n:
+        out.append(f"  ({len(lines) - n} more lines)")
+    return out
+
+
+def open_threads(vault, page, words):
+    p = os.path.join(vault, "Open Threads.md")
+    if not os.path.exists(p):
+        return []
+    hits, heading = [], ""
+    with open(p, encoding="utf-8", errors="replace") as f:
+        for i, line in enumerate(f, 1):
+            if line.startswith("## "):
+                heading = line[3:].strip().lower()
+                continue
+            if not line.startswith("- [ ]"):
+                continue
+            low = line.lower()
+            in_head = [w for w in words if len(w) >= 3 and word_rx(w).search(heading)]
+            rest = [w for w in words if w not in in_head]
+            by_heading = bool(in_head) and all(word_rx(w).search(low) for w in rest)
+            by_text = (words and all(word_rx(w).search(low) for w in words)) or bool(page and link_rx(page).search(line))
+            if by_heading or by_text:
+                hits.append((i, heading, line.strip()))
+    return hits
+
+
+class Out:
+    def __init__(self):
+        self.parts, self.missing, self.cut = [], [], []
+
+    def add(self, name, lines):
+        text = NL.join(lines)
+        cap = CAPS.get(name)
+        raw = text.encode()
+        if cap and len(raw) > cap:
+            text = raw[:cap].decode("utf-8", "ignore")
+            text = (text.rsplit(NL, 1)[0] if NL in text else text) + NL + "  ... (cut)"
+            self.cut.append(name)
+        self.parts.append(text)
+
+    def render(self):
+        body = (NL + NL).join(p for p in self.parts if p)
+        room = CAP_TOTAL - 1200
+        raw = body.encode()
+        if len(raw) > room:
+            body = raw[:room].decode("utf-8", "ignore").rsplit(NL, 1)[0] + NL + "  ... (cut at 8 KB)"
+            self.cut.append("whole output at 8 KB")
+        tail = []
+        if self.missing:
+            tail.append("Not found: " + "; ".join(self.missing))
+        if self.cut:
+            tail.append("Cut: " + ", ".join(self.cut))
+        return body + ((NL + NL + NL.join(tail)) if tail else "") + NL
+
+
+def recall(topic, vault, days=30, today=None, skip=None):
+    today = today or datetime.date.today()
+    skip = {p.lower() for p in (skip or [])}
+    since = (today - datetime.timedelta(days=days)).isoformat()
+    words = tokens(topic)
+    pages = load_pages(vault)
+    sections = log_sections(vault, since, today.isoformat())
+    ranked = rank_pages(pages, topic, words, skip)
+    page = ranked[0] if ranked else None
+    o = Out()
+    o.add("head", [f"# vault-recall: {topic}"])
+    since_secs, earlier = [], []
+    block_date = ""
+    if page:
+        path, text = pages[page]
+        edit = last_edit(vault, path)
+        also = ", ".join(ranked[1:4])
+        o.add("head", [f"Page: Projects/{page}.md (last edited {edit:%Y-%m-%d %H:%M})"
+                       + (f"   also matching: {also}" if also else "")])
+        st, _, others = status_line(text)
+        if st:
+            o.add("status", ["## Status line" + (f" ({others} older)" if others > 0 else ""), st])
+        else:
+            o.missing.append("status line")
+        block, items = start_here(text, today.isoformat())
+        block_date = max((d for _, d in items if d), default="")
+        if block is None:
+            o.missing.append("start-here block")
+        else:
+            o.add("start-here", [f"## Next session (start here), dated {block_date or 'no date'}", block])
+        topical = [s for s in sections if on_topic(s, page, words)]
+        if block_date:
+            ref = ref_time(block_date, edit)
+            since_secs = [s for s in topical if section_dt(s[0], s[1]) > ref]
+            earlier = [s for s in topical if s not in since_secs]
+        else:
+            earlier = topical
+    else:
+        o.missing.append("Projects page")
+        earlier = [s for s in sections if on_topic(s, None, words)]
+
+    if page and block_date:
+        lines = [f"## Log since start-here: {len(since_secs)} sections"]
+        if since_secs:
+            lines.append("Start-here may be out of date: rewrite it at wrap-up.")
+        for s in reversed(since_secs[-4:]):
+            lines += [f"### {s[0]} {s[1][3:]}  ({os.path.basename(s[4])}:{s[2]})"] + bullets(s[3], n=4, width=200)
+        o.add("since", lines)
+    if not since_secs and earlier:
+        latest, earlier = earlier[-2:], earlier[:-2]
+        lines = ["## Latest Log on the topic"]
+        for s in reversed(latest):
+            lines += [f"### {s[0]} {s[1][3:]}  ({os.path.basename(s[4])}:{s[2]})"] + bullets(s[3], n=4, width=200)
+        o.add("since", lines)
+    recent = list(reversed(earlier))[:5]
+    if recent:
+        o.add("earlier", [f"## Earlier Log, last {days} days"] +
+              [f"- {s[0]} {s[1][3:120]} ({os.path.basename(s[4])}:{s[2]})" for s in recent])
+    elif not since_secs and not any(p.startswith("## Latest Log") for p in o.parts):
+        o.missing.append(f"Log sections in the last {days} days")
+
+    threads = open_threads(vault, page, words)
+    if threads:
+        o.add("threads", [f"## Open Threads ({len(threads)} open)"] +
+              [f"- [{h}] {l[6:200]} (Open Threads.md:{i})" for i, h, l in threads[:10]])
+    else:
+        o.add("none", ["None open on this topic: Open Threads"])
+    return o.render()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print("Usage: vault-recall <topic words> [--days N] [--vault DIR] [--today YYYY-MM-DD]")
+        return 0 if argv else 2
+    cfg = wbconf.load()
+    days, vault, words, today = 30, os.environ.get("VAULT_DIR") or cfg["vault_dir"], [], None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--days" and i + 1 < len(argv):
+            days, i = int(argv[i + 1]), i + 2
+        elif argv[i] == "--today" and i + 1 < len(argv):
+            today, i = datetime.date.fromisoformat(argv[i + 1]), i + 2
+        elif argv[i] == "--vault" and i + 1 < len(argv):
+            vault, i = os.path.expanduser(argv[i + 1]), i + 2
+        elif argv[i].startswith("--"):
+            print(f"vault-recall: unknown option {argv[i]}", file=sys.stderr)
+            return 2
+        else:
+            words.append(argv[i])
+            i += 1
+    if not words:
+        print("vault-recall: give a topic", file=sys.stderr)
+        return 2
+    if not os.path.isdir(os.path.join(vault, "Projects")):
+        print(f"vault-recall: no vault at {vault} (missing Projects/)", file=sys.stderr)
+        return 1
+    sys.stdout.write(recall(" ".join(words), vault, days, today, skip=cfg.get("recall_skip_pages")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

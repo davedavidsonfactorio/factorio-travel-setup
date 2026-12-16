@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""wait-for: bounded read-only polling with timeout, stall check, and fail-match. No shell.
+
+Usage:
+  wait-for --timeout MIN [--interval SEC] [--stall-minutes MIN]
+           [--until-exit N | --until-match REGEX] [--fail-match REGEX] -- CMD [ARG ...]
+
+Exit codes: 0 success, 1 failed, 2 usage, 3 timeout, 4 stalled.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+EXIT = {"success": 0, "failed": 1, "timeout": 3, "stalled": 4}
+MAX_TIMEOUT_MIN = 240.0
+CHECK_TIMEOUT = 120.0
+HEARTBEAT = 300.0
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
+
+
+def parse(argv):
+    if "--" not in argv:
+        ap = argparse.ArgumentParser(description="Bounded read-only command poller.")
+        ap.parse_args(argv)
+        print("wait-for: give the check command after --", file=sys.stderr)
+        sys.exit(2)
+    cut = argv.index("--")
+    ap = argparse.ArgumentParser(description="Bounded read-only command poller.")
+    ap.add_argument("--timeout", type=float, required=True, help="Max minutes to wait (0.1..240)")
+    ap.add_argument("--interval", type=float, default=10.0, help="Seconds between checks (default 10)")
+    ap.add_argument("--stall-minutes", type=float, default=0.0, help="Stop if unchanged for N minutes")
+    ap.add_argument("--until-exit", type=int, default=None, help="Succeed on this exit code (default 0)")
+    ap.add_argument("--until-match", type=str, default=None, help="Succeed when output matches regex")
+    ap.add_argument("--fail-match", type=str, default=None, help="Fail immediately when output matches regex")
+    args = ap.parse_args(argv[:cut])
+    cmd = argv[cut + 1:]
+    if not cmd:
+        ap.error("give the check command after --")
+    if os.path.basename(cmd[0]) in SHELLS:
+        ap.error("check runs without a shell: pass the command directly and use --until-match")
+    if not 0.01 <= args.timeout <= MAX_TIMEOUT_MIN:
+        ap.error(f"--timeout must be between 0.01 and {MAX_TIMEOUT_MIN}")
+    if args.until_exit is not None and args.until_match is not None:
+        ap.error("--until-exit and --until-match are mutually exclusive")
+    return {
+        "timeout": args.timeout * 60.0,
+        "interval": max(0.2, min(args.interval, 600.0)),
+        "stall": max(0.0, args.stall_minutes) * 60.0,
+        "until_exit": 0 if args.until_exit is None else args.until_exit,
+        "until_match": re.compile(args.until_match, re.M) if args.until_match else None,
+        "fail_match": re.compile(args.fail_match, re.M) if args.fail_match else None,
+        "cmd": cmd,
+    }
+
+
+def run_check(cmd, limit):
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=limit)
+    except subprocess.TimeoutExpired as e:
+        return None, (e.output or b"").decode(errors="replace")
+    return r.returncode, r.stdout.decode(errors="replace")
+
+
+def fmt(seconds):
+    s = int(seconds)
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def first_line(text):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    line = lines[0] if lines else "(no output)"
+    return (line[:200] + "...") if len(line) > 200 else line
+
+
+def wait(conf, run=run_check, clock=time.monotonic, sleep=time.sleep, out=print):
+    start = clock()
+    deadline, stall = start + conf["timeout"], conf["stall"]
+    want = f"output matching {conf['until_match'].pattern!r}" if conf["until_match"] else f"exit {conf['until_exit']}"
+    out(f"[{time.strftime('%H:%M:%S')}] waiting up to {fmt(conf['timeout'])} for {want}: {' '.join(conf['cmd'])}")
+    last, changed_at, beat, checks = None, start, start, 0
+
+    def end(result, why):
+        elapsed = fmt(clock() - start)
+        out(f"[{time.strftime('%H:%M:%S')}] {result} after {elapsed}, {checks} checks: {why}")
+        out(f"RESULT: {result} {elapsed}")
+        return result
+
+    while True:
+        now = clock()
+        try:
+            code, text = run(conf["cmd"], max(1.0, min(CHECK_TIMEOUT, deadline - now)))
+        except OSError as e:
+            return end("failed", f"cannot start check ({e.strerror or e})")
+        checks += 1
+        now = clock()
+        if (code, text) != last:
+            if last is not None or code != conf["until_exit"] or conf["until_match"]:
+                st = "timed out" if code is None else f"exit {code}"
+                out(f"[{time.strftime('%H:%M:%S')}] check: {st}, {first_line(text)}")
+            last, changed_at = (code, text), now
+        if conf["fail_match"]:
+            m = conf["fail_match"].search(text)
+            if m:
+                return end("failed", "matched --fail-match: " + first_line(m.group(0)))
+        done = bool(conf["until_match"].search(text)) if conf["until_match"] else code == conf["until_exit"]
+        if done:
+            return end("success", "condition met")
+        if stall and now - changed_at >= stall:
+            return end("stalled", f"unchanged for {fmt(now - changed_at)}")
+        if now >= deadline:
+            return end("timeout", "condition never met")
+        if now - beat >= HEARTBEAT:
+            beat = now
+            out(f"[{time.strftime('%H:%M:%S')}] still waiting: {fmt(now - start)} / {fmt(conf['timeout'])}")
+        sleep(max(0.0, min(conf["interval"], deadline - now)))
+        if clock() >= deadline:
+            return end("timeout", "condition never met")
+
+
+def main(argv):
+    conf = parse(argv)
+    try:
+        res = wait(conf)
+    except KeyboardInterrupt:
+        print("RESULT: failed interrupted")
+        return EXIT["failed"]
+    return EXIT[res]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

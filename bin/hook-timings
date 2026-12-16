@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Print hook latency summary (p50/p95 wall & CPU ms) for the last N hours."""
+import argparse
+import os
+import sys
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbhook
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description="Summarize workbench hook runtimes.")
+    ap.add_argument("--hours", type=float, default=24.0, help="Window in hours (default 24)")
+    args = ap.parse_args(argv)
+    rows = wbhook.timing_summary(hours=args.hours)
+    if not rows:
+        print(f"No hook timings in the last {args.hours:g}h.")
+        return 0
+    print(f"{'hook':22} {'event':10} {'n':>5} {'wall_p50':>9} {'wall_p95':>9} {'cpu_p95':>9} {'cpu_max':>9}")
+    for (hook, ev), s in sorted(rows.items()):
+        print(
+            f"{hook:22} {ev:10} {s['n']:5d} {s['wall_p50']:8.1f}ms {s['wall_p95']:8.1f}ms "
+            f"{s['cpu_p95']:8.1f}ms {s['cpu_max']:8.1f}ms"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

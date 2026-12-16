@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Download or update the free public Factorio 2.1 Linux headless server into ~/.local/opt/factorio.
+# Usage: factorio-fetch-headless [version|latest|stable]
+set -euo pipefail
+
+VERSION="${1:-latest}"
+DEST="${FACTORIO_HEADLESS_DIR:-$HOME/.local/opt/factorio}"
+URL="https://factorio.com/get-download/${VERSION}/headless/linux64"
+
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "factorio-fetch-headless: Linux only (detected $(uname -s))." >&2
+  exit 2
+fi
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+echo "Downloading Factorio headless (${VERSION}) from ${URL}..."
+curl -fL --progress-bar "$URL" -o "$TMP/factorio.tar.xz"
+mkdir -p "$(dirname "$DEST")"
+rm -rf "$DEST.new"
+mkdir -p "$DEST.new"
+tar -xf "$TMP/factorio.tar.xz" -C "$DEST.new" --strip-components=1
+rm -rf "$DEST"
+mv "$DEST.new" "$DEST"
+"$DEST/bin/x64/factorio" --version | head -n 2
+echo "Installed to: $DEST/bin/x64/factorio"
