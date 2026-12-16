@@ -31,7 +31,7 @@ lab new-scenario my-idea && lab test my-idea   # sandbox scenario: in-engine tes
 lab render pulse-forge art/anvil.py --footprint 2x2 --quick   # OptiX/CUDA on NVIDIA, Metal on macOS
 ```
 
-For your own mod: `sys.path.insert(0, "~/code/factorio-agent-lab/workbench")` and use
+For your own mod: `sys.path.insert(0, os.path.expanduser("~/code/factorio-agent-lab/workbench"))` and use
 `test_runner.run_mod`, `test_runner.load_data_stage` and `art/` (`camera`, `cycles_gpu`, `pack`).
 
 Traps verified on 2.1.25 while building the lab:
