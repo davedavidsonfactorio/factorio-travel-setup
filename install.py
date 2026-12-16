@@ -170,6 +170,7 @@ CLAUDE_ALLOW = [
     "Bash(wait-for *)",
     "Bash(cross-review *)",
     "Bash(factorio-run *)",
+    "Bash(blender-gpu-check*)",
     "Bash(wt *)",
 ]
 

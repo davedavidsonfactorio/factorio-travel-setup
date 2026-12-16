@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Check NVIDIA driver and Blender Cycles GPU backends (OPTIX/CUDA/HIP/METAL).
+set -euo pipefail
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "==> NVIDIA GPU:"
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
+else
+  echo "==> nvidia-smi not found"
+fi
+
+if ! command -v blender >/dev/null 2>&1; then
+  echo "blender not installed on PATH" >&2
+  exit 1
+fi
+
+echo "==> Blender version:"
+blender --version | head -n 2
+
+LIB_DIR="$HOME/.local/share/factorio-workbench/lib"
+if [ ! -d "$LIB_DIR" ]; then
+  LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib"
+fi
+
+echo "==> Cycles GPU probe:"
+blender -b --factory-startup --python-expr "
+import sys, bpy
+sys.path.insert(0, '$LIB_DIR')
+import blender_gpu
+found = blender_gpu.probe_devices()
+chosen = blender_gpu.configure_cycles(bpy.context.scene)
+print('CYCLES_BACKENDS:', found)
+print('CYCLES_SELECTED:', chosen, 'denoiser:', getattr(bpy.context.scene.cycles, 'denoiser', 'n/a'))
+" 2>&1 | grep -E 'CYCLES_|Error|Traceback' || true

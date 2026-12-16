@@ -37,10 +37,13 @@ factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods"
   --benchmark "$SAVE" --benchmark-ticks 1000 --benchmark-runs 3
 ```
 
-## Calibrated Blender ortho sprites
+## Calibrated Blender ortho sprites (NVIDIA OptiX/CUDA optimized)
 
 - **Camera:** Plain 45° orthographic camera (`tilt_deg = 45.0`, `square_ground = false`, `depth_stretch = 1.0`), 1 Blender unit = 1 Factorio tile.
 - **Lighting:** Sun direction `[1.0, 0.0, -1.1]`, energy `3.2`, transparent film, Cycles denoised.
-- **GPU backend on Ubuntu:** Try `OPTIX` -> `CUDA` -> `HIP` -> CPU fallback (never hardcode `METAL`).
+- **GPU backend on Ubuntu NVIDIA laptops:**
+  - Never hardcode `METAL` (if an existing mod script like `art/lib/camera.py` hardcodes `METAL`, update it to use `blender_gpu.configure_cycles`).
+  - Import `~/.local/share/factorio-workbench/lib/blender_gpu.py` and call `blender_gpu.configure_cycles(scene, samples=64)` — it picks **OPTIX** (RTX RT cores + OptiX denoiser) -> **CUDA** -> **HIP** -> **METAL** -> **CPU**, disables CPU hybrid bottlenecking on RTX, and turns on adaptive sampling (`0.02`).
+  - Run `blender-gpu-check` once to confirm Blender sees `OPTIX` or `CUDA`. (Use official Blender via `snap install blender --classic` or blender.org tarball; Ubuntu's `apt` Blender often omits OptiX/CUDA kernels.)
 - **Packing:** Render at 2x target resolution (128 px/tile) and LANCZOS-downscale 2x to Factorio HR (64 px/tile). Keep sprite sheets <= 4096px wide/tall. Generate pure-black alpha shadows + 64x64 icons + tile-grid preview PNG/GIFs.
 - Run Blender through `factorio-run blender -b -P <script.py> -- <args>` so Cycles sample logs don't burn context tokens.

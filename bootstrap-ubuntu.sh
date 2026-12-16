@@ -29,8 +29,18 @@ sudo apt-get install -y -qq
   lua5.2
 
 if [ "$WITH_BLENDER" = "1" ]; then
-  echo "==> Installing Blender..."
-  sudo apt-get install -y -qq blender
+  echo "==> Installing Blender (official build for full NVIDIA OptiX/CUDA Cycles support)..."
+  if command -v snap >/dev/null 2>&1; then
+    sudo snap install blender --classic || sudo apt-get install -y -qq blender
+  else
+    echo "    Note: snap not found; installing apt blender (if OptiX/CUDA is missing, download official tarball from blender.org)."
+    sudo apt-get install -y -qq blender
+  fi
+fi
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "==> NVIDIA GPU detected:"
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || true
 fi
 
 if ! command -v gh >/dev/null 2>&1; then

@@ -313,3 +313,13 @@ def test_daily_log_stop_hook(tmp_path: Path):
         env=env, capture_output=True, text=True,
     )
     assert r2.stdout == ""
+
+
+def test_blender_gpu_backend_order(tmp_path: Path):
+    import sys
+    sys.path.insert(0, str(REPO / "lib"))
+    import blender_gpu
+
+    assert blender_gpu.preferred_backends("Linux")[:2] == ("OPTIX", "CUDA")
+    assert blender_gpu.preferred_backends("Darwin") == ("METAL",)
+    assert (REPO / "bin" / "blender-gpu-check").is_file()
