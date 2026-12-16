@@ -42,6 +42,14 @@ Works seamlessly with either pairing ($0 API keys):
 - **Google AI Ultra + Claude Pro:** Gemini CLI as your primary driver, Claude Code as `$0`-API `cross-review` reviewer.
 - **Claude Max 5x + Google AI Pro:** Claude Code as your primary driver, Gemini CLI as `$0`-API `cross-review` reviewer.
 
+## Factorio Agent Lab
+
+The bootstrap clones [factorio-agent-lab](https://github.com/davedavidsonfactorio/factorio-agent-lab) into
+`~/code/factorio-agent-lab` (override with `FACTORIO_AGENT_LAB_DIR`), `install.sh` links its skills
+(`factorio-2-1-api`, `headless-testing`, `blender-sprites`) next to the travel skills, and `lab` runs its CLI
+from anywhere: `lab test --all`, `lab new-scenario <slug>`, `lab render ...`, `lab api ...`.
+Re-run `./install.sh` after cloning the lab by hand.
+
 ## Everyday commands
 
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads

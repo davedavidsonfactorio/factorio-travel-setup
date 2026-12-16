@@ -23,9 +23,9 @@ done
 
 echo "==> Installing Ubuntu base packages..."
 sudo apt-get update -qq
-sudo apt-get install -y -qq 
-  git curl xz-utils tmux ripgrep fzf 
-  python3 python3-pip python3-venv python3-pil python3-pytest 
+sudo apt-get install -y -qq \
+  git curl xz-utils tmux ripgrep fzf \
+  python3 python3-pip python3-venv python3-pil python3-pytest \
   lua5.2
 
 if [ "$WITH_BLENDER" = "1" ]; then
@@ -72,6 +72,16 @@ export PATH="$HOME/.local/bin:$PATH"
 done
 export PATH="$HOME/.local/bin:$PATH"
 
+LAB_DIR="${FACTORIO_AGENT_LAB_DIR:-$HOME/code/factorio-agent-lab}"
+if [ ! -d "$LAB_DIR/.git" ]; then
+  echo "==> Cloning factorio-agent-lab (workbench + scenario sandbox) into $LAB_DIR..."
+  mkdir -p "$(dirname "$LAB_DIR")"
+  git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git "$LAB_DIR" || echo "    clone failed; retry later"
+else
+  echo "==> Updating factorio-agent-lab..."
+  git -C "$LAB_DIR" pull --ff-only || echo "    pull skipped (local changes?)"
+fi
+
 echo "==> Installing factorio-travel-setup..."
 if [ "$WITH_SYSTEMD" = "1" ]; then
   "$DIR/install.sh" --systemd
@@ -92,4 +102,5 @@ echo "Next steps:"
 echo "  1. Sign in to personal Claude Code:  claude"
 echo "  2. Sign in to personal Gemini CLI:   gemini"
 echo "  3. Sign in to GitHub (optional):     gh auth login"
-echo "  4. If using Steam Factorio instead of headless, it is auto-detected from ~/.local/share/Steam/..."
+echo "  4. Check the lab:                   lab test --all   (needs --with-factorio or Steam Factorio)"
+echo "  5. If using Steam Factorio instead of headless, it is auto-detected from ~/.local/share/Steam/..."

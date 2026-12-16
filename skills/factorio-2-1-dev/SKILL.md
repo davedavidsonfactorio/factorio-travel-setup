@@ -19,6 +19,28 @@ description: Factorio 2.1 mod and scenario development conventions: headless tes
    - Offshore pumps in 2.1 can keep pumping after their intake tile becomes land; scan nearby pumps after tile changes and set `disabled_by_script` if needed.
    - `data.lua` has no `io`/`os` directory listing. Use build-stage manifests for dynamic scenario/module registration.
 
+## Use the lab first
+
+`~/code/factorio-agent-lab` (cloned by the bootstrap, `lab` on PATH) has the tested workbench: `lab test`,
+`lab lint`, `lab render`, `lab api`, plus the skills `factorio-2-1-api`, `headless-testing` and
+`blender-sprites` (installed next to this one). Prefer them over hand-rolled commands:
+
+```bash
+lab api class LuaEntity disabled_by_script     # shipped 2.1 reference; never trust 2.0 memory
+lab new-scenario my-idea && lab test my-idea   # sandbox scenario: in-engine test + UPS delta
+lab render pulse-forge art/anvil.py --footprint 2x2 --quick   # OptiX/CUDA on NVIDIA, Metal on macOS
+```
+
+For your own mod: `sys.path.insert(0, "~/code/factorio-agent-lab/workbench")` and use
+`test_runner.run_mod`, `test_runner.load_data_stage` and `art/` (`camera`, `cycles_gpu`, `pack`).
+
+Traps verified on 2.1.25 while building the lab:
+- `--test-ticks N` without `script.finish_test` exits **0**; require the "Test passed at tick" log line.
+- `--scenario2map MOD/NAME` writes `<write-data>/saves/MOD/NAME.zip`; `--benchmark` timings go to stdout only.
+- Headless Factorio never loads sprites: wrong frame counts pass. Check specs against PNGs (`lab test` does).
+- `game.players` is a custom table: `pairs`, not `ipairs`.
+- Blender has a builtin Python module named `gpu`: never name your own helper `gpu.py`.
+
 ## Headless test loop (quiet, token-efficient)
 
 Always run Factorio in an isolated temp `write-data` dir so your real saves/mods are never touched, and use `factorio-run` to keep logs out of context:
@@ -28,12 +50,12 @@ Always run Factorio in an isolated temp `write-data` dir so your real saves/mods
 factorio-run which
 
 # Native Factorio 2.1 headless scenario test (exits 0 when script.finish_test(true) is called)
-factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" 
+factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" \
   --test-scenario my-mod/my-scenario --test-arg test --test-ticks 3600
 
 # Convert scenario to save + UPS benchmark
 factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" --scenario2map my-mod/my-scenario
-factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" 
+factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" \
   --benchmark "$SAVE" --benchmark-ticks 1000 --benchmark-runs 3
 ```
 

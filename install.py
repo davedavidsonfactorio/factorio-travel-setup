@@ -55,6 +55,14 @@ def install_paths() -> Dict[str, Path]:
     }
 
 
+def lab_dir(cfg: dict) -> Path:
+    """factorio-agent-lab checkout: $FACTORIO_AGENT_LAB_DIR, else <code_dir>/factorio-agent-lab."""
+    explicit = os.environ.get("FACTORIO_AGENT_LAB_DIR")
+    if explicit:
+        return Path(os.path.expanduser(explicit))
+    return Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code"))) / "factorio-agent-lab"
+
+
 def gemini_dir(cfg: dict) -> Path:
     gh = cfg.get("gemini_home") or os.environ.get("GEMINI_CLI_HOME") or "~"
     return Path(os.path.expanduser(str(gh))) / ".gemini"
@@ -172,6 +180,7 @@ CLAUDE_ALLOW = [
     "Bash(factorio-run *)",
     "Bash(blender-gpu-check*)",
     "Bash(wt *)",
+    "Bash(lab *)",
 ]
 
 
@@ -225,6 +234,19 @@ def cmd_install(args) -> int:
             dst = root / name
             _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
             installed_skills.append(str(dst))
+
+    # Skills from the factorio-agent-lab checkout, symlinked so `git pull` there updates them.
+    lab_skills = lab_dir(cfg) / "skills"
+    if lab_skills.is_dir():
+        for src in sorted(d for d in lab_skills.iterdir() if (d / "SKILL.md").is_file()):
+            if src.name in skill_names:
+                continue  # never shadow a travel-setup skill
+            for root in (p["agents_skills"], p["claude_skills"]):
+                dst = root / src.name
+                _place(src, dst, symlink=True, executable=False, dry=args.dry_run)
+                installed_skills.append(str(dst))
+    else:
+        print(f"Note: {lab_dir(cfg)} not found; lab skills skipped (bootstrap-ubuntu.sh clones it).")
 
     rules = (REPO / "AGENTS.md").read_text(encoding="utf-8")
 
@@ -360,6 +382,9 @@ def cmd_check(_args) -> int:
     if frun.exists():
         r = subprocess.run([str(frun), "which"], capture_output=True, text=True)
         line(r.returncode == 0, "factorio", (r.stdout or r.stderr).strip(), warn_only=True)
+
+    lab = lab_dir(cfg)
+    line((lab / "workbench" / "lab.py").is_file(), "factorio-agent-lab", str(lab), warn_only=True)
 
     cr = p["bin"] / "cross-review"
     if cr.exists():

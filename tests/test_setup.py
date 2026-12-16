@@ -323,3 +323,38 @@ def test_blender_gpu_backend_order(tmp_path: Path):
     assert blender_gpu.preferred_backends("Linux")[:2] == ("OPTIX", "CUDA")
     assert blender_gpu.preferred_backends("Darwin") == ("METAL",)
     assert (REPO / "bin" / "blender-gpu-check").is_file()
+
+
+def test_lab_skills_and_shim(tmp_path: Path):
+    lab = tmp_path / "code" / "factorio-agent-lab"
+    (lab / "skills" / "headless-testing").mkdir(parents=True)
+    (lab / "skills" / "headless-testing" / "SKILL.md").write_text("---\nname: headless-testing\n---\n", encoding="utf-8")
+    (lab / "skills" / "factorio-2-1-dev").mkdir(parents=True)  # name clash: travel skill wins
+    (lab / "skills" / "factorio-2-1-dev" / "SKILL.md").write_text("lab copy", encoding="utf-8")
+    (lab / "workbench").mkdir()
+    (lab / "workbench" / "lab.py").write_text("import sys; print('LAB', sys.argv[1:])", encoding="utf-8")
+    env = _env(tmp_path)
+
+    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    for root in (".claude", ".agents"):
+        linked = tmp_path / root / "skills" / "headless-testing"
+        assert linked.is_symlink() and (linked / "SKILL.md").is_file()
+        assert "lab copy" not in (tmp_path / root / "skills" / "factorio-2-1-dev" / "SKILL.md").read_text(encoding="utf-8")
+
+    out = subprocess.run([str(tmp_path / ".local" / "bin" / "lab"), "test", "--all"], env=env, capture_output=True, text=True)
+    assert out.returncode == 0 and "LAB ['test', '--all']" in out.stdout, out.stdout + out.stderr
+
+    rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[OK  ] factorio-agent-lab" in rc.stdout, rc.stdout
+
+    ru = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
+    assert ru.returncode == 0
+    assert not (tmp_path / ".claude" / "skills" / "headless-testing").exists()
+    assert (lab / "skills" / "headless-testing" / "SKILL.md").is_file(), "uninstall must not touch the lab checkout"
+
+
+def test_bootstrap_apt_line_continues():
+    text = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
+    assert "sudo apt-get install -y -qq \\\n  git curl" in text
+    assert "factorio-agent-lab.git" in text

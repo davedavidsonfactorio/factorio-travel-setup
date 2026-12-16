@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# lab: run the factorio-agent-lab workbench CLI from anywhere.
+# Lab location: $FACTORIO_AGENT_LAB_DIR, else <code_dir>/factorio-agent-lab (code_dir from wbconf, default ~/code).
+set -euo pipefail
+LAB="${FACTORIO_AGENT_LAB_DIR:-}"
+if [ -z "$LAB" ]; then
+  code_dir="$(wbconf get code_dir 2>/dev/null || echo "$HOME/code")"
+  LAB="${code_dir/#\~/$HOME}/factorio-agent-lab"
+fi
+if [ ! -f "$LAB/workbench/lab.py" ]; then
+  echo "lab: factorio-agent-lab not found at $LAB" >&2
+  echo "     git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git \"$LAB\"" >&2
+  exit 2
+fi
+if [ -z "${FACTORIO_BIN:-}" ] && [ -x "$HOME/.local/opt/factorio/bin/x64/factorio" ] && ! command -v factorio >/dev/null 2>&1; then
+  export FACTORIO_BIN="$HOME/.local/opt/factorio/bin/x64/factorio"
+fi
+exec python3 "$LAB/workbench/lab.py" "$@"
