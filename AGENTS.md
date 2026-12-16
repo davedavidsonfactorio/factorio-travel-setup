@@ -37,6 +37,7 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
   - If `orca` is installed: `orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` and keep status current with `orca worktree set --comment "..."`.
   - Otherwise on Ubuntu: `wt create <repo> <task>` and `wt set <task> --comment "..."` (`wt list`, `wt path`, `wt prune`).
 - Specs and plans live in `~/vault/Plans/` (or `~/code/plans/`), never committed to mod zips unless asked.
+- **Always push when green:** once tests and `cross-review` pass, push straight to `main` (or the active working branch) without asking; never leave finished work sitting unpushed locally.
 
 ## Vault, status & memory (`~/vault`)
 
