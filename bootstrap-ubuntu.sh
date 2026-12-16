@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # One-shot Ubuntu bootstrap for Factorio 2.1 agentic mod development.
 # Installs EVERYTHING by default: base tools, Node 22 + Claude Code + Gemini CLI, Orca (.deb),
-# official Blender (NVIDIA OptiX/CUDA), Factorio 2.1 headless, workbench hooks/skills, and systemd vault timer.
+# official Blender (NVIDIA OptiX/CUDA), Factorio 2.1 headless, factorio-agent-lab, workbench hooks/skills,
+# and systemd vault timer.
 #
 # Usage:
 #   ./bootstrap-ubuntu.sh [--vault-repo <git-url>]
@@ -15,6 +16,7 @@ WITH_BLENDER=1
 WITH_SYSTEMD=1
 WITH_NODE=1
 VAULT_REPO=""
+FAILED_STEPS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -53,7 +55,7 @@ if ! command -v gh >/dev/null 2>&1; then
   sudo apt-get install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
 fi
 
-# Ensure ~/.local/bin is in PATH now and for future shells
+# Ensure ~/.local/bin is in PATH now and for future shells (before /usr/bin so Orca IDE shadows GNOME's /usr/bin/orca)
 mkdir -p "$HOME/.local/bin"
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
   if [ -f "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
@@ -69,8 +71,14 @@ if [ "$WITH_NODE" = "1" ]; then
   NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
   if [ "${NODE_MAJOR:-0}" -lt 20 ]; then
     echo "    Installing Node.js 22 LTS (NodeSource)..."
-    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null
-    sudo apt-get install -y -qq nodejs
+    if ! (
+      curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null &&
+      sudo apt-get install -y -qq nodejs
+    ); then
+      echo "WARN: Node.js 22 install failed (network/proxy or conflicting distro npm/libnode-dev?)." >&2
+      echo "      If apt reports a conflict, run: sudo apt-get remove -y npm libnode-dev && retry." >&2
+      FAILED_STEPS+=("nodejs")
+    fi
   fi
   if command -v npm >/dev/null 2>&1; then
     # Use ~/.local as user npm global prefix when system prefix isn't writable, avoiding sudo npm
@@ -80,12 +88,20 @@ if [ "$WITH_NODE" = "1" ]; then
     fi
     if ! command -v claude >/dev/null 2>&1; then
       echo "    Installing Claude Code CLI..."
-      npm install -g @anthropic-ai/claude-code || echo "WARN: claude install failed; retry with 'npm install -g @anthropic-ai/claude-code'" >&2
+      if ! npm install -g @anthropic-ai/claude-code; then
+        echo "WARN: claude install failed; retry with 'npm install -g @anthropic-ai/claude-code'" >&2
+        FAILED_STEPS+=("claude-code")
+      fi
     fi
     if ! command -v gemini >/dev/null 2>&1; then
       echo "    Installing Gemini CLI..."
-      npm install -g @google/gemini-cli || echo "WARN: gemini install failed; retry with 'npm install -g @google/gemini-cli'" >&2
+      if ! npm install -g @google/gemini-cli; then
+        echo "WARN: gemini install failed; retry with 'npm install -g @google/gemini-cli'" >&2
+        FAILED_STEPS+=("gemini-cli")
+      fi
     fi
+  else
+    FAILED_STEPS+=("npm")
   fi
 fi
 
@@ -95,6 +111,7 @@ if [ -n "$VAULT_REPO" ] && [ ! -d "$HOME/vault" ]; then
   if ! GIT_TERMINAL_PROMPT=0 git clone "$VAULT_REPO" "$HOME/vault"; then
     echo "WARN: vault clone failed (private repo?). Authenticate first (SSH key or 'gh auth login && gh auth setup-git'), then run:" >&2
     echo "      git clone $VAULT_REPO $HOME/vault" >&2
+    FAILED_STEPS+=("vault-clone")
   fi
 fi
 
@@ -102,7 +119,10 @@ LAB_DIR="${FACTORIO_AGENT_LAB_DIR:-$HOME/code/factorio-agent-lab}"
 if [ ! -d "$LAB_DIR/.git" ]; then
   echo "==> Cloning factorio-agent-lab (workbench + scenario sandbox) into $LAB_DIR..."
   mkdir -p "$(dirname "$LAB_DIR")"
-  git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git "$LAB_DIR" || echo "    clone failed; retry later"
+  if ! git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git "$LAB_DIR"; then
+    echo "WARN: factorio-agent-lab clone failed; retry later" >&2
+    FAILED_STEPS+=("factorio-agent-lab")
+  fi
 else
   echo "==> Updating factorio-agent-lab..."
   git -C "$LAB_DIR" pull --ff-only || echo "    pull skipped (local changes?)"
@@ -119,6 +139,7 @@ if [ "$WITH_ORCA" = "1" ]; then
   echo "==> [4/7] Installing Orca desktop + CLI..."
   if ! "$HOME/.local/bin/orca-install-ubuntu" latest; then
     echo "WARN: Orca install failed (offline?); falling back to built-in 'wt' worktree manager. Retry later with 'orca-install-ubuntu'." >&2
+    FAILED_STEPS+=("orca")
   fi
 else
   echo "==> [4/7] Skipping Orca (--skip-orca); built-in 'wt' worktree manager is ready."
@@ -129,10 +150,16 @@ if [ "$WITH_BLENDER" = "1" ]; then
   if command -v blender >/dev/null 2>&1; then
     echo "    Blender already installed: $(blender --version | head -n 1)"
   elif command -v snap >/dev/null 2>&1; then
-    sudo snap install blender --classic || sudo apt-get install -y -qq blender
+    if ! (sudo snap install blender --classic || sudo apt-get install -y -qq blender); then
+      echo "WARN: Blender install failed" >&2
+      FAILED_STEPS+=("blender")
+    fi
   else
     echo "    Note: snap not found; installing apt blender (for OptiX/CUDA kernels, prefer blender.org tarball)."
-    sudo apt-get install -y -qq blender
+    if ! sudo apt-get install -y -qq blender; then
+      echo "WARN: Blender install failed" >&2
+      FAILED_STEPS+=("blender")
+    fi
   fi
   if command -v blender >/dev/null 2>&1; then
     "$HOME/.local/bin/blender-gpu-check" || true
@@ -146,22 +173,36 @@ if [ "$WITH_FACTORIO" = "1" ]; then
   if "$HOME/.local/bin/factorio-run" which >/dev/null 2>&1; then
     echo "    Factorio already present: $("$HOME/.local/bin/factorio-run" which)"
   else
-    "$HOME/.local/bin/factorio-fetch-headless" latest || echo "WARN: Factorio download failed; retry with 'factorio-fetch-headless'." >&2
+    if ! "$HOME/.local/bin/factorio-fetch-headless" latest; then
+      echo "WARN: Factorio download failed; retry with 'factorio-fetch-headless'." >&2
+      FAILED_STEPS+=("factorio")
+    fi
   fi
 else
   echo "==> [6/7] Skipping Factorio headless (--skip-factorio)."
 fi
 
 echo "==> [7/7] Running health check & cockpit..."
-"$DIR/install.sh" check || true
+if ! "$DIR/install.sh" check; then
+  FAILED_STEPS+=("install-check")
+fi
 echo ""
 "$HOME/.local/bin/wb-status" || true
 
 echo ""
-echo "All installed! Only sign-ins left:"
+if [ "${#FAILED_STEPS[@]}" -eq 0 ]; then
+  echo "All installed! Only sign-ins left:"
+else
+  echo "Bootstrap finished with warnings; failed steps: ${FAILED_STEPS[*]}" >&2
+  echo "Remaining sign-in steps:"
+fi
 echo "  1. Personal Claude Code:  claude"
 echo "  2. Personal Gemini CLI:   gemini"
 echo "  3. GitHub (+ vault-sync): gh auth login && gh auth setup-git   (or SSH key)"
-echo "  4. Launch Orca desktop:   orca-ide   (or use 'orca' / 'wt' from terminal)"
+echo "  4. Launch Orca desktop:   open Orca from your app launcher (or use 'orca' / 'wt' from terminal)"
 echo "  5. Check the lab:         lab test --all"
 echo "  6. Check status anytime:  wb-status"
+
+if [ "${#FAILED_STEPS[@]}" -gt 0 ]; then
+  exit 1
+fi

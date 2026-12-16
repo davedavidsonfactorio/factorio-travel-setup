@@ -720,5 +720,35 @@ def test_factorio_run_read_data_resolves_headless_tarball(tmp_path: Path):
     exe.parent.mkdir(parents=True)
     data.mkdir(parents=True)
     exe.write_text("#!/bin/sh" + chr(10), encoding="utf-8")
+    # Empty unrelated data/ dir must NOT be mistaken for Factorio's read-data
+    assert fr_mod._factorio_read_data(str(exe)) == "__PATH__system-read-data__"
+    (data / "base").mkdir()
+    (data / "core").mkdir()
+    (data / "base" / "info.json").write_text('{"name":"base"}', encoding="utf-8")
     assert fr_mod._factorio_read_data(str(exe)) == str(data.resolve())
     assert fr_mod._factorio_read_data(None) == "__PATH__system-read-data__"
+
+
+def test_orca_check_rejects_gnome_screen_reader_and_accepts_orca_ide(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+
+    # Stub GNOME screen reader as `orca` in PATH
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    orca_bin = fake_bin / "orca"
+    orca_bin.write_text("#!/bin/sh\necho 'Usage: orca [OPTION...] GNOME screen reader'\n", encoding="utf-8")
+    orca_bin.chmod(0o755)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+
+    rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[WARN] orca" in rc.stdout and "screen reader" in rc.stdout, rc.stdout
+    ws = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert "orca:-" in ws.stdout, ws.stdout
+
+    # Replace with stub Orca IDE CLI (`--help` lists `worktree`)
+    orca_bin.write_text("#!/bin/sh\necho 'Usage: orca <command>\n  worktree list'\n", encoding="utf-8")
+    rc2 = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[OK  ] orca" in rc2.stdout, rc2.stdout
+    ws2 = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert "orca:ok" in ws2.stdout, ws2.stdout

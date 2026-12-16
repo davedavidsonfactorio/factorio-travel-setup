@@ -61,9 +61,22 @@ def section_tools() -> List[str]:
     elif platform.system() == "Darwin":
         lines.append("  gpu      : macOS Metal")
 
+    def _has_tool(name: str) -> bool:
+        found = shutil.which(name)
+        if not found:
+            return False
+        if name == "orca":
+            # Stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca.
+            try:
+                r = subprocess.run([found, "--help"], capture_output=True, text=True, timeout=3)
+                return "worktree" in ((r.stdout or "") + (r.stderr or "")).lower()
+            except (OSError, subprocess.SubprocessError):
+                return False
+        return True
+
     cli_parts = []
     for tool in ("claude", "gemini", "gh", "lua5.2", "luac5.2", "luacheck", "rg", "orca", "tmux"):
-        cli_parts.append(f"{tool}:{'ok' if shutil.which(tool) else '-'}")
+        cli_parts.append(f"{tool}:{'ok' if _has_tool(tool) else '-'}")
     lines.append("  clis     : " + "  ".join(cli_parts))
     return lines
 

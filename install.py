@@ -406,6 +406,16 @@ def cmd_check(_args) -> int:
         ("orca", False), ("tmux", False),
     ):
         found = shutil.which(tool)
+        if tool == "orca" and found:
+            # Distinguish Orca IDE CLI from Ubuntu GNOME's /usr/bin/orca screen reader
+            try:
+                r = subprocess.run([found, "--help"], capture_output=True, text=True, timeout=3)
+                if "worktree" not in ((r.stdout or "") + (r.stderr or "")).lower():
+                    found = None
+                    line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
+                    continue
+            except (OSError, subprocess.SubprocessError):
+                found = None
         line(bool(found), tool, found or "not installed", warn_only=not required)
 
     frun = p["bin"] / "factorio-run"

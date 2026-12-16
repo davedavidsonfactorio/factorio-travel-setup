@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Install or update Orca desktop + `orca` CLI on Ubuntu/Debian from official GitHub Releases (stablyai/orca).
+# Always links the Orca IDE CLI into ~/.local/bin/orca so it shadows Ubuntu's GNOME screen reader (/usr/bin/orca).
 # Usage: orca-install-ubuntu [version|latest]
 set -euo pipefail
 
@@ -46,13 +47,18 @@ trap 'rm -rf "$TMP"' EXIT
 echo "==> Downloading ${DEB_URL}..."
 curl -fL --progress-bar "$DEB_URL" -o "$TMP/orca.deb"
 
-echo "==> Installing Orca .deb (resolving dependencies via apt)..."
+PKG_NAME="$(dpkg-deb -f "$TMP/orca.deb" Package 2>/dev/null || echo "orca-ide")"
+echo "==> Installing Orca .deb (package: ${PKG_NAME}, resolving dependencies via apt)..."
 sudo apt-get install -y "$TMP/orca.deb"
 
-# Ensure `orca` CLI is reachable on ~/.local/bin if the .deb placed it inside app resources
+# Always locate the Orca IDE CLI from the installed package (never skip on `command -v orca`,
+# because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca!).
 mkdir -p "$HOME/.local/bin"
-if ! command -v orca >/dev/null 2>&1; then
-  CLI_CANDIDATE=""
+CLI_CANDIDATE=""
+if command -v dpkg >/dev/null 2>&1; then
+  CLI_CANDIDATE="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '/resources/.*/bin/orca$|/bin/orca$' | grep -v '^/usr/bin/orca$' | head -n 1 || true)"
+fi
+if [ -z "$CLI_CANDIDATE" ] || [ ! -x "$CLI_CANDIDATE" ]; then
   CLI_PATHS=(
     /opt/Orca/resources/bin/orca
     /usr/lib/orca-ide/resources/bin/orca
@@ -64,17 +70,19 @@ if ! command -v orca >/dev/null 2>&1; then
       break
     fi
   done
-  if [ -z "$CLI_CANDIDATE" ] && command -v dpkg >/dev/null 2>&1; then
-    CLI_CANDIDATE="$(dpkg -L orca-ide 2>/dev/null | grep -E '/bin/orca$' | head -n 1 || true)"
-  fi
-  if [ -n "$CLI_CANDIDATE" ] && [ -x "$CLI_CANDIDATE" ]; then
-    ln -sf "$CLI_CANDIDATE" "$HOME/.local/bin/orca"
-    echo "==> Linked orca CLI -> $HOME/.local/bin/orca"
-  fi
 fi
 
-if command -v orca >/dev/null 2>&1; then
-  echo "==> Orca CLI ready: $(orca --version 2>/dev/null || echo 'installed')"
+if [ -n "$CLI_CANDIDATE" ] && [ -x "$CLI_CANDIDATE" ]; then
+  ln -sf "$CLI_CANDIDATE" "$HOME/.local/bin/orca"
+  echo "==> Linked Orca IDE CLI -> $HOME/.local/bin/orca ($CLI_CANDIDATE)"
+fi
+
+# Verify ~/.local/bin/orca (or PATH's orca) is really Orca IDE CLI, not GNOME's /usr/bin/orca screen reader.
+ORCA_BIN="$(PATH="$HOME/.local/bin:$PATH" command -v orca 2>/dev/null || true)"
+ORCA_REAL="$(readlink -f "$ORCA_BIN" 2>/dev/null || echo "$ORCA_BIN")"
+if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --help 2>&1 | grep -qi 'worktree'; then
+  echo "==> Orca IDE CLI ready: $("$ORCA_BIN" --version 2>/dev/null || echo "$ORCA_REAL")"
 else
-  echo "==> Orca desktop installed. Launch Orca once (or enable its CLI from Settings) so 'orca' is on PATH."
+  LAUNCHER="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '^/usr/bin/' | head -n 1 || true)"
+  echo "==> Orca desktop installed (${LAUNCHER:-package $PKG_NAME}). Launch Orca once and enable its CLI in Settings so ~/.local/bin/orca shadows GNOME's /usr/bin/orca."
 fi
