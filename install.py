@@ -151,10 +151,18 @@ def _claude_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("UserPromptSubmit", "", str(hooks_dir / "memory-inject.py")),
         ("PreToolUse", "Bash", str(hooks_dir / "memory-inject.py")),
+        ("PreToolUse", "Bash", str(hooks_dir / "helper-hint.sh")),
+        ("PreToolUse", "Bash|Monitor", str(hooks_dir / "wait-guard.sh")),
+        ("PreToolUse", "Bash", str(hooks_dir / "review-gate.sh")),
+        ("Stop", "", str(hooks_dir / "daily-log-stop.sh")),
+    ]
+
+
+def _claude_legacy_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
         ("PreToolUse", "Bash", str(hooks_dir / "helper-hint.py")),
         ("PreToolUse", "Bash|Monitor", str(hooks_dir / "wait-guard.py")),
         ("PreToolUse", "Bash", str(hooks_dir / "review-gate.py")),
-        ("Stop", "", str(hooks_dir / "daily-log-stop.sh")),
     ]
 
 
@@ -162,17 +170,27 @@ def _gemini_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("BeforeAgent", "", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
         ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
+        ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'helper-hint.sh'}"),
+        ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.sh'}"),
+        ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.sh'}"),
+        ("AfterAgent", "", str(hooks_dir / "daily-log-stop.sh")),
+    ]
+
+
+def _gemini_legacy_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
         ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'helper-hint.py'}"),
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.py'}"),
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.py'}"),
-        ("AfterAgent", "", str(hooks_dir / "daily-log-stop.sh")),
     ]
 
 
 CLAUDE_ALLOW = [
     "Bash(wbconf *)",
+    "Bash(wb-status*)",
     "Bash(vault-recall *)",
     "Bash(vault-log *)",
+    "Bash(vault-sync*)",
     "Bash(memory-stale*)",
     "Bash(hook-timings*)",
     "Bash(wait-for *)",
@@ -205,6 +223,7 @@ def cmd_install(args) -> int:
         _place(REPO / "config.example.json", p["config"], symlink=False, executable=False, dry=args.dry_run)
     cfg = wbconf.load(str(p["config"]))
     harnesses = cfg.get("harnesses") or ["claude", "gemini"]
+    gd = gemini_dir(cfg)
 
     installed_files: List[str] = []
 
@@ -226,11 +245,15 @@ def cmd_install(args) -> int:
             _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
             installed_files.append(str(dst))
 
+    skill_roots = [p["agents_skills"], p["claude_skills"]]
+    if "gemini" in harnesses and gd.parent.resolve() != home().resolve():
+        skill_roots.append(gd / "skills")
+
     skill_names = sorted(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
     installed_skills: List[str] = []
     for name in skill_names:
         src = REPO / "skills" / name
-        for root in (p["agents_skills"], p["claude_skills"]):
+        for root in skill_roots:
             dst = root / name
             _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
             installed_skills.append(str(dst))
@@ -253,6 +276,8 @@ def cmd_install(args) -> int:
     if "claude" in harnesses:
         _upsert_block(p["claude_md"], rules, args.dry_run)
         s = _load_json(p["claude_settings"])
+        for ev, matcher, cmd in _claude_legacy_hooks(p["hooks"]):
+            claude_adapter.remove_hook(s, ev, matcher, cmd)
         for ev, matcher, cmd in _claude_hooks(p["hooks"]):
             claude_adapter.add_hook(s, ev, matcher, cmd)
         allow = s.setdefault("permissions", {}).setdefault("allow", [])
@@ -261,10 +286,11 @@ def cmd_install(args) -> int:
                 allow.append(rule)
         _save_json(p["claude_settings"], s, args.dry_run)
 
-    gd = gemini_dir(cfg)
     if "gemini" in harnesses:
         _upsert_block(gd / "GEMINI.md", rules, args.dry_run)
         gs = _load_json(gd / "settings.json")
+        for ev, matcher, cmd in _gemini_legacy_hooks(p["hooks"]):
+            gemini_adapter.remove_hook(gs, ev, matcher, cmd)
         for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
             gemini_adapter.add_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, args.dry_run)
@@ -324,7 +350,7 @@ def cmd_uninstall(_args) -> int:
     _remove_block(p["claude_md"])
     if p["claude_settings"].exists():
         s = _load_json(p["claude_settings"])
-        for ev, matcher, cmd in _claude_hooks(p["hooks"]):
+        for ev, matcher, cmd in _claude_hooks(p["hooks"]) + _claude_legacy_hooks(p["hooks"]):
             claude_adapter.remove_hook(s, ev, matcher, cmd)
         allow = (s.get("permissions") or {}).get("allow")
         if isinstance(allow, list):
@@ -335,7 +361,7 @@ def cmd_uninstall(_args) -> int:
     _remove_block(gd / "GEMINI.md")
     if (gd / "settings.json").exists():
         gs = _load_json(gd / "settings.json")
-        for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
+        for ev, matcher, cmd in _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"]):
             gemini_adapter.remove_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, dry=False)
 
@@ -373,8 +399,12 @@ def cmd_check(_args) -> int:
     vault = Path(os.path.expanduser(cfg["vault_dir"]))
     line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
 
-    for tool, required in (("git", True), ("claude", False), ("gemini", False), ("gh", False),
-                           ("blender", False), ("orca", False), ("tmux", False)):
+    for tool, required in (
+        ("git", True), ("claude", False), ("gemini", False), ("gh", False),
+        ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
+        ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
+        ("orca", False), ("tmux", False),
+    ):
         found = shutil.which(tool)
         line(bool(found), tool, found or "not installed", warn_only=not required)
 

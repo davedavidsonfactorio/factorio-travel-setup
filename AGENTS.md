@@ -13,7 +13,7 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 
 - **Subagent discipline:** Default subagents to Sonnet (or Haiku for search/file reads). Never spawn Opus subagents or `xhigh` effort unless explicitly asked. Keep subagents focused and short (< 30 tool calls).
 - **Short sessions:** After each milestone (design approved, feature green, PR opened), run `vault-log`, update the project's `Next session (start here)` block, and start a fresh session (`/clear`) instead of letting context grow past 150k tokens.
-- **Quiet tool output:** Run Factorio and Blender through `factorio-run factorio ...` / `factorio-run blender ...` (or redirect verbose logs to `/tmp`) so only PASS/FAIL, timing, and Error lines enter context.
+- **Fast local feedback:** Run `factorio-run lua-check <mod-dir>` (50 ms Lua 5.2 + 2.x check) before launching Factorio; use `factorio-run test-load` / `factorio-run bench` / `factorio-run factorio` / `factorio-run blender` so verbose logs stay in `/tmp` while PASS/FAIL, timing, and full stack tracebacks enter context.
 - **Read surgically:** Use targeted `grep` / line-range reads instead of dumping whole logs or huge files.
 
 ## Cross-family review rounds (personal subscriptions, $0 API)
@@ -21,9 +21,9 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 - Before handing over a design doc, implementation plan, or opening a PR (`gh pr create`), run `cross-review`:
   - From Claude Code -> automatically reviews via `gemini -p` (Gemini subscription).
   - From Gemini CLI -> automatically reviews via `claude -p` (Claude subscription).
-- Run `cross-review` in the background (`--kind plan|code|doc --goal "..." --file ...` or `--diff origin/main...HEAD`).
+- Run `cross-review` in the background (`--kind plan|code|doc --goal "..." --file ...` or `--diff auto`).
 - Check every finding on evidence (Accept / Reject / Question). At most 2 rounds (`--round 2 --notes notes.md`).
-- Skip only for chat answers, read-only work, or one-line fixes (`REVIEW_SKIP="<reason>"`).
+- Skip only for chat answers, read-only work, offline travel, or one-line fixes (`REVIEW_SKIP="<reason>"`).
 
 ## Waiting
 
@@ -35,12 +35,12 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 
 - Repo edits go in a fresh worktree, never directly on a stale main clone:
   - If `orca` is installed: `orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` and keep status current with `orca worktree set --comment "..."`.
-  - Otherwise on Ubuntu: `wt create <repo> <task>` and `wt set <task> --comment "..."`.
+  - Otherwise on Ubuntu: `wt create <repo> <task>` and `wt set <task> --comment "..."` (`wt list`, `wt path`, `wt prune`).
 - Specs and plans live in `~/vault/Plans/` (or `~/code/plans/`), never committed to mod zips unless asked.
 
-## Vault & memory (`~/vault`)
+## Vault, status & memory (`~/vault`)
 
-- Starting on a project/topic: run `vault-recall <topic>` first (one read-only call, < 8 KB).
-- After milestones: append terse `- ` bullets (no em dashes) with `vault-log "<Topic>" "<tags>"`. Never overwrite `Log/YYYY-MM-DD.md` directly.
+- Starting on a project/topic: run `vault-recall <topic>` first (one read-only call, < 8 KB). Use `wb-status` for overall workbench health.
+- After milestones: append terse `- ` bullets (no em dashes) with `vault-log "<Topic>" "<tags>"`. Never overwrite `Log/YYYY-MM-DD.md` directly. Run `vault-sync` to commit/push safely across offline/online travel.
 - Keep `Projects/<Topic>.md` dated status line + `## Next session (start here)` block current, and `Open Threads.md` items `- [ ] text ([[YYYY-MM-DD]])`.
 - Periodically check `memory-stale` to keep Claude Code's `MEMORY.md` lean and accurate.

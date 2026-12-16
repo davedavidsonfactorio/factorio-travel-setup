@@ -27,7 +27,13 @@ MAX_CHARS = 350_000
 REVIEW_TIMEOUT_S = 600
 DIFF_EXCLUDES = [
     ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml",
-    ":(exclude)*.min.js", ":(exclude)*.min.css", ":(exclude)*.png", ":(exclude)*.gif",
+    ":(exclude)*.min.js", ":(exclude)*.min.css",
+    ":(exclude)*.png", ":(exclude)*.gif", ":(exclude)*.jpg", ":(exclude)*.jpeg",
+    ":(exclude)*.webp", ":(exclude)*.tga", ":(exclude)*.exr", ":(exclude)*.hdr",
+    ":(exclude)*.blend", ":(exclude)*.blend1", ":(exclude)*.zip",
+    ":(exclude)*.ogg", ":(exclude)*.wav", ":(exclude)*.flac",
+    ":(exclude)*.ttf", ":(exclude)*.otf", ":(exclude)*.woff", ":(exclude)*.woff2",
+    ":(exclude)*.pdf",
 ]
 
 SECRET_PATTERNS = [
@@ -42,13 +48,13 @@ SECRET_PATTERNS = [
 ]
 
 SYSTEM_PROMPT = """You are a senior engineer giving a second-opinion review on work produced by another AI coding agent
-(primarily Factorio 2.1 mod/scenario development, Python tooling, Lua scripting, Blender sprite pipelines, and GitHub CI).
+(primarily Factorio 2.1 mod/scenario development, Python tooling, Lua 5.2 scripting, Blender sprite pipelines, and GitHub CI).
 Find the problems that actually matter; skip style nitpicks and praise.
 
 Focus on:
 - Does it miss what was asked, or over-build beyond the ask?
-- Wrong assumptions about Factorio 2.1 API, headless mode, Lua 5.2, Blender, or Linux/Ubuntu.
-- Correctness bugs, UPS/performance traps, unhandled edge cases, security or data-loss risks.
+- Wrong assumptions about Factorio 2.1 API, headless mode, Lua 5.2, Blender Cycles GPU, or Linux/Ubuntu.
+- Correctness bugs, UPS/performance traps, determinism hazards, unhandled edge cases, security or data-loss risks.
 - A clearly simpler way to reach the same goal.
 
 Format:
@@ -92,23 +98,61 @@ def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
     return full
 
 
-def read_diff(repo: str, diff_range: str) -> str:
-    cmd = ["git", "-C", repo, "--no-pager", "diff", diff_range, "--"] + DIFF_EXCLUDES
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+def resolve_diff_range(repo: str, diff_range: str) -> str:
+    if diff_range != "auto":
+        return diff_range
+    for candidate in ("origin/main", "origin/master", "main", "master"):
+        r = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--verify", "--quiet", candidate],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0:
+            # If HEAD equals candidate, diff working tree against HEAD instead of empty range
+            head = subprocess.run(
+                ["git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if head.returncode == 0 and head.stdout.strip() != r.stdout.strip():
+                return f"{candidate}...HEAD"
+            return "HEAD"
+    return "HEAD"
+
+
+def read_diff(repo: str, diff_range: str) -> Tuple[str, str]:
+    resolved = resolve_diff_range(repo, diff_range)
+    stat = subprocess.run(
+        ["git", "-C", repo, "--no-pager", "diff", "--stat", resolved, "--"] + DIFF_EXCLUDES,
+        capture_output=True, text=True, timeout=30,
+    )
+    r = subprocess.run(
+        ["git", "-C", repo, "--no-pager", "diff", resolved, "--"] + DIFF_EXCLUDES,
+        capture_output=True, text=True, timeout=30,
+    )
     if r.returncode != 0:
-        raise RuntimeError(f"git diff failed: {r.stderr.strip()}")
-    return r.stdout
+        raise RuntimeError(f"git diff {resolved} failed: {r.stderr.strip()}")
+    body = r.stdout
+    if stat.returncode == 0 and stat.stdout.strip():
+        body = "### Diff stat" + NL + stat.stdout.strip() + NL + NL + "### Patch" + NL + body
+    return resolved, body
 
 
 def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], dict]:
     env = dict(os.environ)
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["GEMINI_CLI_DISABLE_AUTO_MEMORY"] = "1"
+    # Strip nesting guards so `claude -p` works cleanly even when invoked inside a Claude Code session.
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
     if reviewer == "gemini":
         exe = shutil.which("gemini")
         if not exe:
             raise FileNotFoundError("gemini CLI not found on PATH")
-        cmd = [exe, "-p", "Review the material provided on stdin and follow the instructions exactly."]
+        cmd = [
+            exe,
+            "-p", "Review the material provided on stdin and follow the instructions exactly.",
+            "--approval-mode", "plan",
+            "-o", "text",
+        ]
         if model:
             cmd += ["-m", model]
         return cmd, env
@@ -116,14 +160,31 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         exe = shutil.which("claude")
         if not exe:
             raise FileNotFoundError("claude CLI not found on PATH")
-        cmd = [exe, "-p", "--tools", "", "--no-session-persistence", "--output-format", "text"]
+        cmd = [
+            exe, "-p",
+            "--tools", "",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--output-format", "text",
+        ]
         if model:
             cmd += ["--model", model]
         return cmd, env
     raise ValueError(f"unknown reviewer: {reviewer}")
 
 
-def write_marker(files: List[str], reviewer: str, kind: str) -> None:
+def diagnose_failure(msg: str) -> str:
+    low = msg.lower()
+    if any(k in low for k in ("enotfound", "eai_again", "network", "fetch failed", "connection refused", "timed out")):
+        return " (looks offline/network unreachable; use REVIEW_SKIP='offline' if needed)"
+    if any(k in low for k in ("rate limit", "quota", "429", "resource_exhausted", "overloaded")):
+        return " (subscription rate limit/quota hit; retry later or switch --reviewer)"
+    if any(k in low for k in ("login", "auth", "credential", "unauthenticated", "401")):
+        return " (CLI not signed in; run `claude` or `gemini` interactively once)"
+    return ""
+
+
+def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -> str:
     state = wbconf.state_dir("cross-review")
     sid = re.sub(
         r"[^A-Za-z0-9_-]",
@@ -142,6 +203,12 @@ def write_marker(files: List[str], reviewer: str, kind: str) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f)
         os.replace(tmp, path)
+    last_path = os.path.join(state, "last-review.md")
+    tmp_md = f"{last_path}.{os.getpid()}.tmp"
+    with open(tmp_md, "w", encoding="utf-8") as f:
+        f.write(review_text.strip() + NL)
+    os.replace(tmp_md, last_path)
+    return last_path
 
 
 def main(argv: List[str]) -> int:
@@ -150,7 +217,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--goal", required=True, help="What was asked and its constraints")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
     ap.add_argument("--repo", default=".", help="Git repo for --diff")
-    ap.add_argument("--diff", default=None, help="Git diff range (e.g. origin/main...HEAD or HEAD)")
+    ap.add_argument("--diff", default=None, help="Git diff range (e.g. auto, origin/main...HEAD, or HEAD)")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
     ap.add_argument("--reviewer", choices=("gemini", "claude"), default=None)
@@ -170,12 +237,16 @@ def main(argv: List[str]) -> int:
         parts.append((f"File: {fpath}", content))
 
     if args.diff:
-        diff_text = read_diff(os.path.expanduser(args.repo), args.diff)
-        err = check_secrets(f"diff {args.diff}", diff_text)
+        try:
+            resolved, diff_text = read_diff(os.path.expanduser(args.repo), args.diff)
+        except RuntimeError as e:
+            print(f"cross-review: {e}", file=sys.stderr)
+            return 2
+        err = check_secrets(f"diff {resolved}", diff_text)
         if err:
             print(f"cross-review: {err}", file=sys.stderr)
             return 3
-        parts.append((f"Git diff ({args.diff})", diff_text or "(empty diff)"))
+        parts.append((f"Git diff ({resolved})", diff_text or "(empty diff)"))
 
     if not parts:
         print("cross-review: pass at least one --file or --diff", file=sys.stderr)
@@ -201,15 +272,33 @@ def main(argv: List[str]) -> int:
         print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
         return 4
 
+    if r.returncode != 0 and reviewer == "gemini" and "--approval-mode" in cmd:
+        err_low = ((r.stderr or "") + (r.stdout or "")).lower()
+        if "approval-mode" in err_low or "invalid values" in err_low or "unknown argument" in err_low:
+            idx = cmd.index("--approval-mode")
+            fallback_cmd = cmd[:idx] + cmd[idx + 2:]
+            try:
+                r = subprocess.run(
+                    fallback_cmd, input=prompt, capture_output=True, text=True, env=env, timeout=REVIEW_TIMEOUT_S
+                )
+            except subprocess.TimeoutExpired:
+                print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
+                return 4
+
     elapsed = time.monotonic() - t0
     if r.returncode != 0:
         msg = (r.stderr or r.stdout or "").strip()[:500]
-        print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}", file=sys.stderr)
+        hint = diagnose_failure(msg)
+        print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}{hint}", file=sys.stderr)
         return 4
 
-    write_marker(args.file, reviewer, args.kind)
+    saved = write_marker(args.file, reviewer, args.kind, r.stdout)
     print(r.stdout.strip())
-    print(NL + "---" + NL + f"cross-review: reviewer={reviewer} round={args.round} elapsed={elapsed:.1f}s (personal subscription, $0 API)")
+    print(
+        NL + "---" + NL
+        + f"cross-review: reviewer={reviewer} round={args.round} elapsed={elapsed:.1f}s "
+        + f"saved={saved} (personal subscription, $0 API)"
+    )
     return 0
 
 

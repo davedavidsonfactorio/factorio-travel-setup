@@ -4,21 +4,25 @@ Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenar
 
 ## What you get
 
-- **Cross-family second-opinion reviews (`cross-review` + `review-gate.py`) — $0 API cost:**
-  - From Claude Code -> runs headless `gemini -p` on your personal Gemini subscription.
-  - From Gemini CLI -> runs headless `claude -p` on your personal Claude subscription.
-  - Built-in secret scrubber + 45-minute gate before `gh pr create` / `gh issue create`.
+- **Cross-family second-opinion reviews (`cross-review` + `review-gate`) — $0 API cost:**
+  - From Claude Code -> runs headless `gemini -p --approval-mode plan -o text` (with automatic fallback if a CLI version lacks `--approval-mode`) on your personal Gemini subscription.
+  - From Gemini CLI -> runs headless `claude -p --tools "" --disable-slash-commands` on your personal Claude subscription.
+  - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create` / `gh issue create`.
+- **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
+  - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
+  - `factorio-run test-load <mod-dir>` & `factorio-run bench <mod-dir> --save <file.zip>`: isolated sandbox `--create` and `--benchmark` (never touches real saves/mods; auto-disables DLC when `! space-age`).
+  - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, clean SIGINT/SIGTERM process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
+  - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` for 2x–3x faster sprite sheets.
 - **SQLite FTS5 memory injection (`memory-inject.py` + `memory-stale`):**
-  - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms).
-- **Obsidian-compatible personal vault (`~/vault`):**
-  - `vault-log` (lock-safe daily log appender), `vault-recall <topic>` (one-call < 8 KB recall), fast Stop/AfterAgent nudge hook, optional `systemd --user` 30-min git backup timer.
-- **Tokenmaxxing & performance:**
+  - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.
+- **Offline-safe Obsidian personal vault (`~/vault`):**
+  - `vault-log` (lock-safe daily log appender), `vault-recall <topic>` (one-call < 8 KB recall), `vault-sync` (offline-safe commit/rebase/push that catches up unpushed flight/train commits), Stop/AfterAgent nudge hook, and `systemd --user` 30-min backup timer.
+- **Tokenmaxxing & < 2 ms hook fast-paths:**
   - Lean `AGENTS.md` (zero work/cloud bloat -> small startup context).
-  - Subagent discipline (Sonnet/Haiku default, milestone `/clear` + `vault-log`).
-  - `factorio-run` quiet wrapper for Factorio headless & Blender Cycles (keeps verbose logs in `/tmp`, prints only PASS/FAIL/timing/errors).
-  - `wait-for` + `wait-guard.py` (blocks unbounded sleeps/poll loops) + `hook-timings`.
+  - POSIX shell fast-path wrappers (`wait-guard.sh`, `review-gate.sh`, `helper-hint.sh`) skip Python startup on 95%+ of Bash calls (< 2 ms on Ubuntu `dash` vs ~80 ms each).
+  - `wait-for` + `wait-guard` (strips data-only heredocs while still blocking executed `bash <<EOF` loops) + `hook-timings` + `wb-status` cockpit.
 - **Workspaces (`orca` or `wt`):**
-  - Uses Orca if installed on Ubuntu; otherwise includes `wt` (`git worktree` + `tmux` status cards).
+  - Uses Orca if installed on Ubuntu; otherwise includes `wt` (`git worktree` + `tmux` + dirty-state status cards).
 
 ## Quickstart on Ubuntu
 
@@ -26,6 +30,13 @@ Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenar
 git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
 cd ~/code/factorio-travel-setup
 ./bootstrap-ubuntu.sh --with-factorio --with-blender --systemd
+```
+
+For unattended `vault-sync` pushes to a private vault repo, configure an SSH key (or run `gh auth login && gh auth setup-git`) and clone your vault:
+
+```bash
+git clone git@github.com:davedavidsonfactorio/factorio-vault.git ~/vault
+# or pass --vault-repo git@github.com:davedavidsonfactorio/factorio-vault.git to bootstrap-ubuntu.sh
 ```
 
 Or if packages/CLIs are already installed:
@@ -52,10 +63,13 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
+- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, vault sync, worktrees, hooks, reviews)
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)
-- `cross-review --kind code --goal "..." --diff origin/main...HEAD` — run opposite-family review
-- `factorio-run which` / `factorio-run factorio ...` / `factorio-run blender ...` — quiet Factorio/Blender runs
-- `wt create ~/code/my-mod my-feature` / `wt list` / `wt attach my-feature` — worktree + tmux fallback
+- `vault-sync` — offline-safe commit + pull --rebase + push for `~/vault`
+- `cross-review --kind code --goal "..." --diff auto` — run opposite-family review
+- `factorio-run lua-check <dir>` / `test-load <mod>` / `bench <mod> --save <file.zip>` / `factorio ...` / `blender ...`
+- `blender-gpu-check` — verify NVIDIA driver & Cycles OptiX/CUDA backend
+- `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wt prune`
 - `memory-stale` — check stale/undated memories and `MEMORY.md` bloat
 - `hook-timings` — inspect hook p50/p95 latency

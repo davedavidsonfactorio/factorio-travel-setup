@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""vault-sync: offline-safe, lock-safe git backup & sync for the personal Obsidian vault.
+
+Commits any local vault changes, pulls with --rebase --autostash if online, and pushes any
+unpushed commits (including commits made offline on flights/trains). Never prompts or hangs.
+
+Usage:
+  vault-sync [--no-push] [--quiet]
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import subprocess
+import sys
+import time
+from typing import List, Tuple
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbconf
+
+NET_TIMEOUT_S = 20
+
+
+def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_SSH_COMMAND"] = os.environ.get(
+        "GIT_SSH_COMMAND",
+        "ssh -o BatchMode=yes -o ConnectTimeout=8",
+    )
+    try:
+        r = subprocess.run(
+            ["git", "-C", vault] + args,
+            capture_output=True, text=True, env=env, timeout=timeout,
+        )
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout}s"
+    except OSError as e:
+        return 1, str(e)
+
+
+def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
+    def log(msg: str) -> None:
+        if not quiet:
+            print(f"vault-sync: {msg}")
+
+    if not os.path.isdir(os.path.join(vault, ".git")):
+        log(f"skip ({vault} is not a git repo)")
+        return 0
+
+    lock_path = os.path.join(wbconf.state_dir("vault-sync"), "sync.lock")
+    with open(lock_path, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another sync is already running")
+            return 0
+        try:
+            rc, out = _git(vault, ["add", "-A"])
+            if rc != 0:
+                print(f"vault-sync: git add failed: {out}", file=sys.stderr)
+                return 1
+
+            committed = False
+            rc_diff, _ = _git(vault, ["diff", "--cached", "--quiet"])
+            if rc_diff != 0:
+                stamp = time.strftime("%Y-%m-%d_%H:%M")
+                rc_c, out_c = _git(vault, ["commit", "-m", f"vault backup {stamp}"])
+                if rc_c != 0:
+                    print(f"vault-sync: git commit failed: {out_c}", file=sys.stderr)
+                    return 1
+                committed = True
+                log(f"committed local changes ({stamp})")
+
+            if not push:
+                if not committed:
+                    log("clean (no-push)")
+                return 0
+
+            rc_rem, rem_out = _git(vault, ["remote"])
+            remotes = [r.strip() for r in rem_out.splitlines() if r.strip()] if rc_rem == 0 else []
+            if not remotes:
+                if not committed:
+                    log("clean (no remote configured)")
+                return 0
+
+            rc_up, _ = _git(vault, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            if rc_up == 0:
+                rc_pull, pull_out = _git(vault, ["pull", "--rebase", "--autostash", "--quiet"], timeout=NET_TIMEOUT_S)
+                if rc_pull != 0:
+                    if os.path.isdir(os.path.join(vault, ".git", "rebase-merge")) or os.path.isdir(
+                        os.path.join(vault, ".git", "rebase-apply")
+                    ):
+                        _git(vault, ["rebase", "--abort"])
+                        print(f"vault-sync: rebase conflict (aborted); resolve manually in {vault}", file=sys.stderr)
+                        return 1
+                    first = pull_out.splitlines()[0] if pull_out else f"exit {rc_pull}"
+                    log(f"offline or pull failed ({first}); local commits safe")
+                    return 0
+
+                rc_ahead, ahead_out = _git(vault, ["rev-list", "--count", "@{u}..HEAD"])
+                if rc_ahead == 0 and ahead_out.strip() == "0":
+                    if not committed:
+                        log("up to date")
+                    return 0
+                push_args = ["push", "--quiet"]
+            else:
+                target = "origin" if "origin" in remotes else remotes[0]
+                push_args = ["push", "-u", target, "HEAD", "--quiet"]
+
+            rc_push, push_out = _git(vault, push_args, timeout=NET_TIMEOUT_S)
+            if rc_push != 0:
+                first = push_out.splitlines()[0] if push_out else f"exit {rc_push}"
+                if rc_up != 0:
+                    print(
+                        f"vault-sync: no upstream set and initial `git {' '.join(push_args)}` failed ({first}); "
+                        f"check SSH key or `gh auth setup-git`",
+                        file=sys.stderr,
+                    )
+                else:
+                    log(f"offline or push failed ({first}); local commits safe")
+                return 0
+            log("pushed to remote")
+            return 0
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(description="Offline-safe git backup and sync for ~/vault.")
+    ap.add_argument("--no-push", action="store_true", help="Commit local changes only; skip pull/push")
+    ap.add_argument("--quiet", "-q", action="store_true", help="Suppress routine status lines")
+    args = ap.parse_args(argv)
+    vault = os.path.expanduser(os.environ.get("VAULT_DIR") or wbconf.load()["vault_dir"])
+    return sync_vault(vault, push=not args.no_push, quiet=args.quiet)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

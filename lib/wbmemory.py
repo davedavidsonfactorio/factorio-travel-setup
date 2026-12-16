@@ -379,6 +379,11 @@ def open_cache(
     today: Optional[datetime.date] = None,
 ) -> Tuple[List[Memory], Optional[Cache]]:
     today = today or datetime.date.today()
+    try:
+        if not any(f.endswith(".md") and f != "MEMORY.md" for f in os.listdir(memory_dir)):
+            return [], None
+    except OSError:
+        return [], None
     fp = _fingerprint(memory_dir, today)
     if fp is None:
         return load_memories(memory_dir, today), None

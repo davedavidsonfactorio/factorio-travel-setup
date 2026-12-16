@@ -2,11 +2,13 @@
 """wt: lightweight git worktree + tmux + status-card manager (Ubuntu fallback when Orca isn't installed).
 
 Usage:
-  wt create <repo-path> <task-name> [--base origin/main]
+  wt create <repo-path> <task-name> [--base origin/main] [--reuse]
   wt list
+  wt path <task-name>
   wt set <task-name> [--comment "..."] [--pr <url>]
   wt attach <task-name>
-  wt rm <task-name> [--force]
+  wt rm <task-name> [--force] [-d|--delete-branch]
+  wt prune
 """
 from __future__ import annotations
 
@@ -64,12 +66,30 @@ def cmd_create(args) -> int:
     dest = os.path.join(wt_root, name)
     branch = f"wt/{name}"
     subprocess.run(["git", "-C", repo, "fetch", "--quiet", "origin"], check=False)
-    base = args.base
-    if not base:
-        r = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-                           capture_output=True, text=True)
-        base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "HEAD"
-    r = subprocess.run(["git", "-C", repo, "worktree", "add", "-b", branch, dest, base], capture_output=True, text=True)
+
+    branch_exists = subprocess.run(
+        ["git", "-C", repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]
+    ).returncode == 0
+
+    if branch_exists:
+        if not args.reuse:
+            print(
+                f"wt: branch {branch} already exists (pass --reuse to attach a worktree to it, or pick another name)",
+                file=sys.stderr,
+            )
+            return 1
+        cmd = ["git", "-C", repo, "worktree", "add", dest, branch]
+    else:
+        base = args.base
+        if not base:
+            r = subprocess.run(
+                ["git", "-C", repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+                capture_output=True, text=True,
+            )
+            base = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "HEAD"
+        cmd = ["git", "-C", repo, "worktree", "add", "-b", branch, dest, base]
+
+    r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         print(r.stderr.strip(), file=sys.stderr)
         return r.returncode
@@ -93,10 +113,26 @@ def cmd_list(_args) -> int:
         print("No tracked worktrees.")
         return 0
     for name, c in sorted(cards.items()):
-        exists = "" if os.path.isdir(c["path"]) else " [MISSING]"
+        path = c["path"]
+        if not os.path.isdir(path):
+            badge = " [MISSING]"
+        else:
+            st = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True)
+            dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()]) if st.returncode == 0 else 0
+            badge = f" [{dirty} dirty]" if dirty else " [clean]"
         pr = f"  PR: {c['pr']}" if c.get("pr") else ""
-        print(f"- {name:24} {c['branch']:26} {c.get('comment', '')}{pr}{exists}")
-        print(f"    {c['path']}")
+        print(f"- {name:24} {c['branch']:26} {c.get('comment', '')}{pr}{badge}")
+        print(f"    {path}")
+    return 0
+
+
+def cmd_path(args) -> int:
+    cards = load_cards()
+    name = slug(args.name)
+    if name not in cards:
+        print(f"wt: unknown worktree {name}", file=sys.stderr)
+        return 1
+    print(cards[name]["path"])
     return 0
 
 
@@ -144,9 +180,35 @@ def cmd_rm(args) -> int:
     if r.returncode != 0 and os.path.isdir(c["path"]):
         print(r.stderr.strip(), file=sys.stderr)
         return r.returncode
+    if shutil.which("tmux"):
+        subprocess.run(["tmux", "kill-session", "-t", f"wt-{name}"], stderr=subprocess.DEVNULL)
+    if args.delete_branch and c.get("branch"):
+        br = subprocess.run(["git", "-C", c["repo"], "branch", "-d", c["branch"]], capture_output=True, text=True)
+        if br.returncode != 0 and br.stderr.strip():
+            print(f"wt: kept branch {c['branch']}: {br.stderr.strip()}", file=sys.stderr)
     del cards[name]
     save_cards(cards)
     print(f"removed {name}")
+    return 0
+
+
+def cmd_prune(_args) -> int:
+    cards = load_cards()
+    removed = []
+    repos = set()
+    for name, c in list(cards.items()):
+        repos.add(c["repo"])
+        if not os.path.isdir(c["path"]):
+            del cards[name]
+            removed.append(name)
+    for repo in sorted(repos):
+        if os.path.isdir(repo):
+            subprocess.run(["git", "-C", repo, "worktree", "prune"], check=False)
+    if removed:
+        save_cards(cards)
+        print(f"pruned {len(removed)} missing cards: {', '.join(removed)}")
+    else:
+        print("no missing cards to prune")
     return 0
 
 
@@ -157,10 +219,15 @@ def main(argv) -> int:
     p_c.add_argument("repo")
     p_c.add_argument("name")
     p_c.add_argument("--base", default=None)
+    p_c.add_argument("--reuse", action="store_true", help="Attach to existing wt/<name> branch")
     p_c.set_defaults(fn=cmd_create)
 
     p_l = sub.add_parser("list")
     p_l.set_defaults(fn=cmd_list)
+
+    p_p = sub.add_parser("path")
+    p_p.add_argument("name")
+    p_p.set_defaults(fn=cmd_path)
 
     p_s = sub.add_parser("set")
     p_s.add_argument("name")
@@ -175,7 +242,11 @@ def main(argv) -> int:
     p_r = sub.add_parser("rm")
     p_r.add_argument("name")
     p_r.add_argument("--force", action="store_true")
+    p_r.add_argument("-d", "--delete-branch", action="store_true", help="Also delete the wt/<name> git branch")
     p_r.set_defaults(fn=cmd_rm)
+
+    p_pr = sub.add_parser("prune")
+    p_pr.set_defaults(fn=cmd_prune)
 
     args = ap.parse_args(argv)
     return args.fn(args)

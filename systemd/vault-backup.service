@@ -1,6 +1,6 @@
 [Unit]
-Description=Commit and push personal Obsidian vault
+Description=Commit and sync personal Obsidian vault (offline-safe)
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/env bash -c 'cd "$HOME/vault" && [ -d .git ] && git add -A && ! git diff --cached --quiet && git commit -m "vault backup $(date +%%F_%%H:%%M)" && (git remote | grep -q . && git push --quiet || true) || true'
+ExecStart=%h/.local/bin/vault-sync --quiet

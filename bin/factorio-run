@@ -1,22 +1,32 @@
 #!/usr/bin/env python3
-"""factorio-run: quiet, token-efficient wrapper for Factorio headless and Blender renders.
+"""factorio-run: quiet, token-efficient Factorio 2.1 & Blender runner + Lua 5.2 pre-flight checker.
 
-Saves full stdout/stderr to a temp log and prints only concise PASS/FAIL, timing, and Error lines
-so agent sessions don't burn thousands of tokens on verbose engine/Cycles logs.
+Saves full stdout/stderr to a pruned temp log directory and prints only concise PASS/FAIL,
+timing, errors, and full Lua/Python stack tracebacks so agent sessions stay lean.
 
 Usage:
-  factorio-run which                              # print resolved Factorio binary path
-  factorio-run factorio [factorio args...]        # run Factorio quietly, summarize output
-  factorio-run blender [blender args...]          # run Blender -b quietly, summarize output
+  factorio-run which
+  factorio-run factorio [--timeout SEC] [factorio args...]
+  factorio-run blender [--timeout SEC] [blender args...]
+  factorio-run lua-check <path...> [--luacheck]
+  factorio-run test-load <mod-dir> [--mod <dir> ...] [--disable a,b] [--timeout SEC]
+  factorio-run bench <mod-dir> [--mod <dir> ...] [--save <file.zip> | --scenario <mod/name>]
+                     [--ticks 1000] [--runs 3] [--disable a,b] [--timeout SEC]
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
+from typing import List, Optional, Tuple
+
+NL = chr(10)
 
 for p in (
     os.path.expanduser("~/.local/share/factorio-workbench/lib"),
@@ -27,14 +37,63 @@ for p in (
 
 import wbconf
 
+ENV_TIMEOUT = int(os.environ.get("FACTORIO_RUN_TIMEOUT") or "0")
+TEST_LOAD_DEFAULT_TIMEOUT = ENV_TIMEOUT or 300
+MAX_PRINT_LINES = 80
+TRACEBACK_FOLLOW = 12
+
 KEEP_FACTORIO = re.compile(
-    r"(PASS|FAIL|Error|Failed|Warning|avg:\s*[\d.]+\s*ms|Performed \d+ updates|non-recoverable|finish_test)",
+    r"(PASS|FAIL|Error|Failed|Warning|avg:\s*[\d.]+\s*ms|Performed \d+ updates|non-recoverable|finish_test|stack traceback)",
     re.I,
 )
-KEEP_BLENDER = re.compile(r"(Saved:|Error|Traceback|Exception|sheet |frame |Time:)", re.I)
+ERROR_START_FACTORIO = re.compile(
+    r"(Error\s|Failed to load mod|stack traceback:|non-recoverable|Script error|Lua.*error)",
+    re.I,
+)
+FACTORIO_LOG_TS = re.compile(r"^\s*\d+\.\d+\s+")
+
+KEEP_BLENDER = re.compile(r"(Saved:|Error|Traceback|Exception|CYCLES_|sheet |frame |Time:)", re.I)
+ERROR_START_BLENDER = re.compile(r"(Traceback \(most recent call last\):|Error:|Exception:)", re.I)
+
+DEFAULT_DLC_DISABLED = ("space-age", "quality", "elevated-rails", "recycler")
+
+# Static checks for Factorio 1.1 -> 2.1 migration and unavailable sandbox stdlib APIs.
+# Note: Factorio replaces `math.random` with its own deterministic RNG, so `math.random` is valid.
+_GLOBAL_USE = re.compile(r"(?<![.\w])global\s*(?:\.|\[)")
+_SANDBOX_FORBIDDEN = re.compile(r"(?<![.\w])(?:math\.randomseed|os\.[A-Za-z_]\w*|io\.[A-Za-z_]\w*)\b")
 
 
-def find_factorio() -> str | None:
+def log_dir() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    d = os.path.join(tempfile.gettempdir(), f"factorio-run-{uid}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def prune_logs(d: str, max_age_s: int = 86400, keep_recent: int = 30) -> None:
+    try:
+        entries = []
+        for name in os.listdir(d):
+            if not name.endswith(".log"):
+                continue
+            full = os.path.join(d, name)
+            try:
+                entries.append((os.path.getmtime(full), full))
+            except OSError:
+                continue
+        entries.sort(reverse=True)
+        cutoff = time.time() - max_age_s
+        for mtime, full in entries[keep_recent:]:
+            if mtime < cutoff:
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def find_factorio() -> Optional[str]:
     cfg = wbconf.load()
     candidates = [
         os.environ.get("FACTORIO_BIN"),
@@ -53,24 +112,486 @@ def find_factorio() -> str | None:
     return None
 
 
-def run_quiet(cmd: list[str], pattern: re.Pattern, tag: str) -> int:
-    fd, log_path = tempfile.mkstemp(prefix=f"{tag}-", suffix=".log")
-    os.close(fd)
-    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def filter_lines(
+    raw_lines: List[str],
+    keep_rx: re.Pattern,
+    error_start_rx: re.Pattern,
+    is_factorio: bool,
+) -> List[str]:
+    """Keep matching lines plus stack traceback context after Error/Traceback lines."""
+    out: List[str] = []
+    follow = 0
+    for ln in raw_lines:
+        is_err = bool(error_start_rx.search(ln))
+        if is_err:
+            out.append(ln)
+            follow = TRACEBACK_FOLLOW
+            continue
+        if follow > 0:
+            if not ln.strip():
+                follow = 0
+                continue
+            if is_factorio and FACTORIO_LOG_TS.match(ln) and not keep_rx.search(ln):
+                follow = 0
+                continue
+            out.append(ln)
+            follow -= 1
+            continue
+        if keep_rx.search(ln):
+            out.append(ln)
+    return out
+
+
+def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
+def _run_with_timeout(cmd: List[str], timeout_s: int) -> Tuple[int, str, bool]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    sig_count = [0]
+
+    def _forward(signum, _frame):
+        sig_count[0] += 1
+        if sig_count[0] == 1:
+            _kill_group(proc, signum)
+        elif sig_count[0] == 2:
+            _kill_group(proc, signal.SIGTERM)
+        else:
+            _kill_group(proc, signal.SIGKILL)
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _forward)
+    signal.signal(signal.SIGTERM, _forward)
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout_s if timeout_s > 0 else None)
+            if sig_count[0] > 0:
+                return 130, (out or "") + f"{NL}INTERRUPTED{NL}", False
+            return proc.returncode, out or "", False
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, signal.SIGTERM)
+            try:
+                out, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc, signal.SIGKILL)
+                out, _ = proc.communicate()
+            return 124, (out or "") + f"{NL}TIMEOUT: killed after {timeout_s}s{NL}", True
+    finally:
+        if proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+
+def run_quiet(
+    cmd: List[str],
+    keep_rx: re.Pattern,
+    error_start_rx: re.Pattern,
+    tag: str,
+    timeout_s: int = ENV_TIMEOUT,
+    extra_log_file: Optional[str] = None,
+) -> int:
+    d = log_dir()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = os.path.join(d, f"{tag}-{stamp}-{os.getpid()}.log")
+    t0 = time.monotonic()
+    rc, output, timed_out = _run_with_timeout(cmd, timeout_s)
+    elapsed = time.monotonic() - t0
+
+    if extra_log_file and os.path.isfile(extra_log_file):
+        try:
+            extra = open(extra_log_file, encoding="utf-8", errors="replace").read()
+            if extra and extra.strip() not in output:
+                output = extra + f"{NL}--- stdout ---{NL}" + output
+        except OSError:
+            pass
+
     with open(log_path, "w", encoding="utf-8") as f:
-        f.write(r.stdout)
-    lines = [ln for ln in r.stdout.splitlines() if pattern.search(ln)]
-    if r.returncode != 0 and not lines:
-        lines = r.stdout.splitlines()[-30:]
-    for ln in lines[:60]:
+        f.write(output)
+    prune_logs(d)
+
+    raw_lines = output.splitlines()
+    lines = filter_lines(raw_lines, keep_rx, error_start_rx, is_factorio=(tag == "factorio"))
+    if rc != 0 and not lines:
+        lines = raw_lines[-30:]
+    for ln in lines[:MAX_PRINT_LINES]:
         print(ln)
-    if len(lines) > 60:
-        print(f"... ({len(lines) - 60} more matching lines in {log_path})")
-    print(f"RESULT: {tag} exit={r.returncode} full_log={log_path}")
-    return r.returncode
+    if len(lines) > MAX_PRINT_LINES:
+        print(f"... ({len(lines) - MAX_PRINT_LINES} more matching lines in {log_path})")
+    status = " timeout=true" if timed_out else ""
+    print(f"RESULT: {tag} exit={rc} elapsed={elapsed:.1f}s{status} full_log={log_path}")
+    return rc
 
 
-def main(argv: list[str]) -> int:
+def _split_timeout(argv: List[str], default_timeout: int = ENV_TIMEOUT) -> Tuple[int, List[str]]:
+    """Extract wrapper `--timeout SEC` only before any `--` passthrough separator."""
+    timeout = default_timeout
+    rest: List[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--":
+            rest.extend(argv[i:])
+            break
+        if argv[i] == "--timeout" and i + 1 < len(argv):
+            timeout = int(float(argv[i + 1]))
+            i += 2
+        elif argv[i].startswith("--timeout="):
+            timeout = int(float(argv[i].split("=", 1)[1]))
+            i += 1
+        else:
+            rest.append(argv[i])
+            i += 1
+    return timeout, rest
+
+
+def _strip_lua_code(text: str) -> List[str]:
+    """Strip Lua single/multi-line comments and string literals while preserving line numbers."""
+    bs = chr(92)
+    nl = chr(10)
+    out: List[str] = []
+    i, n = 0, len(text)
+
+    def _long_bracket(pos: int) -> Optional[int]:
+        if pos >= n or text[pos] != "[":
+            return None
+        j = pos + 1
+        while j < n and text[j] == "=":
+            j += 1
+        if j < n and text[j] == "[":
+            return j - pos - 1
+        return None
+
+    def _skip_long(pos: int, eqs: int) -> int:
+        close = "]" + ("=" * eqs) + "]"
+        end = text.find(close, pos)
+        chunk = text[pos:] if end < 0 else text[pos:end + len(close)]
+        out.append(nl * chunk.count(nl))
+        return n if end < 0 else end + len(close)
+
+    while i < n:
+        ch = text[i]
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            eqs = _long_bracket(i + 2)
+            if eqs is not None:
+                i = _skip_long(i + 4 + eqs, eqs)
+            else:
+                end = text.find(nl, i)
+                i = n if end < 0 else end
+            continue
+        if ch == "[":
+            eqs = _long_bracket(i)
+            if eqs is not None:
+                out.append(" ")
+                i = _skip_long(i + 2 + eqs, eqs)
+                continue
+        if ch in ("'", '"'):
+            q = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == bs and i + 1 < n:
+                    if text[i + 1] == nl:
+                        out.append(nl)
+                    i += 2
+                    continue
+                if c == nl:
+                    out.append(nl)
+                    i += 1
+                    break
+                i += 1
+                if c == q:
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out).splitlines()
+
+
+def _find_luac52() -> Tuple[Optional[str], Optional[str]]:
+    """Return (luac_path, warning_if_skipped). Only accepts Lua 5.2 to avoid false passes on 5.3/5.4."""
+    exe = shutil.which("luac5.2")
+    if exe:
+        return exe, None
+    generic = shutil.which("luac")
+    if generic:
+        try:
+            r = subprocess.run([generic, "-v"], capture_output=True, text=True, timeout=5)
+            ver = (r.stdout + r.stderr).strip().splitlines()[0] if (r.stdout or r.stderr).strip() else "unknown"
+            if "Lua 5.2" in ver:
+                return generic, None
+            return None, f"luac5.2 not found (system `luac` is `{ver}`, not Lua 5.2; skipping syntax compile — install lua5.2)"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None, "luac5.2 not found on PATH (skipping syntax compile — install lua5.2)"
+
+
+def cmd_lua_check(argv: List[str]) -> int:
+    run_luacheck = False
+    paths: List[str] = []
+    for a in argv:
+        if a == "--luacheck":
+            run_luacheck = True
+        elif a.startswith("-"):
+            print(f"factorio-run lua-check: unknown flag {a}", file=sys.stderr)
+            return 2
+        else:
+            paths.append(os.path.expanduser(a))
+    if not paths:
+        paths = ["."]
+
+    lua_files: List[str] = []
+    for p in paths:
+        if os.path.isfile(p) and p.endswith(".lua"):
+            lua_files.append(p)
+        elif os.path.isdir(p):
+            for root, dirs, files in os.walk(p):
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules"))
+                for fn in sorted(files):
+                    if fn.endswith(".lua"):
+                        lua_files.append(os.path.join(root, fn))
+        else:
+            print(f"factorio-run lua-check: path not found: {p}", file=sys.stderr)
+            return 2
+
+    if not lua_files:
+        print("RESULT: lua-check files=0 errors=0 warnings=0")
+        return 0
+
+    t0 = time.monotonic()
+    luac, luac_warn = _find_luac52()
+    errors = 0
+    warnings = 0
+    if luac_warn:
+        print(f"WARN: {luac_warn}")
+        warnings += 1
+
+    for fpath in lua_files:
+        if luac:
+            r = subprocess.run([luac, "-p", fpath], capture_output=True, text=True)
+            if r.returncode != 0:
+                errors += 1
+                msg = (r.stderr or r.stdout).strip()
+                print(f"ERROR [syntax]: {msg}")
+        try:
+            with open(fpath, encoding="utf-8", errors="replace") as f:
+                stripped_lines = _strip_lua_code(f.read())
+            for lineno, code in enumerate(stripped_lines, 1):
+                if not code.strip():
+                    continue
+                if _GLOBAL_USE.search(code):
+                    warnings += 1
+                    print(f"WARN  [2.x-storage]: {fpath}:{lineno}: uses `global` (Factorio 2.x uses `storage`)")
+                m_sb = _SANDBOX_FORBIDDEN.search(code)
+                if m_sb:
+                    errors += 1
+                    print(
+                        f"ERROR [sandbox]: {fpath}:{lineno}: `{m_sb.group(0)}` is not available in Factorio's Lua sandbox"
+                    )
+        except OSError as e:
+            errors += 1
+            print(f"ERROR [read]: {fpath}: {e}")
+
+    if run_luacheck:
+        lc = shutil.which("luacheck")
+        if not lc:
+            print("WARN: --luacheck requested but luacheck not installed")
+            warnings += 1
+        else:
+            r = subprocess.run([lc, "--no-color", "--quiet"] + paths, capture_output=True, text=True)
+            if r.stdout.strip():
+                print(r.stdout.strip())
+            if r.returncode >= 2:
+                errors += 1
+
+    elapsed = time.monotonic() - t0
+    print(f"RESULT: lua-check files={len(lua_files)} errors={errors} warnings={warnings} elapsed={elapsed:.2f}s")
+    return 1 if errors else 0
+
+
+def _read_mod_info(mod_dir: str) -> Tuple[str, dict]:
+    info_path = os.path.join(mod_dir, "info.json")
+    if not os.path.isfile(info_path):
+        raise ValueError(f"missing info.json in {mod_dir}")
+    with open(info_path, encoding="utf-8") as f:
+        info = json.load(f)
+    name = info.get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"invalid or missing 'name' in {info_path}")
+    return name, info
+
+
+def _parse_isolated_args(argv: List[str], allow_bench: bool) -> dict:
+    opts = {
+        "mods": [],
+        "disable": None,
+        "timeout": ENV_TIMEOUT if allow_bench else TEST_LOAD_DEFAULT_TIMEOUT,
+        "ticks": 1000,
+        "runs": 3,
+        "save": None,
+        "scenario": None,
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--mod" and i + 1 < len(argv):
+            opts["mods"].append(os.path.abspath(os.path.expanduser(argv[i + 1])))
+            i += 2
+        elif a == "--disable" and i + 1 < len(argv):
+            opts["disable"] = [x.strip() for x in argv[i + 1].split(",") if x.strip()]
+            i += 2
+        elif a == "--timeout" and i + 1 < len(argv):
+            opts["timeout"] = int(float(argv[i + 1]))
+            i += 2
+        elif allow_bench and a == "--ticks" and i + 1 < len(argv):
+            opts["ticks"] = int(argv[i + 1])
+            i += 2
+        elif allow_bench and a == "--runs" and i + 1 < len(argv):
+            opts["runs"] = int(argv[i + 1])
+            i += 2
+        elif allow_bench and a == "--save" and i + 1 < len(argv):
+            opts["save"] = os.path.abspath(os.path.expanduser(argv[i + 1]))
+            i += 2
+        elif allow_bench and a == "--scenario" and i + 1 < len(argv):
+            opts["scenario"] = argv[i + 1]
+            i += 2
+        elif a.startswith("-"):
+            raise ValueError(f"unknown option: {a}")
+        else:
+            opts["mods"].append(os.path.abspath(os.path.expanduser(a)))
+            i += 1
+    if not opts["mods"]:
+        raise ValueError("pass at least one mod directory (containing info.json)")
+    if opts["save"] and opts["scenario"]:
+        raise ValueError("--save and --scenario are mutually exclusive")
+    if opts["save"] and not os.path.isfile(opts["save"]):
+        raise ValueError(f"save file not found: {opts['save']}")
+    return opts
+
+
+def _setup_sandbox(mod_dirs: List[str], disable: Optional[List[str]]) -> Tuple[str, str, str, str]:
+    work = tempfile.mkdtemp(prefix="factorio-sandbox-")
+    data_dir = os.path.join(work, "data")
+    mods_dir = os.path.join(work, "mods")
+    os.makedirs(data_dir)
+    os.makedirs(mods_dir)
+
+    mod_names: List[str] = []
+    conflicts_space_age = False
+    for md in mod_dirs:
+        name, info = _read_mod_info(md)
+        mod_names.append(name)
+        deps = info.get("dependencies") or []
+        if any(isinstance(d, str) and d.lstrip().startswith("!") and "space-age" in d for d in deps):
+            conflicts_space_age = True
+        os.symlink(md, os.path.join(mods_dir, name))
+
+    disabled_list = list(DEFAULT_DLC_DISABLED) if (disable is None and conflicts_space_age) else (disable or [])
+    entries = [{"name": "base", "enabled": True}]
+    entries += [{"name": n, "enabled": True} for n in mod_names]
+    entries += [{"name": d, "enabled": False} for d in disabled_list if d not in mod_names]
+    with open(os.path.join(mods_dir, "mod-list.json"), "w", encoding="utf-8") as f:
+        json.dump({"mods": entries}, f, indent=2)
+
+    cfg_path = os.path.join(work, "config.ini")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        f.write(f"[path]{NL}read-data=__PATH__system-read-data__{NL}write-data={data_dir}{NL}")
+    return work, cfg_path, mods_dir, data_dir
+
+
+def cmd_isolated(argv: List[str], bench: bool) -> int:
+    exe = find_factorio()
+    if not exe:
+        print("factorio not found (set FACTORIO_BIN or run factorio-fetch-headless)", file=sys.stderr)
+        return 1
+    try:
+        opts = _parse_isolated_args(argv, allow_bench=bench)
+        work, cfg_path, mods_dir, data_dir = _setup_sandbox(opts["mods"], opts["disable"])
+    except (ValueError, OSError, json.JSONDecodeError) as e:
+        print(f"factorio-run: {e}", file=sys.stderr)
+        return 2
+
+    try:
+        save = os.path.join(work, "sandbox.zip")
+        base_cmd = [exe, "-c", cfg_path, "--mod-directory", mods_dir]
+        log_file = os.path.join(data_dir, "factorio-current.log")
+
+        if bench and opts["save"]:
+            shutil.copy2(opts["save"], save)
+        elif bench and opts["scenario"]:
+            rc = run_quiet(
+                base_cmd + ["--scenario2map", opts["scenario"], "--map-gen-seed", "42"],
+                KEEP_FACTORIO,
+                ERROR_START_FACTORIO,
+                "factorio",
+                timeout_s=opts["timeout"],
+                extra_log_file=log_file,
+            )
+            if rc != 0:
+                return rc
+            saves_dir = os.path.join(data_dir, "saves")
+            zips = sorted(
+                (os.path.join(saves_dir, f) for f in os.listdir(saves_dir) if f.endswith(".zip")),
+                key=os.path.getmtime,
+                reverse=True,
+            ) if os.path.isdir(saves_dir) else []
+            if not zips:
+                print("factorio-run: --scenario2map produced no save file", file=sys.stderr)
+                return 1
+            save = zips[0]
+        else:
+            if bench:
+                print(
+                    "NOTE: benchmarking a freshly generated map (pass --save <file.zip> or --scenario <mod/name> "
+                    "for a representative baseline save)."
+                )
+            rc = run_quiet(
+                base_cmd + ["--create", save],
+                KEEP_FACTORIO,
+                ERROR_START_FACTORIO,
+                "factorio",
+                timeout_s=opts["timeout"],
+                extra_log_file=log_file,
+            )
+            if rc != 0 or not os.path.isfile(save):
+                return rc or 1
+
+        if not bench:
+            return 0
+        return run_quiet(
+            base_cmd + [
+                "--benchmark", save,
+                "--benchmark-ticks", str(opts["ticks"]),
+                "--benchmark-runs", str(opts["runs"]),
+            ],
+            KEEP_FACTORIO,
+            ERROR_START_FACTORIO,
+            "factorio",
+            timeout_s=opts["timeout"],
+            extra_log_file=log_file,
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def main(argv: List[str]) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
@@ -87,13 +608,21 @@ def main(argv: list[str]) -> int:
         if not exe:
             print("factorio not found (set FACTORIO_BIN or run factorio-fetch-headless)", file=sys.stderr)
             return 1
-        return run_quiet([exe] + argv[1:], KEEP_FACTORIO, "factorio")
+        timeout_s, rest = _split_timeout(argv[1:], default_timeout=ENV_TIMEOUT)
+        return run_quiet([exe] + rest, KEEP_FACTORIO, ERROR_START_FACTORIO, "factorio", timeout_s=timeout_s)
     if sub == "blender":
         exe = shutil.which("blender")
         if not exe:
             print("blender not found on PATH", file=sys.stderr)
             return 1
-        return run_quiet([exe] + argv[1:], KEEP_BLENDER, "blender")
+        timeout_s, rest = _split_timeout(argv[1:], default_timeout=ENV_TIMEOUT)
+        return run_quiet([exe] + rest, KEEP_BLENDER, ERROR_START_BLENDER, "blender", timeout_s=timeout_s)
+    if sub == "lua-check":
+        return cmd_lua_check(argv[1:])
+    if sub == "test-load":
+        return cmd_isolated(argv[1:], bench=False)
+    if sub == "bench":
+        return cmd_isolated(argv[1:], bench=True)
     print(f"factorio-run: unknown subcommand {sub}", file=sys.stderr)
     return 2
 

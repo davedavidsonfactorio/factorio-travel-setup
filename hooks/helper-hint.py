@@ -34,9 +34,9 @@ RULES = [
     },
     {
         "id": "verbose-factorio",
-        "pattern": r"(?:^|[;&|]\s*)(?:\S*/)?factorio\s+.*--(?:test-scenario|benchmark|create)\b",
+        "pattern": r"(?:^|[;&|]\s*)(?:\S*/)?factorio\s+.*--(?:test-scenario|benchmark|create|scenario2map|dump-data|dump-prototype-locale|dump-icon-sprites)\b",
         "unless": r"\bfactorio-run\b|>\s*\S",
-        "hint": "Use `factorio-run factorio ...` so verbose engine logs go to /tmp and only PASS/FAIL/timing lines enter context.",
+        "hint": "Use `factorio-run factorio ...` so verbose engine logs go to /tmp and only PASS/FAIL/timing/traceback lines enter context.",
     },
     {
         "id": "verbose-blender",
@@ -45,6 +45,13 @@ RULES = [
         "hint": "Use `factorio-run blender ...` so Cycles sample logs don't bloat context.",
     },
 ]
+
+
+def _write_json_atomic(path: str, data: dict) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 
 
 def handle(event):
@@ -75,8 +82,7 @@ def handle(event):
         if speak:
             hints.append(r["hint"])
         lines.append(TAB.join([time.strftime("%Y-%m-%d"), session, r["id"], str(int(speak))]) + NL)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(counts, f)
+    _write_json_atomic(path, counts)
     wbconf.append_capped(os.path.join(state, "hits.tsv"), "".join(lines), HITS_CAP)
     wbconf.prune_old(state, (".json",), SESSION_DAYS)
     if not hints:

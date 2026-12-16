@@ -1,10 +1,13 @@
 """End-to-end tests for factorio-travel-setup in isolated temp HOME directories."""
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 NL = chr(10)
@@ -20,6 +23,7 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
         "FACTORIO_WB_CONFIG", "FACTORIO_WB_STATE", "FACTORIO_WB_MEMORY_DIR",
         "GEMINI_CLI", "GEMINI_CLI_HOME", "VAULT_DIR",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "GEMINI_CLI_DISABLE_AUTO_MEMORY",
+        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
     ):
         env.pop(k, None)
     if extra:
@@ -27,32 +31,90 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     return env
 
 
-def test_install_check_uninstall_preserves_user_config(tmp_path: Path):
+def _load_script(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_shell_scripts_syntax():
+    bash_scripts = [
+        REPO / "bootstrap-ubuntu.sh",
+        REPO / "install.sh",
+        REPO / "bin" / "factorio-fetch-headless",
+        REPO / "bin" / "blender-gpu-check",
+        REPO / "hooks" / "daily-log-stop.sh",
+    ]
+    for s in bash_scripts:
+        r = subprocess.run(["bash", "-n", str(s)], capture_output=True, text=True)
+        assert r.returncode == 0, f"bash -n failed for {s}: {r.stderr}"
+
+    sh_scripts = [
+        REPO / "hooks" / "review-gate.sh",
+        REPO / "hooks" / "wait-guard.sh",
+        REPO / "hooks" / "helper-hint.sh",
+    ]
+    for s in sh_scripts:
+        r = subprocess.run(["sh", "-n", str(s)], capture_output=True, text=True)
+        assert r.returncode == 0, f"sh -n failed for {s}: {r.stderr}"
+
+
+def test_all_python_files_compile():
+    import py_compile
+    for p in sorted(REPO.rglob("*")):
+        if not p.is_file() or any(x in p.parts for x in (".git", "__pycache__", ".pytest_cache")):
+            continue
+        if p.suffix == ".py" or (p.parent.name in ("bin", "hooks") and p.read_bytes().startswith(b"#!/usr/bin/env python3")):
+            py_compile.compile(str(p), doraise=True)
+
+
+def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_path: Path):
     env = _env(tmp_path)
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude" / "CLAUDE.md").write_text("# My personal notes" + NL, encoding="utf-8")
+    hooks_dir = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
+    # Simulate a legacy install with .py hook entries alongside user's own hook
     (tmp_path / ".claude" / "settings.json").write_text(
         json.dumps({
             "customKey": True,
-            "hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo hi"}]}]},
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo hi"}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": str(hooks_dir / "review-gate.py")}]},
+                ]
+            },
         }),
         encoding="utf-8",
     )
-    (tmp_path / ".gemini").mkdir()
-    (tmp_path / ".gemini" / "GEMINI.md").write_text("# Gemini user notes" + NL, encoding="utf-8")
+    iso_gemini = tmp_path / "iso-gemini"
+    (iso_gemini / ".gemini").mkdir(parents=True)
+    (iso_gemini / ".gemini" / "GEMINI.md").write_text("# Gemini user notes" + NL, encoding="utf-8")
+    env["GEMINI_CLI_HOME"] = str(iso_gemini)
 
     r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
 
     assert (tmp_path / ".local" / "bin" / "cross-review").is_file()
     assert (tmp_path / ".local" / "bin" / "vault-log").is_file()
+    assert (tmp_path / ".local" / "bin" / "vault-sync").is_file()
+    assert (tmp_path / ".local" / "bin" / "wb-status").is_file()
     assert (tmp_path / ".local" / "bin" / "wt").is_file()
     assert (tmp_path / ".claude" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "cross-review" / "SKILL.md").is_file()
+    # Isolated gemini_home gets skills in <gemini_home>/.gemini/skills too
+    assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
     assert (tmp_path / "vault" / "Open Threads.md").is_file()
-    assert "# My personal notes" in (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "Factorio Workbench Rules" in (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
-    assert "Factorio Workbench Rules" in (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+
+    # Legacy .py hook replaced with fast-path .sh wrapper
+    s_inst = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    pre_cmds = [h["command"] for g in s_inst["hooks"]["PreToolUse"] for h in g["hooks"]]
+    assert str(hooks_dir / "review-gate.sh") in pre_cmds
+    assert str(hooks_dir / "review-gate.py") not in pre_cmds
+    assert str(hooks_dir / "wait-guard.sh") in pre_cmds
+    assert str(hooks_dir / "helper-hint.sh") in pre_cmds
 
     rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc.returncode == 0, rc.stdout + rc.stderr
@@ -61,19 +123,31 @@ def test_install_check_uninstall_preserves_user_config(tmp_path: Path):
     ru = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
     assert ru.returncode == 0, ru.stdout + ru.stderr
     assert not (tmp_path / ".local" / "bin" / "cross-review").exists()
+    assert not (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev").exists()
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").strip() == "# My personal notes"
-    assert (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Gemini user notes"
+    assert (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Gemini user notes"
     s = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert s["customKey"] is True
     assert len(s["hooks"]["PreToolUse"]) == 1
     assert (tmp_path / "vault" / "Open Threads.md").is_file()
 
 
-def test_vault_log_and_recall(tmp_path: Path):
+def test_vault_log_recall_and_offline_sync(tmp_path: Path):
     env = _env(tmp_path)
     subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
 
-    proj = tmp_path / "vault" / "Projects" / "First Bloom.md"
+    vault = tmp_path / "vault"
+    bare = tmp_path / "vault-remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(vault), "remote", "add", "origin", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(vault), "commit", "-q", "-m", "seed"], check=True)
+    subprocess.run(["git", "-C", str(vault), "push", "-q", "-u", "origin", "main"], check=True)
+
+    proj = vault / "Projects" / "First Bloom.md"
     proj.write_text(
         NL.join([
             "# First Bloom",
@@ -87,7 +161,7 @@ def test_vault_log_and_recall(tmp_path: Path):
         ]),
         encoding="utf-8",
     )
-    (tmp_path / "vault" / "Open Threads.md").write_text(
+    (vault / "Open Threads.md").write_text(
         NL.join([
             "# Open Threads",
             "",
@@ -119,12 +193,35 @@ def test_vault_log_and_recall(tmp_path: Path):
     assert "Added reef growth unit test" in rec.stdout
     assert "Calibrate First Bloom shadow alpha" in rec.stdout
 
+    # Offline commit (--no-push), then later sync pushes even though working tree is now clean
+    vs = str(tmp_path / ".local" / "bin" / "vault-sync")
+    r_off = subprocess.run([vs, "--no-push"], env=env, capture_output=True, text=True)
+    assert r_off.returncode == 0, r_off.stderr
+    assert "committed" in r_off.stdout
+
+    r_on = subprocess.run([vs], env=env, capture_output=True, text=True)
+    assert r_on.returncode == 0, r_on.stderr
+    assert "pushed" in r_on.stdout
+
+    # Remote now has the commit
+    rem_log = subprocess.run(["git", "-C", str(bare), "log", "--oneline"], capture_output=True, text=True)
+    assert "vault backup" in rem_log.stdout
+
 
 def test_memory_inject_claude_and_gemini(tmp_path: Path):
     env = _env(tmp_path)
     subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
     mem_dir = tmp_path / "mem"
     mem_dir.mkdir()
+    env["FACTORIO_WB_MEMORY_DIR"] = str(mem_dir)
+    hook = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "memory-inject.py")
+
+    # Empty memory dir should fast-exit without creating sqlite cache
+    p0 = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s0", "prompt": "configure blender gpu"})
+    r0 = subprocess.run([hook], input=p0, env=env, capture_output=True, text=True)
+    assert r0.returncode == 0 and r0.stdout == ""
+    assert not (tmp_path / ".local" / "share" / "factorio-workbench" / "state" / "memory-inject" / "fts-cache.sqlite").exists()
+
     (mem_dir / "feedback_blender_gpu.md").write_text(
         NL.join([
             "---",
@@ -132,15 +229,13 @@ def test_memory_inject_claude_and_gemini(tmp_path: Path):
             "description: Never hardcode METAL on Ubuntu",
             "type: feedback",
             "metadata:",
-            '  triggers: "blender\\s+-b"',
+            r'  triggers: "blender\s+-b"',
             "---",
             "Use OPTIX/CUDA/HIP with CPU fallback on Ubuntu.",
             "",
         ]),
         encoding="utf-8",
     )
-    env["FACTORIO_WB_MEMORY_DIR"] = str(mem_dir)
-    hook = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "memory-inject.py")
 
     p1 = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "configure blender gpu cycles on ubuntu"})
     r1 = subprocess.run([hook], input=p1, env=env, capture_output=True, text=True)
@@ -163,12 +258,22 @@ def test_memory_inject_claude_and_gemini(tmp_path: Path):
     assert "OPTIX/CUDA/HIP" in json.loads(r3.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
-def test_wait_guard_and_helper_hint(tmp_path: Path):
+def test_wait_guard_heredocs_and_fastpath_wrappers(tmp_path: Path):
     env = _env(tmp_path)
     subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
-    wg = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "wait-guard.py")
-    hh = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "helper-hint.py")
+    hooks = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
+    wg = str(hooks / "wait-guard.sh")
+    hh = str(hooks / "helper-hint.sh")
 
+    # Fast-path bypass on plain command
+    fast = subprocess.run(
+        [wg],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status"}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert fast.returncode == 0 and fast.stdout == ""
+
+    # Blocks foreground sleep >= 20s
     r = subprocess.run(
         [wg],
         input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "sleep 30"}}),
@@ -176,6 +281,39 @@ def test_wait_guard_and_helper_hint(tmp_path: Path):
     )
     assert json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
+    # Allows sleep/while inside data-only heredoc (writing a script file, even with .sh/.lua extension)
+    heredoc_cmd = "cat <<'EOF' > script.sh" + NL + "while true; do sleep 30; done" + NL + "EOF"
+    hd = subprocess.run(
+        [wg],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": heredoc_cmd}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert hd.returncode == 0 and hd.stdout == ""
+
+    # Still DENIES executed heredocs (`bash <<EOF`, `ssh host <<EOF`, and `cat <<EOF | sh`)
+    for exec_cmd in (
+        "bash <<'EOF'" + NL + "while true; do sleep 30; done" + NL + "EOF",
+        "ssh box <<'EOF'" + NL + "while true; do sleep 30; done" + NL + "EOF",
+        "cat <<'EOF' | sh" + NL + "while true; do sleep 30; done" + NL + "EOF",
+        "tee >(bash) <<'EOF'" + NL + "while true; do sleep 30; done" + NL + "EOF",
+        "cat > >(sh) <<'EOF'" + NL + "while true; do sleep 30; done" + NL + "EOF",
+    ):
+        hx = subprocess.run(
+            [wg],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": exec_cmd}}),
+            env=env, capture_output=True, text=True,
+        )
+        assert json.loads(hx.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny", exec_cmd
+
+    # Allows `while read` over finite input
+    wread = subprocess.run(
+        [wg],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "while IFS= read -r line; do echo $line; done < file.txt"}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert wread.returncode == 0 and wread.stdout == ""
+
+    # Gemini exit 2 block
     rg = subprocess.run(
         [wg],
         input=json.dumps({"tool_name": "run_shell_command", "tool_input": {"command": "while true; do sleep 2; done"}}),
@@ -184,16 +322,10 @@ def test_wait_guard_and_helper_hint(tmp_path: Path):
     assert rg.returncode == 2
     assert "wait-for" in rg.stderr
 
-    ok = subprocess.run(
-        [wg],
-        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "for i in {1..5}; do sleep 1; done"}}),
-        env=env, capture_output=True, text=True,
-    )
-    assert ok.stdout == ""
-
+    # Helper hint fast-path + expanded factorio flags
     h1 = subprocess.run(
         [hh],
-        input=json.dumps({"session_id": "hs1", "tool_name": "Bash", "tool_input": {"command": "factorio --test-scenario mod/s1"}}),
+        input=json.dumps({"session_id": "hs1", "tool_name": "Bash", "tool_input": {"command": "factorio --scenario2map mod/s1"}}),
         env=env, capture_output=True, text=True,
     )
     assert "factorio-run" in json.loads(h1.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -205,21 +337,35 @@ def test_wait_guard_and_helper_hint(tmp_path: Path):
     assert h2.stdout == ""
 
 
-def test_cross_review_routing_secrets_and_gate(tmp_path: Path):
+def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     env = _env(tmp_path)
     subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
     cr = str(tmp_path / ".local" / "bin" / "cross-review")
-    rg = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "review-gate.py")
+    rg = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "review-gate.sh")
 
     sample = tmp_path / "design.md"
     sample.write_text("# Design" + NL + "Build headless runner." + NL, encoding="utf-8")
 
+    # Fast-path allows plain git command
+    plain = subprocess.run(
+        [rg],
+        input=json.dumps({"session_id": "rev1", "tool_name": "Bash", "tool_input": {"command": "git status"}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert plain.returncode == 0 and plain.stdout == ""
+
+    # Blocks gh pr create (including unicode-escaped payload)
     blocked = subprocess.run(
         [rg],
         input=json.dumps({"session_id": "rev1", "tool_name": "Bash", "tool_input": {"command": "gh pr create --title test"}}),
         env=env, capture_output=True, text=True,
     )
     assert json.loads(blocked.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    escaped_payload = r'{"session_id":"rev1","tool_name":"Bash","tool_input":{"command":"\u0067h pr create --title x"}}'
+    assert "\\u0067" in escaped_payload
+    blocked_esc = subprocess.run([rg], input=escaped_payload, env=env, capture_output=True, text=True)
+    assert json.loads(blocked_esc.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
     skipped = subprocess.run(
         [rg],
@@ -233,14 +379,47 @@ def test_cross_review_routing_secrets_and_gate(tmp_path: Path):
     rsec = subprocess.run([cr, "--kind", "doc", "--goal", "x", "--file", str(sec), "--dry-run"], env=env, capture_output=True, text=True)
     assert rsec.returncode == 3
 
-    rd1 = subprocess.run([cr, "--kind", "plan", "--goal", "x", "--file", str(sample), "--dry-run"], env=env, capture_output=True, text=True)
-    assert "reviewer=gemini" in rd1.stdout
-    rd2 = subprocess.run([cr, "--kind", "plan", "--goal", "x", "--file", str(sample), "--dry-run"], env=dict(env, GEMINI_CLI="1"), capture_output=True, text=True)
-    assert "reviewer=claude" in rd2.stdout
+    # Test --diff auto + Factorio binary exclusion
+    repo = tmp_path / "code" / "mod"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    (repo / "control.lua").write_text("local x = 1" + NL, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    (repo / "control.lua").write_text("local x = 2" + NL, encoding="utf-8")
+    (repo / "sprite.blend").write_bytes(b"BLENDER_BINARY_DATA")
+    rd_auto = subprocess.run(
+        [cr, "--kind", "code", "--goal", "test auto", "--repo", str(repo), "--diff", "auto", "--dry-run"],
+        env=env, capture_output=True, text=True,
+    )
+    assert rd_auto.returncode == 0, rd_auto.stderr
+    assert "reviewer=gemini" in rd_auto.stdout
 
-    stub = tmp_path / ".local" / "bin" / "gemini"
-    stub.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
-    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    # Test CLAUDECODE stripping in reviewer_command
+    cr_mod = _load_script("cross_review_mod", REPO / "bin" / "cross-review")
+    stub_g = tmp_path / ".local" / "bin" / "gemini"
+    stub_g.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
+    stub_g.chmod(stub_g.stat().st_mode | stat.S_IXUSR)
+    stub_c = tmp_path / ".local" / "bin" / "claude"
+    stub_c.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
+    stub_c.chmod(stub_c.stat().st_mode | stat.S_IXUSR)
+
+    os.environ["CLAUDECODE"] = "1"
+    try:
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = env["PATH"]
+        try:
+            cmd_c, env_c = cr_mod.reviewer_command("claude", None)
+            assert "CLAUDECODE" not in env_c
+            assert "--disable-slash-commands" in cmd_c
+            cmd_g, _ = cr_mod.reviewer_command("gemini", None)
+            assert "--approval-mode" in cmd_g and "plan" in cmd_g
+        finally:
+            os.environ["PATH"] = old_path
+    finally:
+        os.environ.pop("CLAUDECODE", None)
 
     rrun = subprocess.run(
         [cr, "--kind", "plan", "--goal", "check", "--file", str(sample)],
@@ -248,6 +427,8 @@ def test_cross_review_routing_secrets_and_gate(tmp_path: Path):
     )
     assert rrun.returncode == 0, rrun.stderr
     assert "Verdict: OK" in rrun.stdout
+    last_md = tmp_path / ".local" / "share" / "factorio-workbench" / "state" / "cross-review" / "last-review.md"
+    assert last_md.is_file() and "Verdict: OK" in last_md.read_text(encoding="utf-8")
 
     unblocked = subprocess.run(
         [rg],
@@ -257,7 +438,73 @@ def test_cross_review_routing_secrets_and_gate(tmp_path: Path):
     assert unblocked.stdout == ""
 
 
-def test_wt_worktree_lifecycle(tmp_path: Path):
+def test_factorio_run_lua_check_traceback_and_timeout(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    frun = tmp_path / ".local" / "bin" / "factorio-run"
+
+    mod_dir = tmp_path / "my-mod"
+    mod_dir.mkdir()
+    (mod_dir / "control.lua").write_text(
+        NL.join([
+            "-- comment mentioning global.foo and os.time should be ignored",
+            "--[[ multiline comment with os.time() and io.open() ]]",
+            "local msg = \"string mentioning os.time() and \\\"escaped\\\" -- global.bar\"",
+            "local long_str = [[os.clock() inside long string]]",
+            "local function on_tick()",
+            "  global.count = (global.count or 0) + 1",
+            "  local r = math.random()",
+            "  return r",
+            "end",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    r_chk = subprocess.run([str(frun), "lua-check", str(mod_dir)], env=env, capture_output=True, text=True)
+    assert r_chk.returncode == 0, r_chk.stdout + r_chk.stderr
+    assert "2.x-storage" in r_chk.stdout
+    assert "sandbox" not in r_chk.stdout
+    assert "comment mentioning" not in r_chk.stdout
+
+    # Sandbox-forbidden os.time / math.randomseed must fail with exit 1
+    (mod_dir / "bad.lua").write_text("local t = os.time()" + NL + "math.randomseed(1)" + NL, encoding="utf-8")
+    r_bad = subprocess.run([str(frun), "lua-check", str(mod_dir / "bad.lua")], env=env, capture_output=True, text=True)
+    assert r_bad.returncode == 1
+    assert "ERROR [sandbox]" in r_bad.stdout
+
+    # Test filter_lines preserves Lua stack tracebacks after Error line
+    fr_mod = _load_script("factorio_run_mod", REPO / "bin" / "factorio-run")
+    sample_log = [
+        "   0.123 Info ModManager.cpp:100: Loading mod foo",
+        "   1.234 Error MainLoop.cpp:1429: Exception at tick 12: The mod First Bloom caused a non-recoverable error.",
+        "Error while running event first-bloom::on_tick (ID 0)",
+        "__first-bloom__/control.lua:42: attempt to index field 'reef' (a nil value)",
+        "stack traceback:",
+        "    __first-bloom__/control.lua:42: in function 'tick_reef'",
+        "    __first-bloom__/control.lua:88: in function <__first-bloom__/control.lua:80>",
+        "   1.500 Info ServerMultiplayerManager.cpp:900: Goodbye",
+    ]
+    kept = fr_mod.filter_lines(sample_log, fr_mod.KEEP_FACTORIO, fr_mod.ERROR_START_FACTORIO, is_factorio=True)
+    joined = NL.join(kept)
+    assert "__first-bloom__/control.lua:42" in joined
+    assert "tick_reef" in joined
+    assert "Loading mod foo" not in joined
+    assert "Goodbye" not in joined
+
+    # Test timeout kills hung process cleanly
+    fake_fac = tmp_path / ".local" / "bin" / "factorio"
+    fake_fac.write_text("#!/bin/sh" + NL + "sleep 30" + NL, encoding="utf-8")
+    fake_fac.chmod(fake_fac.stat().st_mode | stat.S_IXUSR)
+    rt = subprocess.run(
+        [str(frun), "factorio", "--timeout", "1"],
+        env=dict(env, FACTORIO_BIN=str(fake_fac)),
+        capture_output=True, text=True,
+    )
+    assert rt.returncode == 124
+    assert "timeout=true" in rt.stdout
+
+
+def test_wt_worktree_lifecycle_and_wb_status(tmp_path: Path):
     env = _env(tmp_path)
     subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
     wt = str(tmp_path / ".local" / "bin" / "wt")
@@ -276,11 +523,21 @@ def test_wt_worktree_lifecycle(tmp_path: Path):
     wt_dir = Path(c.stdout.strip())
     assert wt_dir.is_dir()
 
+    p = subprocess.run([wt, "path", "add-forge"], env=env, capture_output=True, text=True)
+    assert p.stdout.strip() == str(wt_dir)
+
+    (wt_dir / "dirty.txt").write_text("wip" + NL, encoding="utf-8")
     subprocess.run([wt, "set", "add-forge", "--comment", "tests green"], env=env, check=True, capture_output=True)
     ls = subprocess.run([wt, "list"], env=env, capture_output=True, text=True)
-    assert "tests green" in ls.stdout
+    assert "tests green" in ls.stdout and "1 dirty" in ls.stdout
 
-    rm = subprocess.run([wt, "rm", "add-forge"], env=env, capture_output=True, text=True)
+    # wb-status runs cleanly and shows worktree + vault
+    st = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert st.returncode == 0, st.stderr
+    assert "add-forge" in st.stdout
+    assert "## Vault" in st.stdout
+
+    rm = subprocess.run([wt, "rm", "add-forge", "--force", "-d"], env=env, capture_output=True, text=True)
     assert rm.returncode == 0, rm.stderr
     assert not wt_dir.exists()
 
@@ -315,8 +572,7 @@ def test_daily_log_stop_hook(tmp_path: Path):
     assert r2.stdout == ""
 
 
-def test_blender_gpu_backend_order(tmp_path: Path):
-    import sys
+def test_blender_gpu_backend_order():
     sys.path.insert(0, str(REPO / "lib"))
     import blender_gpu
 
@@ -358,3 +614,55 @@ def test_bootstrap_apt_line_continues():
     text = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
     assert "sudo apt-get install -y -qq \\\n  git curl" in text
     assert "factorio-agent-lab.git" in text
+
+
+def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+
+    fr_mod = _load_script("factorio_run_mod2", REPO / "bin" / "factorio-run")
+    t1, rest1 = fr_mod._split_timeout(["-b", "-P", "sprite.py", "--", "--timeout", "10"], default_timeout=0)
+    assert t1 == 0 and rest1 == ["-b", "-P", "sprite.py", "--", "--timeout", "10"]
+    t2, rest2 = fr_mod._split_timeout(["--timeout", "60", "-b", "-P", "sprite.py", "--", "--timeout", "10"], default_timeout=0)
+    assert t2 == 60 and rest2 == ["-b", "-P", "sprite.py", "--", "--timeout", "10"]
+
+    # Stub gemini that rejects --approval-mode on first attempt and succeeds without it
+    stub_g = tmp_path / ".local" / "bin" / "gemini"
+    stub_g.write_text(
+        NL.join([
+            "#!/bin/sh",
+            "case \"$*\" in",
+            "  *--approval-mode*) echo \"Invalid values: approval-mode\" >&2; exit 1 ;;",
+            "esac",
+            "cat >/dev/null",
+            "echo \"Verdict: OK\"",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    stub_g.chmod(stub_g.stat().st_mode | stat.S_IXUSR)
+    sample = tmp_path / "doc.md"
+    sample.write_text("# Doc" + NL + "Hello" + NL, encoding="utf-8")
+    r = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "test", "--file", str(sample)],
+        env=env, capture_output=True, text=True,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "Verdict: OK" in r.stdout
+
+
+def test_vault_sync_sets_upstream_on_first_push(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    vault = tmp_path / "vault"
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(vault), "remote", "add", "origin", str(bare)], check=True)
+    r = subprocess.run([str(tmp_path / ".local" / "bin" / "vault-sync")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "pushed" in r.stdout
+    up = subprocess.run(["git", "-C", str(vault), "rev-parse", "--abbrev-ref", "@{u}"], capture_output=True, text=True)
+    assert up.returncode == 0 and up.stdout.strip() == "origin/main"

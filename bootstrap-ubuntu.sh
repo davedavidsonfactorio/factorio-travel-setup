@@ -1,32 +1,39 @@
 #!/usr/bin/env bash
-# One-shot Ubuntu bootstrap for Factorio agentic mod development.
-# Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd]
+# One-shot Ubuntu bootstrap for Factorio 2.1 agentic mod development.
+# Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd] [--vault-repo <git-url>]
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITH_FACTORIO=0
 WITH_BLENDER=0
 WITH_SYSTEMD=0
+VAULT_REPO=""
 
-for arg in "$@"; do
-  case "$arg" in
-    --with-factorio) WITH_FACTORIO=1 ;;
-    --with-blender) WITH_BLENDER=1 ;;
-    --systemd) WITH_SYSTEMD=1 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --with-factorio) WITH_FACTORIO=1; shift ;;
+    --with-blender) WITH_BLENDER=1; shift ;;
+    --systemd) WITH_SYSTEMD=1; shift ;;
+    --vault-repo)
+      [ $# -ge 2 ] || { echo "--vault-repo requires a git URL" >&2; exit 2; }
+      VAULT_REPO="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd]"
+      echo "Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd] [--vault-repo <git-url>]"
       exit 0 ;;
     *)
-      echo "Unknown flag: $arg" >&2; exit 2 ;;
+      echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
 echo "==> Installing Ubuntu base packages..."
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
-  git curl xz-utils tmux ripgrep fzf \
+  git curl xz-utils jq tmux ripgrep fzf \
   python3 python3-pip python3-venv python3-pil python3-pytest \
   lua5.2
+
+# Optional Lua static linter (not in every minimal apt mirror)
+sudo apt-get install -y -qq luacheck 2>/dev/null || true
 
 if [ "$WITH_BLENDER" = "1" ]; then
   echo "==> Installing Blender (official build for full NVIDIA OptiX/CUDA Cycles support)..."
@@ -40,7 +47,7 @@ fi
 
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "==> NVIDIA GPU detected:"
-  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader || true
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
 fi
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -59,6 +66,15 @@ else
   if ! command -v gemini >/dev/null 2>&1; then
     echo "==> Installing Gemini CLI..."
     npm install -g @google/gemini-cli || true
+  fi
+fi
+
+# Clone personal vault if requested and ~/vault doesn't exist yet (non-fatal if private repo needs auth first)
+if [ -n "$VAULT_REPO" ] && [ ! -d "$HOME/vault" ]; then
+  echo "==> Cloning personal vault into $HOME/vault..."
+  if ! GIT_TERMINAL_PROMPT=0 git clone "$VAULT_REPO" "$HOME/vault"; then
+    echo "WARN: vault clone failed (private repo?). Authenticate first (SSH key or 'gh auth login && gh auth setup-git'), then run:" >&2
+    echo "      git clone $VAULT_REPO $HOME/vault" >&2
   fi
 fi
 
@@ -94,6 +110,11 @@ if [ "$WITH_FACTORIO" = "1" ]; then
   "$HOME/.local/bin/factorio-fetch-headless" latest
 fi
 
+if [ "$WITH_BLENDER" = "1" ] && command -v blender >/dev/null 2>&1; then
+  echo "==> Probing Blender Cycles GPU backend..."
+  "$HOME/.local/bin/blender-gpu-check" || true
+fi
+
 echo "==> Running doctor check..."
 "$DIR/install.sh" check || true
 
@@ -101,6 +122,7 @@ echo ""
 echo "Next steps:"
 echo "  1. Sign in to personal Claude Code:  claude"
 echo "  2. Sign in to personal Gemini CLI:   gemini"
-echo "  3. Sign in to GitHub (optional):     gh auth login"
-echo "  4. Check the lab:                   lab test --all   (needs --with-factorio or Steam Factorio)"
+echo "  3. Sign in to GitHub for vault-sync: gh auth login && gh auth setup-git  (or configure SSH key)"
+echo "  4. Check workbench status anytime:   wb-status"
+echo "  5. Check the lab:                   lab test --all   (needs --with-factorio or Steam Factorio)"
 echo "  5. If using Steam Factorio instead of headless, it is auto-detected from ~/.local/share/Steam/..."

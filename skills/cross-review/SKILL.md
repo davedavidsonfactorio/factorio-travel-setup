@@ -6,8 +6,8 @@ description: Second-opinion review by the opposite model family using your perso
 # Cross-Family Review Loop
 
 Another model family reviews your work before the user sees it:
-- From **Claude Code**: runs headless `gemini -p` (your personal Gemini subscription).
-- From **Gemini CLI**: runs headless `claude -p` (your personal Claude subscription).
+- From **Claude Code**: runs headless `gemini -p --approval-mode plan -o text` (your personal Gemini subscription).
+- From **Gemini CLI**: runs headless `claude -p --tools "" --disable-slash-commands` (your personal Claude subscription).
 
 ## When to run
 
@@ -15,7 +15,7 @@ Another model family reviews your work before the user sees it:
 - Code diff before opening/updating a PR (`--kind code`)
 - Public docs/README before publishing (`--kind doc`)
 
-The `review-gate.py` hook blocks `gh pr create` / `gh issue create` unless `cross-review` ran within the last 45 minutes. For trivial one-line fixes, prefix with `REVIEW_SKIP="<reason>"` and note it to the user.
+The `review-gate` hook blocks `gh pr create` / `gh issue create` unless `cross-review` ran within the last 45 minutes. For trivial one-line fixes or offline travel, prefix with `REVIEW_SKIP="<reason>"` and note it to the user.
 
 ## Commands
 
@@ -25,12 +25,14 @@ Run in the background (typically takes 20–90 seconds):
 # Plan / design doc
 cross-review --kind plan --goal "<what was asked, 1-2 sentences>" --file ~/vault/Plans/my-design.md
 
-# Code change against main
-cross-review --kind code --goal "<what was asked>" --repo . --diff origin/main...HEAD
+# Code change against default base branch (auto picks origin/main...HEAD -> origin/master...HEAD -> HEAD)
+cross-review --kind code --goal "<what was asked>" --repo . --diff auto
 
 # Round 2 after fixing accepted Blockers/Majors
-cross-review --kind code --goal "<...>" --repo . --diff origin/main...HEAD --round 2 --notes /tmp/review-r1.md
+cross-review --kind code --goal "<...>" --repo . --diff auto --round 2 --notes /tmp/review-r1.md
 ```
+
+Each completed review is also saved to `~/.local/share/factorio-workbench/state/cross-review/last-review.md`.
 
 ## Handling findings
 
