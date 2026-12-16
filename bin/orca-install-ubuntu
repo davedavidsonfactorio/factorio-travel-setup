@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Install or update Orca desktop + `orca` CLI on Ubuntu/Debian from official GitHub Releases (stablyai/orca).
-# Always links the Orca IDE CLI into ~/.local/bin/orca so it shadows Ubuntu's GNOME screen reader (/usr/bin/orca).
+# Verifies the GitHub Release sha256 digest before installing and links Orca IDE CLI into ~/.local/bin/orca
+# so it shadows Ubuntu's GNOME screen reader (/usr/bin/orca).
+# Exit codes: 0 = desktop + CLI ready, 3 = desktop installed but CLI needs enabling in Settings, 1 = failed.
 # Usage: orca-install-ubuntu [version|latest]
 set -euo pipefail
 
@@ -27,32 +29,61 @@ else
 fi
 
 echo "==> Resolving Orca ${VERSION} (${DEB_ARCH}) release..."
-DEB_URL="$(curl -fsSL "$API_URL" | python3 -c '
+ASSET_INFO="$(curl -fsSL "$API_URL" | python3 -c '
 import json, sys
 arch = sys.argv[1]
 data = json.load(sys.stdin)
 for a in data.get("assets", []):
     name = a.get("name", "")
     if name.startswith("orca-ide_") and name.endswith(f"_{arch}.deb"):
+        digest = a.get("digest") or ""
         print(a["browser_download_url"])
+        print(digest)
         sys.exit(0)
 sys.exit(1)
 ' "$DEB_ARCH")" || {
   echo "orca-install-ubuntu: could not find orca-ide_*_${DEB_ARCH}.deb in release ${VERSION}" >&2
   exit 1
 }
+DEB_URL="$(printf '%s
+' "$ASSET_INFO" | sed -n '1p')"
+DEB_DIGEST="$(printf '%s
+' "$ASSET_INFO" | sed -n '2p')"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 echo "==> Downloading ${DEB_URL}..."
 curl -fL --progress-bar "$DEB_URL" -o "$TMP/orca.deb"
 
+if [[ "$DEB_DIGEST" == sha256:* ]]; then
+  EXPECTED_SHA="${DEB_DIGEST#sha256:}"
+  echo "==> Verifying SHA-256 digest..."
+  printf '%s  %s
+' "$EXPECTED_SHA" "$TMP/orca.deb" | sha256sum -c - >/dev/null || {
+    echo "orca-install-ubuntu: SHA-256 verification failed for downloaded .deb" >&2
+    exit 1
+  }
+fi
+
 PKG_NAME="$(dpkg-deb -f "$TMP/orca.deb" Package 2>/dev/null || echo "orca-ide")"
+
+# Guard against any future .deb whose postinst tries to overwrite GNOME's /usr/bin/orca screen reader
+if command -v dpkg-deb >/dev/null 2>&1; then
+  dpkg-deb -e "$TMP/orca.deb" "$TMP/ctl" 2>/dev/null || true
+  if [ -f "$TMP/ctl/postinst" ] && grep -q '/usr/bin/orca\([^a-zA-Z0-9_-]\|$\)' "$TMP/ctl/postinst"; then
+    OWNER="$(dpkg -S /usr/bin/orca 2>/dev/null | cut -d: -f1 || true)"
+    if [ -n "$OWNER" ] && [ "$OWNER" != "$PKG_NAME" ]; then
+      echo "orca-install-ubuntu: refusing to install because postinst targets /usr/bin/orca owned by package '$OWNER'" >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo "==> Installing Orca .deb (package: ${PKG_NAME}, resolving dependencies via apt)..."
 sudo apt-get install -y "$TMP/orca.deb"
 
 # Always locate the Orca IDE CLI from the installed package (never skip on `command -v orca`,
-# because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca!).
+# because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca).
 mkdir -p "$HOME/.local/bin"
 CLI_CANDIDATE=""
 if command -v dpkg >/dev/null 2>&1; then
@@ -84,5 +115,7 @@ if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --he
   echo "==> Orca IDE CLI ready: $("$ORCA_BIN" --version 2>/dev/null || echo "$ORCA_REAL")"
 else
   LAUNCHER="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '^/usr/bin/' | head -n 1 || true)"
-  echo "==> Orca desktop installed (${LAUNCHER:-package $PKG_NAME}). Launch Orca once and enable its CLI in Settings so ~/.local/bin/orca shadows GNOME's /usr/bin/orca."
+  echo "==> Orca desktop installed (${LAUNCHER:-package $PKG_NAME}), but 'orca' IDE CLI was not verified." >&2
+  echo "    Launch Orca once and enable its CLI in Settings so ~/.local/bin/orca shadows GNOME's /usr/bin/orca." >&2
+  exit 3
 fi

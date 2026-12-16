@@ -137,7 +137,12 @@ fi
 
 if [ "$WITH_ORCA" = "1" ]; then
   echo "==> [4/7] Installing Orca desktop + CLI..."
-  if ! "$HOME/.local/bin/orca-install-ubuntu" latest; then
+  ORCA_RC=0
+  "$HOME/.local/bin/orca-install-ubuntu" latest || ORCA_RC=$?
+  if [ "$ORCA_RC" -eq 3 ]; then
+    echo "WARN: Orca desktop installed, but 'orca' CLI needs one-time activation in Orca Settings." >&2
+    FAILED_STEPS+=("orca-cli")
+  elif [ "$ORCA_RC" -ne 0 ]; then
     echo "WARN: Orca install failed (offline?); falling back to built-in 'wt' worktree manager. Retry later with 'orca-install-ubuntu'." >&2
     FAILED_STEPS+=("orca")
   fi
