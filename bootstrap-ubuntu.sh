@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot Ubuntu bootstrap for Factorio 2.1 agentic mod development.
-# Installs EVERYTHING by default: base tools, Node 22 + Claude Code + Codex CLI, Orca (.deb),
+# Installs EVERYTHING by default: base tools, Antigravity CLI (agy) + Node 22 + Codex CLI, Orca (.deb),
 # official Blender (NVIDIA OptiX/CUDA), Factorio 2.1 headless, factorio-agent-lab, workbench hooks/skills,
 # and systemd vault timer.
 #
@@ -71,7 +71,18 @@ export PATH="$HOME/.local/bin:$PATH"
 done
 export PATH="$HOME/.local/bin:$PATH"
 
-echo "==> [2/7] Setting up Node.js + Claude Code + Codex CLI..."
+echo "==> [2/7] Setting up Antigravity CLI (agy) + Node.js + Codex CLI..."
+# Re-running the bootstrap updates what is already there instead of skipping it.
+if command -v agy >/dev/null 2>&1; then
+  echo "    Updating Antigravity CLI (agy)..."
+  agy update || echo "    Note: 'agy update' failed (offline?); agy also self-updates in the background."
+else
+  echo "    Installing Antigravity CLI (agy)..."
+  if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
+    echo "WARN: Antigravity CLI install failed; retry with 'curl -fsSL https://antigravity.google/cli/install.sh | bash'" >&2
+    FAILED_STEPS+=("antigravity-cli")
+  fi
+fi
 if [ "$WITH_NODE" = "1" ]; then
   NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
   if [ "${NODE_MAJOR:-0}" -lt 20 ]; then
@@ -91,17 +102,13 @@ if [ "$WITH_NODE" = "1" ]; then
     if [ ! -w "$NPM_PREFIX" ] && [ ! -w "$NPM_PREFIX/lib/node_modules" ]; then
       npm config set prefix "$HOME/.local"
     fi
-    if ! command -v claude >/dev/null 2>&1; then
-      echo "    Installing Claude Code CLI..."
-      if ! npm install -g @anthropic-ai/claude-code; then
-        echo "WARN: claude install failed; retry with 'npm install -g @anthropic-ai/claude-code'" >&2
-        FAILED_STEPS+=("claude-code")
-      fi
-    fi
-    if ! command -v codex >/dev/null 2>&1; then
+    if command -v codex >/dev/null 2>&1; then
+      echo "    Updating Codex CLI..."
+      npm install -g @openai/codex@latest || echo "    Note: Codex update failed (offline?); keeping $(codex --version 2>/dev/null || echo 'the installed version')."
+    else
       echo "    Installing Codex CLI..."
-      if ! npm install -g @openai/codex; then
-        echo "WARN: codex install failed; retry with 'npm install -g @openai/codex'" >&2
+      if ! npm install -g @openai/codex@latest; then
+        echo "WARN: codex install failed; retry with 'npm install -g @openai/codex@latest'" >&2
         FAILED_STEPS+=("codex-cli")
       fi
     fi
@@ -111,9 +118,24 @@ if [ "$WITH_NODE" = "1" ]; then
 fi
 
 # vault-sync commits on a timer: without a git identity every commit fails on a fresh machine.
+# If gh is already signed in (true on a re-run after `gh auth login`), take name and noreply email from GitHub.
+if [ -z "$(git config --global user.email || true)" ] || [ -z "$(git config --global user.name || true)" ]; then
+  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+    GH_LOGIN="$(gh api user --jq '.login // empty' 2>/dev/null || true)"
+    GH_NAME="$(gh api user --jq '.name // .login // empty' 2>/dev/null || true)"
+    GH_ID="$(gh api user --jq '.id // empty' 2>/dev/null || true)"
+    GH_EMAIL="$(gh api user --jq '.email // empty' 2>/dev/null || true)"
+    if [ -z "$GH_EMAIL" ] && [ -n "$GH_ID" ] && [ -n "$GH_LOGIN" ]; then
+      GH_EMAIL="${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
+    fi
+    [ -z "$(git config --global user.name || true)" ] && [ -n "$GH_NAME" ] && git config --global user.name "$GH_NAME"
+    [ -z "$(git config --global user.email || true)" ] && [ -n "$GH_EMAIL" ] && git config --global user.email "$GH_EMAIL"
+  fi
+fi
 if [ -z "$(git config --global user.email || true)" ] || [ -z "$(git config --global user.name || true)" ]; then
   echo "WARN: git has no global user.name/user.email; vault-sync commits will fail until you run:" >&2
   echo "      git config --global user.name \"Your Name\" && git config --global user.email you@example.com" >&2
+  echo "      (or sign in with 'gh auth login' and re-run this bootstrap: it then sets both from your GitHub account)" >&2
   FAILED_STEPS+=("git-identity")
 fi
 
@@ -215,8 +237,8 @@ else
   echo "Bootstrap finished with warnings; failed steps: ${FAILED_STEPS[*]}" >&2
   echo "Remaining sign-in steps:"
 fi
-echo "  1. Personal Claude Code:  claude"
-echo "  2. Personal Codex CLI:    codex  (sign in with ChatGPT, then run /hooks once to trust hooks)"
+echo "  1. Google AI Ultra (Antigravity): agy login   (check with 'agy login --status')"
+echo "  2. ChatGPT Plus (Codex CLI):      codex       (sign in with ChatGPT, then run /hooks once to trust hooks)"
 echo "  3. GitHub (+ vault-sync): gh auth login && gh auth setup-git   (or SSH key)"
 echo "  4. Launch Orca desktop:   open Orca from your app launcher (or use 'orca' / 'wt' from terminal)"
 echo "  5. Check the lab:         lab test --all"

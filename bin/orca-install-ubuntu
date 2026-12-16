@@ -83,16 +83,22 @@ echo "==> Installing Orca .deb (package: ${PKG_NAME}, resolving dependencies via
 sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "$TMP/orca.deb"
 
 # Always locate the Orca IDE CLI from the installed package (never skip on `command -v orca`,
-# because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca).
+# because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca; Orca's Linux .deb
+# installs its CLI as `orca-ide` specifically to avoid colliding with /usr/bin/orca).
 mkdir -p "$HOME/.local/bin"
 CLI_CANDIDATE=""
 if command -v dpkg >/dev/null 2>&1; then
-  CLI_CANDIDATE="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '/resources/.*/bin/orca$|/bin/orca$' | grep -v '^/usr/bin/orca$' | head -n 1 || true)"
+  CLI_CANDIDATE="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '/resources/.*/bin/orca(-ide)?$|/bin/orca-ide$|/bin/orca$' | grep -v '^/usr/bin/orca$' | head -n 1 || true)"
 fi
 if [ -z "$CLI_CANDIDATE" ] || [ ! -x "$CLI_CANDIDATE" ]; then
   CLI_PATHS=(
+    /usr/bin/orca-ide
+    /usr/local/bin/orca-ide
+    /opt/Orca/resources/bin/orca-ide
     /opt/Orca/resources/bin/orca
+    /usr/lib/orca-ide/resources/bin/orca-ide
     /usr/lib/orca-ide/resources/bin/orca
+    /usr/lib/orca/resources/bin/orca-ide
     /usr/lib/orca/resources/bin/orca
   )
   for p in "${CLI_PATHS[@]}"; do
@@ -101,6 +107,9 @@ if [ -z "$CLI_CANDIDATE" ] || [ ! -x "$CLI_CANDIDATE" ]; then
       break
     fi
   done
+fi
+if [ -z "$CLI_CANDIDATE" ] || [ ! -x "$CLI_CANDIDATE" ]; then
+  CLI_CANDIDATE="$(command -v orca-ide 2>/dev/null || true)"
 fi
 
 if [ -n "$CLI_CANDIDATE" ] && [ -x "$CLI_CANDIDATE" ]; then
@@ -111,7 +120,7 @@ fi
 # Verify ~/.local/bin/orca (or PATH's orca) is really Orca IDE CLI, not GNOME's /usr/bin/orca screen reader.
 ORCA_BIN="$(PATH="$HOME/.local/bin:$PATH" command -v orca 2>/dev/null || true)"
 ORCA_REAL="$(readlink -f "$ORCA_BIN" 2>/dev/null || echo "$ORCA_BIN")"
-if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --help 2>&1 | grep -qi 'worktree'; then
+if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --help 2>&1 | grep -qiE 'worktree|agent-context'; then
   echo "==> Orca IDE CLI ready: $("$ORCA_BIN" --version 2>/dev/null || echo "$ORCA_REAL")"
 else
   LAUNCHER="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '^/usr/bin/' | head -n 1 || true)"

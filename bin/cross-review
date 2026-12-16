@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""cross-review: zero-API-cost second-opinion review using your personal Claude & Codex (or Gemini) CLIs."""
+"""cross-review: zero-API-cost second-opinion review on your personal subscriptions: Antigravity CLI (agy) and Codex CLI,
+or optionally Claude Code / Gemini CLI."""
 from __future__ import annotations
 
 import argparse
@@ -73,17 +74,27 @@ def check_secrets(label: str, text: str) -> Optional[str]:
 
 
 def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None) -> str:
+    """The reviewer is the configured harness from the other model family than the one calling."""
     if explicit:
         return explicit
-    if any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI")):
-        return "claude"
-    if env.get("GEMINI_CLI") == "1":
-        return "claude"
     loaded = cfg if cfg is not None else wbconf.load()
-    for h in loaded.get("harnesses") or ["claude", "codex"]:
-        if h in ("codex", "gemini"):
+    harnesses = loaded.get("harnesses") or ["antigravity", "codex"]
+    in_codex = any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI"))
+    in_gemini = env.get("GEMINI_CLI") == "1"
+    in_claude = env.get("CLAUDECODE") == "1"
+    if in_codex:
+        order = ["antigravity", "claude", "gemini"]
+    elif in_gemini:
+        order = ["codex", "claude"]
+    elif in_claude:
+        order = ["codex", "antigravity", "gemini"]
+    else:
+        # Antigravity sets no env marker in its shells: a plain shell or agy gets the non-Google reviewer.
+        order = ["codex", "claude", "antigravity", "gemini"]
+    for h in order:
+        if h in harnesses:
             return h
-    return "codex"
+    return order[0]
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -151,6 +162,7 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["CODEX_DISABLE_AUTO_MEMORY"] = "1"
     env["GEMINI_CLI_DISABLE_AUTO_MEMORY"] = "1"
+    env["AGY_DISABLE_AUTO_MEMORY"] = "1"
     # Strip nesting/session guards so a headless reviewer works cleanly when invoked inside an agent session.
     for k in (
         "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
@@ -177,6 +189,26 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         if model:
             cmd += ["-m", model]
         cmd.append("-")
+        return cmd, env
+    if reviewer == "antigravity":
+        exe = shutil.which("agy")
+        if not exe:
+            raise FileNotFoundError("agy (Antigravity CLI) not found on PATH")
+        cmd = [
+            exe,
+            # The prompt goes in as one stream-json user event on stdin (no argv length limit); the answer is
+            # the `result` event. Plan mode plus toolPermission strict: every tool call needs approval, which
+            # headless mode soft-denies, so a prompt-injected diff cannot run commands or read ~/.ssh.
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--mode", "plan",
+            "--sandbox",
+            "--disable-slash-commands",
+            "--settings", json.dumps({"toolPermission": "strict", "allowNonWorkspaceAccess": False}),
+            "--print-timeout", f"{REVIEW_TIMEOUT_S}s",
+        ]
+        if model:
+            cmd += ["--model", model]
         return cmd, env
     if reviewer == "gemini":
         exe = shutil.which("gemini")
@@ -217,6 +249,35 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
     raise ValueError(f"unknown reviewer: {reviewer}")
 
 
+def reviewer_input(reviewer: str, prompt: str) -> str:
+    if reviewer == "antigravity":
+        return json.dumps({"event": "user", "message": {"content": prompt}}) + NL
+    return prompt
+
+
+def parse_stream_result(stdout: str) -> Tuple[bool, str]:
+    """Read agy stream-json output: (ok, response or error) from the last `result` event."""
+    result = None
+    for ln in (stdout or "").splitlines():
+        ln = ln.strip()
+        if not ln.startswith("{"):
+            continue
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            result = obj["result"]
+    if result is None:
+        return False, "no result event in agy output"
+    if result.get("status") != "SUCCESS":
+        return False, f"agy status {result.get('status')}: {result.get('error') or ''}".strip()
+    response = str(result.get("response") or "")
+    if not response.strip():
+        return False, "agy returned an empty review"
+    return True, response
+
+
 def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dict] = None) -> str:
     low = msg.lower()
     env = env if env is not None else os.environ
@@ -230,7 +291,7 @@ def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dic
     if any(k in low for k in ("rate limit", "quota", "429", "resource_exhausted", "overloaded")):
         return " (subscription rate limit/quota hit; retry later or switch --reviewer)"
     if any(k in low for k in ("login", "auth", "credential", "unauthenticated", "401")):
-        target = f"`{reviewer}`" if reviewer else "`claude` or `codex`"
+        target = "`agy login`" if reviewer == "antigravity" else (f"`{reviewer}`" if reviewer else "`agy login` or `codex`")
         return f" (CLI not signed in; run {target} interactively once)"
     return ""
 
@@ -239,6 +300,7 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
     names = {"latest"}
     # Codex hooks pass ThreadId (CODEX_THREAD_ID) as session_id while shell env also exposes CODEX_SESSION_ID:
     # write markers for every present id so review-gate always finds the matching session marker.
+    # Antigravity exports no session id to its shells; its hooks find the "latest" marker instead.
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
         raw = os.environ.get(key) or ""
         cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
@@ -274,7 +336,7 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
 
 
 def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Claude/Codex (or Gemini) CLIs.")
+    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Antigravity/Codex (or Claude/Gemini) CLIs.")
     ap.add_argument("--kind", choices=("plan", "code", "doc"), required=True)
     ap.add_argument("--goal", required=True, help="What was asked and its constraints")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
@@ -282,7 +344,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--diff", default=None, help="Git diff range (e.g. auto, origin/main...HEAD, or HEAD)")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
-    ap.add_argument("--reviewer", choices=("codex", "claude", "gemini"), default=None)
+    ap.add_argument("--reviewer", choices=("antigravity", "codex", "claude", "gemini"), default=None)
     ap.add_argument("--model", default=None, help="Optional explicit model override for reviewer CLI")
     ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer and prompt size without calling CLI")
     args = ap.parse_args(argv)
@@ -332,7 +394,7 @@ def main(argv: List[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="cross-review-") as sandbox:
         try:
             r = subprocess.run(
-                cmd, input=prompt, capture_output=True, text=True, env=env, cwd=sandbox, timeout=REVIEW_TIMEOUT_S
+                cmd, input=reviewer_input(reviewer, prompt), capture_output=True, text=True, env=env, cwd=sandbox, timeout=REVIEW_TIMEOUT_S
             )
         except subprocess.TimeoutExpired:
             print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
@@ -348,6 +410,7 @@ def main(argv: List[str]) -> int:
         ):
             # Never retry without the read-only flags: an old CLI gets refused, not run unconstrained.
             pkg = {
+                "antigravity": "agy update",
                 "codex": "@openai/codex",
                 "claude": "@anthropic-ai/claude-code",
                 "gemini": "@google/gemini-cli",
@@ -355,8 +418,8 @@ def main(argv: List[str]) -> int:
             detail = (r.stderr or r.stdout or "").strip()[:300]
             print(
                 f"cross-review unavailable: {reviewer} CLI rejected a sandbox flag or --model value; upgrade it "
-                f"(npm install -g {pkg}): "
-                f"{detail}",
+                + (f"({pkg}): " if reviewer == "antigravity" else f"(npm install -g {pkg}): ")
+                + f"{detail}",
                 file=sys.stderr,
             )
             return 4
@@ -368,13 +431,21 @@ def main(argv: List[str]) -> int:
         print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}{hint}", file=sys.stderr)
         return 4
 
-    out_err = check_secrets("reviewer output", r.stdout)
+    review_text = r.stdout
+    if reviewer == "antigravity":
+        ok, review_text = parse_stream_result(r.stdout)
+        if not ok:
+            hint = diagnose_failure(review_text, reviewer)
+            print(f"cross-review unavailable ({reviewer}): {review_text[:500]}{hint}", file=sys.stderr)
+            return 4
+
+    out_err = check_secrets("reviewer output", review_text)
     if out_err:
         print(f"cross-review: {out_err} (review output withheld)", file=sys.stderr)
         return 3
 
-    saved = write_marker(args.file, reviewer, args.kind, r.stdout)
-    print(r.stdout.strip())
+    saved = write_marker(args.file, reviewer, args.kind, review_text)
+    print(review_text.strip())
     saved_label = saved if saved else "not-saved"
     print(
         NL + "---" + NL

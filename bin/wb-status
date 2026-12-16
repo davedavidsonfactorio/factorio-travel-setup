@@ -62,22 +62,25 @@ def section_tools(cfg: Optional[dict] = None) -> List[str]:
         lines.append("  gpu      : macOS Metal")
 
     def _has_tool(name: str) -> bool:
-        found = shutil.which(name)
-        if not found:
-            return False
         if name == "orca":
-            # Stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca.
-            try:
-                r = subprocess.run([found, "--help"], capture_output=True, text=True, timeout=3)
-                return "worktree" in ((r.stdout or "") + (r.stderr or "")).lower()
-            except (OSError, subprocess.SubprocessError):
-                return False
-        return True
+            # Stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca; Orca's Linux .deb names its
+            # CLI orca-ide (/usr/bin/orca-ide), which orca-install-ubuntu links to ~/.local/bin/orca.
+            for cand in [c for c in (shutil.which("orca"), shutil.which("orca-ide")) if c]:
+                try:
+                    r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=3)
+                    out_low = ((r.stdout or "") + (r.stderr or "")).lower()
+                    if "worktree" in out_low or "agent-context" in out_low:
+                        return True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return False
+        return bool(shutil.which(name))
 
-    harnesses = (cfg or {}).get("harnesses") or ["claude", "codex"]
-    tools = ["claude", "codex"]
-    if "gemini" in harnesses or _has_tool("gemini"):
-        tools.append("gemini")
+    harnesses = (cfg or {}).get("harnesses") or ["antigravity", "codex"]
+    tools = ["agy", "codex"]
+    for extra in ("claude", "gemini"):
+        if extra in harnesses or _has_tool(extra):
+            tools.append(extra)
     tools += ["gh", "lua5.2", "luac5.2", "luacheck", "rg", "orca", "tmux"]
     cli_parts = []
     for tool in tools:

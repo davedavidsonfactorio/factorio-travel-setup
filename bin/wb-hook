@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a neutral workbench hook script under a named harness adapter.
 
-Usage: wb-hook <claude|codex|gemini> <event> <script>
+Usage: wb-hook <antigravity|codex|claude|gemini> <event> <script>
 """
 import importlib.util
 import os
@@ -19,7 +19,7 @@ import wbhook
 
 def main(argv):
     if len(argv) != 3:
-        print("Usage: wb-hook <claude|codex|gemini> <event> <script>", file=sys.stderr)
+        print("Usage: wb-hook <antigravity|codex|claude|gemini> <event> <script>", file=sys.stderr)
         return 2
     adapter, event, script = argv
     os.environ["WB_HOOK_ADAPTER"] = adapter

@@ -1,7 +1,7 @@
-"""Neutral hook runtime for Claude Code, Codex CLI, and Gemini CLI, with microsecond timing log.
+"""Neutral hook runtime for Antigravity CLI, Codex CLI, Claude Code, and Gemini CLI, with microsecond timing log.
 
 A hook script exposes `handle(event)` -> None or {"decision": "deny"|"ask"|"context"|"block", "reason", "context"}.
-Claude Code runs hook scripts directly; Codex/Gemini set WB_HOOK_ADAPTER=codex|gemini (or invoke via `wb-hook`).
+Claude Code runs hook scripts directly; Antigravity/Codex/Gemini set WB_HOOK_ADAPTER=antigravity|codex|gemini (or invoke via `wb-hook`).
 Stdlib only, Python 3.9+.
 """
 from __future__ import annotations
@@ -97,6 +97,9 @@ def respond(adapter_name: str, handle: Callable, default_event: str, raw: str,
     except Exception as exc:
         if fail_open:
             return "", "", 0
+        if adapter_name == "antigravity":
+            # Antigravity ignores non-zero exits (fails open): fail closed with an explicit deny on exit 0.
+            return json.dumps({"decision": "deny", "reason": f"hook error (fail-closed): {exc}"}) + NL, "", 0
         return "", f"hook error (fail-closed): {exc}" + NL, 2
 
 

@@ -21,7 +21,7 @@ DEFAULTS: Dict[str, Any] = {
     "name": "Dave",
     "code_dir": "~/code",
     "vault_dir": "~/vault",
-    "harnesses": ["claude", "codex"],
+    "harnesses": ["antigravity", "codex"],
     "codex_home": "",
     "gemini_home": "",
     "factorio_bin": "",

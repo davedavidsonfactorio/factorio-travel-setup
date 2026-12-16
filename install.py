@@ -2,7 +2,7 @@
 """Portable installer for factorio-travel-setup (Ubuntu/Linux + macOS).
 
 Usage:
-  ./install.sh [install] [--harnesses claude,codex] [--symlink] [--systemd] [--dry-run]
+  ./install.sh [install] [--harnesses antigravity,codex] [--symlink] [--systemd] [--dry-run]
   ./install.sh check
   ./install.sh uninstall
 """
@@ -24,6 +24,7 @@ REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "lib"))
 
 import wbconf
+from adapters import antigravity as antigravity_adapter
 from adapters import claude as claude_adapter
 from adapters import codex as codex_adapter
 from adapters import gemini as gemini_adapter
@@ -67,6 +68,11 @@ def lab_dir(cfg: dict) -> Path:
 def codex_dir(cfg: dict) -> Path:
     ch = cfg.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex"
     return Path(os.path.expanduser(str(ch)))
+
+
+def antigravity_dir() -> Path:
+    # agy reads ~/.gemini/GEMINI.md and ~/.gemini/config/hooks.json; it ignores GEMINI_CLI_HOME.
+    return home() / ".gemini"
 
 
 def gemini_dir(cfg: dict) -> Path:
@@ -172,6 +178,17 @@ def _claude_legacy_hooks(hooks_dir: Path) -> List[tuple]:
     ]
 
 
+def _antigravity_hooks(hooks_dir: Path) -> List[tuple]:
+    return [
+        ("factorio-workbench-memory-prompt", "PreInvocation", "", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'memory-inject.py'}"),
+        ("factorio-workbench-memory-shell", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'memory-inject.py'}"),
+        ("factorio-workbench-helper-hint", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'helper-hint.sh'}"),
+        ("factorio-workbench-wait-guard", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'wait-guard.sh'}"),
+        ("factorio-workbench-review-gate", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'review-gate.sh'}"),
+        ("factorio-workbench-daily-log", "Stop", "", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'daily-log-stop.sh'}"),
+    ]
+
+
 def _codex_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("UserPromptSubmit", "", f"WB_HOOK_ADAPTER=codex {hooks_dir / 'memory-inject.py'}"),
@@ -241,22 +258,55 @@ def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) ->
         _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
 
 
-VALID_HARNESSES = ("claude", "codex", "gemini")
+VALID_HARNESSES = ("antigravity", "codex", "claude", "gemini")
+DEFAULT_HARNESSES = ("antigravity", "codex")
+LEGACY_DEFAULT_HARNESSES = (["claude", "codex"], ["claude", "gemini"])
+HARNESS_BIN = {
+    "antigravity": "agy",
+    "codex": "codex",
+    "claude": "claude",
+    "gemini": "gemini",
+}
 
 
 def _harness_warnings(harnesses: List[str]) -> List[str]:
     warns: List[str] = []
+    if shutil.which("agy") and "antigravity" not in harnesses:
+        warns.append(
+            f"Antigravity CLI (agy) is on PATH but not in config.json harnesses ({harnesses}); "
+            "run `./install.sh --harnesses antigravity,codex` to enable it."
+        )
     if shutil.which("codex") and "codex" not in harnesses:
         warns.append(
             f"codex CLI is on PATH but not in config.json harnesses ({harnesses}); "
-            "run `./install.sh --harnesses claude,codex` to switch."
+            "run `./install.sh --harnesses antigravity,codex` to switch."
         )
-    if "gemini" in harnesses and not shutil.which("gemini") and "codex" not in harnesses:
+    if "gemini" in harnesses and "antigravity" not in harnesses:
         warns.append(
-            "config.json still lists 'gemini' (not on PATH) without 'codex'; "
-            "run `./install.sh --harnesses claude,codex` to switch existing installs to Codex."
+            "config.json lists legacy 'gemini' (individual Code Assist login is retired in favor of Antigravity CLI); "
+            "run `./install.sh --harnesses antigravity,codex` to migrate."
         )
     return warns
+
+
+def _antigravity_hooks_present(doc: dict, expected: List[tuple]) -> bool:
+    for name, ev, matcher, cmd in expected:
+        entry = doc.get(name)
+        if not isinstance(entry, dict) or ev not in entry:
+            return False
+        items = entry.get(ev) or []
+        if ev in antigravity_adapter.MATCHED_EVENTS:
+            found = any(
+                isinstance(g, dict)
+                and (g.get("matcher") or "") == (matcher or "")
+                and any(isinstance(h, dict) and h.get("command") == cmd for h in (g.get("hooks") or []))
+                for g in items
+            )
+        else:
+            found = any(isinstance(h, dict) and h.get("command") == cmd for h in items)
+        if not found:
+            return False
+    return True
 
 
 def _hooks_present(doc: dict, expected: List[tuple]) -> bool:
@@ -285,9 +335,24 @@ def cmd_install(args) -> int:
             return 2
         cur = _load_json(p["config"]) if p["config"].exists() else dict(wbconf.DEFAULTS)
         cur["harnesses"] = chosen
+        cur["harnesses_explicit"] = True
         _save_json(p["config"], cur, args.dry_run)
+    elif p["config"].exists():
+        # Re-running install on a machine set up by an older version updates it in place: configs still on a
+        # previous default pairing move to the current one (Antigravity + Codex). Explicit --harnesses wins.
+        cur = _load_json(p["config"])
+        if cur.get("harnesses") in LEGACY_DEFAULT_HARNESSES and not cur.get("harnesses_explicit"):
+            print(f"Note: updating harnesses {cur['harnesses']} -> {list(DEFAULT_HARNESSES)} (previous default pairing).")
+            cur["harnesses"] = list(DEFAULT_HARNESSES)
+            _save_json(p["config"], cur, args.dry_run)
     cfg = wbconf.load(str(p["config"]))
-    harnesses = cfg.get("harnesses") or ["claude", "codex"]
+    if args.dry_run and p["config"].exists():
+        cfg["harnesses"] = _load_json(p["config"]).get("harnesses") or cfg.get("harnesses")
+        if getattr(args, "harnesses", None):
+            cfg["harnesses"] = chosen
+        elif cfg.get("harnesses") in LEGACY_DEFAULT_HARNESSES and not _load_json(p["config"]).get("harnesses_explicit"):
+            cfg["harnesses"] = list(DEFAULT_HARNESSES)
+    harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
     cd = codex_dir(cfg)
     gd = gemini_dir(cfg)
 
@@ -352,6 +417,15 @@ def cmd_install(args) -> int:
                 allow.append(rule)
         _save_json(p["claude_settings"], s, args.dry_run)
 
+    if "antigravity" in harnesses:
+        ad = antigravity_dir()
+        _upsert_block(ad / "GEMINI.md", rules, args.dry_run)
+        agy_hooks_path = ad / "config" / "hooks.json"
+        ahs = _load_json(agy_hooks_path)
+        for name, ev, matcher, cmd in _antigravity_hooks(p["hooks"]):
+            antigravity_adapter.add_hook(ahs, name, ev, matcher, cmd)
+        _save_json(agy_hooks_path, ahs, args.dry_run)
+
     if "codex" in harnesses:
         _upsert_block(cd / "AGENTS.md", rules, args.dry_run)
         cs = _load_json(cd / "hooks.json")
@@ -394,6 +468,7 @@ def cmd_install(args) -> int:
                 "harnesses": harnesses,
                 "codex_dir": str(cd),
                 "gemini_dir": str(gd),
+                "antigravity_dir": str(antigravity_dir()),
                 "systemd": systemd_installed,
             },
             dry=False,
@@ -449,6 +524,17 @@ def cmd_uninstall(_args) -> int:
 
     gd = Path(manifest.get("gemini_dir") or str(gemini_dir(cfg)))
     _remove_block(gd / "GEMINI.md")
+    ad = Path(manifest.get("antigravity_dir") or str(antigravity_dir()))
+    _remove_block(ad / "GEMINI.md")
+    agy_hooks_path = ad / "config" / "hooks.json"
+    if agy_hooks_path.exists():
+        ahs = _load_json(agy_hooks_path)
+        for name, _, _, _ in _antigravity_hooks(p["hooks"]):
+            antigravity_adapter.remove_hook(ahs, name)
+        if ahs:
+            _save_json(agy_hooks_path, ahs, dry=False)
+        else:
+            agy_hooks_path.unlink()
     if (gd / "settings.json").exists():
         gs = _load_json(gd / "settings.json")
         for ev, matcher, cmd in _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"]):
@@ -489,8 +575,8 @@ def cmd_check(_args) -> int:
     vault = Path(os.path.expanduser(cfg["vault_dir"]))
     line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
 
-    harnesses = cfg.get("harnesses") or ["claude", "codex"]
-    harness_tools = [(h, False) for h in ("claude", "codex", "gemini") if h in harnesses]
+    harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
+    harness_tools = [(HARNESS_BIN[h], False) for h in VALID_HARNESSES if h in harnesses]
     for tool, required in (
         [("git", True)] + harness_tools + [
             ("gh", False),
@@ -500,16 +586,25 @@ def cmd_check(_args) -> int:
         ]
     ):
         found = shutil.which(tool)
-        if tool == "orca" and found:
-            # Distinguish Orca IDE CLI from Ubuntu GNOME's /usr/bin/orca screen reader
-            try:
-                r = subprocess.run([found, "--help"], capture_output=True, text=True, timeout=3)
-                if "worktree" not in ((r.stdout or "") + (r.stderr or "")).lower():
-                    found = None
-                    line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
-                    continue
-            except (OSError, subprocess.SubprocessError):
-                found = None
+        if tool == "orca":
+            # Distinguish Orca IDE CLI from Ubuntu GNOME's /usr/bin/orca screen reader;
+            # on Linux Orca's .deb installs its CLI as `orca-ide`.
+            candidates = [c for c in (found, shutil.which("orca-ide")) if c]
+            found = None
+            saw_non_ide = False
+            for cand in candidates:
+                try:
+                    r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=3)
+                    out_low = ((r.stdout or "") + (r.stderr or "")).lower()
+                    if "worktree" in out_low or "agent-context" in out_low:
+                        found = cand
+                        break
+                    saw_non_ide = True
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if not found and saw_non_ide:
+                line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
+                continue
         line(bool(found), tool, found or "not installed", warn_only=not required)
 
     frun = p["bin"] / "factorio-run"
@@ -522,6 +617,14 @@ def cmd_check(_args) -> int:
 
     for w in _harness_warnings(harnesses):
         line(False, "harnesses", w, warn_only=True)
+
+    if "antigravity" in harnesses:
+        ad = antigravity_dir()
+        gemini_md = ad / "GEMINI.md"
+        agy_hooks = ad / "config" / "hooks.json"
+        has_rules = gemini_md.is_file() and BLOCK_BEGIN in gemini_md.read_text(encoding="utf-8", errors="replace")
+        has_hooks = agy_hooks.is_file() and _antigravity_hooks_present(_load_json(agy_hooks), _antigravity_hooks(p["hooks"]))
+        line(has_rules and has_hooks, "antigravity-config", f"{gemini_md} + {agy_hooks}")
 
     if "codex" in harnesses:
         cd = codex_dir(cfg)
@@ -561,7 +664,7 @@ def main(argv: List[str]) -> int:
     ap.add_argument("action", nargs="?", default="install", choices=("install", "check", "uninstall"))
     ap.add_argument("--symlink", action="store_true", help="Symlink files into repo instead of copying")
     ap.add_argument("--systemd", action="store_true", help="Enable systemd --user vault-backup.timer on Linux")
-    ap.add_argument("--harnesses", default=None, help="Comma-separated harnesses to save in config.json (e.g. claude,codex)")
+    ap.add_argument("--harnesses", default=None, help="Comma-separated harnesses to save in config.json (e.g. antigravity,codex)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without changing anything")
     args = ap.parse_args(argv)
     if args.action == "check":

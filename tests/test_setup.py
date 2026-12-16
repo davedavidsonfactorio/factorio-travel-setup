@@ -32,6 +32,30 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     return env
 
 
+AGY_STUB = NL.join([
+    "#!/usr/bin/env python3",
+    "import json, os, sys",
+    "args = sys.argv[1:]",
+    "log = os.environ.get('AGY_STUB_LOG')",
+    "if log:",
+    "    open(log, 'w').write(json.dumps(args))",
+    "line = sys.stdin.readline()",
+    "evt = json.loads(line)",
+    "assert evt['event'] == 'user' and evt['message']['content'], evt",
+    "status = os.environ.get('AGY_STUB_STATUS', 'SUCCESS')",
+    "print(json.dumps({'event': 'init', 'conversation_id': 'c1', 'init': {}}))",
+    "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': status,",
+    "    'response': 'Verdict: OK' + chr(10) if status == 'SUCCESS' else '', 'error': '' if status == 'SUCCESS' else 'quota exceeded'}}))",
+    "",
+])
+
+
+def _stub(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
 def _load_script(name: str, path: Path):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
     spec = importlib.util.spec_from_loader(name, loader)
@@ -111,10 +135,29 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
         encoding="utf-8",
     )
     env["CODEX_HOME"] = str(iso_codex)
+    agy_cfg = tmp_path / ".gemini" / "config"
+    agy_cfg.mkdir(parents=True)
+    (agy_cfg / "hooks.json").write_text(
+        json.dumps({"my-lint": {"PostToolUse": [{"matcher": "write_file", "hooks": [{"command": "echo lint"}]}]}}),
+        encoding="utf-8",
+    )
+    (tmp_path / ".gemini" / "GEMINI.md").write_text("# Agy user notes" + NL, encoding="utf-8")
 
-    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    r = subprocess.run(
+        [str(REPO / "install.sh"), "--harnesses", "antigravity,codex,claude"], env=env, capture_output=True, text=True,
+    )
     assert r.returncode == 0, r.stdout + r.stderr
     assert "/hooks" in r.stdout
+
+    # Antigravity: rules block in ~/.gemini/GEMINI.md, named hooks in ~/.gemini/config/hooks.json, user hook kept
+    assert "<!-- factorio-workbench: begin -->" in (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
+    a_inst = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))
+    assert "my-lint" in a_inst
+    rg = a_inst["factorio-workbench-review-gate"]["PreToolUse"][0]
+    assert rg["matcher"] == "run_command"
+    assert rg["hooks"][0]["command"] == f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'review-gate.sh'}"
+    assert a_inst["factorio-workbench-daily-log"]["Stop"][0]["command"].endswith("daily-log-stop.sh")
+    assert a_inst["factorio-workbench-memory-prompt"]["PreInvocation"][0]["type"] == "command"
 
     assert (tmp_path / ".local" / "bin" / "cross-review").is_file()
     assert (tmp_path / ".local" / "bin" / "vault-log").is_file()
@@ -153,6 +196,7 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc.returncode == 0, rc.stdout + rc.stderr
     assert "[OK  ] codex-config" in rc.stdout
+    assert "[OK  ] antigravity-config" in rc.stdout
     assert "[OK  ] cross-review" in rc.stdout
 
     # AGENTS.override.md produces a warning in check
@@ -167,6 +211,8 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert (tmp_path / "vault" / "Projects" / "Voice Profile.md").is_file()
     assert (tmp_path / ".claude" / "CLAUDE.md").read_text(encoding="utf-8").strip() == "# My personal notes"
     assert (iso_codex / "AGENTS.md").read_text(encoding="utf-8").strip() == "# Codex user notes"
+    assert (tmp_path / ".gemini" / "GEMINI.md").read_text(encoding="utf-8").strip() == "# Agy user notes"
+    assert list(json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))) == ["my-lint"]
     s = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
     assert s["customKey"] is True
     assert len(s["hooks"]["PreToolUse"]) == 1
@@ -442,17 +488,23 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     assert rd_auto.returncode == 0, rd_auto.stderr
     assert "reviewer=codex" in rd_auto.stdout
 
-    # Routing from inside Codex or Gemini selects Claude
+    # Default pairing antigravity + codex: Codex sessions get Antigravity, everything else gets Codex
     rd_from_codex = subprocess.run(
         [cr, "--kind", "doc", "--goal", "test", "--file", str(sample), "--dry-run"],
         env=dict(env, CODEX_THREAD_ID="thread-1"), capture_output=True, text=True,
     )
-    assert rd_from_codex.returncode == 0 and "reviewer=claude" in rd_from_codex.stdout
+    assert rd_from_codex.returncode == 0 and "reviewer=antigravity" in rd_from_codex.stdout
     rd_from_gemini = subprocess.run(
         [cr, "--kind", "doc", "--goal", "test", "--file", str(sample), "--dry-run"],
         env=dict(env, GEMINI_CLI="1"), capture_output=True, text=True,
     )
-    assert rd_from_gemini.returncode == 0 and "reviewer=claude" in rd_from_gemini.stdout
+    assert rd_from_gemini.returncode == 0 and "reviewer=codex" in rd_from_gemini.stdout
+    # pick_reviewer falls back across configured harnesses
+    cr_pick = _load_script("cross_review_pick", REPO / "bin" / "cross-review")
+    assert cr_pick.pick_reviewer(None, {"CODEX_THREAD_ID": "t"}, {"harnesses": ["claude", "codex"]}) == "claude"
+    assert cr_pick.pick_reviewer(None, {}, {"harnesses": ["antigravity", "codex"]}) == "codex"
+    assert cr_pick.pick_reviewer(None, {"CLAUDECODE": "1"}, {"harnesses": ["claude", "codex"]}) == "codex"
+    assert cr_pick.pick_reviewer("gemini", {}, {"harnesses": ["antigravity", "codex"]}) == "gemini"
 
     # Test nesting/session env stripping and sandbox flags in reviewer_command
     cr_mod = _load_script("cross_review_mod", REPO / "bin" / "cross-review")
@@ -706,8 +758,13 @@ def test_bootstrap_apt_line_continues():
         if "apt-get" in line and not line.lstrip().startswith(("#", "echo")):
             assert "DPkg::Lock::Timeout" in line, line
     assert "factorio-agent-lab.git" in text
-    assert "@anthropic-ai/claude-code" in text
-    assert "@openai/codex" in text
+    assert "antigravity.google/cli/install.sh" in text
+    # Re-running updates in place: agy update + codex@latest instead of skipping existing installs
+    assert "agy update" in text
+    assert "npm install -g @openai/codex@latest" in text
+    assert "@anthropic-ai/claude-code" not in text
+    # git identity is seeded from a signed-in gh before the warning
+    assert text.index("gh auth status") < text.index('FAILED_STEPS+=("git-identity")')
 
 
 def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: Path):
@@ -1032,19 +1089,31 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     )
     assert json.loads(r_rg1.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    stub_c = tmp_path / ".local" / "bin" / "claude"
-    stub_c.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
-    stub_c.chmod(stub_c.stat().st_mode | stat.S_IXUSR)
+    _stub(tmp_path / ".local" / "bin" / "agy", AGY_STUB)
+    agy_log = tmp_path / "agy-args.json"
     doc = tmp_path / "plan.md"
     doc.write_text("# Plan" + NL + "Ship feature." + NL, encoding="utf-8")
     # When both CODEX_SESSION_ID and CODEX_THREAD_ID are set and differ, markers are written for BOTH
     # so Codex hooks (which send ThreadId as session_id) unblock cleanly.
     r_cr = subprocess.run(
         [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "plan", "--goal", "ship", "--file", str(doc)],
-        env=dict(env, CODEX_SESSION_ID="codex-sess-other", CODEX_THREAD_ID="codex-sess-1"),
+        env=dict(env, CODEX_SESSION_ID="codex-sess-other", CODEX_THREAD_ID="codex-sess-1", AGY_STUB_LOG=str(agy_log)),
         capture_output=True, text=True,
     )
-    assert r_cr.returncode == 0 and "reviewer=claude" in r_cr.stdout, r_cr.stderr
+    assert r_cr.returncode == 0 and "reviewer=antigravity" in r_cr.stdout, r_cr.stderr
+    assert r_cr.stdout.startswith("Verdict: OK"), r_cr.stdout
+    agy_args = json.loads(agy_log.read_text(encoding="utf-8"))
+    for flag in ("--input-format", "--output-format", "--mode", "--sandbox", "--disable-slash-commands", "--settings"):
+        assert flag in agy_args, agy_args
+    assert agy_args[agy_args.index("--mode") + 1] == "plan"
+    assert json.loads(agy_args[agy_args.index("--settings") + 1])["toolPermission"] == "strict"
+    # A non-SUCCESS agy result is reported as unavailable, never as a review
+    r_cr_fail = subprocess.run(
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "plan", "--goal", "ship", "--file", str(doc),
+         "--reviewer", "antigravity"],
+        env=dict(env, AGY_STUB_STATUS="ERROR"), capture_output=True, text=True,
+    )
+    assert r_cr_fail.returncode == 4 and "quota" in r_cr_fail.stderr, r_cr_fail.stdout + r_cr_fail.stderr
     cr_state = tmp_path / ".local" / "share" / "factorio-workbench" / "state" / "cross-review"
     assert (cr_state / "codex-sess-1.json").is_file()
     assert (cr_state / "codex-sess-other.json").is_file()
@@ -1077,7 +1146,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     ro_state = tmp_path / "ro-state"
     ro_state.write_text("not a dir", encoding="utf-8")
     r_ro = subprocess.run(
-        [str(tmp_path / ".local" / "bin" / "cross-review"), "--reviewer", "claude", "--kind", "plan", "--goal", "ship", "--file", str(doc)],
+        [str(tmp_path / ".local" / "bin" / "cross-review"), "--reviewer", "antigravity", "--kind", "plan", "--goal", "ship", "--file", str(doc)],
         env=dict(env, FACTORIO_WB_STATE=str(ro_state)), capture_output=True, text=True,
     )
     assert r_ro.returncode == 0 and "Verdict: OK" in r_ro.stdout
@@ -1145,21 +1214,21 @@ def test_optional_gemini_harness_still_supported(tmp_path: Path):
     (iso_gemini / ".gemini").mkdir(parents=True)
     (iso_gemini / ".gemini" / "GEMINI.md").write_text("# Gemini user notes" + NL, encoding="utf-8")
     (cfg_dir / "config.json").write_text(
-        json.dumps({"harnesses": ["claude", "gemini"], "gemini_home": str(iso_gemini)}),
+        json.dumps({"gemini_home": str(iso_gemini)}),
         encoding="utf-8",
     )
 
-    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    r = subprocess.run([str(REPO / "install.sh"), "--harnesses", "claude,gemini"], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
     assert "<!-- factorio-workbench: begin -->" in (iso_gemini / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")
 
-    # cross-review auto-picks gemini when configured as the non-claude harness
+    # From Claude Code, cross-review auto-picks gemini when configured as the non-claude harness
     doc = tmp_path / "d.md"
     doc.write_text("# D" + NL + "text" + NL, encoding="utf-8")
     rd = subprocess.run(
         [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "g", "--file", str(doc), "--dry-run"],
-        env=env, capture_output=True, text=True,
+        env=dict(env, CLAUDECODE="1"), capture_output=True, text=True,
     )
     assert rd.returncode == 0 and "reviewer=gemini" in rd.stdout
 
@@ -1180,18 +1249,112 @@ def test_codex_check_validates_hook_entries_and_harness_upgrade(tmp_path: Path):
     stub_x.write_text("#!/bin/sh" + NL + "exit 0" + NL, encoding="utf-8")
     stub_x.chmod(stub_x.stat().st_mode | stat.S_IXUSR)
 
+    # Re-running install on an old default pairing updates it to antigravity + codex
     r_old = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
-    assert r_old.returncode == 0
-    assert "--harnesses claude,codex" in r_old.stderr
+    assert r_old.returncode == 0, r_old.stdout + r_old.stderr
+    assert "updating harnesses" in r_old.stdout
+    assert json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))["harnesses"] == ["antigravity", "codex"]
+    assert (tmp_path / ".gemini" / "config" / "hooks.json").is_file()
+    # A second re-run is a no-op for config
+    r_again = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_again.returncode == 0 and "updating harnesses" not in r_again.stdout
+    # agy SUCCESS with an empty response is not a review
+    cr_mod2 = _load_script("cross_review_empty", REPO / "bin" / "cross-review")
+    ok, msg = cr_mod2.parse_stream_result(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": " "}}))
+    assert not ok and "empty" in msg
 
     # Upgrade in place with --harnesses claude,codex
     r_up = subprocess.run([str(REPO / "install.sh"), "--harnesses", "claude,codex"], env=env, capture_output=True, text=True)
     assert r_up.returncode == 0, r_up.stdout + r_up.stderr
     assert json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))["harnesses"] == ["claude", "codex"]
     assert (tmp_path / ".codex" / "hooks.json").is_file()
+    # An explicit choice survives a later plain re-run
+    r_keep = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_keep.returncode == 0 and "updating harnesses" not in r_keep.stdout
+    assert json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))["harnesses"] == ["claude", "codex"]
 
     # Overwriting hooks.json with an unrelated user hook must make `install.sh check` fail codex-config
     (tmp_path / ".codex" / "hooks.json").write_text(json.dumps({"hooks": {"Stop": []}}), encoding="utf-8")
     rc_bad = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc_bad.returncode == 1
     assert "[FAIL] codex-config" in rc_bad.stdout
+
+
+def test_antigravity_hook_adapter_outputs(tmp_path: Path):
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbhook
+    from adapters import antigravity as agy
+
+    pre = {
+        "hookEventName": "PreToolUse", "conversationId": "conv-1",
+        "toolCall": {"id": "t1", "name": "run_command", "args": {"CommandLine": "gh pr create", "IsDaemon": True}},
+    }
+    ev = agy.hook_event(pre, "pre_tool", {})
+    assert ev["event"] == "pre_tool" and ev["tool"] == "shell" and ev["command"] == "gh pr create"
+    assert ev["session_id"] == "conv-1" and ev["background"] is True
+
+    # Deny and ask are JSON decisions on exit 0 (Antigravity fails open on non-zero exits)
+    out, err, code = agy.hook_output(ev, {"decision": "deny", "reason": "no review"})
+    assert code == 0 and json.loads(out) == {"decision": "deny", "reason": "no review"}
+    out, _, code = agy.hook_output(ev, {"decision": "ask", "reason": "sure?"})
+    assert code == 0 and json.loads(out)["decision"] == "ask"
+
+    # Prompt context goes in as an injected system message
+    pev = agy.hook_event({"hookEventName": "PreInvocation", "lastUserInput": "hi"}, "prompt", {})
+    assert pev["event"] == "prompt" and pev["prompt"] == "hi"
+    out, _, _ = agy.hook_output(pev, {"decision": "context", "context": "remember X"})
+    assert json.loads(out) == {"injectSteps": [{"systemMessage": {"systemMessage": "remember X"}}]}
+
+    # Stop block keeps the loop running via decision=continue
+    sev = agy.hook_event({"hookEventName": "Stop", "continuationActive": True}, "stop", {})
+    assert sev["stop_active"] is True
+    out, _, _ = agy.hook_output(sev, {"decision": "block", "reason": "log first"})
+    assert json.loads(out) == {"decision": "continue", "reason": "log first"}
+
+    # A crashing fail-closed hook still denies on exit 0 under antigravity, and exits 2 elsewhere
+    def boom(_event):
+        raise RuntimeError("kaput")
+    out, err, code = wbhook.respond("antigravity", boom, "pre_tool", json.dumps(pre), {}, fail_open=False)
+    assert code == 0 and json.loads(out)["decision"] == "deny" and "kaput" in json.loads(out)["reason"]
+    out, err, code = wbhook.respond("codex", boom, "pre_tool", json.dumps({"tool_name": "Bash"}), {}, fail_open=False)
+    assert code == 2 and "kaput" in err
+
+    # add_hook writes the documented shapes: matcher groups for tool events, flat handler lists otherwise
+    doc = {}
+    agy.add_hook(doc, "a", "PreToolUse", "run_command", "x")
+    agy.add_hook(doc, "b", "Stop", "", "y")
+    assert doc == {
+        "a": {"PreToolUse": [{"hooks": [{"type": "command", "command": "x"}], "matcher": "run_command"}]},
+        "b": {"Stop": [{"type": "command", "command": "y"}]},
+    }
+    agy.remove_hook(doc, "a")
+    assert list(doc) == ["b"]
+
+
+def test_review_gate_sh_fallback_denies_as_json_for_antigravity(tmp_path: Path):
+    # No python3 on PATH: the shell fallback must still refuse gh pr create, as JSON + exit 0 for Antigravity
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in ("sh", "cat", "dirname", "grep", "printf"):
+        found = subprocess.run(["sh", "-c", f"command -v {tool}"], capture_output=True, text=True).stdout.strip()
+        if found.startswith("/"):
+            (bin_dir / tool).symlink_to(found)
+    payload = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create"}}})
+    env = {"PATH": str(bin_dir), "WB_HOOK_ADAPTER": "antigravity"}
+    r = subprocess.run(["/bin/sh", str(REPO / "hooks" / "review-gate.sh")], input=payload, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["decision"] == "deny"
+    r2 = subprocess.run(["/bin/sh", str(REPO / "hooks" / "review-gate.sh")], input=payload, env={"PATH": str(bin_dir)}, capture_output=True, text=True)
+    assert r2.returncode == 2 and r2.stdout == ""
+
+
+def test_orca_install_finds_deb_orca_ide_shim():
+    text = (REPO / "bin" / "orca-install-ubuntu").read_text(encoding="utf-8")
+    # The 1.4.x .deb ships its CLI shim at /opt/Orca/resources/bin/orca-ide and links /usr/bin/orca-ide to it
+    import re
+    m = re.search(r"grep -E '([^']+)' \| grep -v '\^/usr/bin/orca\$'", text)
+    assert m, "dpkg -L candidate filter not found"
+    rx = re.compile(m.group(1))
+    assert rx.search("/opt/Orca/resources/bin/orca-ide")
+    assert not rx.search("/opt/Orca/resources/bin/orca-terminal-host")
+    assert "/usr/bin/orca-ide" in text

@@ -15,7 +15,13 @@ if [ -n "$py" ]; then
   fi
 fi
 if printf '%s' "$input" | grep -Eq 'gh([[:space:]]|\\t)+(pr|issue)([[:space:]]|\\t)+create|\\u'; then
-  echo "Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr/issue create." >&2
+  msg="Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr/issue create."
+  if [ "${WB_HOOK_ADAPTER:-}" = "antigravity" ]; then
+    # Antigravity ignores a non-zero exit (fails open): a deny must be JSON on stdout with exit 0.
+    printf '{"decision":"deny","reason":"%s"}\n' "$msg"
+    exit 0
+  fi
+  echo "$msg" >&2
   exit 2
 fi
 exit 0

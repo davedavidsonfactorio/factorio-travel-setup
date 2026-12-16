@@ -1,6 +1,6 @@
 # Factorio Workbench Rules
 
-Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (Claude Code + Codex CLI).
+Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (Antigravity CLI + Codex CLI).
 
 ## Working style
 
@@ -19,8 +19,8 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 ## Cross-family review rounds (personal subscriptions, $0 API)
 
 - Before handing over a design doc, implementation plan, or opening a PR (`gh pr create`), run `cross-review`:
-  - From Claude Code -> automatically reviews via `codex exec` (ChatGPT/Codex subscription, read-only sandbox).
-  - From Codex CLI -> automatically reviews via `claude -p` (Claude subscription; run `cross-review` with escalated permissions outside Codex's no-network sandbox so `claude -p` can reach Anthropic and write the review marker).
+  - From Antigravity CLI (`agy`) -> automatically reviews via `codex exec` (ChatGPT Plus subscription, read-only sandbox).
+  - From Codex CLI -> automatically reviews via headless `agy` (Google AI subscription, plan mode, every tool denied; run `cross-review` with escalated permissions outside Codex's no-network sandbox so `agy` can reach Google and write the review marker).
 - Run `cross-review` in the background (`--kind plan|code|doc --goal "..." --file ...` or `--diff auto`).
 - Check every finding on evidence (Accept / Reject / Question). At most 2 rounds (`--round 2 --notes notes.md`).
 - Skip only for chat answers, read-only work, offline travel, or one-line fixes (`REVIEW_SKIP="<reason>"`).

@@ -1,10 +1,10 @@
 # factorio-travel-setup
 
-Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Claude Code** + **Codex CLI** subscriptions (zero API keys, zero macOS/work dependencies).
+Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Antigravity CLI (`agy`, Google AI Pro/Ultra)** + **Codex CLI (ChatGPT Plus)** subscriptions (zero API keys, zero macOS/work dependencies).
 
 ## One-command full Ubuntu setup
 
-Run this on your Ubuntu laptop and everything — **Orca**, **Claude Code**, **Codex CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
+Run this on your Ubuntu laptop and everything — **Orca**, **Antigravity CLI (`agy`)**, **Codex CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
 
 ```bash
 git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
@@ -13,6 +13,11 @@ cd ~/code/factorio-travel-setup
 ```
 
 Opt out of any piece with `--skip-orca`, `--skip-factorio`, `--skip-blender`, `--skip-systemd`, or `--skip-node`.
+
+Already ran it? Run `git pull && ./bootstrap-ubuntu.sh` again: it updates in place. `agy` and Codex are updated, the
+workbench files are reinstalled, existing Factorio/Blender installs are kept, and a config still on an older default
+pairing (`claude,codex` or `claude,gemini`) moves to `antigravity,codex`. Once `gh auth login` is done, a re-run also
+sets a missing git name/email from your GitHub account.
 
 For unattended `vault-sync` pushes to a private vault repo, sign in to GitHub (`gh auth login && gh auth setup-git`, or add your SSH key) and clone your vault:
 
@@ -24,7 +29,7 @@ git clone git@github.com:davedavidsonfactorio/factorio-vault.git ~/vault
 Or if packages/CLIs are already installed and you only want the hooks, helpers, and skills:
 
 ```bash
-./install.sh            # install for Claude Code + Codex CLI
+./install.sh            # install (or update) for Antigravity CLI + Codex CLI
 ./install.sh check      # verify tools, vault, Factorio binary, cross-review
 ./install.sh uninstall  # cleanly revert everything (keeps ~/vault & config)
 ```
@@ -32,10 +37,9 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 ## What you get
 
 - **Cross-family second-opinion reviews (`cross-review` + `review-gate`) — $0 API cost:**
-  - From Claude Code -> runs headless `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` in an empty temp dir, no user config/MCP servers, shell tools, or execpolicy rules (refuses, never runs unsandboxed, on a CLI too old for these flags) on your personal ChatGPT/Codex subscription.
-  - From Codex CLI -> runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks on your personal Claude subscription (run `cross-review` with escalated permissions outside Codex's default no-network sandbox).
-  - Switching an existing install from Gemini to Codex: run `./install.sh --harnesses claude,codex`.
-  - Optional Gemini CLI support (`"harnesses": ["claude", "gemini"]` / `--reviewer gemini`) remains available if desired.
+  - From Antigravity CLI (main driver) or a plain shell -> runs headless `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` in an empty temp dir, no user config/MCP servers, shell tools, or execpolicy rules (refuses, never runs unsandboxed, on a CLI too old for these flags) on your personal ChatGPT Plus subscription.
+  - From Codex CLI -> runs headless `agy --input-format stream-json --output-format stream-json --mode plan --sandbox --disable-slash-commands --settings '{"toolPermission":"strict"}'` in an empty temp dir on your personal Google AI subscription: every tool call needs approval, which headless mode denies, so the reviewer only reads the prompt (run `cross-review` with escalated permissions outside Codex's default no-network sandbox).
+  - Optional Claude Code (`claude`) and legacy Gemini CLI (`gemini`) harnesses still work via `--harnesses` / `--reviewer`. Gemini CLI's personal sign-in is retired (it says to move to Antigravity), so use `agy` for Gemini models.
   - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create` / `gh issue create`.
 - **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
@@ -43,7 +47,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
 - **Workspaces (`orca` + `wt` fallback):**
-  - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`) and links the `orca` CLI into `~/.local/bin/orca`.
+  - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`) and links its CLI (`orca-ide` on Linux, so it doesn't clash with GNOME's screen reader `/usr/bin/orca`) to `~/.local/bin/orca`.
   - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.
 - **SQLite FTS5 memory injection (`memory-inject.py` + `memory-stale`):**
   - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.
@@ -60,7 +64,8 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 ## Personal subscriptions
 
 Works seamlessly with either direction ($0 API keys):
-- **Claude Max / Pro + ChatGPT Plus / Pro:** Claude Code as your primary driver, Codex CLI as `$0`-API `cross-review` reviewer (or vice versa).
+- **Google AI Pro / Ultra + ChatGPT Plus / Pro:** Antigravity CLI (`agy`) as your primary driver, Codex CLI as `$0`-API `cross-review` reviewer (or vice versa).
+- **Antigravity sign-in:** `agy login` once (`agy login --status` to check). It reads the workbench rules from `~/.gemini/GEMINI.md`, skills from `~/.agents/skills/`, and hooks from `~/.gemini/config/hooks.json` (list them with `/hooks`).
 - **Codex one-time hook trust:** After `./install.sh`, run `/hooks` once inside `codex` to review and trust `~/.codex/hooks.json` (Codex scans `~/.agents/skills` and `~/.codex/AGENTS.md` automatically).
 
 ## Factorio Agent Lab
