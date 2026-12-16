@@ -80,7 +80,7 @@ if command -v dpkg-deb >/dev/null 2>&1; then
 fi
 
 echo "==> Installing Orca .deb (package: ${PKG_NAME}, resolving dependencies via apt)..."
-sudo apt-get install -y "$TMP/orca.deb"
+sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y "$TMP/orca.deb"
 
 # Always locate the Orca IDE CLI from the installed package (never skip on `command -v orca`,
 # because stock Ubuntu Desktop ships GNOME's screen reader at /usr/bin/orca).

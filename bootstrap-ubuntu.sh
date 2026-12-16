@@ -40,19 +40,23 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# A fresh Ubuntu often has unattended-upgrades holding the dpkg lock for minutes: wait for it instead of failing.
+export DEBIAN_FRONTEND=noninteractive
+APT=(sudo -E apt-get -o DPkg::Lock::Timeout=600)
+
 echo "==> [1/7] Installing Ubuntu base packages..."
-sudo apt-get update -qq
+"${APT[@]}" update -qq
 BASE_PKGS=(
   git curl ca-certificates gnupg xz-utils jq tmux ripgrep fzf
   python3 python3-pip python3-venv python3-pil python3-pytest
   lua5.2
 )
-sudo apt-get install -y -qq "${BASE_PKGS[@]}"
+"${APT[@]}" install -y -qq "${BASE_PKGS[@]}"
 
 # Optional packages (not present in every minimal apt mirror)
-sudo apt-get install -y -qq luacheck 2>/dev/null || true
+"${APT[@]}" install -y -qq luacheck 2>/dev/null || true
 if ! command -v gh >/dev/null 2>&1; then
-  sudo apt-get install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
+  "${APT[@]}" install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
 fi
 
 # Ensure ~/.local/bin is in PATH now and for future shells (before /usr/bin so Orca IDE shadows GNOME's /usr/bin/orca)
@@ -73,7 +77,7 @@ if [ "$WITH_NODE" = "1" ]; then
     echo "    Installing Node.js 22 LTS (NodeSource)..."
     if ! (
       curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null &&
-      sudo apt-get install -y -qq nodejs
+      "${APT[@]}" install -y -qq nodejs
     ); then
       echo "WARN: Node.js 22 install failed (network/proxy or conflicting distro npm/libnode-dev?)." >&2
       echo "      If apt reports a conflict, run: sudo apt-get remove -y npm libnode-dev && retry." >&2
@@ -105,13 +109,22 @@ if [ "$WITH_NODE" = "1" ]; then
   fi
 fi
 
+# vault-sync commits on a timer: without a git identity every commit fails on a fresh machine.
+if [ -z "$(git config --global user.email || true)" ] || [ -z "$(git config --global user.name || true)" ]; then
+  echo "WARN: git has no global user.name/user.email; vault-sync commits will fail until you run:" >&2
+  echo "      git config --global user.name \"Your Name\" && git config --global user.email you@example.com" >&2
+  FAILED_STEPS+=("git-identity")
+fi
+
 # Clone personal vault if requested and ~/vault doesn't exist yet (non-fatal if private repo needs auth first)
 if [ -n "$VAULT_REPO" ] && [ ! -d "$HOME/vault" ]; then
   echo "==> Cloning personal vault into $HOME/vault..."
   if ! GIT_TERMINAL_PROMPT=0 git clone "$VAULT_REPO" "$HOME/vault"; then
     echo "WARN: vault clone failed (private repo?). Authenticate first (SSH key or 'gh auth login && gh auth setup-git'), then run:" >&2
-    echo "      git clone $VAULT_REPO $HOME/vault" >&2
+    echo "      git clone $VAULT_REPO $HOME/vault && ./install.sh" >&2
     FAILED_STEPS+=("vault-clone")
+    # Leave ~/vault absent so that clone command works; install.sh seeds the template only into a real vault.
+    export WB_SKIP_VAULT_SEED=1
   fi
 fi
 
@@ -155,13 +168,13 @@ if [ "$WITH_BLENDER" = "1" ]; then
   if command -v blender >/dev/null 2>&1; then
     echo "    Blender already installed: $(blender --version | head -n 1)"
   elif command -v snap >/dev/null 2>&1; then
-    if ! (sudo snap install blender --classic || sudo apt-get install -y -qq blender); then
+    if ! (sudo snap install blender --classic || "${APT[@]}" install -y -qq blender); then
       echo "WARN: Blender install failed" >&2
       FAILED_STEPS+=("blender")
     fi
   else
     echo "    Note: snap not found; installing apt blender (for OptiX/CUDA kernels, prefer blender.org tarball)."
-    if ! sudo apt-get install -y -qq blender; then
+    if ! "${APT[@]}" install -y -qq blender; then
       echo "WARN: Blender install failed" >&2
       FAILED_STEPS+=("blender")
     fi

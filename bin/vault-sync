@@ -48,6 +48,32 @@ def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
         return 1, str(e)
 
 
+_OFFLINE_HINTS = (
+    "could not resolve host",
+    "could not resolve hostname",
+    "temporary failure in name resolution",
+    "network is unreachable",
+    "connection timed out",
+    "operation timed out",
+    "connection refused",
+    "no route to host",
+    "failed to connect",
+    "timed out after",
+)
+
+
+def _summary(out: str, rc: int) -> str:
+    """First few non-empty git output lines: line 0 is often a `To ...`/`From ...` header, not the error."""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return " | ".join(lines[:3])[:300] if lines else f"exit {rc}"
+
+
+def _looks_offline(rc: int, out: str) -> bool:
+    """True only for network-unreachable failures; auth, rejection or config errors are real failures."""
+    low = out.lower()
+    return rc == 124 or any(h in low for h in _OFFLINE_HINTS)
+
+
 def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
     def log(msg: str) -> None:
         if not quiet:
@@ -103,9 +129,12 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
                         _git(vault, ["rebase", "--abort"])
                         print(f"vault-sync: rebase conflict (aborted); resolve manually in {vault}", file=sys.stderr)
                         return 1
-                    first = pull_out.splitlines()[0] if pull_out else f"exit {rc_pull}"
-                    log(f"offline or pull failed ({first}); local commits safe")
-                    return 0
+                    first = _summary(pull_out, rc_pull)
+                    if _looks_offline(rc_pull, pull_out):
+                        log(f"offline ({first}); local commits safe")
+                        return 0
+                    print(f"vault-sync: pull failed ({first}); local commits safe, fix and re-run", file=sys.stderr)
+                    return 1
 
                 rc_ahead, ahead_out = _git(vault, ["rev-list", "--count", "@{u}..HEAD"])
                 if rc_ahead == 0 and ahead_out.strip() == "0":
@@ -119,16 +148,15 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
 
             rc_push, push_out = _git(vault, push_args, timeout=NET_TIMEOUT_S)
             if rc_push != 0:
-                first = push_out.splitlines()[0] if push_out else f"exit {rc_push}"
-                if rc_up != 0:
-                    print(
-                        f"vault-sync: no upstream set and initial `git {' '.join(push_args)}` failed ({first}); "
-                        f"check SSH key or `gh auth setup-git`",
-                        file=sys.stderr,
-                    )
-                else:
-                    log(f"offline or push failed ({first}); local commits safe")
-                return 0
+                first = _summary(push_out, rc_push)
+                if _looks_offline(rc_push, push_out):
+                    log(f"offline ({first}); local commits safe")
+                    return 0
+                # Auth expired, push rejected, wrong remote: fail loudly so the timer unit shows failed
+                # instead of logging "offline" for weeks while nothing is backed up.
+                hint = "check SSH key or `gh auth setup-git`" if rc_up != 0 else "local commits safe, fix and re-run"
+                print(f"vault-sync: `git {' '.join(push_args)}` failed ({first}); {hint}", file=sys.stderr)
+                return 1
             log("pushed to remote")
             return 0
         finally:

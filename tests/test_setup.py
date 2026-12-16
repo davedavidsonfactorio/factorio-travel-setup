@@ -428,8 +428,11 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
             cmd_c, env_c = cr_mod.reviewer_command("claude", None)
             assert "CLAUDECODE" not in env_c
             assert "--disable-slash-commands" in cmd_c
+            assert "--strict-mcp-config" in cmd_c
+            assert cmd_c[cmd_c.index("--setting-sources") + 1] == ""
             cmd_g, _ = cr_mod.reviewer_command("gemini", None)
-            assert "--approval-mode" in cmd_g and "plan" in cmd_g
+            assert cmd_g[cmd_g.index("--approval-mode") + 1] == "plan"
+            assert cmd_g[cmd_g.index("-e") + 1] == "none" and "--skip-trust" in cmd_g
         finally:
             os.environ["PATH"] = old_path
     finally:
@@ -479,6 +482,13 @@ def test_factorio_run_lua_check_traceback_and_timeout(tmp_path: Path):
     assert "2.x-storage" in r_chk.stdout
     assert "sandbox" not in r_chk.stdout
     assert "comment mentioning" not in r_chk.stdout
+
+    # Bare `global` (1.x init idiom, pairs(global)) is flagged; fields and table keys are not
+    fr_chk = _load_script("factorio_run_chk", REPO / "bin" / "factorio-run")
+    for code in ("global = global or {}", "if not global then", "for k, v in pairs(global) do", "local g = global"):
+        assert fr_chk._uses_global(code), code
+    for code in ("local t = { global = true }", "x.global = 1", "obj:global()", "local globals = 1", "t = {a=1, global = 2}"):
+        assert not fr_chk._uses_global(code), code
 
     # Sandbox-forbidden os.time / math.randomseed must fail with exit 1
     (mod_dir / "bad.lua").write_text("local t = os.time()" + NL + "math.randomseed(1)" + NL, encoding="utf-8")
@@ -626,7 +636,12 @@ def test_lab_skills_and_shim(tmp_path: Path):
 
 def test_bootstrap_apt_line_continues():
     text = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
-    assert "BASE_PKGS=(" in text and 'sudo apt-get install -y -qq "${BASE_PKGS[@]}"' in text
+    assert "BASE_PKGS=(" in text and '"${APT[@]}" install -y -qq "${BASE_PKGS[@]}"' in text
+    # Every apt-get call waits for the dpkg lock (unattended-upgrades on a fresh install)
+    assert "DPkg::Lock::Timeout" in text
+    for line in text.splitlines():
+        if "apt-get" in line and not line.lstrip().startswith(("#", "echo")):
+            assert "DPkg::Lock::Timeout" in line, line
     assert "factorio-agent-lab.git" in text
 
 
@@ -640,7 +655,8 @@ def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: P
     t2, rest2 = fr_mod._split_timeout(["--timeout", "60", "-b", "-P", "sprite.py", "--", "--timeout", "10"], default_timeout=0)
     assert t2 == 60 and rest2 == ["-b", "-P", "sprite.py", "--", "--timeout", "10"]
 
-    # Stub gemini that rejects --approval-mode on first attempt and succeeds without it
+    # Stub gemini that rejects --approval-mode (old CLI): cross-review must refuse, never rerun without it.
+    marker = tmp_path / "gemini-ran-unsandboxed"
     stub_g = tmp_path / ".local" / "bin" / "gemini"
     stub_g.write_text(
         NL.join([
@@ -648,6 +664,7 @@ def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: P
             "case \"$*\" in",
             "  *--approval-mode*) echo \"Invalid values: approval-mode\" >&2; exit 1 ;;",
             "esac",
+            f"touch {marker}",
             "cat >/dev/null",
             "echo \"Verdict: OK\"",
             "",
@@ -661,8 +678,9 @@ def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: P
         [str(tmp_path / ".local" / "bin" / "cross-review"), "--kind", "doc", "--goal", "test", "--file", str(sample)],
         env=env, capture_output=True, text=True,
     )
-    assert r.returncode == 0, r.stderr
-    assert "Verdict: OK" in r.stdout
+    assert r.returncode == 4, r.stderr
+    assert "rejected a sandbox flag" in r.stderr
+    assert not marker.exists()
 
 
 def test_vault_sync_sets_upstream_on_first_push(tmp_path: Path):
@@ -824,3 +842,40 @@ def test_voice_profile_config_recall_and_preservation(tmp_path: Path):
     assert Path(r_cust.stdout.strip()) == custom_vp
     st_cust = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert "voice    : present (never" in st_cust.stdout
+
+
+def test_vault_sync_fails_loudly_on_rejected_push_but_not_offline(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    vault = tmp_path / "vault"
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    hook = bare / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh" + NL + "echo 'denied by policy' >&2" + NL + "exit 1" + NL, encoding="utf-8")
+    hook.chmod(0o755)
+    subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(vault), "remote", "add", "origin", str(bare)], check=True)
+    r = subprocess.run([str(tmp_path / ".local" / "bin" / "vault-sync")], env=env, capture_output=True, text=True)
+    assert r.returncode == 1, r.stdout
+    assert "failed" in r.stderr and "denied by policy" in r.stderr
+
+    vs_mod = _load_script("vault_sync_mod", REPO / "bin" / "vault-sync")
+    assert vs_mod._looks_offline(128, "ssh: Could not resolve hostname github.com: nodename nor servname")
+    assert vs_mod._looks_offline(124, "timed out after 20s")
+    assert not vs_mod._looks_offline(128, "remote: Permission to x/y.git denied to z. fatal: unable to access")
+    assert not vs_mod._looks_offline(1, "! [rejected] main -> main (non-fast-forward)")
+
+
+def test_vault_seed_ships_gitignore_and_respects_skip(tmp_path: Path):
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    gi = tmp_path / "vault" / ".gitignore"
+    assert gi.is_file() and ".obsidian/workspace.json" in gi.read_text(encoding="utf-8")
+
+    env2 = _env(tmp_path / "h2")
+    env2["WB_SKIP_VAULT_SEED"] = "1"
+    (tmp_path / "h2").mkdir()
+    subprocess.run([str(REPO / "install.sh")], env=env2, check=True, capture_output=True)
+    assert not (tmp_path / "h2" / "vault").exists()

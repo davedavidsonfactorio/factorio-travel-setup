@@ -32,8 +32,8 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 ## What you get
 
 - **Cross-family second-opinion reviews (`cross-review` + `review-gate`) — $0 API cost:**
-  - From Claude Code -> runs headless `gemini -p --approval-mode plan -o text` (with automatic fallback if a CLI version lacks `--approval-mode`) on your personal Gemini subscription.
-  - From Gemini CLI -> runs headless `claude -p --tools "" --disable-slash-commands` on your personal Claude subscription.
+  - From Claude Code -> runs headless `gemini -p --approval-mode plan --skip-trust -e none` in an empty temp dir, no extensions or MCP servers (refuses, never runs unsandboxed, on a CLI too old for these flags) on your personal Gemini subscription.
+  - From Gemini CLI -> runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks on your personal Claude subscription.
   - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create` / `gh issue create`.
 - **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.

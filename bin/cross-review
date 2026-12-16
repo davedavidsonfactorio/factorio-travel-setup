@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import sys
 import time
 from typing import List, Optional, Tuple
@@ -151,6 +152,11 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
             exe,
             "-p", "Review the material provided on stdin and follow the instructions exactly.",
             "--approval-mode", "plan",
+            # The reviewer runs in an empty temp dir (see run_reviewer); trust it so plan mode is not
+            # overridden, and load no extensions or MCP servers: review text arrives on stdin only.
+            "--skip-trust",
+            "-e", "none",
+            "--allowed-mcp-server-names", "__none__",
             "-o", "text",
         ]
         if model:
@@ -163,6 +169,10 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         cmd = [
             exe, "-p",
             "--tools", "",
+            # --tools "" only drops built-ins: also load no MCP servers and no user/project settings (hooks),
+            # so a prompt-injected diff cannot reach Slack/Gmail/etc. in an unattended -p run.
+            "--strict-mcp-config",
+            "--setting-sources", "",
             "--no-session-persistence",
             "--disable-slash-commands",
             "--output-format", "text",
@@ -266,24 +276,28 @@ def main(argv: List[str]) -> int:
         return 4
 
     t0 = time.monotonic()
-    try:
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, env=env, timeout=REVIEW_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
-        return 4
+    # Empty working dir: the reviewer gets everything on stdin and has no repo or home files to read.
+    with tempfile.TemporaryDirectory(prefix="cross-review-") as sandbox:
+        try:
+            r = subprocess.run(
+                cmd, input=prompt, capture_output=True, text=True, env=env, cwd=sandbox, timeout=REVIEW_TIMEOUT_S
+            )
+        except subprocess.TimeoutExpired:
+            print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
+            return 4
 
-    if r.returncode != 0 and reviewer == "gemini" and "--approval-mode" in cmd:
+    if r.returncode != 0:
         err_low = ((r.stderr or "") + (r.stdout or "")).lower()
-        if "approval-mode" in err_low or "invalid values" in err_low or "unknown argument" in err_low:
-            idx = cmd.index("--approval-mode")
-            fallback_cmd = cmd[:idx] + cmd[idx + 2:]
-            try:
-                r = subprocess.run(
-                    fallback_cmd, input=prompt, capture_output=True, text=True, env=env, timeout=REVIEW_TIMEOUT_S
-                )
-            except subprocess.TimeoutExpired:
-                print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
-                return 4
+        if "unknown argument" in err_low or "invalid values" in err_low or "unknown option" in err_low:
+            # Never retry without the read-only flags: an old CLI gets refused, not run unconstrained.
+            detail = (r.stderr or r.stdout or "").strip()[:300]
+            print(
+                f"cross-review unavailable: {reviewer} CLI rejected a sandbox flag or --model value; upgrade it "
+                f"(npm install -g {'@google/gemini-cli' if reviewer == 'gemini' else '@anthropic-ai/claude-code'}): "
+                f"{detail}",
+                file=sys.stderr,
+            )
+            return 4
 
     elapsed = time.monotonic() - t0
     if r.returncode != 0:

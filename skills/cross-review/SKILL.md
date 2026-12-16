@@ -6,8 +6,8 @@ description: Second-opinion review by the opposite model family using your perso
 # Cross-Family Review Loop
 
 Another model family reviews your work before the user sees it:
-- From **Claude Code**: runs headless `gemini -p --approval-mode plan -o text` (your personal Gemini subscription).
-- From **Gemini CLI**: runs headless `claude -p --tools "" --disable-slash-commands` (your personal Claude subscription).
+- From **Claude Code**: runs headless `gemini -p --approval-mode plan --skip-trust -e none` in an empty temp dir, no extensions or MCP servers (your personal Gemini subscription).
+- From **Gemini CLI**: runs headless `claude -p --tools "" --strict-mcp-config --setting-sources ""` in an empty temp dir, no MCP servers or settings hooks (your personal Claude subscription).
 
 ## When to run
 

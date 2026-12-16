@@ -203,6 +203,10 @@ CLAUDE_ALLOW = [
 
 
 def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) -> None:
+    if os.environ.get("WB_SKIP_VAULT_SEED") and not vault_dir.exists():
+        # bootstrap's vault clone failed: keep ~/vault absent so the retry `git clone` can create it.
+        print(f"  skip vault seed: {vault_dir} absent and WB_SKIP_VAULT_SEED set (clone your vault, then re-run install.sh)")
+        return
     tmpl = REPO / "vault-template"
     for sub in ("Log", "Projects", "Plans", "Templates"):
         d = vault_dir / sub
@@ -211,7 +215,7 @@ def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) ->
                 print(f"  [dry] mkdir {d}")
             else:
                 d.mkdir(parents=True, exist_ok=True)
-    for rel in ("Open Threads.md", "Templates/Project.md"):
+    for rel in ("Open Threads.md", "Templates/Project.md", ".gitignore"):
         dst = vault_dir / rel
         if not dst.exists():
             _place(tmpl / rel, dst, symlink=False, executable=False, dry=dry)

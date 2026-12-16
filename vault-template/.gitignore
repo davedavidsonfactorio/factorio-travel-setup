@@ -1,0 +1,9 @@
+# Obsidian per-device UI state: changes on every note open, causes vault-sync churn and rebase conflicts
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/workspaces.json
+.obsidian/cache
+.trash/
+*.tmp
+*.swp
+.DS_Store

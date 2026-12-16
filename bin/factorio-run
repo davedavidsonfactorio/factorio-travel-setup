@@ -59,7 +59,19 @@ DEFAULT_DLC_DISABLED = ("space-age", "quality", "elevated-rails", "recycler")
 
 # Static checks for Factorio 1.1 -> 2.1 migration and unavailable sandbox stdlib APIs.
 # Note: Factorio replaces `math.random` with its own deterministic RNG, so `math.random` is valid.
-_GLOBAL_USE = re.compile(r"(?<![.\w])global\s*(?:\.|\[)")
+# Any bare `global` identifier (global.x, global[k], `global = global or {}`, pairs(global)), but not
+# fields (foo.global, obj:global) and not a table-constructor key on the same line (`{ global = true }`).
+_GLOBAL_USE = re.compile(r"(?<![.:\w])global(?!\w)")
+_TABLE_KEY_BEFORE = re.compile(r"[{,]\s*$")
+_ASSIGN_AFTER = re.compile(r"\s*=(?!=)")
+
+
+def _uses_global(code: str) -> bool:
+    for m in _GLOBAL_USE.finditer(code):
+        if _TABLE_KEY_BEFORE.search(code[: m.start()]) and _ASSIGN_AFTER.match(code, m.end()):
+            continue
+        return True
+    return False
 _SANDBOX_FORBIDDEN = re.compile(r"(?<![.\w])(?:math\.randomseed|os\.[A-Za-z_]\w*|io\.[A-Za-z_]\w*)\b")
 
 
@@ -405,7 +417,7 @@ def cmd_lua_check(argv: List[str]) -> int:
             for lineno, code in enumerate(stripped_lines, 1):
                 if not code.strip():
                     continue
-                if _GLOBAL_USE.search(code):
+                if _uses_global(code):
                     warnings += 1
                     print(f"WARN  [2.x-storage]: {fpath}:{lineno}: uses `global` (Factorio 2.x uses `storage`)")
                 m_sb = _SANDBOX_FORBIDDEN.search(code)
