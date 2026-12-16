@@ -2,6 +2,33 @@
 
 Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Claude Code** + **Gemini CLI** subscriptions (zero API keys, zero macOS/work dependencies).
 
+## One-command full Ubuntu setup
+
+Run this on your Ubuntu laptop and everything — **Orca**, **Claude Code**, **Gemini CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
+
+```bash
+git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
+cd ~/code/factorio-travel-setup
+./bootstrap-ubuntu.sh
+```
+
+Opt out of any piece with `--skip-orca`, `--skip-factorio`, `--skip-blender`, `--skip-systemd`, or `--skip-node`.
+
+For unattended `vault-sync` pushes to a private vault repo, sign in to GitHub (`gh auth login && gh auth setup-git`, or add your SSH key) and clone your vault:
+
+```bash
+git clone git@github.com:davedavidsonfactorio/factorio-vault.git ~/vault
+# or pass --vault-repo git@github.com:davedavidsonfactorio/factorio-vault.git to bootstrap-ubuntu.sh
+```
+
+Or if packages/CLIs are already installed and you only want the hooks, helpers, and skills:
+
+```bash
+./install.sh            # install for Claude Code + Gemini CLI
+./install.sh check      # verify tools, vault, Factorio binary, cross-review
+./install.sh uninstall  # cleanly revert everything (keeps ~/vault & config)
+```
+
 ## What you get
 
 - **Cross-family second-opinion reviews (`cross-review` + `review-gate`) — $0 API cost:**
@@ -11,8 +38,11 @@ Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenar
 - **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
   - `factorio-run test-load <mod-dir>` & `factorio-run bench <mod-dir> --save <file.zip>`: isolated sandbox `--create` and `--benchmark` (never touches real saves/mods; auto-disables DLC when `! space-age`).
-  - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, clean SIGINT/SIGTERM process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
+  - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` for 2x–3x faster sprite sheets.
+- **Workspaces (`orca` + `wt` fallback):**
+  - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`) and links the `orca` CLI into `~/.local/bin/orca`.
+  - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.
 - **SQLite FTS5 memory injection (`memory-inject.py` + `memory-stale`):**
   - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.
 - **Offline-safe Obsidian personal vault (`~/vault`):**
@@ -20,32 +50,7 @@ Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenar
 - **Tokenmaxxing & < 2 ms hook fast-paths:**
   - Lean `AGENTS.md` (zero work/cloud bloat -> small startup context).
   - POSIX shell fast-path wrappers (`wait-guard.sh`, `review-gate.sh`, `helper-hint.sh`) skip Python startup on 95%+ of Bash calls (< 2 ms on Ubuntu `dash` vs ~80 ms each).
-  - `wait-for` + `wait-guard` (strips data-only heredocs while still blocking executed `bash <<EOF` loops) + `hook-timings` + `wb-status` cockpit.
-- **Workspaces (`orca` or `wt`):**
-  - Uses Orca if installed on Ubuntu; otherwise includes `wt` (`git worktree` + `tmux` + dirty-state status cards).
-
-## Quickstart on Ubuntu
-
-```bash
-git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
-cd ~/code/factorio-travel-setup
-./bootstrap-ubuntu.sh --with-factorio --with-blender --systemd
-```
-
-For unattended `vault-sync` pushes to a private vault repo, configure an SSH key (or run `gh auth login && gh auth setup-git`) and clone your vault:
-
-```bash
-git clone git@github.com:davedavidsonfactorio/factorio-vault.git ~/vault
-# or pass --vault-repo git@github.com:davedavidsonfactorio/factorio-vault.git to bootstrap-ubuntu.sh
-```
-
-Or if packages/CLIs are already installed:
-
-```bash
-./install.sh            # install for Claude Code + Gemini CLI
-./install.sh check      # verify tools, vault, Factorio binary, cross-review
-./install.sh uninstall  # cleanly revert everything (keeps ~/vault & config)
-```
+  - `wait-for` + `wait-guard` (strips data-only heredocs while still blocking executed `bash <<EOF` / `tee >(bash) <<EOF` loops) + `hook-timings` + `wb-status` cockpit.
 
 ## Personal subscriptions
 
@@ -63,7 +68,8 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
-- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, vault sync, worktrees, hooks, reviews)
+- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, Orca, vault sync, worktrees, hooks, reviews)
+- `orca-install-ubuntu` — install or update Orca desktop + CLI `.deb` on Ubuntu
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)
 - `vault-sync` — offline-safe commit + pull --rebase + push for `~/vault`

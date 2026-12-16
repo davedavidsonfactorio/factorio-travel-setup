@@ -60,13 +60,11 @@ factorio-run bench mod/my-mod --save baseline.zip --ticks 1000 --runs 3
 factorio-run bench mod/my-mod --scenario my-mod/my-scenario --ticks 1000 --runs 3
 
 # 4. Native Factorio 2.1 headless scenario test (exits 0 when script.finish_test(true) is called)
-factorio-run factorio --timeout 180 -c "$TMP/config.ini" --mod-directory "$TMP/mods" \
-  --test-scenario my-mod/my-scenario --test-arg test --test-ticks 3600
+factorio-run factorio --timeout 180 -c "$TMP/config.ini" --mod-directory "$TMP/mods" --test-scenario my-mod/my-scenario --test-arg test --test-ticks 3600
 
 # 5. Manual scenario -> save + UPS benchmark
 factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" --scenario2map my-mod/my-scenario
-factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" \
-  --benchmark "$SAVE" --benchmark-ticks 1000 --benchmark-runs 3
+factorio-run factorio -c "$TMP/config.ini" --mod-directory "$TMP/mods" --benchmark "$SAVE" --benchmark-ticks 1000 --benchmark-runs 3
 ```
 
 ## Calibrated Blender ortho sprites (NVIDIA OptiX/CUDA optimized)

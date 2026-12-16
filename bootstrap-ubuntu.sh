@@ -1,71 +1,91 @@
 #!/usr/bin/env bash
 # One-shot Ubuntu bootstrap for Factorio 2.1 agentic mod development.
-# Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd] [--vault-repo <git-url>]
+# Installs EVERYTHING by default: base tools, Node 22 + Claude Code + Gemini CLI, Orca (.deb),
+# official Blender (NVIDIA OptiX/CUDA), Factorio 2.1 headless, workbench hooks/skills, and systemd vault timer.
+#
+# Usage:
+#   ./bootstrap-ubuntu.sh [--vault-repo <git-url>]
+#                         [--skip-orca] [--skip-factorio] [--skip-blender] [--skip-systemd] [--skip-node]
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-WITH_FACTORIO=0
-WITH_BLENDER=0
-WITH_SYSTEMD=0
+WITH_ORCA=1
+WITH_FACTORIO=1
+WITH_BLENDER=1
+WITH_SYSTEMD=1
+WITH_NODE=1
 VAULT_REPO=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --with-orca) WITH_ORCA=1; shift ;;
     --with-factorio) WITH_FACTORIO=1; shift ;;
     --with-blender) WITH_BLENDER=1; shift ;;
-    --systemd) WITH_SYSTEMD=1; shift ;;
+    --systemd|--with-systemd) WITH_SYSTEMD=1; shift ;;
+    --skip-orca) WITH_ORCA=0; shift ;;
+    --skip-factorio) WITH_FACTORIO=0; shift ;;
+    --skip-blender) WITH_BLENDER=0; shift ;;
+    --skip-systemd) WITH_SYSTEMD=0; shift ;;
+    --skip-node) WITH_NODE=0; shift ;;
     --vault-repo)
       [ $# -ge 2 ] || { echo "--vault-repo requires a git URL" >&2; exit 2; }
       VAULT_REPO="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: ./bootstrap-ubuntu.sh [--with-factorio] [--with-blender] [--systemd] [--vault-repo <git-url>]"
+      echo "Usage: ./bootstrap-ubuntu.sh [--vault-repo <git-url>] [--skip-orca] [--skip-factorio] [--skip-blender] [--skip-systemd] [--skip-node]"
       exit 0 ;;
     *)
       echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
 
-echo "==> Installing Ubuntu base packages..."
+echo "==> [1/7] Installing Ubuntu base packages..."
 sudo apt-get update -qq
-sudo apt-get install -y -qq \
-  git curl xz-utils jq tmux ripgrep fzf \
-  python3 python3-pip python3-venv python3-pil python3-pytest \
+BASE_PKGS=(
+  git curl ca-certificates gnupg xz-utils jq tmux ripgrep fzf
+  python3 python3-pip python3-venv python3-pil python3-pytest
   lua5.2
+)
+sudo apt-get install -y -qq "${BASE_PKGS[@]}"
 
-# Optional Lua static linter (not in every minimal apt mirror)
+# Optional packages (not present in every minimal apt mirror)
 sudo apt-get install -y -qq luacheck 2>/dev/null || true
-
-if [ "$WITH_BLENDER" = "1" ]; then
-  echo "==> Installing Blender (official build for full NVIDIA OptiX/CUDA Cycles support)..."
-  if command -v snap >/dev/null 2>&1; then
-    sudo snap install blender --classic || sudo apt-get install -y -qq blender
-  else
-    echo "    Note: snap not found; installing apt blender (if OptiX/CUDA is missing, download official tarball from blender.org)."
-    sudo apt-get install -y -qq blender
-  fi
-fi
-
-if command -v nvidia-smi >/dev/null 2>&1; then
-  echo "==> NVIDIA GPU detected:"
-  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader || true
-fi
-
 if ! command -v gh >/dev/null 2>&1; then
-  echo "==> Note: GitHub CLI (gh) not found. Install via: sudo apt-get install -y gh"
+  sudo apt-get install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
 fi
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "==> Note: Node.js not found (needed for Claude Code & Gemini CLI)."
-  echo "    Install Node 22 LTS, then run:"
-  echo "      npm install -g @anthropic-ai/claude-code @google/gemini-cli"
-else
-  if ! command -v claude >/dev/null 2>&1; then
-    echo "==> Installing Claude Code CLI..."
-    npm install -g @anthropic-ai/claude-code || true
+# Ensure ~/.local/bin is in PATH now and for future shells
+mkdir -p "$HOME/.local/bin"
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
+  if [ -f "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
+    printf '
+export PATH="$HOME/.local/bin:$PATH"
+' >> "$rc"
   fi
-  if ! command -v gemini >/dev/null 2>&1; then
-    echo "==> Installing Gemini CLI..."
-    npm install -g @google/gemini-cli || true
+done
+export PATH="$HOME/.local/bin:$PATH"
+
+echo "==> [2/7] Setting up Node.js + Claude Code + Gemini CLI..."
+if [ "$WITH_NODE" = "1" ]; then
+  NODE_MAJOR="$(node -v 2>/dev/null | sed -E 's/^v([0-9]+).*/\1/' || echo 0)"
+  if [ "${NODE_MAJOR:-0}" -lt 20 ]; then
+    echo "    Installing Node.js 22 LTS (NodeSource)..."
+    curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - >/dev/null
+    sudo apt-get install -y -qq nodejs
+  fi
+  if command -v npm >/dev/null 2>&1; then
+    # Use ~/.local as user npm global prefix when system prefix isn't writable, avoiding sudo npm
+    NPM_PREFIX="$(npm config get prefix 2>/dev/null || echo /usr)"
+    if [ ! -w "$NPM_PREFIX" ] && [ ! -w "$NPM_PREFIX/lib/node_modules" ]; then
+      npm config set prefix "$HOME/.local"
+    fi
+    if ! command -v claude >/dev/null 2>&1; then
+      echo "    Installing Claude Code CLI..."
+      npm install -g @anthropic-ai/claude-code || echo "WARN: claude install failed; retry with 'npm install -g @anthropic-ai/claude-code'" >&2
+    fi
+    if ! command -v gemini >/dev/null 2>&1; then
+      echo "    Installing Gemini CLI..."
+      npm install -g @google/gemini-cli || echo "WARN: gemini install failed; retry with 'npm install -g @google/gemini-cli'" >&2
+    fi
   fi
 fi
 
@@ -78,16 +98,6 @@ if [ -n "$VAULT_REPO" ] && [ ! -d "$HOME/vault" ]; then
   fi
 fi
 
-# Ensure ~/.local/bin is in PATH for bash/zsh
-for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
-  if [ -f "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
-    printf '
-export PATH="$HOME/.local/bin:$PATH"
-' >> "$rc"
-  fi
-done
-export PATH="$HOME/.local/bin:$PATH"
-
 LAB_DIR="${FACTORIO_AGENT_LAB_DIR:-$HOME/code/factorio-agent-lab}"
 if [ ! -d "$LAB_DIR/.git" ]; then
   echo "==> Cloning factorio-agent-lab (workbench + scenario sandbox) into $LAB_DIR..."
@@ -98,31 +108,60 @@ else
   git -C "$LAB_DIR" pull --ff-only || echo "    pull skipped (local changes?)"
 fi
 
-echo "==> Installing factorio-travel-setup..."
+echo "==> [3/7] Installing factorio-travel-setup workbench..."
 if [ "$WITH_SYSTEMD" = "1" ]; then
   "$DIR/install.sh" --systemd
 else
   "$DIR/install.sh"
 fi
 
+if [ "$WITH_ORCA" = "1" ]; then
+  echo "==> [4/7] Installing Orca desktop + CLI..."
+  if ! "$HOME/.local/bin/orca-install-ubuntu" latest; then
+    echo "WARN: Orca install failed (offline?); falling back to built-in 'wt' worktree manager. Retry later with 'orca-install-ubuntu'." >&2
+  fi
+else
+  echo "==> [4/7] Skipping Orca (--skip-orca); built-in 'wt' worktree manager is ready."
+fi
+
+if [ "$WITH_BLENDER" = "1" ]; then
+  echo "==> [5/7] Installing Blender (official build for NVIDIA OptiX/CUDA Cycles)..."
+  if command -v blender >/dev/null 2>&1; then
+    echo "    Blender already installed: $(blender --version | head -n 1)"
+  elif command -v snap >/dev/null 2>&1; then
+    sudo snap install blender --classic || sudo apt-get install -y -qq blender
+  else
+    echo "    Note: snap not found; installing apt blender (for OptiX/CUDA kernels, prefer blender.org tarball)."
+    sudo apt-get install -y -qq blender
+  fi
+  if command -v blender >/dev/null 2>&1; then
+    "$HOME/.local/bin/blender-gpu-check" || true
+  fi
+else
+  echo "==> [5/7] Skipping Blender (--skip-blender)."
+fi
+
 if [ "$WITH_FACTORIO" = "1" ]; then
-  echo "==> Downloading Factorio 2.1 Linux headless server..."
-  "$HOME/.local/bin/factorio-fetch-headless" latest
+  echo "==> [6/7] Installing Factorio 2.1 Linux headless server..."
+  if "$HOME/.local/bin/factorio-run" which >/dev/null 2>&1; then
+    echo "    Factorio already present: $("$HOME/.local/bin/factorio-run" which)"
+  else
+    "$HOME/.local/bin/factorio-fetch-headless" latest || echo "WARN: Factorio download failed; retry with 'factorio-fetch-headless'." >&2
+  fi
+else
+  echo "==> [6/7] Skipping Factorio headless (--skip-factorio)."
 fi
 
-if [ "$WITH_BLENDER" = "1" ] && command -v blender >/dev/null 2>&1; then
-  echo "==> Probing Blender Cycles GPU backend..."
-  "$HOME/.local/bin/blender-gpu-check" || true
-fi
-
-echo "==> Running doctor check..."
+echo "==> [7/7] Running health check & cockpit..."
 "$DIR/install.sh" check || true
+echo ""
+"$HOME/.local/bin/wb-status" || true
 
 echo ""
-echo "Next steps:"
-echo "  1. Sign in to personal Claude Code:  claude"
-echo "  2. Sign in to personal Gemini CLI:   gemini"
-echo "  3. Sign in to GitHub for vault-sync: gh auth login && gh auth setup-git  (or configure SSH key)"
-echo "  4. Check workbench status anytime:   wb-status"
-echo "  5. Check the lab:                   lab test --all   (needs --with-factorio or Steam Factorio)"
-echo "  5. If using Steam Factorio instead of headless, it is auto-detected from ~/.local/share/Steam/..."
+echo "All installed! Only sign-ins left:"
+echo "  1. Personal Claude Code:  claude"
+echo "  2. Personal Gemini CLI:   gemini"
+echo "  3. GitHub (+ vault-sync): gh auth login && gh auth setup-git   (or SSH key)"
+echo "  4. Launch Orca desktop:   orca-ide   (or use 'orca' / 'wt' from terminal)"
+echo "  5. Check the lab:         lab test --all"
+echo "  6. Check status anytime:  wb-status"

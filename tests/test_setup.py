@@ -46,11 +46,17 @@ def test_shell_scripts_syntax():
         REPO / "install.sh",
         REPO / "bin" / "factorio-fetch-headless",
         REPO / "bin" / "blender-gpu-check",
+        REPO / "bin" / "orca-install-ubuntu",
         REPO / "hooks" / "daily-log-stop.sh",
     ]
     for s in bash_scripts:
         r = subprocess.run(["bash", "-n", str(s)], capture_output=True, text=True)
         assert r.returncode == 0, f"bash -n failed for {s}: {r.stderr}"
+
+    # Guard against accidental stripped line-continuation backslashes on apt-get install
+    bs = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
+    for ln in bs.splitlines():
+        assert not ln.strip().endswith("apt-get install -y -qq"), f"empty apt-get install line: {ln}"
 
     sh_scripts = [
         REPO / "hooks" / "review-gate.sh",
@@ -101,6 +107,7 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert (tmp_path / ".local" / "bin" / "vault-log").is_file()
     assert (tmp_path / ".local" / "bin" / "vault-sync").is_file()
     assert (tmp_path / ".local" / "bin" / "wb-status").is_file()
+    assert (tmp_path / ".local" / "bin" / "orca-install-ubuntu").is_file()
     assert (tmp_path / ".local" / "bin" / "wt").is_file()
     assert (tmp_path / ".claude" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "cross-review" / "SKILL.md").is_file()
@@ -612,7 +619,7 @@ def test_lab_skills_and_shim(tmp_path: Path):
 
 def test_bootstrap_apt_line_continues():
     text = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
-    assert "sudo apt-get install -y -qq \\\n  git curl" in text
+    assert "BASE_PKGS=(" in text and 'sudo apt-get install -y -qq "${BASE_PKGS[@]}"' in text
     assert "factorio-agent-lab.git" in text
 
 

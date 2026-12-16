@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Install or update Orca desktop + `orca` CLI on Ubuntu/Debian from official GitHub Releases (stablyai/orca).
+# Usage: orca-install-ubuntu [version|latest]
+set -euo pipefail
+
+VERSION="${1:-latest}"
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "orca-install-ubuntu: Linux/Ubuntu only (on macOS install from https://github.com/stablyai/orca/releases)" >&2
+  exit 1
+fi
+
+ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+case "$ARCH" in
+  amd64|x86_64) DEB_ARCH="amd64" ;;
+  arm64|aarch64) DEB_ARCH="arm64" ;;
+  *)
+    echo "orca-install-ubuntu: unsupported architecture '$ARCH' (expected amd64 or arm64)" >&2
+    exit 1 ;;
+esac
+
+if [ "$VERSION" = "latest" ]; then
+  API_URL="https://api.github.com/repos/stablyai/orca/releases/latest"
+else
+  TAG="${VERSION#v}"
+  API_URL="https://api.github.com/repos/stablyai/orca/releases/tags/v${TAG}"
+fi
+
+echo "==> Resolving Orca ${VERSION} (${DEB_ARCH}) release..."
+DEB_URL="$(curl -fsSL "$API_URL" | python3 -c '
+import json, sys
+arch = sys.argv[1]
+data = json.load(sys.stdin)
+for a in data.get("assets", []):
+    name = a.get("name", "")
+    if name.startswith("orca-ide_") and name.endswith(f"_{arch}.deb"):
+        print(a["browser_download_url"])
+        sys.exit(0)
+sys.exit(1)
+' "$DEB_ARCH")" || {
+  echo "orca-install-ubuntu: could not find orca-ide_*_${DEB_ARCH}.deb in release ${VERSION}" >&2
+  exit 1
+}
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+echo "==> Downloading ${DEB_URL}..."
+curl -fL --progress-bar "$DEB_URL" -o "$TMP/orca.deb"
+
+echo "==> Installing Orca .deb (resolving dependencies via apt)..."
+sudo apt-get install -y "$TMP/orca.deb"
+
+# Ensure `orca` CLI is reachable on ~/.local/bin if the .deb placed it inside app resources
+mkdir -p "$HOME/.local/bin"
+if ! command -v orca >/dev/null 2>&1; then
+  CLI_CANDIDATE=""
+  CLI_PATHS=(
+    /opt/Orca/resources/bin/orca
+    /usr/lib/orca-ide/resources/bin/orca
+    /usr/lib/orca/resources/bin/orca
+  )
+  for p in "${CLI_PATHS[@]}"; do
+    if [ -x "$p" ]; then
+      CLI_CANDIDATE="$p"
+      break
+    fi
+  done
+  if [ -z "$CLI_CANDIDATE" ] && command -v dpkg >/dev/null 2>&1; then
+    CLI_CANDIDATE="$(dpkg -L orca-ide 2>/dev/null | grep -E '/bin/orca$' | head -n 1 || true)"
+  fi
+  if [ -n "$CLI_CANDIDATE" ] && [ -x "$CLI_CANDIDATE" ]; then
+    ln -sf "$CLI_CANDIDATE" "$HOME/.local/bin/orca"
+    echo "==> Linked orca CLI -> $HOME/.local/bin/orca"
+  fi
+fi
+
+if command -v orca >/dev/null 2>&1; then
+  echo "==> Orca CLI ready: $(orca --version 2>/dev/null || echo 'installed')"
+else
+  echo "==> Orca desktop installed. Launch Orca once (or enable its CLI from Settings) so 'orca' is on PATH."
+fi
