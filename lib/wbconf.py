@@ -206,45 +206,56 @@ def codex_expected_hooks(hooks_dir: Path | str) -> List[Tuple[str, str, str]]:
     ]
 
 
+def _parse_codex_hook_states_fallback(text: str) -> Dict[str, Dict[str, Any]]:
+    """Conservative Python 3.9-3.10 fallback for [hooks.state.*] entries without tomllib."""
+    states: Dict[str, Dict[str, Any]] = {}
+    cur_key: Optional[str] = None
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("["):
+            header = s.split("#", 1)[0].strip()
+            m = re.match(r'^\[hooks\.state\."([^"]+)"\]$', header)
+            cur_key = m.group(1) if m else None
+            if cur_key is not None:
+                states.setdefault(cur_key, {})
+            continue
+        if cur_key is None or "=" not in s:
+            continue
+        k, v = [part.strip() for part in s.split("=", 1)]
+        if k == "trusted_hash":
+            qm = re.match(r'^"([^"]*)"(?:\s*(?:#.*)?)$', v) or re.match(r"^'([^']*)'(?:\s*(?:#.*)?)$", v)
+            states[cur_key]["trusted_hash"] = qm.group(1) if qm else ""
+        elif k == "enabled":
+            bare = v.split("#", 1)[0].strip().lower()
+            if bare == "false":
+                states[cur_key]["enabled"] = False
+            elif bare == "true":
+                states[cur_key]["enabled"] = True
+    return states
+
+
 def _load_codex_hook_states(config_toml: Path) -> Dict[str, Dict[str, Any]]:
     if not config_toml.is_file():
         return {}
     try:
-        import tomllib  # Python 3.11+
-        data = tomllib.loads(config_toml.read_text(encoding="utf-8"))
-        state = (data.get("hooks") or {}).get("state") or {}
-        if isinstance(state, dict):
-            return {k: v for k, v in state.items() if isinstance(k, str) and isinstance(v, dict)}
-        return {}
-    except ImportError:
-        pass
-    except (OSError, ValueError):
-        return {}
-    # Python 3.9-3.10 fallback without tomllib
-    states: Dict[str, Dict[str, Any]] = {}
-    cur_key: Optional[str] = None
-    try:
-        for raw in config_toml.read_text(encoding="utf-8", errors="replace").splitlines():
-            s = raw.strip()
-            if not s or s.startswith("#"):
-                continue
-            if s.startswith("["):
-                m = re.match(r'^\[hooks\.state\."([^"]+)"\]$', s)
-                cur_key = m.group(1) if m else None
-                if cur_key is not None:
-                    states.setdefault(cur_key, {})
-            elif cur_key is not None and "=" in s:
-                k, v = [part.strip() for part in s.split("=", 1)]
-                if k == "trusted_hash":
-                    states[cur_key]["trusted_hash"] = v.strip('"\'')
-                elif k == "enabled":
-                    if v.lower() == "false":
-                        states[cur_key]["enabled"] = False
-                    elif v.lower() == "true":
-                        states[cur_key]["enabled"] = True
+        raw_text = config_toml.read_text(encoding="utf-8")
     except OSError:
         return {}
-    return states
+    for mod_name in ("tomllib", "tomli"):
+        try:
+            mod = __import__(mod_name)
+            data = mod.loads(raw_text)
+            state = (data.get("hooks") or {}).get("state") or {}
+            if isinstance(state, dict):
+                return {k: v for k, v in state.items() if isinstance(k, str) and isinstance(v, dict)}
+            return {}
+        except ImportError:
+            continue
+        except ValueError:
+            return {}
+    return _parse_codex_hook_states_fallback(raw_text)
 
 
 def codex_hooks_trust_status(

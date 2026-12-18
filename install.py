@@ -282,16 +282,22 @@ def _harness_warnings(harnesses: List[str]) -> List[str]:
     return warns
 
 
-def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
-    orca_bin, _ = wbconf.find_orca_cli()
-    if not orca_bin:
-        return
+def _orca_skills_cmd(orca_bin: str, harnesses: List[str]) -> List[str]:
     agents = list(dict.fromkeys(h for h in harnesses if h in VALID_HARNESSES))
     cmd = [orca_bin, "skills", "install"]
     for sk in wbconf.ORCA_SKILLS:
         cmd.extend(["--skill", sk])
     if agents:
         cmd.extend(["--agent", ",".join(agents)])
+    return cmd
+
+
+def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
+    orca_bin, _ = wbconf.find_orca_cli()
+    if not orca_bin:
+        return
+    cmd = _orca_skills_cmd(orca_bin, harnesses)
+    retry_cmd = " ".join(_orca_skills_cmd("orca", harnesses))
     if dry:
         print(f"  [dry] {' '.join(cmd)}")
         return
@@ -301,14 +307,12 @@ def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
             raw = (r.stderr or "").strip() or (r.stdout or "").strip()
             detail = raw.splitlines()[0][:160] if raw else f"exit {r.returncode}"
             print(
-                f"WARN: orca skills install failed ({detail}); retry with "
-                f"'orca skills install --skill orca-cli --skill orchestration'",
+                f"WARN: orca skills install failed ({detail}); retry with '{retry_cmd}'",
                 file=sys.stderr,
             )
     except (OSError, subprocess.SubprocessError) as exc:
         print(
-            f"WARN: orca skills install failed ({exc}); retry with "
-            f"'orca skills install --skill orca-cli --skill orchestration'",
+            f"WARN: orca skills install failed ({exc}); retry with '{retry_cmd}'",
             file=sys.stderr,
         )
 
@@ -622,12 +626,13 @@ def cmd_check(_args) -> int:
 
     if orca_found:
         missing_orca = wbconf.missing_orca_skills(home(), harnesses)
+        retry_cmd = " ".join(_orca_skills_cmd("orca", harnesses))
         line(
             not missing_orca,
             "orca-skills",
             ", ".join(wbconf.ORCA_SKILLS)
             if not missing_orca
-            else f"missing {', '.join(missing_orca)} (run ./install.sh or orca skills install --skill orca-cli --skill orchestration)",
+            else f"missing {', '.join(missing_orca)} (run ./install.sh or {retry_cmd})",
             warn_only=True,
         )
 
@@ -671,9 +676,9 @@ def cmd_check(_args) -> int:
         line(
             hooks_trusted,
             "codex-hooks-trust",
-            f"{trusted_n}/{total_n} workbench hooks have trust entries in {codex_toml}"
+            f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml}"
             if hooks_trusted
-            else f"{trusted_n}/{total_n} workbench hooks have trust entries in {codex_toml} (run /hooks inside codex)",
+            else f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml} (run /hooks inside codex)",
             warn_only=True,
         )
         override = cd / "AGENTS.override.md"

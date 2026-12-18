@@ -109,9 +109,9 @@ def section_tools(cfg: Optional[dict] = None) -> List[str]:
             wbconf.codex_expected_hooks(hooks_dir),
         )
         if total_n > 0 and trusted_n == total_n:
-            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trusted")
+            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trust entries")
         else:
-            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trusted (run /hooks in codex)")
+            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trust entries (run /hooks in codex)")
     lines.append("  config   : " + "  ".join(cfg_bits))
     return lines
 

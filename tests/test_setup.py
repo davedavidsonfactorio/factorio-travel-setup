@@ -1482,13 +1482,13 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     ws = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert ws.returncode == 0, ws.stderr
     assert "orca     : 1.4.999" in ws.stdout and "skills: orca-cli, orchestration" in ws.stdout, ws.stdout
-    assert "git-identity:MISSING" in ws.stdout and "codex-hooks:0/6 trusted" in ws.stdout, ws.stdout
+    assert "git-identity:MISSING" in ws.stdout and "codex-hooks:0/6 trust entries" in ws.stdout, ws.stdout
 
     # Removing an Antigravity-linked Orca skill triggers warnings in check and wb-status
     (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").unlink()
     rc_miss = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc_miss.returncode == 0
-    assert "[WARN] orca-skills" in rc_miss.stdout and "orchestration" in rc_miss.stdout, rc_miss.stdout
+    assert "[WARN] orca-skills" in rc_miss.stdout and "orchestration" in rc_miss.stdout and "--agent antigravity,codex" in rc_miss.stdout, rc_miss.stdout
     ws_miss = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert "skills missing: orchestration" in ws_miss.stdout, ws_miss.stdout
 
@@ -1527,7 +1527,7 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     assert "[OK  ] git-identity" in rc_ok.stdout, rc_ok.stdout
     assert "[OK  ] codex-hooks-trust" in rc_ok.stdout and "6/6" in rc_ok.stdout, rc_ok.stdout
     ws_ok = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
-    assert "git-identity:ok" in ws_ok.stdout and "codex-hooks:6/6 trusted" in ws_ok.stdout, ws_ok.stdout
+    assert "git-identity:ok" in ws_ok.stdout and "codex-hooks:6/6 trust entries" in ws_ok.stdout, ws_ok.stdout
 
     # Explicitly disabling one workbench hook in config.toml drops trust back to 5/6 (WARN)
     (tmp_path / ".codex" / "config.toml").write_text(
@@ -1541,7 +1541,24 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     rc_dis = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert "[WARN] codex-hooks-trust" in rc_dis.stdout and "5/6" in rc_dis.stdout, rc_dis.stdout
 
-    # A failing `orca skills install` (including whitespace-only stderr) warns cleanly without crashing
+    # Fallback TOML parser handles inline comments conservatively (Python 3.9-3.10 path)
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbconf as wbconf_mod
+    parsed = wbconf_mod._parse_codex_hook_states_fallback(
+        NL.join([
+            '[hooks.state."/x/hooks.json:stop:0:0"] # header comment',
+            'trusted_hash = "sha256:ok" # hash comment',
+            "enabled = false # temporarily disabled",
+            '[hooks.state."/x/hooks.json:pre_tool_use:0:0"]',
+            'trusted_hash = "" # empty hash must stay empty',
+            "enabled = true # ok",
+            "",
+        ])
+    )
+    assert parsed["/x/hooks.json:stop:0:0"] == {"trusted_hash": "sha256:ok", "enabled": False}
+    assert parsed["/x/hooks.json:pre_tool_use:0:0"] == {"trusted_hash": "", "enabled": True}
+
+    # A failing `orca skills install` (including whitespace-only stderr) warns cleanly with scoped retry command
     for mode in ("error", "whitespace"):
         r_fail = subprocess.run(
             [str(REPO / "install.sh")],
@@ -1549,4 +1566,4 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
             capture_output=True, text=True,
         )
         assert r_fail.returncode == 0, r_fail.stdout + r_fail.stderr
-        assert "WARN:" in r_fail.stderr and "orca skills install" in r_fail.stderr, r_fail.stderr
+        assert "WARN:" in r_fail.stderr and "--agent antigravity,codex" in r_fail.stderr, r_fail.stderr
