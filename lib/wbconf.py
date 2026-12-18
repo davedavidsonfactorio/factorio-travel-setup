@@ -179,6 +179,123 @@ def missing_orca_skills(home_dir: Path | str, harnesses: Iterable[str]) -> List[
     return missing
 
 
+def git_global_identity() -> Tuple[str, str]:
+    """Return global git (user.name, user.email), or empty strings when unset."""
+    vals: List[str] = []
+    for key in ("user.name", "user.email"):
+        val = ""
+        try:
+            r = subprocess.run(["git", "config", "--global", "--get", key], capture_output=True, text=True, timeout=3)
+            if r.returncode == 0:
+                val = (r.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        vals.append(val)
+    return vals[0], vals[1]
+
+
+def codex_expected_hooks(hooks_dir: Path | str) -> List[Tuple[str, str, str]]:
+    hd = Path(hooks_dir)
+    return [
+        ("UserPromptSubmit", "", f"WB_HOOK_ADAPTER=codex {hd / 'memory-inject.py'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'memory-inject.py'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'helper-hint.sh'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'wait-guard.sh'}"),
+        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'review-gate.sh'}"),
+        ("Stop", "", str(hd / "daily-log-stop.sh")),
+    ]
+
+
+def _load_codex_hook_states(config_toml: Path) -> Dict[str, Dict[str, Any]]:
+    if not config_toml.is_file():
+        return {}
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(config_toml.read_text(encoding="utf-8"))
+        state = (data.get("hooks") or {}).get("state") or {}
+        if isinstance(state, dict):
+            return {k: v for k, v in state.items() if isinstance(k, str) and isinstance(v, dict)}
+        return {}
+    except ImportError:
+        pass
+    except (OSError, ValueError):
+        return {}
+    # Python 3.9-3.10 fallback without tomllib
+    states: Dict[str, Dict[str, Any]] = {}
+    cur_key: Optional[str] = None
+    try:
+        for raw in config_toml.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            if s.startswith("["):
+                m = re.match(r'^\[hooks\.state\."([^"]+)"\]$', s)
+                cur_key = m.group(1) if m else None
+                if cur_key is not None:
+                    states.setdefault(cur_key, {})
+            elif cur_key is not None and "=" in s:
+                k, v = [part.strip() for part in s.split("=", 1)]
+                if k == "trusted_hash":
+                    states[cur_key]["trusted_hash"] = v.strip('"\'')
+                elif k == "enabled":
+                    if v.lower() == "false":
+                        states[cur_key]["enabled"] = False
+                    elif v.lower() == "true":
+                        states[cur_key]["enabled"] = True
+    except OSError:
+        return {}
+    return states
+
+
+def codex_hooks_trust_status(
+    config_toml: Path | str,
+    hooks_json: Path | str,
+    expected_hooks: Iterable[Tuple[str, str, str]],
+) -> Tuple[int, int]:
+    """Count expected workbench hooks that have enabled trust entries in Codex config.toml."""
+    expected = list(expected_hooks)
+    total = len(expected)
+    hj = Path(hooks_json)
+    if not hj.is_file():
+        return 0, total
+    try:
+        doc = json.loads(hj.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0, total
+    hooks_map = doc.get("hooks") if isinstance(doc, dict) else None
+    if not isinstance(hooks_map, dict):
+        return 0, total
+
+    states = _load_codex_hook_states(Path(config_toml))
+    if not states:
+        return 0, total
+    path_variants = tuple(dict.fromkeys((str(hj), str(hj.resolve()))))
+
+    trusted = 0
+    for ev, matcher, cmd in expected:
+        ev_snake = re.sub(r"(?<!^)(?=[A-Z])", "_", ev).lower()
+        groups = hooks_map.get(ev) or []
+        slot: Optional[Tuple[int, int]] = None
+        for g_idx, g in enumerate(groups):
+            if not isinstance(g, dict) or (g.get("matcher") or "") != (matcher or ""):
+                continue
+            for h_idx, h in enumerate(g.get("hooks") or []):
+                if isinstance(h, dict) and h.get("command") == cmd:
+                    slot = (g_idx, h_idx)
+                    break
+            if slot is not None:
+                break
+        if slot is None:
+            continue
+        g_idx, h_idx = slot
+        for pfx in path_variants:
+            entry = states.get(f"{pfx}:{ev_snake}:{g_idx}:{h_idx}")
+            if isinstance(entry, dict) and bool(entry.get("trusted_hash")) and entry.get("enabled") is not False:
+                trusted += 1
+                break
+    return trusted, total
+
+
 def review_scope() -> str:
     """Pair Antigravity hooks and shells without a shared conversation ID."""
     import hashlib

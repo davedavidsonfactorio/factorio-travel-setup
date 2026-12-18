@@ -94,6 +94,25 @@ def section_tools(cfg: Optional[dict] = None) -> List[str]:
     for tool in tools:
         cli_parts.append(f"{tool}:{'ok' if _has_tool(tool) else '-'}")
     lines.append("  clis     : " + "  ".join(cli_parts))
+
+    cfg_bits: List[str] = []
+    g_name, g_email = wbconf.git_global_identity()
+    cfg_bits.append("git-identity:ok" if (g_name and g_email) else "git-identity:MISSING")
+    if "codex" in harnesses:
+        codex_home = os.path.expanduser(
+            str((cfg or {}).get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex")
+        )
+        hooks_dir = os.path.expanduser(wbconf.HOOKS_DIR)
+        trusted_n, total_n = wbconf.codex_hooks_trust_status(
+            os.path.join(codex_home, "config.toml"),
+            os.path.join(codex_home, "hooks.json"),
+            wbconf.codex_expected_hooks(hooks_dir),
+        )
+        if total_n > 0 and trusted_n == total_n:
+            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trusted")
+        else:
+            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trusted (run /hooks in codex)")
+    lines.append("  config   : " + "  ".join(cfg_bits))
     return lines
 
 

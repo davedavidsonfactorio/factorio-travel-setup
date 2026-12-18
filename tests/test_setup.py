@@ -1393,6 +1393,8 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     fake_bin.mkdir()
     orca_log = tmp_path / "orca-args.json"
     orca_bin = fake_bin / "orca"
+    # Present an excluded harness CLI on PATH to confirm install.sh honors configured harnesses only
+    _stub(fake_bin / "claude", "#!/bin/sh\nexit 0\n")
     _stub(
         orca_bin,
         NL.join([
@@ -1410,7 +1412,11 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
             "    print(json.dumps({'result': {'worktrees': []}}))",
             "    sys.exit(0)",
             "if args[:2] == ['skills', 'install']:",
-            "    if os.environ.get('ORCA_SKILLS_FAIL'):",
+            "    fail_mode = os.environ.get('ORCA_SKILLS_FAIL')",
+            "    if fail_mode == 'whitespace':",
+            "        print('   \\n  ', file=sys.stderr)",
+            "        sys.exit(1)",
+            "    if fail_mode:",
             "        print('simulated skill error', file=sys.stderr)",
             "        sys.exit(1)",
             "    log = os.environ.get('ORCA_STUB_LOG')",
@@ -1418,11 +1424,18 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
             "        Path(log).write_text(json.dumps(args), encoding='utf-8')",
             "    home = Path(os.environ['HOME'])",
             "    skills = [args[i + 1] for i in range(len(args) - 1) if args[i] == '--skill']",
+            "    agents = set(args[args.index('--agent') + 1].split(',')) if '--agent' in args else {'codex', 'antigravity', 'claude'}",
+            "    roots = [home / '.agents' / 'skills']",
+            "    if 'antigravity' in agents:",
+            "        roots.append(home / '.gemini' / 'config' / 'skills')",
+            "    if 'claude' in agents:",
+            "        roots.append(home / '.claude' / 'skills')",
+            "    ver = os.environ.get('ORCA_SKILL_VER', 'v2')",
             "    for sk in skills:",
-            "        for root in (home / '.agents' / 'skills', home / '.gemini' / 'config' / 'skills', home / '.claude' / 'skills'):",
+            "        for root in roots:",
             "            d = root / sk",
             "            d.mkdir(parents=True, exist_ok=True)",
-            "            (d / 'SKILL.md').write_text(f'---\\nname: {sk}\\n---\\n', encoding='utf-8')",
+            "            (d / 'SKILL.md').write_text(f'---\\nname: {sk}\\nversion: {ver}\\n---\\n', encoding='utf-8')",
             "    sys.exit(0)",
             "sys.exit(0)",
             "",
@@ -1432,14 +1445,21 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     env["PATH"] = f"{fake_bin}:{env['PATH']}"
     env["ORCA_STUB_LOG"] = str(orca_log)
 
+    # Seed an outdated skill in both a configured target and an excluded claude target
+    for old_root in (tmp_path / ".agents" / "skills", tmp_path / ".claude" / "skills"):
+        old_dir = old_root / "orchestration"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        (old_dir / "SKILL.md").write_text("---\nname: orchestration\nversion: old\n---\n", encoding="utf-8")
+
     # --dry-run reports planned Orca skills install without executing it
     r_dry = subprocess.run([str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True)
     assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
     assert "skills install" in r_dry.stdout
     assert not orca_log.exists()
-    assert not (tmp_path / ".agents" / "skills" / "orchestration").exists()
+    assert "version: old" in (tmp_path / ".agents" / "skills" / "orchestration" / "SKILL.md").read_text(encoding="utf-8")
 
-    # Real install invokes orca skills install for orca-cli and orchestration
+    # Real install invokes orca skills install scoped to configured harnesses only (antigravity,codex),
+    # updates outdated selected destinations, and leaves excluded claude untouched.
     r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     recorded = json.loads(orca_log.read_text(encoding="utf-8"))
@@ -1447,21 +1467,22 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     assert "orca-cli" in recorded and "orchestration" in recorded
     assert "--agent" in recorded
     agents_arg = recorded[recorded.index("--agent") + 1].split(",")
-    assert "antigravity" in agents_arg and "codex" in agents_arg
-    assert (tmp_path / ".agents" / "skills" / "orchestration" / "SKILL.md").is_file()
-    assert (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").is_file()
+    assert agents_arg == ["antigravity", "codex"], agents_arg
+    assert "version: v2" in (tmp_path / ".agents" / "skills" / "orchestration" / "SKILL.md").read_text(encoding="utf-8")
+    assert "version: v2" in (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").read_text(encoding="utf-8")
+    assert "version: old" in (tmp_path / ".claude" / "skills" / "orchestration" / "SKILL.md").read_text(encoding="utf-8")
 
-    # install.sh check verifies orca-skills, git-identity, and codex-hooks-trust
+    # install.sh check and wb-status surface orca-skills, git-identity, and codex-hooks-trust warnings
     rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc.returncode == 0, rc.stdout + rc.stderr
     assert "[OK  ] orca-skills" in rc.stdout, rc.stdout
     assert "[WARN] git-identity" in rc.stdout, rc.stdout
-    assert "[WARN] codex-hooks-trust" in rc.stdout, rc.stdout
+    assert "[WARN] codex-hooks-trust" in rc.stdout and "0/6" in rc.stdout, rc.stdout
 
-    # wb-status surfaces Orca version and bundled skills status
     ws = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert ws.returncode == 0, ws.stderr
     assert "orca     : 1.4.999" in ws.stdout and "skills: orca-cli, orchestration" in ws.stdout, ws.stdout
+    assert "git-identity:MISSING" in ws.stdout and "codex-hooks:0/6 trusted" in ws.stdout, ws.stdout
 
     # Removing an Antigravity-linked Orca skill triggers warnings in check and wb-status
     (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").unlink()
@@ -1471,24 +1492,61 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     ws_miss = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert "skills missing: orchestration" in ws_miss.stdout, ws_miss.stdout
 
-    # Setting git identity and Codex hook trust clears both warnings
-    subprocess.run(["git", "config", "--global", "user.name", "Test User"], env=env, check=True)
-    subprocess.run(["git", "config", "--global", "user.email", "test@example.com"], env=env, check=True)
+    # Unrelated or partial Codex hook trust entries must NOT pass as trusted (no false positive)
     codex_hooks = tmp_path / ".codex" / "hooks.json"
     (tmp_path / ".codex" / "config.toml").write_text(
-        f'[hooks.state."{codex_hooks}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:abc"\n',
+        NL.join([
+            f'[hooks.state."{codex_hooks}:session_start:0:0"]',
+            'trusted_hash = "sha256:unrelated"',
+            f'[hooks.state."{codex_hooks}:pre_tool_use:0:0"]',
+            'trusted_hash = "sha256:partial"',
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    rc_part = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[WARN] codex-hooks-trust" in rc_part.stdout and "1/6" in rc_part.stdout, rc_part.stdout
+
+    # Setting git identity and trust entries for all 6 workbench hook slots clears warnings in both tools
+    subprocess.run(["git", "config", "--global", "user.name", "Test User"], env=env, check=True)
+    subprocess.run(["git", "config", "--global", "user.email", "test@example.com"], env=env, check=True)
+    slots = [
+        "user_prompt_submit:0:0",
+        "pre_tool_use:0:0",
+        "pre_tool_use:1:0",
+        "pre_tool_use:2:0",
+        "pre_tool_use:3:0",
+        "stop:0:0",
+    ]
+    (tmp_path / ".codex" / "config.toml").write_text(
+        NL.join(f'[hooks.state."{codex_hooks}:{sl}"]{NL}trusted_hash = "sha256:ok"' for sl in slots) + NL,
         encoding="utf-8",
     )
     rc_ok = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc_ok.returncode == 0, rc_ok.stdout + rc_ok.stderr
     assert "[OK  ] git-identity" in rc_ok.stdout, rc_ok.stdout
-    assert "[OK  ] codex-hooks-trust" in rc_ok.stdout, rc_ok.stdout
+    assert "[OK  ] codex-hooks-trust" in rc_ok.stdout and "6/6" in rc_ok.stdout, rc_ok.stdout
+    ws_ok = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert "git-identity:ok" in ws_ok.stdout and "codex-hooks:6/6 trusted" in ws_ok.stdout, ws_ok.stdout
 
-    # A failing `orca skills install` warns on stderr without breaking install.sh
-    r_fail = subprocess.run(
-        [str(REPO / "install.sh")],
-        env=dict(env, ORCA_SKILLS_FAIL="1"),
-        capture_output=True, text=True,
+    # Explicitly disabling one workbench hook in config.toml drops trust back to 5/6 (WARN)
+    (tmp_path / ".codex" / "config.toml").write_text(
+        NL.join(
+            f'[hooks.state."{codex_hooks}:{sl}"]{NL}trusted_hash = "sha256:ok"'
+            + (f"{NL}enabled = false" if sl == "stop:0:0" else "")
+            for sl in slots
+        ) + NL,
+        encoding="utf-8",
     )
-    assert r_fail.returncode == 0, r_fail.stdout + r_fail.stderr
-    assert "WARN:" in r_fail.stderr and "orca skills install" in r_fail.stderr, r_fail.stderr
+    rc_dis = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert "[WARN] codex-hooks-trust" in rc_dis.stdout and "5/6" in rc_dis.stdout, rc_dis.stdout
+
+    # A failing `orca skills install` (including whitespace-only stderr) warns cleanly without crashing
+    for mode in ("error", "whitespace"):
+        r_fail = subprocess.run(
+            [str(REPO / "install.sh")],
+            env=dict(env, ORCA_SKILLS_FAIL=mode),
+            capture_output=True, text=True,
+        )
+        assert r_fail.returncode == 0, r_fail.stdout + r_fail.stderr
+        assert "WARN:" in r_fail.stderr and "orca skills install" in r_fail.stderr, r_fail.stderr
