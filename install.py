@@ -351,6 +351,19 @@ def _hooks_present(doc: dict, expected: List[tuple]) -> bool:
     return True
 
 
+def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
+    for ev, matcher, cmd in entries:
+        groups = (doc.get("hooks") or {}).get(ev) or []
+        if any(
+            isinstance(g, dict)
+            and (g.get("matcher") or "") == (matcher or "")
+            and any(isinstance(h, dict) and h.get("command") == cmd for h in (g.get("hooks") or []))
+            for g in groups
+        ):
+            return True
+    return False
+
+
 def cmd_install(args) -> int:
     p = install_paths()
     if not p["config"].exists():
@@ -469,6 +482,18 @@ def cmd_install(args) -> int:
         for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
             gemini_adapter.add_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, args.dry_run)
+    elif (gd / "settings.json").is_file():
+        # Prune stale workbench hooks left over after migrating off legacy Gemini CLI, keeping user/Orca hooks intact.
+        gs_path = gd / "settings.json"
+        gs = _load_json(gs_path)
+        stale_gemini = _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])
+        if _any_hook_present(gs, stale_gemini):
+            if args.dry_run:
+                print(f"  [dry] prune legacy workbench hooks from {gs_path}")
+            else:
+                for ev, matcher, cmd in stale_gemini:
+                    gemini_adapter.remove_hook(gs, ev, matcher, cmd)
+                _save_json(gs_path, gs, dry=False)
 
     vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
     voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
@@ -662,6 +687,11 @@ def cmd_check(_args) -> int:
         has_rules = gemini_md.is_file() and BLOCK_BEGIN in gemini_md.read_text(encoding="utf-8", errors="replace")
         has_hooks = agy_hooks.is_file() and _antigravity_hooks_present(_load_json(agy_hooks), _antigravity_hooks(p["hooks"]))
         line(has_rules and has_hooks, "antigravity-config", f"{gemini_md} + {agy_hooks}")
+
+    if "gemini" not in harnesses:
+        gs_path = gemini_dir(cfg) / "settings.json"
+        if gs_path.is_file() and _any_hook_present(_load_json(gs_path), _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])):
+            line(False, "legacy-gemini-hooks", f"stale workbench hooks in {gs_path} (run ./install.sh to prune)", warn_only=True)
 
     if "codex" in harnesses:
         cd = codex_dir(cfg)

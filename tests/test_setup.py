@@ -1567,3 +1567,59 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
         )
         assert r_fail.returncode == 0, r_fail.stdout + r_fail.stderr
         assert "WARN:" in r_fail.stderr and "--agent antigravity,codex" in r_fail.stderr, r_fail.stderr
+
+
+def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
+    agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    for stale in ("Sonnet", "Haiku", "Opus", "Claude Code's"):
+        assert stale not in agents_md, f"stale wording {stale!r} still in AGENTS.md"
+
+    env = _env(tmp_path)
+    hooks_dir = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
+    gemini_settings = tmp_path / ".gemini" / "settings.json"
+    gemini_settings.parent.mkdir(parents=True)
+    seed = {
+        "hooks": {
+            "BeforeAgent": [
+                {"hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"}]},
+                {"hooks": [{"type": "command", "command": "/bin/sh /home/user/.orca/agent-hooks/gemini-hook.sh"}]},
+            ],
+            "BeforeTool": [
+                {"matcher": "run_shell_command", "hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.sh'}"}]},
+                {"matcher": "run_shell_command", "hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.py'}"}]},
+            ],
+            "AfterAgent": [
+                {"hooks": [{"type": "command", "command": str(hooks_dir / "daily-log-stop.sh")}]},
+                {"hooks": [{"type": "command", "command": "/bin/sh /home/user/.orca/agent-hooks/gemini-hook.sh"}]},
+            ],
+        },
+        "security": {"auth": {"selectedType": "oauth-personal"}},
+    }
+    gemini_settings.write_text(json.dumps(seed, indent=2) + NL, encoding="utf-8")
+
+    # --dry-run reports pruning without modifying settings.json
+    r_dry = subprocess.run([str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True)
+    assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
+    assert "settings.json" in r_dry.stdout
+    assert "WB_HOOK_ADAPTER=gemini" in gemini_settings.read_text(encoding="utf-8")
+
+    # Real install (default antigravity,codex) prunes legacy workbench hooks while preserving Orca/user config
+    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    cleaned = json.loads(gemini_settings.read_text(encoding="utf-8"))
+    raw_cleaned = json.dumps(cleaned)
+    assert "WB_HOOK_ADAPTER=gemini" not in raw_cleaned
+    assert "daily-log-stop.sh" not in raw_cleaned
+    assert "gemini-hook.sh" in raw_cleaned
+    assert cleaned["security"]["auth"]["selectedType"] == "oauth-personal"
+    assert "BeforeTool" not in cleaned["hooks"]
+
+    # install.sh check is clean when pruned, and warns if stale workbench hooks reappear in settings.json
+    rc_ok = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_ok.returncode == 0
+    assert "legacy-gemini-hooks" not in rc_ok.stdout
+
+    gemini_settings.write_text(json.dumps(seed, indent=2) + NL, encoding="utf-8")
+    rc_warn = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_warn.returncode == 0
+    assert "[WARN] legacy-gemini-hooks" in rc_warn.stdout, rc_warn.stdout
