@@ -352,15 +352,19 @@ def _hooks_present(doc: dict, expected: List[tuple]) -> bool:
 
 
 def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
+    hooks = doc.get("hooks") if isinstance(doc, dict) else None
+    if not isinstance(hooks, dict):
+        return False
     for ev, matcher, cmd in entries:
-        groups = (doc.get("hooks") or {}).get(ev) or []
-        if any(
-            isinstance(g, dict)
-            and (g.get("matcher") or "") == (matcher or "")
-            and any(isinstance(h, dict) and h.get("command") == cmd for h in (g.get("hooks") or []))
-            for g in groups
-        ):
-            return True
+        groups = hooks.get(ev)
+        if not isinstance(groups, list):
+            continue
+        for g in groups:
+            if not isinstance(g, dict) or (g.get("matcher") or "") != (matcher or ""):
+                continue
+            ghooks = g.get("hooks")
+            if isinstance(ghooks, list) and any(isinstance(h, dict) and h.get("command") == cmd for h in ghooks):
+                return True
     return False
 
 

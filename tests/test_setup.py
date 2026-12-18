@@ -1585,7 +1585,13 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
                 {"hooks": [{"type": "command", "command": "/bin/sh /home/user/.orca/agent-hooks/gemini-hook.sh"}]},
             ],
             "BeforeTool": [
-                {"matcher": "run_shell_command", "hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.sh'}"}]},
+                {
+                    "matcher": "run_shell_command",
+                    "hooks": [
+                        {"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.sh'}"},
+                        {"type": "command", "command": "echo keep-shared-group-user-hook"},
+                    ],
+                },
                 {"matcher": "run_shell_command", "hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.py'}"}]},
             ],
             "AfterAgent": [
@@ -1607,12 +1613,23 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
     r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
     cleaned = json.loads(gemini_settings.read_text(encoding="utf-8"))
-    raw_cleaned = json.dumps(cleaned)
-    assert "WB_HOOK_ADAPTER=gemini" not in raw_cleaned
-    assert "daily-log-stop.sh" not in raw_cleaned
-    assert "gemini-hook.sh" in raw_cleaned
-    assert cleaned["security"]["auth"]["selectedType"] == "oauth-personal"
-    assert "BeforeTool" not in cleaned["hooks"]
+    assert cleaned == {
+        "hooks": {
+            "BeforeAgent": [
+                {"hooks": [{"type": "command", "command": "/bin/sh /home/user/.orca/agent-hooks/gemini-hook.sh"}]},
+            ],
+            "BeforeTool": [
+                {
+                    "matcher": "run_shell_command",
+                    "hooks": [{"type": "command", "command": "echo keep-shared-group-user-hook"}],
+                },
+            ],
+            "AfterAgent": [
+                {"hooks": [{"type": "command", "command": "/bin/sh /home/user/.orca/agent-hooks/gemini-hook.sh"}]},
+            ],
+        },
+        "security": {"auth": {"selectedType": "oauth-personal"}},
+    }
 
     # install.sh check is clean when pruned, and warns if stale workbench hooks reappear in settings.json
     rc_ok = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
@@ -1623,3 +1640,11 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
     rc_warn = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc_warn.returncode == 0
     assert "[WARN] legacy-gemini-hooks" in rc_warn.stdout, rc_warn.stdout
+
+    # Malformed inactive Gemini settings (e.g. "hooks": true) must never crash install or check
+    gemini_settings.write_text(json.dumps({"hooks": True, "security": {"ok": 1}}) + NL, encoding="utf-8")
+    r_mal = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_mal.returncode == 0, r_mal.stdout + r_mal.stderr
+    assert json.loads(gemini_settings.read_text(encoding="utf-8")) == {"hooks": True, "security": {"ok": 1}}
+    rc_mal = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_mal.returncode == 0, rc_mal.stdout + rc_mal.stderr

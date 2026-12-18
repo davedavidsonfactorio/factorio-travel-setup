@@ -11,7 +11,7 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 
 ## Tokenmaxxing & performance
 
-- **Subagent discipline:** Default subagents to lighter models (`flash` / `flash_lite` in Antigravity, or `inherit` when full capability is needed). Never escalate to `pro` or `xhigh` effort unless explicitly asked. Keep subagents focused and short (< 30 tool calls).
+- **Subagent discipline:** Default subagents to lighter models (`flash` / `flash_lite` in Antigravity, or `inherit` when full capability is needed; in Codex, keep the default/lighter model and normal reasoning effort). Never escalate to `pro` or `xhigh` effort unless explicitly asked. Keep subagents focused and short (< 30 tool calls).
 - **Short sessions:** After each milestone (design approved, feature green, PR opened), run `vault-log`, update the project's `Next session (start here)` block, and start a fresh session (`/clear`) instead of letting context grow past 150k tokens.
 - **Fast local feedback:** Run `factorio-run lua-check <mod-dir>` (50 ms Lua 5.2 + 2.x check) before launching Factorio; use `factorio-run test-load` / `factorio-run bench` / `factorio-run factorio` / `factorio-run blender` so verbose logs stay in `/tmp` while PASS/FAIL, timing, and full stack tracebacks enter context.
 - **Read surgically:** Use targeted `grep` / line-range reads instead of dumping whole logs or huge files.
