@@ -351,19 +351,35 @@ def _hooks_present(doc: dict, expected: List[tuple]) -> bool:
     return True
 
 
-def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
+def _hooks_structure_valid(doc: dict, events: List[str]) -> bool:
     hooks = doc.get("hooks") if isinstance(doc, dict) else None
     if not isinstance(hooks, dict):
         return False
-    for ev, matcher, cmd in entries:
+    for ev in events:
+        if ev not in hooks:
+            continue
         groups = hooks.get(ev)
         if not isinstance(groups, list):
-            continue
+            return False
         for g in groups:
-            if not isinstance(g, dict) or (g.get("matcher") or "") != (matcher or ""):
-                continue
+            if not isinstance(g, dict):
+                return False
             ghooks = g.get("hooks")
-            if isinstance(ghooks, list) and any(isinstance(h, dict) and h.get("command") == cmd for h in ghooks):
+            if ghooks is not None and (not isinstance(ghooks, list) or not all(isinstance(h, dict) for h in ghooks)):
+                return False
+    return True
+
+
+def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
+    events = list(dict.fromkeys(ev for ev, _, _ in entries))
+    if not _hooks_structure_valid(doc, events):
+        return False
+    hooks = doc["hooks"]
+    for ev, matcher, cmd in entries:
+        for g in hooks.get(ev) or []:
+            if (g.get("matcher") or "") != (matcher or ""):
+                continue
+            if any(h.get("command") == cmd for h in (g.get("hooks") or [])):
                 return True
     return False
 

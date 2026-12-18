@@ -1603,11 +1603,12 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
     }
     gemini_settings.write_text(json.dumps(seed, indent=2) + NL, encoding="utf-8")
 
-    # --dry-run reports pruning without modifying settings.json
+    # --dry-run reports pruning without modifying settings.json byte-for-byte
+    before_dry = gemini_settings.read_bytes()
     r_dry = subprocess.run([str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True)
     assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
-    assert "settings.json" in r_dry.stdout
-    assert "WB_HOOK_ADAPTER=gemini" in gemini_settings.read_text(encoding="utf-8")
+    assert f"prune legacy workbench hooks from {gemini_settings}" in r_dry.stdout
+    assert gemini_settings.read_bytes() == before_dry
 
     # Real install (default antigravity,codex) prunes legacy workbench hooks while preserving Orca/user config
     r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
@@ -1641,10 +1642,23 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
     assert rc_warn.returncode == 0
     assert "[WARN] legacy-gemini-hooks" in rc_warn.stdout, rc_warn.stdout
 
-    # Malformed inactive Gemini settings (e.g. "hooks": true) must never crash install or check
-    gemini_settings.write_text(json.dumps({"hooks": True, "security": {"ok": 1}}) + NL, encoding="utf-8")
-    r_mal = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
-    assert r_mal.returncode == 0, r_mal.stdout + r_mal.stderr
-    assert json.loads(gemini_settings.read_text(encoding="utf-8")) == {"hooks": True, "security": {"ok": 1}}
-    rc_mal = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
-    assert rc_mal.returncode == 0, rc_mal.stdout + rc_mal.stderr
+    # Malformed inactive Gemini settings (whole hooks or mixed valid + malformed event) stay untouched byte-for-byte
+    for malformed in (
+        {"hooks": True, "security": {"ok": 1}},
+        {
+            "hooks": {
+                "BeforeAgent": [
+                    {"hooks": [{"type": "command", "command": f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"}]},
+                ],
+                "BeforeTool": True,
+            },
+            "security": {"ok": 2},
+        },
+    ):
+        raw_mal = (json.dumps(malformed, indent=2) + NL).encode("utf-8")
+        gemini_settings.write_bytes(raw_mal)
+        r_mal = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+        assert r_mal.returncode == 0, r_mal.stdout + r_mal.stderr
+        assert gemini_settings.read_bytes() == raw_mal
+        rc_mal = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+        assert rc_mal.returncode == 0, rc_mal.stdout + rc_mal.stderr
