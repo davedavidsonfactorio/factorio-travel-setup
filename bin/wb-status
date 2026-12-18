@@ -41,17 +41,8 @@ def _run_line(cmd: List[str], timeout: float = 3.0) -> Optional[str]:
 @functools.lru_cache(maxsize=1)
 def orca_cli() -> Optional[str]:
     """Never send worktree commands to the GNOME screen reader."""
-    for name in ("orca", "orca-ide"):
-        cli = shutil.which(name)
-        if cli:
-            try:
-                r = subprocess.run([cli, "--help"], capture_output=True, text=True, timeout=3)
-                help_text = (r.stdout + r.stderr).lower()
-                if "worktree" in help_text or "agent-context" in help_text:
-                    return cli
-            except (OSError, subprocess.SubprocessError):
-                pass
-    return None
+    cli, _ = wbconf.find_orca_cli()
+    return cli
 
 
 def section_tools(cfg: Optional[dict] = None) -> List[str]:
@@ -84,6 +75,16 @@ def section_tools(cfg: Optional[dict] = None) -> List[str]:
         return bool(shutil.which(name))
 
     harnesses = (cfg or {}).get("harnesses") or ["antigravity", "codex"]
+    cli = orca_cli()
+    if cli:
+        over = _run_line([cli, "--version"]) or "installed"
+        missing_orca = wbconf.missing_orca_skills(os.path.expanduser("~"), harnesses)
+        if missing_orca:
+            orca_skills = f"skills missing: {', '.join(missing_orca)} (run ./install.sh)"
+        else:
+            orca_skills = f"skills: {', '.join(wbconf.ORCA_SKILLS)}"
+        lines.append(f"  orca     : {over}  ({orca_skills})")
+
     tools = ["agy", "codex"]
     for extra in ("claude", "gemini"):
         if extra in harnesses or _has_tool(extra):

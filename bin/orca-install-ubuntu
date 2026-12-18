@@ -122,6 +122,10 @@ ORCA_BIN="$(PATH="$HOME/.local/bin:$PATH" command -v orca 2>/dev/null || true)"
 ORCA_REAL="$(readlink -f "$ORCA_BIN" 2>/dev/null || echo "$ORCA_BIN")"
 if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --help 2>&1 | grep -qiE 'worktree|agent-context'; then
   echo "==> Orca IDE CLI ready: $("$ORCA_BIN" --version 2>/dev/null || echo "$ORCA_REAL")"
+  echo "==> Installing/updating Orca bundled skills (orca-cli, orchestration)..."
+  if ! PATH="$HOME/.local/bin:$PATH" "$ORCA_BIN" skills install --skill orca-cli --skill orchestration; then
+    echo "WARN: Orca skills install failed; retry with 'orca skills install --skill orca-cli --skill orchestration'" >&2
+  fi
 else
   LAUNCHER="$(dpkg -L "$PKG_NAME" 2>/dev/null | grep -E '^/usr/bin/' | head -n 1 || true)"
   echo "==> Orca desktop installed (${LAUNCHER:-package $PKG_NAME}), but 'orca' IDE CLI was not verified." >&2

@@ -1384,3 +1384,111 @@ def test_orca_install_finds_deb_orca_ide_shim():
     assert rx.search("/opt/Orca/resources/bin/orca-ide")
     assert not rx.search("/opt/Orca/resources/bin/orca-terminal-host")
     assert "/usr/bin/orca-ide" in text
+    assert "skills install --skill orca-cli --skill orchestration" in text
+
+
+def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path: Path):
+    env = _env(tmp_path)
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    orca_log = tmp_path / "orca-args.json"
+    orca_bin = fake_bin / "orca"
+    _stub(
+        orca_bin,
+        NL.join([
+            "#!/usr/bin/env python3",
+            "import json, os, sys",
+            "from pathlib import Path",
+            "args = sys.argv[1:]",
+            "if args == ['--help']:",
+            "    print('worktree list')",
+            "    sys.exit(0)",
+            "if args == ['--version']:",
+            "    print('1.4.999')",
+            "    sys.exit(0)",
+            "if args[:3] == ['worktree', 'list', '--json']:",
+            "    print(json.dumps({'result': {'worktrees': []}}))",
+            "    sys.exit(0)",
+            "if args[:2] == ['skills', 'install']:",
+            "    if os.environ.get('ORCA_SKILLS_FAIL'):",
+            "        print('simulated skill error', file=sys.stderr)",
+            "        sys.exit(1)",
+            "    log = os.environ.get('ORCA_STUB_LOG')",
+            "    if log:",
+            "        Path(log).write_text(json.dumps(args), encoding='utf-8')",
+            "    home = Path(os.environ['HOME'])",
+            "    skills = [args[i + 1] for i in range(len(args) - 1) if args[i] == '--skill']",
+            "    for sk in skills:",
+            "        for root in (home / '.agents' / 'skills', home / '.gemini' / 'config' / 'skills', home / '.claude' / 'skills'):",
+            "            d = root / sk",
+            "            d.mkdir(parents=True, exist_ok=True)",
+            "            (d / 'SKILL.md').write_text(f'---\\nname: {sk}\\n---\\n', encoding='utf-8')",
+            "    sys.exit(0)",
+            "sys.exit(0)",
+            "",
+        ]),
+    )
+    (fake_bin / "orca-ide").symlink_to(orca_bin)
+    env["PATH"] = f"{fake_bin}:{env['PATH']}"
+    env["ORCA_STUB_LOG"] = str(orca_log)
+
+    # --dry-run reports planned Orca skills install without executing it
+    r_dry = subprocess.run([str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True)
+    assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
+    assert "skills install" in r_dry.stdout
+    assert not orca_log.exists()
+    assert not (tmp_path / ".agents" / "skills" / "orchestration").exists()
+
+    # Real install invokes orca skills install for orca-cli and orchestration
+    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    recorded = json.loads(orca_log.read_text(encoding="utf-8"))
+    assert recorded[:2] == ["skills", "install"]
+    assert "orca-cli" in recorded and "orchestration" in recorded
+    assert "--agent" in recorded
+    agents_arg = recorded[recorded.index("--agent") + 1].split(",")
+    assert "antigravity" in agents_arg and "codex" in agents_arg
+    assert (tmp_path / ".agents" / "skills" / "orchestration" / "SKILL.md").is_file()
+    assert (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").is_file()
+
+    # install.sh check verifies orca-skills, git-identity, and codex-hooks-trust
+    rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc.returncode == 0, rc.stdout + rc.stderr
+    assert "[OK  ] orca-skills" in rc.stdout, rc.stdout
+    assert "[WARN] git-identity" in rc.stdout, rc.stdout
+    assert "[WARN] codex-hooks-trust" in rc.stdout, rc.stdout
+
+    # wb-status surfaces Orca version and bundled skills status
+    ws = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert ws.returncode == 0, ws.stderr
+    assert "orca     : 1.4.999" in ws.stdout and "skills: orca-cli, orchestration" in ws.stdout, ws.stdout
+
+    # Removing an Antigravity-linked Orca skill triggers warnings in check and wb-status
+    (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").unlink()
+    rc_miss = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_miss.returncode == 0
+    assert "[WARN] orca-skills" in rc_miss.stdout and "orchestration" in rc_miss.stdout, rc_miss.stdout
+    ws_miss = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert "skills missing: orchestration" in ws_miss.stdout, ws_miss.stdout
+
+    # Setting git identity and Codex hook trust clears both warnings
+    subprocess.run(["git", "config", "--global", "user.name", "Test User"], env=env, check=True)
+    subprocess.run(["git", "config", "--global", "user.email", "test@example.com"], env=env, check=True)
+    codex_hooks = tmp_path / ".codex" / "hooks.json"
+    (tmp_path / ".codex" / "config.toml").write_text(
+        f'[hooks.state."{codex_hooks}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:abc"\n',
+        encoding="utf-8",
+    )
+    rc_ok = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc_ok.returncode == 0, rc_ok.stdout + rc_ok.stderr
+    assert "[OK  ] git-identity" in rc_ok.stdout, rc_ok.stdout
+    assert "[OK  ] codex-hooks-trust" in rc_ok.stdout, rc_ok.stdout
+
+    # A failing `orca skills install` warns on stderr without breaking install.sh
+    r_fail = subprocess.run(
+        [str(REPO / "install.sh")],
+        env=dict(env, ORCA_SKILLS_FAIL="1"),
+        capture_output=True, text=True,
+    )
+    assert r_fail.returncode == 0, r_fail.stdout + r_fail.stderr
+    assert "WARN:" in r_fail.stderr and "orca skills install" in r_fail.stderr, r_fail.stderr

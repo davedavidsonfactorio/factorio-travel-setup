@@ -30,7 +30,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
 
 ```bash
 ./install.sh            # install (or update) for Antigravity CLI + Codex CLI
-./install.sh check      # verify tools, vault, Factorio binary, cross-review
+./install.sh check      # verify tools, post-install config (Orca skills, git identity, Codex hook trust), vault, Factorio, cross-review
 ./install.sh uninstall  # cleanly revert everything (keeps ~/vault & config)
 ```
 
@@ -47,7 +47,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
 - **Workspaces (`orca` + `wt` fallback):**
-  - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`) and links its CLI (`orca-ide` on Linux, so it doesn't clash with GNOME's screen reader `/usr/bin/orca`) to `~/.local/bin/orca`.
+  - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`), links its CLI (`orca-ide` on Linux, so it doesn't clash with GNOME's screen reader `/usr/bin/orca`) to `~/.local/bin/orca`, and installs Orca's bundled `orca-cli` and `orchestration` skills (`install.sh` also keeps them installed/updated across active harnesses and `install.sh check` / `wb-status` verify coverage).
   - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.
 - **SQLite FTS5 memory injection (`memory-inject.py` + `memory-stale`):**
   - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.

@@ -9,8 +9,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
-from typing import Any, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+ORCA_SKILLS: Tuple[str, ...] = ("orca-cli", "orchestration")
 
 CONFIG_PATH = "~/.config/factorio-workbench/config.json"
 STATE_ROOT = "~/.local/share/factorio-workbench/state"
@@ -136,6 +141,42 @@ def prune_old(directory: str, suffixes: Tuple[str, ...], max_age_days: int) -> N
                 continue
     except OSError:
         pass
+
+
+def find_orca_cli() -> Tuple[Optional[str], bool]:
+    """Return (cli_path, saw_non_ide), ignoring Ubuntu GNOME's /usr/bin/orca screen reader."""
+    seen: List[str] = []
+    saw_non_ide = False
+    for name in ("orca", "orca-ide"):
+        cand = shutil.which(name)
+        if not cand or cand in seen:
+            continue
+        seen.append(cand)
+        try:
+            r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=3)
+            out_low = ((r.stdout or "") + (r.stderr or "")).lower()
+            if "worktree" in out_low or "agent-context" in out_low:
+                return cand, False
+            saw_non_ide = True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None, saw_non_ide
+
+
+def missing_orca_skills(home_dir: Path | str, harnesses: Iterable[str]) -> List[str]:
+    """Return Orca bundled skills missing from shared or active-harness skill directories."""
+    h = Path(home_dir)
+    active = set(harnesses)
+    roots = [h / ".agents" / "skills"]
+    if "antigravity" in active:
+        roots.append(h / ".gemini" / "config" / "skills")
+    if "claude" in active:
+        roots.append(h / ".claude" / "skills")
+    missing: List[str] = []
+    for skill in ORCA_SKILLS:
+        if any(not (root / skill / "SKILL.md").is_file() for root in roots):
+            missing.append(skill)
+    return missing
 
 
 def review_scope() -> str:

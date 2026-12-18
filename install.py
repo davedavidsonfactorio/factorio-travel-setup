@@ -289,6 +289,84 @@ def _harness_warnings(harnesses: List[str]) -> List[str]:
     return warns
 
 
+def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
+    orca_bin, _ = wbconf.find_orca_cli()
+    if not orca_bin:
+        return
+    agents = list(dict.fromkeys(
+        [h for h in harnesses if h in VALID_HARNESSES]
+        + [h for h in VALID_HARNESSES if shutil.which(HARNESS_BIN[h])]
+    ))
+    cmd = [orca_bin, "skills", "install"]
+    for sk in wbconf.ORCA_SKILLS:
+        cmd.extend(["--skill", sk])
+    if agents:
+        cmd.extend(["--agent", ",".join(agents)])
+    if dry:
+        print(f"  [dry] {' '.join(cmd)}")
+        return
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or f"exit {r.returncode}").strip().splitlines()[0][:160]
+            print(
+                f"WARN: orca skills install failed ({detail}); retry with "
+                f"'orca skills install --skill orca-cli --skill orchestration'",
+                file=sys.stderr,
+            )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(
+            f"WARN: orca skills install failed ({exc}); retry with "
+            f"'orca skills install --skill orca-cli --skill orchestration'",
+            file=sys.stderr,
+        )
+
+
+def _codex_hooks_trusted(config_toml: Path, hooks_json: Path) -> bool:
+    if not config_toml.is_file():
+        return False
+    prefixes = tuple(dict.fromkeys((f"{hooks_json}:", f"{hooks_json.resolve()}:")))
+    try:
+        import tomllib  # Python 3.11+
+        data = tomllib.loads(config_toml.read_text(encoding="utf-8"))
+        state = (data.get("hooks") or {}).get("state") or {}
+        if isinstance(state, dict):
+            return any(
+                isinstance(k, str)
+                and k.startswith(prefixes)
+                and isinstance(v, dict)
+                and bool(v.get("trusted_hash"))
+                for k, v in state.items()
+            )
+        return False
+    except ImportError:
+        pass
+    except (OSError, ValueError):
+        return False
+    # Python 3.9-3.10 fallback without tomllib
+    try:
+        in_match = False
+        for raw in config_toml.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if s.startswith("["):
+                in_match = any(s.startswith(f'[hooks.state."{pref}') for pref in prefixes)
+            elif in_match and s.startswith("trusted_hash") and "=" in s and s.split("=", 1)[1].strip().strip('"\''):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _git_global_value(key: str) -> str:
+    try:
+        r = subprocess.run(["git", "config", "--global", "--get", key], capture_output=True, text=True, timeout=3)
+        if r.returncode == 0:
+            return (r.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def _antigravity_hooks_present(doc: dict, expected: List[tuple]) -> bool:
     for name, ev, matcher, cmd in expected:
         entry = doc.get(name)
@@ -445,6 +523,7 @@ def cmd_install(args) -> int:
     vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
     voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
     seed_vault(vault_dir, args.dry_run, voice_profile=voice_profile)
+    _configure_orca_skills(harnesses, args.dry_run)
 
     systemd_installed: List[str] = []
     if args.systemd:
@@ -577,6 +656,7 @@ def cmd_check(_args) -> int:
 
     harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
     harness_tools = [(HARNESS_BIN[h], False) for h in VALID_HARNESSES if h in harnesses]
+    orca_found: str | None = None
     for tool, required in (
         [("git", True)] + harness_tools + [
             ("gh", False),
@@ -587,25 +667,32 @@ def cmd_check(_args) -> int:
     ):
         found = shutil.which(tool)
         if tool == "orca":
-            # Distinguish Orca IDE CLI from Ubuntu GNOME's /usr/bin/orca screen reader;
-            # on Linux Orca's .deb installs its CLI as `orca-ide`.
-            candidates = [c for c in (found, shutil.which("orca-ide")) if c]
-            found = None
-            saw_non_ide = False
-            for cand in candidates:
-                try:
-                    r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=3)
-                    out_low = ((r.stdout or "") + (r.stderr or "")).lower()
-                    if "worktree" in out_low or "agent-context" in out_low:
-                        found = cand
-                        break
-                    saw_non_ide = True
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            found, saw_non_ide = wbconf.find_orca_cli()
+            orca_found = found
             if not found and saw_non_ide:
                 line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
                 continue
         line(bool(found), tool, found or "not installed", warn_only=not required)
+
+    if orca_found:
+        missing_orca = wbconf.missing_orca_skills(home(), harnesses)
+        line(
+            not missing_orca,
+            "orca-skills",
+            ", ".join(wbconf.ORCA_SKILLS)
+            if not missing_orca
+            else f"missing {', '.join(missing_orca)} (run ./install.sh or orca skills install --skill orca-cli --skill orchestration)",
+            warn_only=True,
+        )
+
+    g_name = _git_global_value("user.name")
+    g_email = _git_global_value("user.email")
+    line(
+        bool(g_name and g_email),
+        "git-identity",
+        f"{g_name} <{g_email}>" if (g_name and g_email) else "missing global user.name/user.email (required for vault-sync)",
+        warn_only=True,
+    )
 
     frun = p["bin"] / "factorio-run"
     if frun.exists():
@@ -633,6 +720,16 @@ def cmd_check(_args) -> int:
         has_rules = agents_md.is_file() and BLOCK_BEGIN in agents_md.read_text(encoding="utf-8", errors="replace")
         has_hooks = hooks_json.is_file() and _hooks_present(_load_json(hooks_json), _codex_hooks(p["hooks"]))
         line(has_rules and has_hooks, "codex-config", f"{agents_md} + {hooks_json}")
+        codex_toml = cd / "config.toml"
+        hooks_trusted = _codex_hooks_trusted(codex_toml, hooks_json)
+        line(
+            hooks_trusted,
+            "codex-hooks-trust",
+            f"trusted entries in {codex_toml}"
+            if hooks_trusted
+            else f"no trusted hook entries in {codex_toml} (run /hooks once inside codex)",
+            warn_only=True,
+        )
         override = cd / "AGENTS.override.md"
         if override.is_file() and override.read_text(encoding="utf-8", errors="replace").strip():
             line(False, "codex-override", f"{override} exists and overrides AGENTS.md in Codex", warn_only=True)
