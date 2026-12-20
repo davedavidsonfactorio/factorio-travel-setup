@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""wb-clean: safe disk hygiene for Rust/Bevy target dirs, merged Orca worktrees, and dev caches.
+
+Usage:
+  wb-clean                     Safe interactive cleanup (Cargo artifacts, caches, stale wt cards)
+  wb-clean --prune-worktrees   Also remove merged, clean, idle Orca worktrees immediately
+  wb-clean --auto [--quiet]    Hourly timer mode (auto-prunes merged remote-integrated Orca worktrees
+                               idle >= 24h; tightens thresholds at >= 85% / < 30G and >= 92% / < 15G)
+  wb-clean --dry-run           Preview actions and estimated space freed without deleting anything
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbclean
+import wbconf
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="wb-clean",
+        description="Safe disk hygiene for Rust target/ bloat, merged Orca worktrees, and dev caches.",
+    )
+    ap.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting anything")
+    ap.add_argument("--auto", action="store_true", help="Automated timer mode (24h worktree grace period + disk-pressure tightening)")
+    ap.add_argument("--prune-worktrees", action="store_true", help="Also prune merged, clean, idle Orca worktrees")
+    ap.add_argument("--worktree-min-age-hours", type=float, default=None, help="Grace period before removing merged Orca worktrees")
+    ap.add_argument("--artifact-max-age-days", type=float, default=None, help="Max age (days) for stale Cargo build/deps/incremental hashes")
+    ap.add_argument("--target-max-age-days", type=float, default=None, help="Max age (days) before purging an entire idle Cargo target/ dir")
+    ap.add_argument("--disk-warn-percent", type=float, default=85.0, help="Disk usage percent that triggers tighter auto cleanup")
+    ap.add_argument("--quiet", action="store_true", help="Suppress output unless something was cleaned or disk is tight")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON summary")
+    return ap
+
+
+def main(argv: List[str]) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = wbconf.load()
+    code_dir = cfg.get("code_dir") or os.path.expanduser("~/code")
+
+    disk_before = wbclean.disk_usage_info(code_dir)
+    free_gb_before = disk_before["free_bytes"] / float(1024 ** 3)
+    emergency = disk_before["used_pct"] >= 92.0 or free_gb_before < 15.0
+    under_pressure = emergency or disk_before["used_pct"] >= args.disk_warn_percent or free_gb_before < 30.0
+
+    artifact_days = args.artifact_max_age_days
+    if artifact_days is None:
+        if args.auto and emergency:
+            artifact_days = 0.25
+        elif args.auto and under_pressure:
+            artifact_days = 1.0
+        else:
+            artifact_days = 3.0
+
+    target_days = args.target_max_age_days
+    if target_days is None:
+        if args.auto and emergency:
+            target_days = 2.0
+        elif args.auto and under_pressure:
+            target_days = 5.0
+        else:
+            target_days = 14.0
+
+    do_worktrees = args.prune_worktrees or args.auto
+    wt_min_hours = args.worktree_min_age_hours
+    if wt_min_hours is None:
+        if args.prune_worktrees:
+            wt_min_hours = 0.0
+        elif args.auto and emergency:
+            wt_min_hours = 0.25
+        elif args.auto and under_pressure:
+            wt_min_hours = 4.0
+        else:
+            wt_min_hours = 24.0
+
+    recent_busy_sec = 600 if args.auto else 60
+
+    wt_res: Dict[str, Any] = {"freed_bytes": 0, "removed": [], "skipped": [], "errors": [], "orca_available": False}
+    if do_worktrees:
+        wt_res = wbclean.clean_orca_worktrees(
+            min_age_hours=wt_min_hours, auto_mode=args.auto, dry_run=args.dry_run
+        )
+
+    exclude_roots = [item["path"] for item in wt_res.get("removed", []) if item.get("path")]
+    targets = wbclean.discover_cargo_targets(code_dir, exclude_roots=exclude_roots)
+    cargo_res = wbclean.clean_cargo_targets(
+        targets,
+        artifact_max_age_days=artifact_days,
+        target_max_age_days=target_days,
+        recent_busy_seconds=recent_busy_sec,
+        dry_run=args.dry_run,
+    )
+
+    cache_res = wbclean.clean_dev_caches(dry_run=args.dry_run)
+    disk_after = wbclean.disk_usage_info(code_dir)
+
+    all_errors = (
+        list(wt_res.get("errors") or [])
+        + list(cargo_res.get("errors") or [])
+        + list(cache_res.get("errors") or [])
+    )
+    total_freed = int(wt_res["freed_bytes"]) + int(cargo_res["freed_bytes"]) + int(cache_res["freed_bytes"])
+    summary: Dict[str, Any] = {
+        "ts": time.time(),
+        "mode": "auto" if args.auto else "manual",
+        "dry_run": bool(args.dry_run),
+        "under_pressure": bool(under_pressure),
+        "freed_bytes": total_freed,
+        "worktrees_removed": len(wt_res["removed"]),
+        "worktree_bytes": int(wt_res["freed_bytes"]),
+        "cargo_actions": len(cargo_res["actions"]),
+        "cargo_bytes": int(cargo_res["freed_bytes"]),
+        "cargo_skipped_busy": len(cargo_res["skipped_busy"]),
+        "cache_actions": len(cache_res["actions"]),
+        "cache_bytes": int(cache_res["freed_bytes"]),
+        "disk_used_pct": round(disk_after["used_pct"], 1),
+        "disk_free_bytes": disk_after["free_bytes"],
+        "disk_total_bytes": disk_after["total_bytes"],
+        "errors": all_errors,
+    }
+
+    if not args.dry_run:
+        try:
+            wbclean.record_last_run(summary)
+        except OSError:
+            pass
+
+    if args.json:
+        print(json.dumps({
+            "summary": summary,
+            "worktrees": wt_res,
+            "cargo": cargo_res,
+            "caches": cache_res,
+        }, indent=2))
+        return 1 if all_errors else 0
+
+    if args.quiet and total_freed == 0 and not under_pressure and not summary["errors"]:
+        return 0
+
+    tag = "[dry-run] " if args.dry_run else ""
+    verb = "Would free" if args.dry_run else "Freed"
+    print(f"{tag}wb-clean ({summary['mode']}): {verb} {wbclean.format_bytes(total_freed)}")
+    print(
+        f"  disk      : {disk_after['used_pct']:.1f}% used, "
+        f"{wbclean.format_bytes(disk_after['free_bytes'])} free / {wbclean.format_bytes(disk_after['total_bytes'])}"
+        + ("  [PRESSURE]" if under_pressure else "")
+    )
+    if do_worktrees:
+        print(
+            f"  worktrees : {len(wt_res['removed'])} {'candidate(s)' if args.dry_run else 'removed'} "
+            f"({wbclean.format_bytes(wt_res['freed_bytes'])}), {len(wt_res['skipped'])} kept"
+        )
+        for item in wt_res["removed"][:10]:
+            print(f"    - {item['name']} ({wbclean.format_bytes(item['bytes'])})")
+    print(
+        f"  cargo     : {len(cargo_res['actions'])} item(s) ({wbclean.format_bytes(cargo_res['freed_bytes'])}), "
+        f"{len(targets)} target dir(s) scanned, {len(cargo_res['skipped_busy'])} active/busy skipped"
+    )
+    print(
+        f"  caches    : {len(cache_res['actions'])} action(s) ({wbclean.format_bytes(cache_res['freed_bytes'])})"
+    )
+    for err in summary["errors"]:
+        print(f"  WARN      : {err}", file=sys.stderr)
+    return 1 if all_errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

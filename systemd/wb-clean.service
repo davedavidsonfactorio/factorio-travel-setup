@@ -1,0 +1,8 @@
+[Unit]
+Description=Safe hourly workbench disk cleanup (Cargo target artifacts, merged idle worktrees, dev caches)
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/wb-clean --auto --quiet

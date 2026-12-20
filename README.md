@@ -46,6 +46,10 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `factorio-run test-load <mod-dir>` & `factorio-run bench <mod-dir> --save <file.zip>`: isolated sandbox `--create` and `--benchmark` (never touches real saves/mods; auto-disables DLC when `! space-age`).
   - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
+- **Disk hygiene, ENOSPC guard & slim Cargo builds (`wb-clean` + hourly `wb-clean.timer`):**
+  - `install.sh` configures `~/.cargo/config.toml` with `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0` (plus `mold` on Linux x86_64 when `clang` + `mold` are installed), cutting Bevy/Rust dev binaries ~8x across parallel worktrees without touching existing user `[profile.dev]` sections.
+  - `wb-clean` runs hourly via `wb-clean.timer` (`Nice=19`, `IOSchedulingClass=idle`), sweeping orphaned linker temp files, stale Cargo `build/`/`deps/`/`incremental/` hashes (supporting both classic and Cargo 1.100+ layouts while holding Cargo locks), `uv` / `/tmp` workbench log caches, and merged remote-integrated clean idle Orca worktrees (24h grace period normally, tightened to 4h at >= 85% / < 30 GB and 15m at >= 92% / < 15 GB).
+  - `wait-guard` includes a < 2 ms fast-path ENOSPC circuit breaker that refuses heavy `cargo`/`blender` builds when free disk drops below 10 GB (or >= 95% used) so agent sessions never crash or lose transcripts to `No space left on device`.
 - **Workspaces (`orca` + `wt` fallback):**
   - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`), links its CLI (`orca-ide` on Linux, so it doesn't clash with GNOME's screen reader `/usr/bin/orca`) to `~/.local/bin/orca`, and installs Orca's bundled `orca-cli` and `orchestration` skills (`install.sh` also keeps them installed/updated across active harnesses and `install.sh check` / `wb-status` verify coverage).
   - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.
@@ -78,7 +82,8 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
-- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, Orca, vault sync, worktrees, hooks, reviews)
+- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, disk/cleanup, Orca, vault sync, worktrees, hooks, reviews)
+- `wb-clean [--dry-run] [--prune-worktrees]` — sweep stale Cargo build artifacts, caches, and merged clean idle Orca worktrees
 - `orca-install-ubuntu` — install or update Orca desktop + CLI `.deb` on Ubuntu
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)

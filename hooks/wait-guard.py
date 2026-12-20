@@ -10,6 +10,8 @@ for p in (
     if os.path.isdir(p) and p not in sys.path:
         sys.path.insert(0, p)
 
+import wbclean
+import wbconf
 import wbhook
 import wbwait
 
@@ -17,12 +19,16 @@ import wbwait
 def handle(event):
     if event.get("tool") not in ("shell", "monitor"):
         return None
+    cmd = event.get("command") or ""
     reason = wbwait.decide({
         "tool": event["tool"],
-        "command": event.get("command") or "",
+        "command": cmd,
         "background": bool(event.get("background")),
         "timeout_ms": event.get("timeout_ms"),
     })
+    if not reason and event.get("tool") == "shell":
+        check_paths = [event.get("cwd") or "", wbconf.load().get("code_dir") or ""]
+        reason = wbclean.disk_guard_reason(cmd, paths=check_paths)
     return {"decision": "deny", "reason": reason} if reason else None
 
 

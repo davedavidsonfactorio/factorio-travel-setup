@@ -38,6 +38,7 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
   - Otherwise on Ubuntu: `wt create <repo> <task>` and `wt set <task> --comment "..."` (`wt list`, `wt path`, `wt prune`).
 - Specs and plans live in `~/vault/Plans/` (or `~/code/plans/`), never committed to mod zips unless asked.
 - **Always push when green:** once tests and `cross-review` pass, push straight to `main` (or the active working branch) without asking; never leave finished work sitting unpushed locally.
+- **Clean up merged worktrees promptly:** right after merging a worktree branch to `main` and pushing, remove the worktree (`orca worktree rm --worktree "id:..." --delete-branch` or `wt rm <task>`) so Rust `target/` and build caches do not pile up across worktrees. Run `wb-clean --dry-run` / `wb-clean --prune-worktrees` when disk usage is high.
 
 ## Vault, status & memory (`~/vault`)
 

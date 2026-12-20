@@ -1,8 +1,8 @@
 #!/bin/sh
-# Fast-path wrapper for wait-guard.py (< 2 ms when command has no wait/loop keywords; fail-open).
+# Fast-path wrapper for wait-guard.py (< 2 ms when command has no wait/loop/heavy-build keywords; fail-open).
 input=$(cat)
 case "$input" in
-  *sleep*|*SLEEP*|*while*|*WHILE*|*until*|*UNTIL*|*watch*|*WATCH*|*tail*|*TAIL*|*inotifywait*|*for*|*FOR*|*Monitor*|*monitor*|*'\u'*) ;;
+  *sleep*|*SLEEP*|*while*|*WHILE*|*until*|*UNTIL*|*watch*|*WATCH*|*tail*|*TAIL*|*inotifywait*|*for*|*FOR*|*Monitor*|*monitor*|*cargo*|*CARGO*|*blender*|*BLENDER*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 here=$(dirname "$0")

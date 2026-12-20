@@ -1662,3 +1662,390 @@ def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
         assert gemini_settings.read_bytes() == raw_mal
         rc_mal = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
         assert rc_mal.returncode == 0, rc_mal.stdout + rc_mal.stderr
+
+
+def test_cargo_config_managed_block_install_check_uninstall(tmp_path: Path):
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbclean
+
+    # Fresh HOME with ~/.cargo dir -> install creates managed config.toml, uninstall removes it cleanly
+    env = _env(tmp_path)
+    (tmp_path / ".cargo").mkdir()
+    r_dry = subprocess.run([str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True)
+    assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
+    assert not (tmp_path / ".cargo" / "config.toml").exists()
+
+    r_inst = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_inst.returncode == 0, r_inst.stdout + r_inst.stderr
+    cfg_toml = tmp_path / ".cargo" / "config.toml"
+    assert cfg_toml.is_file()
+    txt = cfg_toml.read_text(encoding="utf-8")
+    assert wbclean.CARGO_BLOCK_BEGIN in txt and 'debug = "line-tables-only"' in txt and "debug = 0" in txt
+    ok, detail = wbclean.cargo_config_status(tmp_path)
+    assert ok, detail
+
+    rc = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
+    assert rc.returncode == 0, rc.stdout + rc.stderr
+    assert "[OK  ] cargo-debug" in rc.stdout and ("[OK  ] disk" in rc.stdout or "[WARN] disk" in rc.stdout)
+
+    # User custom entries outside our block are preserved on reinstall & uninstall
+    cfg_toml.write_text('[net]\noffline = true\n\n' + txt, encoding="utf-8")
+    r_un = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
+    assert r_un.returncode == 0, r_un.stdout + r_un.stderr
+    assert cfg_toml.is_file()
+    rem = cfg_toml.read_text(encoding="utf-8")
+    assert "[net]" in rem and wbclean.CARGO_BLOCK_BEGIN not in rem
+
+    # Regression: debug = true must NOT pass slim check (Python True == 1 trap)
+    # and spaced/dotted user [profile . dev] or invalid TOML must NOT be clobbered
+    for user_toml, expect_action in (
+        ("[profile.dev]\ndebug = true\n", "skipped-user-profile"),
+        ("[profile . dev]\ndebug = 2\n", "skipped-user-profile"),
+        ("profile.dev.debug = 2\n", "skipped-user-profile"),
+        ("[broken toml ===", "skipped-invalid-toml"),
+    ):
+        cfg_toml.write_text(user_toml, encoding="utf-8")
+        action, _ = wbclean.upsert_cargo_config(tmp_path, dry=False)
+        assert action == expect_action, (user_toml, action)
+        assert cfg_toml.read_text(encoding="utf-8") == user_toml
+        ok_bad, _ = wbclean.cargo_config_status(tmp_path)
+        assert not ok_bad, f"should reject {user_toml!r}"
+
+
+def test_wb_clean_cargo_targets_and_lock_safety(tmp_path: Path):
+    import fcntl
+    import time as _time
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbclean
+
+    now = _time.time()
+    old_ts = now - 5 * 86400.0
+    very_old_ts = now - 20 * 86400.0
+    fresh_ts = now - 3600.0
+
+    def _set_tree_mtime(root: Path, ts: float) -> None:
+        for cur, dirs, files in os.walk(root, topdown=False, followlinks=False):
+            for fn in files:
+                fp = os.path.join(cur, fn)
+                if not os.path.islink(fp):
+                    os.utime(fp, (ts, ts))
+            for dn in dirs:
+                dp = os.path.join(cur, dn)
+                if not os.path.islink(dp):
+                    os.utime(dp, (ts, ts))
+        os.utime(root, (ts, ts))
+
+    # Repo 1: Cargo 1.100+ layout + classic deps + incremental + dead-PID temp dotfile + symlink escape attempt
+    repo1 = tmp_path / "code" / "active-game"
+    t1 = repo1 / "target"
+    (t1 / "CACHEDIR.TAG").parent.mkdir(parents=True)
+    (repo1 / "Cargo.toml").write_text("[package]\nname='g'\n", encoding="utf-8")
+    (t1 / "CACHEDIR.TAG").write_text(wbclean.CACHEDIR_TAG_PREFIX + "\n", encoding="utf-8")
+
+    h_keep = t1 / "debug" / "build" / "game" / "1111111111111111" / "out"
+    h_stale = t1 / "debug" / "build" / "game" / "2222222222222222" / "out"
+    h_keep.mkdir(parents=True)
+    h_stale.mkdir(parents=True)
+    keep_bin = h_keep / "game-1111111111111111"
+    keep_bin.write_bytes(b"A" * 4096)
+    orphan_dead = h_keep / ".game.99999999"
+    orphan_dead.write_bytes(b"B" * 8192)
+    orphan_live = h_keep / f".game.{os.getpid()}"
+    orphan_live.write_bytes(b"C" * 2048)
+    stale_bin = h_stale / "game-2222222222222222"
+    stale_bin.write_bytes(b"D" * 16384)
+
+    deps = t1 / "debug" / "deps"
+    deps.mkdir(parents=True)
+    dep_new = deps / "libfoo-aaaaaaaaaaaaaaaa.rlib"
+    dep_old = deps / "libfoo-bbbbbbbbbbbbbbbb.rlib"
+    dep_new.write_bytes(b"E" * 1024)
+    dep_old.write_bytes(b"F" * 4096)
+
+    inc_new = t1 / "debug" / "incremental" / "game-aaaaaaaaaaaa"
+    inc_old = t1 / "debug" / "incremental" / "game-bbbbbbbbbbbb"
+    inc_unknown = t1 / "debug" / "incremental" / "custom-notes"
+    inc_new.mkdir(parents=True)
+    inc_old.mkdir(parents=True)
+    inc_unknown.mkdir(parents=True)
+    (inc_new / "s.bin").write_bytes(b"G" * 1024)
+    (inc_old / "s.bin").write_bytes(b"H" * 4096)
+    (inc_unknown / "keep.txt").write_text("keep\n", encoding="utf-8")
+
+    outside_dir = tmp_path / "outside-secret"
+    outside_dir.mkdir()
+    (outside_dir / "precious.txt").write_text("do not delete\n", encoding="utf-8")
+    (t1 / "debug" / "incremental" / "escape-cccccccccccc").symlink_to(outside_dir)
+
+    _set_tree_mtime(t1, fresh_ts)
+    _set_tree_mtime(h_stale.parent, old_ts)
+    os.utime(orphan_dead, (old_ts, old_ts))
+    os.utime(dep_old, (old_ts, old_ts))
+    _set_tree_mtime(inc_old, old_ts)
+    _set_tree_mtime(inc_unknown, old_ts)
+    _set_tree_mtime(outside_dir, old_ts)
+
+    # Repo 2: Completely idle for 20 days with valid CACHEDIR.TAG and BOTH root + nested lockfiles
+    repo2 = tmp_path / "code" / "old-proto"
+    t2 = repo2 / "target"
+    (t2 / "debug").mkdir(parents=True)
+    (repo2 / "Cargo.toml").write_text("[package]\nname='old'\n", encoding="utf-8")
+    (t2 / "CACHEDIR.TAG").write_text(wbclean.CACHEDIR_TAG_PREFIX + "\n", encoding="utf-8")
+    (t2 / ".cargo-lock").write_text("", encoding="utf-8")
+    nested_lock = t2 / "debug" / ".cargo-build-lock"
+    nested_lock.write_text("", encoding="utf-8")
+    nested_lock_ino = nested_lock.lstat().st_ino
+    (t2 / "debug" / "oldbin").write_bytes(b"Z" * 32768)
+    _set_tree_mtime(t2, very_old_ts)
+
+    # Repo 3: Locked by active cargo build -> must be skipped completely
+    repo3 = tmp_path / "code" / "building-now"
+    t3 = repo3 / "target"
+    (t3 / "debug").mkdir(parents=True)
+    (repo3 / "Cargo.toml").write_text("[package]\nname='busy'\n", encoding="utf-8")
+    (t3 / "CACHEDIR.TAG").write_text(wbclean.CACHEDIR_TAG_PREFIX + "\n", encoding="utf-8")
+    lockf = t3 / ".cargo-lock"
+    lockf.write_text("", encoding="utf-8")
+    old_busy = t3 / "debug" / "busybin"
+    old_busy.write_bytes(b"Y" * 16384)
+    _set_tree_mtime(t3, very_old_ts)
+
+    # Repo 4: No CACHEDIR.TAG -> ambiguous non-Cargo target/, must NOT be discovered or touched
+    repo4 = tmp_path / "code" / "non-cargo-target"
+    t4 = repo4 / "target"
+    t4.mkdir(parents=True)
+    (repo4 / "Cargo.toml").write_text("[package]\nname='no-tag'\n", encoding="utf-8")
+    (t4 / "asset.bin").write_bytes(b"Q" * 8192)
+    _set_tree_mtime(t4, very_old_ts)
+
+    targets = wbclean.discover_cargo_targets(tmp_path / "code", tmp_path / "orca" / "workspaces")
+    assert {t.resolve() for t in targets} == {t1.resolve(), t2.resolve(), t3.resolve()}
+
+    fd = os.open(str(lockf), os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        dry = wbclean.clean_cargo_targets(targets, artifact_max_age_days=3, target_max_age_days=14, recent_busy_seconds=60, dry_run=True, now=now)
+        assert dry["freed_bytes"] >= 8192 + 16384 + 4096 + 4096 + 32768
+        assert str(t3) in dry["skipped_busy"]
+        assert orphan_dead.exists() and (t2 / "debug").exists()
+
+        res = wbclean.clean_cargo_targets(targets, artifact_max_age_days=3, target_max_age_days=14, recent_busy_seconds=60, dry_run=False, now=now)
+        assert not res["errors"], res["errors"]
+        assert not orphan_dead.exists()
+        assert orphan_live.exists()
+        assert keep_bin.exists()
+        assert not h_stale.parent.exists()
+        assert dep_new.exists() and not dep_old.exists()
+        assert inc_new.exists() and not inc_old.exists()
+        assert (inc_unknown / "keep.txt").exists()
+        assert (outside_dir / "precious.txt").exists()
+        assert not (t2 / "debug" / "oldbin").exists() and (t2 / "CACHEDIR.TAG").exists() and (t2 / ".cargo-lock").exists()
+        assert nested_lock.exists() and nested_lock.lstat().st_ino == nested_lock_ino
+        assert t3.exists() and old_busy.exists()
+        assert (t4 / "asset.bin").exists()
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
+    import time as _time
+    # Create a real git repo with 5 worktrees: merged+old, merged+recent, dirty, ignored(.env), unmerged
+    repo = tmp_path / "code" / "demo"
+    repo.mkdir(parents=True)
+    fake_tmp = tmp_path / "fake-tmp"
+    fake_tmp.mkdir()
+    env = _env(
+        tmp_path,
+        {
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e",
+            "WB_CLEAN_TMP_DIR": str(fake_tmp),
+        },
+    )
+    subprocess.run(["git", "init", "-b", "main", str(repo)], env=env, check=True, capture_output=True)
+    (repo / ".gitignore").write_text(".env\ntarget/\n", encoding="utf-8")
+    (repo / "a.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], env=env, check=True, capture_output=True)
+
+    ws_root = tmp_path / "orca" / "workspaces" / "demo"
+    ws_root.mkdir(parents=True)
+    wt_old = ws_root / "merged-old"
+    wt_recent = ws_root / "merged-recent"
+    wt_dirty = ws_root / "merged-dirty"
+    wt_env = ws_root / "merged-has-env"
+    wt_unmerged = ws_root / "unmerged-work"
+    for p, br in (
+        (wt_old, "b-old"),
+        (wt_recent, "b-recent"),
+        (wt_dirty, "b-dirty"),
+        (wt_env, "b-env"),
+        (wt_unmerged, "b-unmerged"),
+    ):
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", br, str(p), "main"], env=env, check=True, capture_output=True)
+    # Verified Cargo target/ (with CACHEDIR.TAG) in wt_old is disposable; non-disposable ignored .env in wt_env blocks removal
+    (wt_old / "target").mkdir()
+    (wt_old / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
+    (wt_old / "target" / "a.o").write_bytes(b"X" * 1024)
+    (wt_dirty / "untracked.txt").write_text("keep me\n", encoding="utf-8")
+    (wt_env / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (wt_unmerged / "feat.txt").write_text("wip\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_unmerged), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(wt_unmerged), "commit", "-m", "wip"], env=env, check=True, capture_output=True)
+
+    now = _time.time()
+    old_ts = now - 48 * 3600.0
+    rec_ts = now - 1800.0
+    os.utime(wt_old, (old_ts, old_ts))
+    os.utime(wt_old / "target", (old_ts, old_ts))
+    os.utime(wt_old / "target" / "CACHEDIR.TAG", (old_ts, old_ts))
+    os.utime(wt_old / "target" / "a.o", (old_ts, old_ts))
+    os.utime(wt_recent, (rec_ts, rec_ts))
+
+    rm_log = tmp_path / "orca-rm.log"
+    orca_stub = tmp_path / "bin" / "orca"
+    wt_payload = [
+        {"id": f"r::{wt_old}", "path": str(wt_old), "displayName": "merged-old", "hostId": "local", "isMainWorktree": False, "isPinned": False, "isActive": False, "lastActivityAt": int(old_ts * 1000), "createdAt": int(old_ts * 1000)},
+        {"id": f"r::{wt_recent}", "path": str(wt_recent), "displayName": "merged-recent", "hostId": "local", "isMainWorktree": False, "isPinned": False, "isActive": False, "lastActivityAt": int(rec_ts * 1000), "createdAt": int(old_ts * 1000)},
+        {"id": f"r::{wt_dirty}", "path": str(wt_dirty), "displayName": "merged-dirty", "hostId": "local", "isMainWorktree": False, "isPinned": False, "isActive": False, "lastActivityAt": int(old_ts * 1000), "createdAt": int(old_ts * 1000)},
+        {"id": f"r::{wt_env}", "path": str(wt_env), "displayName": "merged-has-env", "hostId": "local", "isMainWorktree": False, "isPinned": False, "isActive": False, "lastActivityAt": int(old_ts * 1000), "createdAt": int(old_ts * 1000)},
+        {"id": f"r::{wt_unmerged}", "path": str(wt_unmerged), "displayName": "unmerged-work", "hostId": "local", "isMainWorktree": False, "isPinned": False, "isActive": False, "lastActivityAt": int(old_ts * 1000), "createdAt": int(old_ts * 1000)},
+    ]
+    _stub(
+        orca_stub,
+        NL.join([
+            "#!/usr/bin/env python3",
+            "import json, os, sys",
+            "args = sys.argv[1:]",
+            "if args == ['--help']:",
+            "    print('orca worktree agent-context')",
+            "    sys.exit(0)",
+            f"wts = json.loads({json.dumps(json.dumps(wt_payload))})",
+            "if args[:2] == ['worktree', 'list']:",
+            "    print(json.dumps({'ok': True, 'result': {'worktrees': wts}}))",
+            "elif args[:2] == ['worktree', 'ps']:",
+            "    if os.environ.get('ORCA_PS_FAIL') == '1': sys.exit(1)",
+            "    print(json.dumps({'ok': True, 'result': {'worktrees': [{'path': w['path'], 'liveTerminalCount': 0, 'agents': []} for w in wts]}}))",
+            "elif args[:2] == ['worktree', 'rm']:",
+            f"    with open({str(rm_log)!r}, 'a') as f: f.write(' '.join(args) + '\\n')",
+            "    print(json.dumps({'ok': True, 'result': {'removed': True}}))",
+            "else:",
+            "    sys.exit(1)",
+            "",
+        ]),
+    )
+
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbclean
+
+    # Fail closed when `orca worktree ps` fails
+    os.environ["ORCA_PS_FAIL"] = "1"
+    try:
+        res_fail = wbclean.clean_orca_worktrees(orca_bin=str(orca_stub), min_age_hours=24.0, dry_run=False, now=now)
+        assert not res_fail["removed"] and res_fail["errors"]
+    finally:
+        os.environ.pop("ORCA_PS_FAIL", None)
+
+    res = wbclean.clean_orca_worktrees(orca_bin=str(orca_stub), min_age_hours=24.0, dry_run=False, now=now)
+    assert [r["name"] for r in res["removed"]] == ["merged-old"], res
+    reasons = {s["name"]: s["reason"] for s in res["skipped"]}
+    assert reasons["merged-recent"] == "recent"
+    assert reasons["merged-dirty"] == "dirty/ignored-files"
+    assert reasons["merged-has-env"] == "dirty/ignored-files"
+    assert reasons["unmerged-work"].startswith("unmerged")
+    rm_calls = rm_log.read_text(encoding="utf-8")
+    assert "--delete-branch" in rm_calls and "--force" not in rm_calls
+
+    # Isolated tmp_dir cleanup: deletes stale .log file, NEVER deletes directories
+    stale_log = fake_tmp / "factorio-run-old.log"
+    stale_log.write_text("old log\n", encoding="utf-8")
+    stale_dir = fake_tmp / "factorio-run-sandbox"
+    stale_dir.mkdir()
+    (stale_dir / "keep.txt").write_text("keep\n", encoding="utf-8")
+    os.utime(stale_log, (old_ts, old_ts))
+    os.utime(stale_dir, (old_ts, old_ts))
+
+    # End-to-end install --systemd (with stub systemctl) installs & uninstalls wb-clean + vault-backup units
+    sys_log = tmp_path / "systemctl.log"
+    _stub(
+        tmp_path / ".local" / "bin" / "systemctl",
+        f"#!/usr/bin/env python3\nimport sys\nopen({str(sys_log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n",
+    )
+    r_inst = subprocess.run([str(REPO / "install.sh"), "--systemd"], env=env, capture_output=True, text=True)
+    assert r_inst.returncode == 0, r_inst.stdout + r_inst.stderr
+    sd = tmp_path / ".config" / "systemd" / "user"
+    for unit in ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer"):
+        assert (sd / unit).is_file(), f"missing systemd unit {unit}"
+    assert "OnUnitActiveSec=1h" in (sd / "wb-clean.timer").read_text(encoding="utf-8")
+    assert "wb-clean.timer" in sys_log.read_text(encoding="utf-8")
+
+    r_cli = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-clean"), "--json"], env=env, capture_output=True, text=True)
+    assert r_cli.returncode == 0, r_cli.stderr
+    payload = json.loads(r_cli.stdout)
+    assert "summary" in payload and "disk_used_pct" in payload["summary"]
+    assert not stale_log.exists()
+    assert (stale_dir / "keep.txt").exists()
+
+    r_st = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
+    assert r_st.returncode == 0, r_st.stderr
+    assert "## Disk & Cleanup" in r_st.stdout and "last manual run" in r_st.stdout, r_st.stdout
+
+    # Uninstall removes both timers cleanly
+    r_un = subprocess.run([str(REPO / "install.sh"), "uninstall"], env=env, capture_output=True, text=True)
+    assert r_un.returncode == 0, r_un.stdout + r_un.stderr
+    for unit in ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer"):
+        assert not (sd / unit).exists(), f"unit {unit} left behind after uninstall"
+
+    # AGENTS.md has the merged worktree cleanup rule
+    agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    assert "wb-clean" in agents_md and "orca worktree rm" in agents_md
+
+
+def test_disk_guard_blocks_cargo_on_low_disk_and_allows_cleanup(tmp_path: Path):
+    env = _env(tmp_path)
+    r_inst = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    assert r_inst.returncode == 0, r_inst.stdout + r_inst.stderr
+    hook = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "wait-guard.sh"
+
+    agy_env = dict(env, WB_HOOK_ADAPTER="antigravity", WB_DISK_GUARD_MIN_FREE_GB="999999")
+    for blocked_cmd in (
+        "cargo test --workspace",
+        "   nice -n 10 cargo build",
+        "RUSTFLAGS=-Cdebuginfo=1 cargo build",
+        "echo hi\ncargo clippy --all-targets",
+        "WB_SKIP_DISK_GUARD=1 echo ok; cargo build",
+        "factorio-run --timeout 600 blender -b scene.blend -P render.py",
+    ):
+        payload_agy = json.dumps({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": blocked_cmd}},
+        })
+        r_agy = subprocess.run([str(hook)], input=payload_agy, env=agy_env, capture_output=True, text=True)
+        assert r_agy.returncode == 0, r_agy.stderr
+        agy_out = json.loads(r_agy.stdout)
+        assert agy_out["decision"] == "deny" and "Disk critically low" in agy_out["reason"], (blocked_cmd, agy_out)
+
+    codex_env = dict(env, WB_HOOK_ADAPTER="codex", WB_DISK_GUARD_MIN_FREE_GB="999999")
+    payload_codex = json.dumps({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "cargo build --release"},
+    })
+    r_codex = subprocess.run([str(hook)], input=payload_codex, env=codex_env, capture_output=True, text=True)
+    assert r_codex.returncode == 2 or '"deny"' in r_codex.stdout or '"block"' in r_codex.stdout, (r_codex.returncode, r_codex.stdout, r_codex.stderr)
+    assert "Disk critically low" in (r_codex.stdout + r_codex.stderr)
+
+    # cargo clean and WB_SKIP_DISK_GUARD=1 must NEVER be blocked
+    for ok_cmd in ("cargo clean", "WB_SKIP_DISK_GUARD=1 cargo test", "wb-clean --prune-worktrees"):
+        pl = json.dumps({
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}},
+        })
+        r_ok = subprocess.run([str(hook)], input=pl, env=agy_env, capture_output=True, text=True)
+        assert r_ok.returncode == 0 and not r_ok.stdout.strip(), f"unexpected block for {ok_cmd}: {r_ok.stdout} {r_ok.stderr}"
+
+
+

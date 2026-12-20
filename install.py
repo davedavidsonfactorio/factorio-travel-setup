@@ -23,6 +23,7 @@ NL = chr(10)
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "lib"))
 
+import wbclean
 import wbconf
 from adapters import antigravity as antigravity_adapter
 from adapters import claude as claude_adapter
@@ -215,6 +216,7 @@ def _gemini_legacy_hooks(hooks_dir: Path) -> List[tuple]:
 CLAUDE_ALLOW = [
     "Bash(wbconf *)",
     "Bash(wb-status*)",
+    "Bash(wb-clean*)",
     "Bash(vault-recall *)",
     "Bash(vault-log *)",
     "Bash(vault-sync*)",
@@ -520,18 +522,38 @@ def cmd_install(args) -> int:
     seed_vault(vault_dir, args.dry_run, voice_profile=voice_profile)
     _configure_orca_skills(harnesses, args.dry_run)
 
+    cargo_managed = False
+    if shutil.which("cargo") or (home() / ".cargo").is_dir():
+        c_action, c_path = wbclean.upsert_cargo_config(home(), dry=args.dry_run)
+        if c_action == "dry-run":
+            print(f"  [dry] update managed block in {c_path}")
+        elif c_action == "updated":
+            cargo_managed = True
+        elif c_action == "skipped-user-profile":
+            print(f"Note: {c_path} already defines [profile.dev]; keeping user Cargo config.")
+        elif c_action == "skipped-invalid-toml":
+            print(f"WARN: {c_path} could not be parsed as valid TOML; keeping file untouched.", file=sys.stderr)
+        elif c_action == "skipped-no-toml-parser":
+            print(f"Note: no TOML parser available to validate existing {c_path}; keeping file untouched.")
+        elif c_action == "skipped-symlink":
+            print(f"Note: {c_path} is a symlink; keeping managed Cargo config skipped.")
+
     systemd_installed: List[str] = []
+    systemd_units = ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer")
     if args.systemd:
         if platform.system() != "Linux":
             print("Note: --systemd skipped (not Linux).")
         else:
-            for fname in ("vault-backup.service", "vault-backup.timer"):
+            for fname in systemd_units:
                 dst = p["systemd_user"] / fname
                 _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
                 systemd_installed.append(str(dst))
             if not args.dry_run and shutil.which("systemctl"):
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-                subprocess.run(["systemctl", "--user", "enable", "--now", "vault-backup.timer"], check=False)
+                subprocess.run(
+                    ["systemctl", "--user", "enable", "--now", "vault-backup.timer", "wb-clean.timer"],
+                    check=False,
+                )
 
     if not args.dry_run:
         _save_json(
@@ -544,6 +566,7 @@ def cmd_install(args) -> int:
                 "gemini_dir": str(gd),
                 "antigravity_dir": str(antigravity_dir()),
                 "systemd": systemd_installed,
+                "cargo_config_managed": cargo_managed,
             },
             dry=False,
         )
@@ -615,9 +638,11 @@ def cmd_uninstall(_args) -> int:
             gemini_adapter.remove_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, dry=False)
 
+    wbclean.remove_cargo_config_block(home())
+
     if manifest.get("systemd"):
         if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "disable", "--now", "vault-backup.timer"], check=False)
+            subprocess.run(["systemctl", "--user", "disable", "--now", "vault-backup.timer", "wb-clean.timer"], check=False)
         for sf in manifest["systemd"]:
             sp = Path(sf)
             if sp.exists():
@@ -648,6 +673,17 @@ def cmd_check(_args) -> int:
 
     vault = Path(os.path.expanduser(cfg["vault_dir"]))
     line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
+
+    du = wbclean.disk_usage_info(cfg.get("code_dir") or home())
+    line(
+        du["used_pct"] < 85.0,
+        "disk",
+        f"{du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}",
+        warn_only=True,
+    )
+    if shutil.which("cargo") or (home() / ".cargo").is_dir():
+        c_ok, c_detail = wbclean.cargo_config_status(home())
+        line(c_ok, "cargo-debug", c_detail, warn_only=True)
 
     harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
     harness_tools = [(HARNESS_BIN[h], False) for h in VALID_HARNESSES if h in harnesses]

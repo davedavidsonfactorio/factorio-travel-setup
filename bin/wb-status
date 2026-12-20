@@ -22,6 +22,7 @@ for p in (
     if os.path.isdir(p) and p not in sys.path:
         sys.path.insert(0, p)
 
+import wbclean
 import wbconf
 import wbhook
 
@@ -209,18 +210,75 @@ def section_worktrees() -> List[str]:
     if not cards:
         lines.append("  none tracked (use `wt create <repo> <task>` or `orca worktree create`)")
         return lines
+    merged_orca = 0
+    merged_wt = 0
     for name, c in sorted(cards.items()):
         path = c.get("path", "")
-        if c.get("orca"):
+        is_orca = bool(c.get("orca"))
+        if is_orca:
             name = "Orca " + os.path.basename(path)
         if not os.path.isdir(path):
             state = "MISSING"
         else:
-            r = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True)
-            n_dirty = len([ln for ln in r.stdout.splitlines() if ln.strip()]) if r.returncode == 0 else 0
-            state = f"{n_dirty} dirty" if n_dirty else "clean"
+            r = subprocess.run(["git", "-C", path, "status", "--porcelain", "--untracked-files=all"], capture_output=True, text=True)
+            if r.returncode != 0:
+                state = "ERROR"
+            else:
+                n_dirty = len([ln for ln in r.stdout.splitlines() if ln.strip()])
+                if n_dirty:
+                    state = f"{n_dirty} dirty"
+                else:
+                    is_clean, is_merged, _ = wbclean.git_worktree_merge_state(path, check_ignored=is_orca)
+                    if is_merged and is_clean:
+                        state = "merged"
+                        if is_orca:
+                            merged_orca += 1
+                        else:
+                            merged_wt += 1
+                    else:
+                        state = "clean"
         pr = f"  PR:{c['pr']}" if c.get("pr") else ""
         lines.append(f"  - {name:20} [{state:8}] {c.get('branch', ''):24} {c.get('comment', '')}{pr}")
+    merged_n = merged_orca + merged_wt
+    if merged_n:
+        cmds = []
+        if merged_orca:
+            cmds.append("`wb-clean --prune-worktrees`")
+        if merged_wt:
+            cmds.append("`wt rm <task>`")
+        lines[0] = f"## Worktrees ({len(cards)}, {merged_n} merged - run {' / '.join(cmds)})"
+    return lines
+
+
+def section_disk(cfg: dict) -> List[str]:
+    code_dir = cfg.get("code_dir") or os.path.expanduser("~/code")
+    du = wbclean.disk_usage_info(code_dir)
+    badge = ""
+    if du["used_pct"] >= 92.0:
+        badge = "  [CRITICAL]"
+    elif du["used_pct"] >= 85.0:
+        badge = "  [WARN]"
+    lines = [
+        "## Disk & Cleanup",
+        f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}",
+    ]
+    if shutil.which("cargo") or os.path.isdir(os.path.expanduser("~/.cargo")):
+        ok, detail = wbclean.cargo_config_status()
+        lines.append(f"  cargo    : {'ok - ' if ok else 'WARN - '}{detail}")
+    cleanup_bits: List[str] = []
+    if platform.system() == "Linux" and shutil.which("systemctl"):
+        st = _run_line(["systemctl", "--user", "is-active", "wb-clean.timer"]) or "inactive"
+        cleanup_bits.append(f"wb-clean.timer={st}")
+    last = wbclean.load_last_run()
+    if last and last.get("ts"):
+        age_h = max(0.0, (time.time() - float(last["ts"])) / 3600.0)
+        age_s = f"{age_h * 60:.0f}m ago" if age_h < 1.0 else f"{age_h:.1f}h ago"
+        cleanup_bits.append(
+            f"last {last.get('mode', '?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes') or 0))})"
+        )
+    else:
+        cleanup_bits.append("no wb-clean run yet")
+    lines.append("  cleanup  : " + ", ".join(cleanup_bits))
     return lines
 
 
@@ -263,7 +321,7 @@ def section_runtime(cfg: dict) -> List[str]:
 def main() -> int:
     cfg = wbconf.load()
     print(f"# factorio-travel-setup status ({time.strftime('%Y-%m-%d %H:%M')})")
-    for block in (section_tools(cfg), section_vault(cfg), section_worktrees(), section_runtime(cfg)):
+    for block in (section_tools(cfg), section_disk(cfg), section_vault(cfg), section_worktrees(), section_runtime(cfg)):
         print("")
         print(NL.join(block))
     return 0
