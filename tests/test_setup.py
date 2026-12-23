@@ -38,7 +38,9 @@ AGY_STUB = NL.join([
     "args = sys.argv[1:]",
     "log = os.environ.get('AGY_STUB_LOG')",
     "if log:",
-    "    open(log, 'w').write(json.dumps(args))",
+    "    tmp = f'{log}.{os.getpid()}.tmp'",
+    "    open(tmp, 'w').write(json.dumps(args))",
+    "    os.replace(tmp, log)",
     "line = sys.stdin.readline()",
     "evt = json.loads(line)",
     "assert evt['event'] == 'user' and evt['message']['content'], evt",
@@ -517,6 +519,7 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     stub_c = tmp_path / ".local" / "bin" / "claude"
     stub_c.write_text("#!/bin/sh" + NL + "cat >/dev/null" + NL + "echo 'Verdict: OK'" + NL, encoding="utf-8")
     stub_c.chmod(stub_c.stat().st_mode | stat.S_IXUSR)
+    _stub(tmp_path / ".local" / "bin" / "agy", AGY_STUB)
 
     os.environ["CLAUDECODE"] = "1"
     os.environ["CODEX_THREAD_ID"] = "thread-nested"
@@ -821,6 +824,7 @@ def test_factorio_run_split_timeout_and_cross_review_gemini_fallback(tmp_path: P
     assert not marker.exists()
 
     # Stub codex that rejects --ignore-user-config (clap's "unexpected argument"): must refuse, never rerun unsandboxed.
+    _stub(tmp_path / ".local" / "bin" / "agy", AGY_STUB)
     c_marker = tmp_path / "codex-ran-unsandboxed"
     stub_x = tmp_path / ".local" / "bin" / "codex"
     stub_x.write_text(
@@ -1571,8 +1575,11 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
 
 def test_legacy_gemini_hooks_pruned_and_agents_md_updated(tmp_path: Path):
     agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
-    for stale in ("Sonnet", "Haiku", "Opus", "Claude Code's"):
+    for stale in ("Sonnet", "Haiku", "Claude Code's"):
         assert stale not in agents_md, f"stale wording {stale!r} still in AGENTS.md"
+    tokenmax_sec = agents_md.split("## Cross-family review rounds", 1)[0]
+    assert "Opus" not in tokenmax_sec, "stale Opus subagent wording in Tokenmaxxing section"
+    assert "claude-opus-5-5-high" in agents_md
 
     env = _env(tmp_path)
     hooks_dir = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
@@ -2046,6 +2053,300 @@ def test_disk_guard_blocks_cargo_on_low_disk_and_allows_cleanup(tmp_path: Path):
         })
         r_ok = subprocess.run([str(hook)], input=pl, env=agy_env, capture_output=True, text=True)
         assert r_ok.returncode == 0 and not r_ok.stdout.strip(), f"unexpected block for {ok_cmd}: {r_ok.stdout} {r_ok.stderr}"
+
+
+def test_cross_review_parallel_codex_opus_quota_skip_and_fail_closed(tmp_path: Path):
+    import time
+
+    env = _env(tmp_path)
+    subprocess.run([str(REPO / "install.sh")], env=env, check=True, capture_output=True)
+    cr = str(tmp_path / ".local" / "bin" / "cross-review")
+    rg = str(tmp_path / ".local" / "share" / "factorio-workbench" / "hooks" / "review-gate.sh")
+    cr_state = tmp_path / ".local" / "share" / "factorio-workbench" / "state" / "cross-review"
+
+    plan = tmp_path / "plan.md"
+    plan.write_text(
+        NL.join([
+            "# Plan mentioning quota traps",
+            "ERROR: You\u2019ve hit your usage limit. Upgrade to Pro or try again at 8:46 PM.",
+            "quota exceeded, rate limit, status 429, RESOURCE_EXHAUSTED, capacity",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+    # Routing checks (--dry-run): default codex+opus, Codex session antigravity+opus, Claude author codex+antigravity,
+    # single-harness antigravity -> opus (including GEMINI_CLI=1), and --model claude-* -> opus.
+    d_def = subprocess.run([cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--dry-run"], env=env, capture_output=True, text=True)
+    assert d_def.returncode == 0 and "reviewer=codex+opus" in d_def.stdout, d_def.stdout + d_def.stderr
+
+    d_cdx = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--dry-run"],
+        env=dict(env, CODEX_THREAD_ID="t1"), capture_output=True, text=True,
+    )
+    assert d_cdx.returncode == 0 and "reviewer=antigravity+opus" in d_cdx.stdout, d_cdx.stdout
+
+    d_cl_env = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--dry-run"],
+        env=dict(env, WB_AUTHOR_FAMILY="claude"), capture_output=True, text=True,
+    )
+    assert d_cl_env.returncode == 0 and "reviewer=codex+antigravity" in d_cl_env.stdout, d_cl_env.stdout
+
+    d_cl_flag = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--author-family", "claude", "--dry-run"],
+        env=env, capture_output=True, text=True,
+    )
+    assert d_cl_flag.returncode == 0 and "reviewer=codex+antigravity" in d_cl_flag.stdout, d_cl_flag.stdout
+
+    # --author-family gemini strictly overrides leaked CODEX_THREAD_ID and CLAUDECODE env vars
+    d_override = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--author-family", "gemini", "--dry-run"],
+        env=dict(env, CODEX_THREAD_ID="leaked", CLAUDECODE="1"), capture_output=True, text=True,
+    )
+    assert d_override.returncode == 0 and "reviewer=codex+opus" in d_override.stdout, d_override.stdout
+
+    # Auto-detects active Claude model in ~/.gemini/antigravity-cli/settings.json without flags
+    agy_cfg_dir = tmp_path / ".gemini" / "antigravity-cli"
+    agy_cfg_dir.mkdir(parents=True, exist_ok=True)
+    agy_settings_f = agy_cfg_dir / "settings.json"
+    agy_settings_f.write_text(json.dumps({"model": "Claude Opus 5.5 (High)"}), encoding="utf-8")
+    d_agy_claude = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--dry-run"],
+        env=env, capture_output=True, text=True,
+    )
+    assert d_agy_claude.returncode == 0 and "reviewer=codex+antigravity" in d_agy_claude.stdout, d_agy_claude.stdout
+    agy_settings_f.unlink()
+
+    d_cl_model = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--model", "claude-opus-5-5-medium", "--dry-run"],
+        env=env, capture_output=True, text=True,
+    )
+    assert d_cl_model.returncode == 0 and "reviewer=opus" in d_cl_model.stdout, d_cl_model.stdout
+
+    only_agy_cfg = tmp_path / "only-agy.json"
+    only_agy_cfg.write_text(json.dumps({"harnesses": ["antigravity"]}), encoding="utf-8")
+    for extra_e in ({}, {"GEMINI_CLI": "1"}):
+        d_oa = subprocess.run(
+            [cr, "--kind", "plan", "--goal", "g", "--file", str(plan), "--dry-run"],
+            env=dict(env, FACTORIO_WB_CONFIG=str(only_agy_cfg), **extra_e), capture_output=True, text=True,
+        )
+        assert d_oa.returncode == 0 and "reviewer=opus" in d_oa.stdout, d_oa.stdout
+
+    # Configurable codex & agy stubs controlled via env vars for clean multi-scenario assertions
+    codex_stub = NL.join([
+        "#!/usr/bin/env python3",
+        "import os, sys, time",
+        "args = sys.argv[1:]",
+        "mode = os.environ.get('STUB_CODEX_MODE', 'ok')",
+        "if mode == 'bad_flag' and '--ignore-user-config' in args:",
+        "    wait_pid = os.environ.get('STUB_AGY_SLEEP_PID')",
+        "    if wait_pid:",
+        "        t_end = time.time() + 5.0",
+        "        while time.time() < t_end and not os.path.exists(wait_pid):",
+        "            time.sleep(0.02)",
+        "    sys.stderr.write(\"error: unexpected argument '--ignore-user-config' found\\n\")",
+        "    sys.exit(2)",
+        "prompt = sys.stdin.read()",
+        "if os.environ.get('STUB_CODEX_ECHO', '1') == '1':",
+        "    sys.stderr.write('OpenAI Codex v0.179.0\\n--------\\nworkdir: /tmp\\n--------\\nuser\\n' + prompt + '\\n')",
+        "if mode == 'ok':",
+        "    print('Verdict: OK\\nNo issues from codex.')",
+        "    sys.exit(0)",
+        "if mode == 'quota':",
+        "    sys.stderr.write('ERROR: You\\u2019ve hit your usage limit. Upgrade to Pro or try again at 8:46 PM.\\n')",
+        "    sys.exit(1)",
+        "if mode == 'auth':",
+        "    sys.stderr.write('ERROR: 401 Unauthorized: not logged in\\n')",
+        "    sys.exit(1)",
+        "if mode == 'crash':",
+        "    sys.stderr.write('thinking\\nChecking quota exceeded and rate limit handling...\\nERROR: TLS handshake reset by peer\\n')",
+        "    sys.exit(1)",
+        "if mode == 'secret':",
+        "    print('Verdict: OK\\nleaked ghp_' + 'B' * 28)",
+        "    sys.exit(0)",
+        "sys.exit(1)",
+        "",
+    ])
+    agy_stub = NL.join([
+        "#!/usr/bin/env python3",
+        "import json, os, subprocess, sys, time",
+        "args = sys.argv[1:]",
+        "log = os.environ.get('STUB_AGY_ARGS_FILE')",
+        "if log:",
+        "    tmp = f'{log}.{os.getpid()}.tmp'",
+        "    open(tmp, 'w').write(json.dumps(args))",
+        "    os.replace(tmp, log)",
+        "evt = json.loads(sys.stdin.readline())",
+        "content = evt['message']['content']",
+        "assert 'zero-tool' in content.lower() or 'do not call any tools' in content.lower(), content[:300]",
+        "mode = os.environ.get('STUB_AGY_MODE', 'issues')",
+        "if mode == 'sleep':",
+        "    pid_file = os.environ['STUB_AGY_SLEEP_PID']",
+        "    child = subprocess.Popen(['python3', '-c', 'import time; time.sleep(30)'])",
+        "    open(pid_file, 'w').write(f'{os.getpid()},{child.pid}')",
+        "    time.sleep(30)",
+        "    sys.exit(0)",
+        "cnt_file = os.environ.get('STUB_AGY_COUNT_FILE')",
+        "attempt = 1",
+        "if cnt_file:",
+        "    attempt = (int(open(cnt_file).read()) + 1) if os.path.exists(cnt_file) else 1",
+        "    open(cnt_file, 'w').write(str(attempt))",
+        "if mode == 'issues':",
+        "    resp, status, err = 'Verdict: ISSUES\\n- **Major:** fix x at a.py:10', 'SUCCESS', ''",
+        "elif mode == 'ok':",
+        "    resp, status, err = 'Verdict: OK\\nClean.', 'SUCCESS', ''",
+        "elif mode == 'quota':",
+        "    resp, status, err = '', 'ERROR', 'RESOURCE_EXHAUSTED: out of model quota'",
+        "elif mode == 'empty_once':",
+        "    resp = '' if attempt == 1 else 'Verdict: OK\\nRecovered on retry.'",
+        "    status, err = 'SUCCESS', ''",
+        "elif mode == 'empty_always':",
+        "    resp, status, err = '   ', 'SUCCESS', ''",
+        "else:",
+        "    resp, status, err = '', 'ERROR', 'internal server failure'",
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': status, 'response': resp, 'error': err}}))",
+        "",
+    ])
+    _stub(tmp_path / ".local" / "bin" / "codex", codex_stub)
+    _stub(tmp_path / ".local" / "bin" / "agy", agy_stub)
+
+    # 1. Both codex (OK) + opus (ISSUES) succeed -> synthesized Verdict: ISSUES, both blocks, strict deny settings
+    agy_args_f = tmp_path / "agy-opus-args.json"
+    r1 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "parallel check", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-both", STUB_CODEX_MODE="ok", STUB_AGY_MODE="issues", STUB_AGY_ARGS_FILE=str(agy_args_f)),
+        capture_output=True, text=True,
+    )
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert r1.stdout.startswith("Verdict: ISSUES"), r1.stdout
+    assert "## Reviewer: codex" in r1.stdout and "## Reviewer: opus" in r1.stdout
+    assert "reviewer=codex+opus" in r1.stdout
+    opus_args = json.loads(agy_args_f.read_text(encoding="utf-8"))
+    assert opus_args[opus_args.index("--model") + 1] == "claude-opus-5-5-high"
+    agy_settings = json.loads(opus_args[opus_args.index("--settings") + 1])
+    assert agy_settings["toolPermission"] == "strict"
+    assert "command(*)" in agy_settings["permissions"]["deny"]
+    assert "read_file(*)" in agy_settings["permissions"]["deny"]
+
+    # 2. Codex hits usage limit (with curly apostrophe + prompt echo), Opus succeeds -> exit 0, unlocks review-gate
+    r2 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "codex quota", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-cdx-q", STUB_CODEX_MODE="quota", STUB_AGY_MODE="issues"),
+        capture_output=True, text=True,
+    )
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert "reviewer=opus" in r2.stdout and "skipped=codex(quota)" in r2.stdout
+    assert "fix x at a.py:10" in (cr_state / "last-review.md").read_text(encoding="utf-8")
+    gate_ok = subprocess.run(
+        [rg],
+        input=json.dumps({"session_id": "s-cdx-q", "tool_name": "Bash", "tool_input": {"command": "gh pr create --title x"}}),
+        env=env, capture_output=True, text=True,
+    )
+    assert gate_ok.stdout == ""
+
+    # 3. Anti-spoofing (B1): prompt contains "ERROR: You've hit your usage limit" & "quota" & "429",
+    #    Codex echoes prompt then fails with 401 OR generic crash -> MUST fail closed (exit 4), NO marker!
+    for bad_mode, sess in (("auth", "s-spoof-auth"), ("crash", "s-spoof-crash")):
+        r_bad = subprocess.run(
+            [cr, "--kind", "plan", "--goal", "spoof test", "--file", str(plan)],
+            env=dict(env, CLAUDE_SESSION_ID=sess, STUB_CODEX_MODE=bad_mode, STUB_AGY_MODE="ok"),
+            capture_output=True, text=True,
+        )
+        assert r_bad.returncode == 4, (bad_mode, r_bad.stdout, r_bad.stderr)
+        assert not (cr_state / f"{sess}.json").exists()
+
+    # 4. Opus hits Antigravity quota, Codex succeeds -> exit 0, Verdict: OK
+    r4 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "opus quota", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-opus-q", STUB_CODEX_MODE="ok", STUB_AGY_MODE="quota"),
+        capture_output=True, text=True,
+    )
+    assert r4.returncode == 0, r4.stdout + r4.stderr
+    assert r4.stdout.startswith("Verdict: OK")
+    assert "reviewer=codex" in r4.stdout and "skipped=opus(quota)" in r4.stdout
+
+    # 5a. Empty agy response once -> 1x retry recovers cleanly when Codex is quota-limited
+    cnt_f = tmp_path / "agy-cnt.txt"
+    r5a = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "retry empty", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-retry-ok", STUB_CODEX_MODE="quota", STUB_AGY_MODE="empty_once", STUB_AGY_COUNT_FILE=str(cnt_f)),
+        capture_output=True, text=True,
+    )
+    assert r5a.returncode == 0 and "Recovered on retry." in r5a.stdout, r5a.stdout + r5a.stderr
+    assert cnt_f.read_text(encoding="utf-8") == "2"
+
+    # 5b. Empty agy response on retry too -> fails closed (exit 4), writes NO marker
+    cnt_f.unlink()
+    r5b = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "always empty", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-empty-fail", STUB_CODEX_MODE="quota", STUB_AGY_MODE="empty_always", STUB_AGY_COUNT_FILE=str(cnt_f)),
+        capture_output=True, text=True,
+    )
+    assert r5b.returncode == 4
+    assert not (cr_state / "s-empty-fail.json").exists()
+
+    # 6. Both Codex and Opus hit quota -> exit 4, no marker
+    r6 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "both quota", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-both-q", STUB_CODEX_MODE="quota", STUB_AGY_MODE="quota"),
+        capture_output=True, text=True,
+    )
+    assert r6.returncode == 4
+    assert not (cr_state / "s-both-q.json").exists()
+
+    # 7. Codex leaks secret while Opus returns OK -> exit 3, withheld, no marker
+    r7 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "secret leak", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-leak", STUB_CODEX_MODE="secret", STUB_AGY_MODE="ok"),
+        capture_output=True, text=True,
+    )
+    assert r7.returncode == 3
+    assert "ghp_" not in r7.stdout
+    assert not (cr_state / "s-leak.json").exists()
+
+    # 8. Fast abort + process-group kill (M4): Codex fails bad_flag immediately while Opus sleeps 30s with grandchild
+    sleep_pid_f = tmp_path / "sleep.pids"
+    t0 = time.monotonic()
+    r8 = subprocess.run(
+        [cr, "--kind", "plan", "--goal", "fast abort", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-abort", STUB_CODEX_MODE="bad_flag", STUB_AGY_MODE="sleep", STUB_AGY_SLEEP_PID=str(sleep_pid_f)),
+        capture_output=True, text=True,
+    )
+    elapsed = time.monotonic() - t0
+    assert r8.returncode == 4 and "rejected a sandbox flag" in r8.stderr
+    assert elapsed < 15.0, f"fast abort waited for sleeping sibling ({elapsed:.1f}s)"
+    assert sleep_pid_f.exists(), "agy sleep stub did not record PIDs before early abort check"
+    time.sleep(0.2)
+    for pid_s in sleep_pid_f.read_text(encoding="utf-8").split(","):
+        pid_i = int(pid_s)
+        try:
+            os.kill(pid_i, 0)
+            stat_p = Path(f"/proc/{pid_i}/stat")
+            is_zombie = stat_p.exists() and ") Z " in stat_p.read_text(encoding="utf-8", errors="replace")
+            if not is_zombie:
+                raise AssertionError(f"sibling process {pid_s} was not killed on early abort")
+        except ProcessLookupError:
+            pass
+
+    # 9. Explicit --reviewer opus and --reviewer antigravity pin explicit claude-* and gemini-* models
+    r9 = subprocess.run(
+        [cr, "--reviewer", "opus", "--kind", "plan", "--goal", "single opus", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-single-opus", STUB_AGY_MODE="ok", STUB_AGY_ARGS_FILE=str(agy_args_f)),
+        capture_output=True, text=True,
+    )
+    assert r9.returncode == 0 and r9.stdout.startswith("Verdict: OK")
+    assert "reviewer=opus " in r9.stdout and "## Reviewer:" not in r9.stdout
+    assert json.loads(agy_args_f.read_text(encoding="utf-8"))[json.loads(agy_args_f.read_text(encoding="utf-8")).index("--model") + 1] == "claude-opus-5-5-high"
+
+    r10 = subprocess.run(
+        [cr, "--reviewer", "antigravity", "--kind", "plan", "--goal", "single gemini", "--file", str(plan)],
+        env=dict(env, CLAUDE_SESSION_ID="s-single-gem", STUB_AGY_MODE="ok", STUB_AGY_ARGS_FILE=str(agy_args_f)),
+        capture_output=True, text=True,
+    )
+    assert r10.returncode == 0 and r10.stdout.startswith("Verdict: OK")
+    gem_args = json.loads(agy_args_f.read_text(encoding="utf-8"))
+    assert gem_args[gem_args.index("--model") + 1] == "gemini-4-carbon-high"
+
 
 
 

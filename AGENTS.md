@@ -19,8 +19,8 @@ Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (
 ## Cross-family review rounds (personal subscriptions, $0 API)
 
 - Before handing over a design doc, implementation plan, or opening a PR (`gh pr create`), run `cross-review`:
-  - From Antigravity CLI (`agy`) -> automatically reviews via `codex exec` (ChatGPT Plus subscription, read-only sandbox).
-  - From Codex CLI -> automatically reviews via headless `agy` (Google AI subscription, plan mode, every tool denied; run `cross-review` with escalated permissions outside Codex's no-network sandbox so `agy` can reach Google and write the review marker).
+  - From Antigravity CLI (`agy`) -> automatically runs **Codex** (`codex exec`, ChatGPT Plus subscription) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, Antigravity's separate `Claude and GPT models` quota pool) **in parallel** across isolated read-only sandboxes, auto-skipping either reviewer if it hits a subscription usage/quota limit (pass `--author-family claude` if the authoring session itself is running Claude).
+  - From Codex CLI -> automatically runs headless **Antigravity Gemini** (`agy`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) **in parallel** across Antigravity's two quota pools (zero tools allowed; run `cross-review` with escalated permissions outside Codex's no-network sandbox so `agy` can reach Google and write the review marker).
 - Run `cross-review` in the background (`--kind plan|code|doc --goal "..." --file ...` or `--diff auto`).
 - Check every finding on evidence (Accept / Reject / Question). At most 2 rounds (`--round 2 --notes notes.md`).
 - Skip only for chat answers, read-only work, offline travel, or one-line fixes (`REVIEW_SKIP="<reason>"`).

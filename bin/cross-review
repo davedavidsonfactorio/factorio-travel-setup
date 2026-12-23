@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""cross-review: zero-API-cost second-opinion review on your personal subscriptions: Antigravity CLI (agy) and Codex CLI,
-or optionally Claude Code / Gemini CLI."""
+"""cross-review: zero-API-cost parallel second-opinion review on your personal subscriptions:
+Antigravity CLI (agy: Gemini + Claude Opus 5.5) and Codex CLI, or optionally Claude Code / Gemini CLI."""
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import sys
@@ -27,6 +29,9 @@ import wbconf
 
 MAX_CHARS = 350_000
 REVIEW_TIMEOUT_S = 600
+DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
+DEFAULT_GEMINI_MODEL = "gemini-4-carbon-high"
+
 DIFF_EXCLUDES = [
     ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml",
     ":(exclude)*.min.js", ":(exclude)*.min.css",
@@ -49,9 +54,23 @@ SECRET_PATTERNS = [
     ("JWT", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
 ]
 
+AGY_DENIED_PERMISSIONS = [
+    "command(*)",
+    "read_file(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+    "mcp(*)",
+]
+
 SYSTEM_PROMPT = """You are a senior engineer giving a second-opinion review on work produced by another AI coding agent
 (primarily Factorio 2.1 mod/scenario development, Python tooling, Lua 5.2 scripting, Blender sprite pipelines, and GitHub CI).
 Find the problems that actually matter; skip style nitpicks and praise.
+
+IMPORTANT: You are running in an isolated zero-tool review sandbox with no filesystem, shell, or subagent access.
+Do NOT call any tools (no run_command, read_file, grep, web search, or subagents; every tool call is hard-denied and will abort your review).
+Review ONLY the text and diffs provided directly in this prompt.
 
 Focus on:
 - Does it miss what was asked, or over-build beyond the ask?
@@ -65,6 +84,66 @@ Format:
 - Every finding names its exact location (file:line or section), why it matters, and a concrete fix.
 - If you find nothing worth fixing, say `Verdict: OK` and stop."""
 
+RETRY_ZERO_TOOL_PREFIX = (
+    "REMINDER: Do NOT invoke any tools (all tools are disabled and abort the turn). "
+    "Respond immediately with plain markdown starting with `Verdict: OK` or `Verdict: ISSUES`." + NL + NL
+)
+
+BAD_FLAG_PATTERNS = (
+    "unknown argument",
+    "unexpected argument",
+    "invalid values",
+    "unknown option",
+    "unknown model",
+    "invalid model",
+    "model not found",
+    "unsupported model",
+)
+
+AUTH_RX = re.compile(
+    r"\b401\b|\bunauthenticated\b|\bunauthorized\b|not signed in|not logged in|"
+    r"authentication required|please log ?in\b|invalid api key|invalid_api_key",
+    re.IGNORECASE,
+)
+
+QUOTA_RX = re.compile(
+    r"usage limit|hit your (?:usage )?limit|purchase more credits|"
+    r"rate[-_ ]limit|too many requests|"
+    r"(?:http|status|code|error)[:/\s]+429\b|\b429\s+too many requests\b|"
+    r"\bresource_exhausted\b|"
+    r"quota exceeded|exceeded your quota|out of (?:model )?quota|quota limit|"
+    r"exhausted[^\n]{0,40}quota|quota[^\n]{0,40}exhausted|starter quota|"
+    r"out of prepaid ai credits|insufficient credits|spending limit|"
+    r"model is overloaded|\boverloaded_error\b|(?:http|status|code|error)[:/\s]+529\b",
+    re.IGNORECASE,
+)
+
+CODEX_ERR_LINE_RX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?(?:error|fatal|panicked)\s*[:\[]", re.IGNORECASE)
+
+VERDICT_OK_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*ok\b", re.IGNORECASE)
+
+ReviewerTarget = Tuple[str, str, Optional[str]]  # (label, harness, target_model)
+
+
+class ReviewerOutcome:
+    def __init__(
+        self,
+        label: str,
+        harness: str,
+        model: Optional[str],
+        kind: str,
+        text: str,
+        detail: str,
+        elapsed: float,
+    ) -> None:
+        self.label = label
+        self.harness = harness
+        self.model = model
+        self.kind = kind  # "ok" | "quota" | "secret" | "bad_flags" | "auth" | "error" | "aborted"
+        self.text = text
+        self.detail = detail
+        self.elapsed = elapsed
+
 
 def check_secrets(label: str, text: str) -> Optional[str]:
     for kind, rx in SECRET_PATTERNS:
@@ -74,7 +153,7 @@ def check_secrets(label: str, text: str) -> Optional[str]:
 
 
 def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None) -> str:
-    """The reviewer is the configured harness from the other model family than the one calling."""
+    """Primary single reviewer from the opposite model family than the caller."""
     if explicit:
         return explicit
     loaded = cfg if cfg is not None else wbconf.load()
@@ -95,6 +174,100 @@ def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None
         if h in harnesses:
             return h
     return order[0]
+
+
+def _detect_agy_settings_family(env: dict) -> str:
+    """Inspect ~/.gemini/antigravity-cli/settings.json so an active Claude session in agy doesn't self-review with Opus."""
+    home = env.get("HOME") or os.path.expanduser("~")
+    settings_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict):
+            m = str(doc.get("model") or "").strip().lower()
+            if "claude" in m or "opus" in m or "sonnet" in m:
+                return "claude"
+            if "gpt" in m:
+                return "gpt"
+            if "gemini" in m or "neon" in m or "carbon" in m or "helium" in m or "hydrogen" in m or "orchestrator" in m:
+                return "gemini"
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def pick_reviewers(
+    explicit: Optional[str],
+    model: Optional[str],
+    env: dict,
+    cfg: Optional[dict] = None,
+    author_family: Optional[str] = None,
+) -> Tuple[List[ReviewerTarget], Optional[str]]:
+    """Resolve one or more parallel cross-family reviewer targets: [(label, harness, target_model), ...]."""
+    loaded = cfg if cfg is not None else wbconf.load()
+    harnesses = loaded.get("harnesses") or ["antigravity", "codex"]
+    opus_model = str(loaded.get("opus_review_model") or DEFAULT_OPUS_MODEL)
+    gemini_model = str(loaded.get("gemini_review_model") or DEFAULT_GEMINI_MODEL)
+
+    if explicit:
+        if explicit == "opus":
+            return [("opus", "antigravity", model or opus_model)], None
+        if explicit == "antigravity":
+            return [("antigravity", "antigravity", model or gemini_model)], None
+        return [(explicit, explicit, model)], None
+
+    if model:
+        m_low = model.strip().lower()
+        if m_low.startswith("claude-") and "antigravity" in harnesses:
+            return [("opus", "antigravity", model)], None
+        if m_low.startswith("gemini-") and "antigravity" in harnesses:
+            return [("antigravity", "antigravity", model)], None
+        primary = pick_reviewer(None, env, loaded)
+        note = (
+            f"cross-review: note: --model without --reviewer runs single primary reviewer ({primary}); "
+            "pass --reviewer to target a specific CLI"
+        )
+        return [(primary, primary, model)], note
+
+    author = str(author_family or env.get("WB_AUTHOR_FAMILY") or loaded.get("author_family") or "").strip().lower()
+    if author:
+        # Explicit author family strictly overrides any inherited CODEX_* / CLAUDECODE env vars.
+        in_codex = author == "gpt"
+        in_claude = author == "claude"
+    else:
+        in_codex = any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI"))
+        in_claude = env.get("CLAUDECODE") == "1"
+        if not in_codex and not in_claude and env.get("GEMINI_CLI") != "1":
+            agy_fam = _detect_agy_settings_family(env)
+            if agy_fam == "claude":
+                in_claude = True
+            elif agy_fam == "gpt":
+                in_codex = True
+
+    primary = pick_reviewer(None, env, loaded)
+
+    if in_claude:
+        # Never select opus when the authoring agent is Claude; explicitly pin gemini_model on antigravity.
+        targets: List[ReviewerTarget] = []
+        if "codex" in harnesses:
+            targets.append(("codex", "codex", None))
+        if "antigravity" in harnesses:
+            targets.append(("antigravity", "antigravity", gemini_model))
+        if targets:
+            return targets, None
+        return [(primary, primary, gemini_model if primary == "antigravity" else None)], None
+
+    if in_codex:
+        if "antigravity" in harnesses:
+            return [("antigravity", "antigravity", gemini_model), ("opus", "antigravity", opus_model)], None
+        return [(primary, primary, None)], None
+
+    # Default (Antigravity CLI, Gemini CLI, or plain shell with Gemini author): pair Codex + Antigravity Opus.
+    if "codex" in harnesses and "antigravity" in harnesses:
+        return [("codex", "codex", None), ("opus", "antigravity", opus_model)], None
+    if "codex" not in harnesses and "antigravity" in harnesses:
+        return [("opus", "antigravity", opus_model)], None
+    return [(primary, primary, None)], None
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -127,7 +300,6 @@ def resolve_diff_range(repo: str, diff_range: str) -> str:
             capture_output=True, text=True, timeout=10,
         )
         if r.returncode == 0:
-            # If HEAD equals candidate, diff working tree against HEAD instead of empty range
             head = subprocess.run(
                 ["git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD"],
                 capture_output=True, text=True, timeout=10,
@@ -194,17 +366,21 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         exe = shutil.which("agy")
         if not exe:
             raise FileNotFoundError("agy (Antigravity CLI) not found on PATH")
+        settings = {
+            "toolPermission": "strict",
+            "allowNonWorkspaceAccess": False,
+            "permissions": {"deny": AGY_DENIED_PERMISSIONS},
+        }
         cmd = [
             exe,
             # The prompt goes in as one stream-json user event on stdin (no argv length limit); the answer is
-            # the `result` event. Plan mode plus toolPermission strict: every tool call needs approval, which
-            # headless mode soft-denies, so a prompt-injected diff cannot run commands or read ~/.ssh.
+            # the `result` event. Plan mode + strict permissions + explicit deny rules ensure no tool can run.
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--mode", "plan",
             "--sandbox",
             "--disable-slash-commands",
-            "--settings", json.dumps({"toolPermission": "strict", "allowNonWorkspaceAccess": False}),
+            "--settings", json.dumps(settings),
             "--print-timeout", f"{REVIEW_TIMEOUT_S}s",
         ]
         if model:
@@ -218,8 +394,6 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
             exe,
             "-p", "Review the material provided on stdin and follow the instructions exactly.",
             "--approval-mode", "plan",
-            # The reviewer runs in an empty temp dir (see run_reviewer); trust it so plan mode is not
-            # overridden, and load no extensions or MCP servers: review text arrives on stdin only.
             "--skip-trust",
             "-e", "none",
             "--allowed-mcp-server-names", "__none__",
@@ -235,8 +409,6 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         cmd = [
             exe, "-p",
             "--tools", "",
-            # --tools "" only drops built-ins: also load no MCP servers and no user/project settings (hooks),
-            # so a prompt-injected diff cannot reach Slack/Gmail/etc. in an unattended -p run.
             "--strict-mcp-config",
             "--setting-sources", "",
             "--no-session-persistence",
@@ -255,8 +427,8 @@ def reviewer_input(reviewer: str, prompt: str) -> str:
     return prompt
 
 
-def parse_stream_result(stdout: str) -> Tuple[bool, str]:
-    """Read agy stream-json output: (ok, response or error) from the last `result` event."""
+def _parse_agy_result(stdout: str) -> Tuple[bool, str, str, str]:
+    """Return (ok, message_or_response, status, raw_error) from agy stream-json output."""
     result = None
     for ln in (stdout or "").splitlines():
         ln = ln.strip()
@@ -269,17 +441,96 @@ def parse_stream_result(stdout: str) -> Tuple[bool, str]:
         if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
             result = obj["result"]
     if result is None:
-        return False, "no result event in agy output"
-    if result.get("status") != "SUCCESS":
-        return False, f"agy status {result.get('status')}: {result.get('error') or ''}".strip()
+        return False, "no result event in agy output", "", ""
+    status = str(result.get("status") or "")
+    raw_err = str(result.get("error") or "").strip()
+    if status != "SUCCESS":
+        return False, f"agy status {status}: {raw_err}".strip(), status, raw_err
     response = str(result.get("response") or "")
     if not response.strip():
-        return False, "agy returned an empty review"
-    return True, response
+        return False, "agy returned an empty review", status, ""
+    return True, response, status, ""
 
 
-def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dict] = None) -> str:
-    low = msg.lower()
+def parse_stream_result(stdout: str) -> Tuple[bool, str]:
+    """Read agy stream-json output: (ok, response or error) from the last `result` event."""
+    ok, msg, _, _ = _parse_agy_result(stdout)
+    return ok, msg
+
+
+def extract_cli_error(harness: str, stdout: str, stderr: str, prompt: str, parsed_error: str = "") -> Tuple[str, str]:
+    """Return (classification_surface, display_detail) strictly from the CLI's own error surface
+    (never echoed prompts or streamed assistant/thinking deltas)."""
+    if harness == "antigravity":
+        if parsed_error:
+            return parsed_error, parsed_error
+        err = (stderr or "").strip()
+        if err:
+            return err, err
+        # Never inspect stream-json stdout text_delta events for quota strings; fail closed if no result event arrived.
+        return "", "agy exited non-zero without a stream-json result event"
+    if harness == "codex":
+        err = stderr or ""
+        if "\n--------\nuser\n" in err or err.startswith("--------\nuser\n"):
+            idx = err.find(prompt)
+            used_len = len(prompt)
+            if idx == -1 and prompt.endswith(NL):
+                trimmed = prompt.rstrip(NL)
+                idx = err.find(trimmed)
+                used_len = len(trimmed)
+            if idx == -1:
+                last_ln = (err.strip().splitlines() or ["codex exited non-zero"])[-1]
+                return "", last_ln[:300]
+            post = err[idx + used_len:]
+            # Post-prompt stderr can contain streamed thinking/assistant tokens before a crash; only classify
+            # explicit CLI error lines (e.g. `ERROR: You've hit your usage limit...`).
+            err_lines = [ln.strip() for ln in post.splitlines() if CODEX_ERR_LINE_RX.match(ln)]
+            if err_lines:
+                joined = NL.join(err_lines)
+                return joined, joined
+            last_ln = (post.strip().splitlines() or ["codex exited non-zero"])[-1]
+            return "", last_ln[:300]
+        # Even if a future Codex changes its banner format, strip any verbatim prompt echo before classifying.
+        scrubbed = err.replace(prompt, "")
+        if prompt.endswith(NL):
+            scrubbed = scrubbed.replace(prompt.rstrip(NL), "")
+        clean = scrubbed.strip()
+        return clean, (clean or "codex exited non-zero")
+    clean_err = (stderr or "").strip()
+    if clean_err:
+        return clean_err, clean_err
+    short_out = (stdout or "").strip()[:500]
+    return short_out, (short_out or f"{harness} exited non-zero")
+
+
+def is_quota_failure(surface: str) -> bool:
+    norm = (surface or "").replace("\u2019", "'").replace("\u2018", "'")
+    low = norm.lower()
+    if not low:
+        return False
+    if any(pat in low for pat in BAD_FLAG_PATTERNS):
+        return False
+    if AUTH_RX.search(norm):
+        return False
+    return bool(QUOTA_RX.search(norm))
+
+
+def classify_cli_failure(surface: str) -> str:
+    """Strict precedence: bad_flags -> auth -> quota -> error."""
+    norm = (surface or "").replace("\u2019", "'").replace("\u2018", "'")
+    low = norm.lower()
+    if any(pat in low for pat in BAD_FLAG_PATTERNS):
+        return "bad_flags"
+    if AUTH_RX.search(norm):
+        return "auth"
+    if QUOTA_RX.search(norm):
+        return "quota"
+    return "error"
+
+
+def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dict] = None, label: Optional[str] = None) -> str:
+    norm = (msg or "").replace("\u2019", "'").replace("\u2018", "'")
+    low = norm.lower()
     env = env if env is not None else os.environ
     in_codex_sandbox = bool(env.get("CODEX_SANDBOX"))
     if any(k in low for k in ("enotfound", "eai_again", "network", "fetch failed", "connection refused", "timed out")):
@@ -288,18 +539,298 @@ def diagnose_failure(msg: str, reviewer: Optional[str] = None, env: Optional[dic
         return " (looks offline/network unreachable; use REVIEW_SKIP='offline' if needed)"
     if in_codex_sandbox and any(k in low for k in ("permission denied", "read-only file system", "eperm", "erofs")):
         return " (Codex sandbox blocked state/config writes: re-run cross-review with escalated permissions outside the sandbox)"
-    if any(k in low for k in ("rate limit", "quota", "429", "resource_exhausted", "overloaded")):
-        return " (subscription rate limit/quota hit; retry later or switch --reviewer)"
-    if any(k in low for k in ("login", "auth", "credential", "unauthenticated", "401")):
+    if AUTH_RX.search(norm) or any(k in low for k in ("login", "auth", "credential")):
         target = "`agy login`" if reviewer == "antigravity" else (f"`{reviewer}`" if reviewer else "`agy login` or `codex`")
         return f" (CLI not signed in; run {target} interactively once)"
+    if is_quota_failure(norm):
+        return " (subscription rate limit/quota hit; retry later or switch --reviewer)"
+    if label == "opus" and any(k in low for k in ("model", "claude-opus")):
+        return ' (update "opus_review_model" in ~/.config/factorio-workbench/config.json if the Opus model ID changed)'
     return ""
+
+
+def _bad_flags_message(harness: str, label: str, detail: str) -> str:
+    pkg = {
+        "antigravity": "agy update",
+        "codex": "@openai/codex",
+        "claude": "@anthropic-ai/claude-code",
+        "gemini": "@google/gemini-cli",
+    }.get(harness, harness)
+    opus_hint = (
+        ' (or update "opus_review_model" in ~/.config/factorio-workbench/config.json)'
+        if label == "opus"
+        else ""
+    )
+    upgrade = f"({pkg})" if harness == "antigravity" else f"(npm install -g {pkg})"
+    return (
+        f"cross-review unavailable: {harness} CLI rejected a sandbox flag or --model value; upgrade it "
+        f"{upgrade}{opus_hint}: {detail[:300]}"
+    )
+
+
+def _terminate_proc_group(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    if proc.poll() is not None:
+        return
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.SubprocessError:
+            pass
+
+
+class _RunningReviewer:
+    def __init__(
+        self,
+        label: str,
+        harness: str,
+        model: Optional[str],
+        cmd: List[str],
+        env: dict,
+        root_dir: str,
+        attempt: int = 1,
+        started_at: float = 0.0,
+    ) -> None:
+        self.label = label
+        self.harness = harness
+        self.model = model
+        self.cmd = cmd
+        self.env = env
+        self.root_dir = root_dir
+        self.attempt = attempt
+        self.started_at = started_at
+        self.active_Prompt = ""
+        self.stdout_path = ""
+        self.stderr_path = ""
+        self.proc: Optional[subprocess.Popen] = None
+        self.outcome: Optional[ReviewerOutcome] = None
+
+
+def _spawn_attempt(state: _RunningReviewer, prompt_text: str) -> None:
+    sub = os.path.join(state.root_dir, f"attempt-{state.attempt}")
+    work = os.path.join(sub, "sandbox")
+    os.makedirs(work, exist_ok=True)
+    in_path = os.path.join(sub, "stdin.txt")
+    out_path = os.path.join(sub, "stdout.txt")
+    err_path = os.path.join(sub, "stderr.txt")
+    with open(in_path, "w", encoding="utf-8") as wf:
+        wf.write(reviewer_input(state.harness, prompt_text))
+    in_f = open(in_path, "r", encoding="utf-8")
+    out_f = open(out_path, "w", encoding="utf-8")
+    err_f = open(err_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            state.cmd,
+            stdin=in_f,
+            stdout=out_f,
+            stderr=err_f,
+            env=state.env,
+            cwd=work,
+            start_new_session=True,
+        )
+    finally:
+        in_f.close()
+        out_f.close()
+        err_f.close()
+    state.active_Prompt = prompt_text
+    state.stdout_path = out_path
+    state.stderr_path = err_path
+    state.proc = proc
+
+
+def _evaluate_finished(state: _RunningReviewer, rc: int, elapsed: float) -> Tuple[Optional[ReviewerOutcome], bool]:
+    """Return (outcome, needs_empty_agy_retry)."""
+    with open(state.stdout_path, encoding="utf-8", errors="replace") as rf:
+        stdout = rf.read()
+    with open(state.stderr_path, encoding="utf-8", errors="replace") as rf:
+        stderr = rf.read()
+
+    if rc != 0:
+        surface, detail = extract_cli_error(state.harness, stdout, stderr, state.active_Prompt)
+        # Also inspect parsed agy result error when agy exits non-zero after printing stream-json.
+        if state.harness == "antigravity":
+            _, msg, status, raw_err = _parse_agy_result(stdout)
+            if raw_err:
+                surface, detail = raw_err, f"agy status {status}: {raw_err}"
+            elif status and status != "SUCCESS" and not surface:
+                surface, detail = msg, msg
+        kind = classify_cli_failure(surface)
+        if kind == "bad_flags":
+            return ReviewerOutcome(state.label, state.harness, state.model, "bad_flags", "", _bad_flags_message(state.harness, state.label, detail), elapsed), False
+        msg_out = f"cross-review unavailable ({state.label} exit {rc}): {detail[:500]}{diagnose_failure(surface or detail, state.harness, label=state.label)}"
+        return ReviewerOutcome(state.label, state.harness, state.model, kind, "", msg_out, elapsed), False
+
+    if state.harness == "antigravity":
+        ok, review_or_err, status, raw_err = _parse_agy_result(stdout)
+        if not ok:
+            if status == "SUCCESS" and review_or_err == "agy returned an empty review" and state.attempt == 1:
+                return None, True
+            surface, _ = extract_cli_error("antigravity", stdout, stderr, state.active_Prompt, parsed_error=raw_err or review_or_err)
+            # Empty review is never quota.
+            kind = "error" if review_or_err == "agy returned an empty review" else classify_cli_failure(surface)
+            if kind == "bad_flags":
+                return ReviewerOutcome(state.label, state.harness, state.model, "bad_flags", "", _bad_flags_message(state.harness, state.label, review_or_err), elapsed), False
+            msg_out = f"cross-review unavailable ({state.label}): {review_or_err[:500]}{diagnose_failure(surface or review_or_err, state.harness, label=state.label)}"
+            return ReviewerOutcome(state.label, state.harness, state.model, kind, "", msg_out, elapsed), False
+        review_text = review_or_err
+    else:
+        review_text = stdout
+
+    if not (review_text or "").strip():
+        msg_out = f"cross-review unavailable ({state.label}): {state.harness} returned an empty review"
+        return ReviewerOutcome(state.label, state.harness, state.model, "error", "", msg_out, elapsed), False
+
+    sec_err = check_secrets(f"{state.label} reviewer output", review_text)
+    if sec_err:
+        return ReviewerOutcome(state.label, state.harness, state.model, "secret", "", f"cross-review: {sec_err} (review output withheld)", elapsed), False
+
+    return ReviewerOutcome(state.label, state.harness, state.model, "ok", review_text.strip(), "", elapsed), False
+
+
+def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[List[ReviewerOutcome], float]:
+    prepared: List[Tuple[str, str, Optional[str], List[str], dict]] = []
+    for label, harness, target_model in targets:
+        cmd, env = reviewer_command(harness, target_model)
+        prepared.append((label, harness, target_model, cmd, env))
+
+    t0 = time.monotonic()
+    deadline = t0 + REVIEW_TIMEOUT_S
+    states: List[_RunningReviewer] = []
+
+    with ExitStack() as stack:
+        for label, harness, target_model, cmd, env in prepared:
+            root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cross-review-{label}-"))
+            st = _RunningReviewer(
+                label=label,
+                harness=harness,
+                model=target_model,
+                cmd=cmd,
+                env=env,
+                root_dir=root,
+                attempt=1,
+                started_at=time.monotonic(),
+            )
+            states.append(st)
+
+        old_handlers = {}
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig_num = getattr(signal, sig_name, None)
+            if sig_num is not None:
+                try:
+                    old_handlers[sig_num] = signal.getsignal(sig_num)
+                    signal.signal(sig_num, lambda signum, _frame: sys.exit(128 + signum))
+                except (ValueError, OSError):
+                    pass
+
+        try:
+            for st in states:
+                st.started_at = time.monotonic()
+                _spawn_attempt(st, prompt)
+
+            while True:
+                hard_abort = False
+                for st in states:
+                    if st.outcome is not None or st.proc is None:
+                        continue
+                    rc = st.proc.poll()
+                    if rc is None:
+                        continue
+                    elapsed_i = time.monotonic() - st.started_at
+                    outcome, retry_empty = _evaluate_finished(st, rc, elapsed_i)
+                    if retry_empty and time.monotonic() < deadline - 5.0:
+                        st.attempt = 2
+                        _spawn_attempt(st, RETRY_ZERO_TOOL_PREFIX + prompt)
+                        continue
+                    if retry_empty:
+                        outcome = ReviewerOutcome(
+                            st.label, st.harness, st.model, "error", "",
+                            f"cross-review unavailable ({st.label}): agy returned an empty review", elapsed_i,
+                        )
+                    st.outcome = outcome
+                    if outcome is not None and outcome.kind in ("secret", "bad_flags", "auth", "error"):
+                        hard_abort = True
+                        break
+
+                if hard_abort or all(st.outcome is not None for st in states):
+                    break
+
+                if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    for st in states:
+                        if st.outcome is None:
+                            _terminate_proc_group(st.proc)
+                            st.outcome = ReviewerOutcome(
+                                st.label, st.harness, st.model, "error", "",
+                                f"cross-review unavailable: {st.label} timed out after {REVIEW_TIMEOUT_S}s",
+                                now - st.started_at,
+                            )
+                    break
+
+                time.sleep(0.05)
+        finally:
+            now = time.monotonic()
+            for st in states:
+                _terminate_proc_group(st.proc)
+                if st.outcome is None:
+                    st.outcome = ReviewerOutcome(
+                        st.label, st.harness, st.model, "aborted", "",
+                        "aborted after sibling hard failure", now - st.started_at,
+                    )
+            for sig_num, prev in old_handlers.items():
+                try:
+                    signal.signal(sig_num, prev)
+                except (ValueError, OSError):
+                    pass
+
+    wall = time.monotonic() - t0
+    return [st.outcome for st in states if st.outcome is not None], wall
+
+
+def _is_verdict_ok(review_text: str) -> bool:
+    for ln in (review_text or "").splitlines():
+        if ln.strip():
+            return bool(VERDICT_OK_RX.match(ln))
+    return False
+
+
+def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
+    ok_outcomes = [o for o in outcomes if o.kind == "ok"]
+    if len(outcomes) == 1 and len(ok_outcomes) == 1:
+        return ok_outcomes[0].text
+    top_verdict = "Verdict: OK" if (ok_outcomes and all(_is_verdict_ok(o.text) for o in ok_outcomes)) else "Verdict: ISSUES"
+    blocks = [top_verdict]
+    for o in outcomes:
+        model_tag = f" [{o.harness}: {o.model}]" if o.model else (f" [{o.harness}]" if o.label != o.harness else "")
+        if o.kind == "ok":
+            blocks.append(f"## Reviewer: {o.label}{model_tag} ({o.elapsed:.1f}s)" + NL + o.text)
+        elif o.kind == "quota":
+            first_line = (o.detail.splitlines() or ["subscription quota/usage limit hit"])[0]
+            blocks.append(
+                f"## Reviewer: {o.label}{model_tag} (skipped: usage/quota limit, {o.elapsed:.1f}s)" + NL
+                + f"Skipped due to subscription limit: {first_line}"
+            )
+    return (NL + NL).join(blocks)
 
 
 def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -> Optional[str]:
     names = {"latest"}
-    # Codex hooks pass ThreadId (CODEX_THREAD_ID) as session_id while shell env also exposes CODEX_SESSION_ID:
-    # write markers for every present id so review-gate always finds the matching session marker.
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
         raw = os.environ.get(key) or ""
         cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
@@ -337,7 +868,7 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
 
 
 def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(description="Cross-family second-opinion review via personal Antigravity/Codex (or Claude/Gemini) CLIs.")
+    ap = argparse.ArgumentParser(description="Cross-family parallel second-opinion review via personal Antigravity/Codex (or Claude/Gemini) CLIs.")
     ap.add_argument("--kind", choices=("plan", "code", "doc"), required=True)
     ap.add_argument("--goal", required=True, help="What was asked and its constraints")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
@@ -345,9 +876,10 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--diff", default=None, help="Git diff range (e.g. auto, origin/main...HEAD, or HEAD)")
     ap.add_argument("--round", type=int, default=1)
     ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
-    ap.add_argument("--reviewer", choices=("antigravity", "codex", "claude", "gemini"), default=None)
+    ap.add_argument("--reviewer", choices=("antigravity", "codex", "opus", "claude", "gemini"), default=None)
     ap.add_argument("--model", default=None, help="Optional explicit model override for reviewer CLI")
-    ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer and prompt size without calling CLI")
+    ap.add_argument("--author-family", choices=("gemini", "claude", "gpt"), default=None, help="Optional calling model family override")
+    ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer(s) and prompt size without calling CLI")
     args = ap.parse_args(argv)
 
     parts: List[Tuple[str, str]] = []
@@ -377,80 +909,59 @@ def main(argv: List[str]) -> int:
         print("cross-review: pass at least one --file or --diff", file=sys.stderr)
         return 2
 
-    reviewer = pick_reviewer(args.reviewer, os.environ)
-    prompt = build_prompt(args, parts)
+    targets, note = pick_reviewers(args.reviewer, args.model, os.environ, author_family=args.author_family)
+    if note:
+        print(note, file=sys.stderr)
+    try:
+        prompt = build_prompt(args, parts)
+    except ValueError as e:
+        print(f"cross-review: {e}", file=sys.stderr)
+        return 3
 
+    reviewer_label = "+".join(label for label, _, _ in targets)
     if args.dry_run:
-        print(f"DRY-RUN reviewer={reviewer} chars={len(prompt)} files={len(args.file)} diff={bool(args.diff)}")
+        print(f"DRY-RUN reviewer={reviewer_label} chars={len(prompt)} files={len(args.file)} diff={bool(args.diff)}")
         return 0
 
     try:
-        cmd, env = reviewer_command(reviewer, args.model)
-    except FileNotFoundError as e:
+        outcomes, wall_elapsed = run_reviewers_parallel(targets, prompt)
+    except OSError as e:
         print(f"cross-review unavailable: {e}", file=sys.stderr)
         return 4
 
-    t0 = time.monotonic()
-    # Empty working dir: the reviewer gets everything on stdin and has no repo or home files to read.
-    with tempfile.TemporaryDirectory(prefix="cross-review-") as sandbox:
-        try:
-            r = subprocess.run(
-                cmd, input=reviewer_input(reviewer, prompt), capture_output=True, text=True, env=env, cwd=sandbox, timeout=REVIEW_TIMEOUT_S
-            )
-        except subprocess.TimeoutExpired:
-            print(f"cross-review unavailable: {reviewer} timed out after {REVIEW_TIMEOUT_S}s", file=sys.stderr)
+    for o in outcomes:
+        if o.kind == "secret":
+            print(o.detail, file=sys.stderr)
+            return 3
+
+    for o in outcomes:
+        if o.kind in ("bad_flags", "auth", "error"):
+            print(o.detail, file=sys.stderr)
             return 4
 
-    if r.returncode != 0:
-        err_low = ((r.stderr or "") + (r.stdout or "")).lower()
-        if (
-            "unknown argument" in err_low
-            or "unexpected argument" in err_low
-            or "invalid values" in err_low
-            or "unknown option" in err_low
-        ):
-            # Never retry without the read-only flags: an old CLI gets refused, not run unconstrained.
-            pkg = {
-                "antigravity": "agy update",
-                "codex": "@openai/codex",
-                "claude": "@anthropic-ai/claude-code",
-                "gemini": "@google/gemini-cli",
-            }.get(reviewer, reviewer)
-            detail = (r.stderr or r.stdout or "").strip()[:300]
-            print(
-                f"cross-review unavailable: {reviewer} CLI rejected a sandbox flag or --model value; upgrade it "
-                + (f"({pkg}): " if reviewer == "antigravity" else f"(npm install -g {pkg}): ")
-                + f"{detail}",
-                file=sys.stderr,
-            )
-            return 4
-
-    elapsed = time.monotonic() - t0
-    if r.returncode != 0:
-        msg = (r.stderr or r.stdout or "").strip()[:500]
-        hint = diagnose_failure(msg, reviewer)
-        print(f"cross-review unavailable ({reviewer} exit {r.returncode}): {msg}{hint}", file=sys.stderr)
+    ok_outcomes = [o for o in outcomes if o.kind == "ok"]
+    quota_outcomes = [o for o in outcomes if o.kind == "quota"]
+    if not ok_outcomes:
+        for o in quota_outcomes:
+            print(o.detail, file=sys.stderr)
         return 4
 
-    review_text = r.stdout
-    if reviewer == "antigravity":
-        ok, review_text = parse_stream_result(r.stdout)
-        if not ok:
-            hint = diagnose_failure(review_text, reviewer)
-            print(f"cross-review unavailable ({reviewer}): {review_text[:500]}{hint}", file=sys.stderr)
-            return 4
-
-    out_err = check_secrets("reviewer output", review_text)
-    if out_err:
-        print(f"cross-review: {out_err} (review output withheld)", file=sys.stderr)
+    combined_text = format_combined_review(outcomes)
+    comb_sec = check_secrets("combined review output", combined_text)
+    if comb_sec:
+        print(f"cross-review: {comb_sec} (review output withheld)", file=sys.stderr)
         return 3
+    ok_label = "+".join(o.label for o in ok_outcomes)
+    skipped_clause = ""
+    if quota_outcomes:
+        skipped_clause = "skipped=" + ",".join(f"{o.label}(quota)" for o in quota_outcomes) + " "
 
-    saved = write_marker(args.file, reviewer, args.kind, review_text)
-    print(review_text.strip())
+    saved = write_marker(args.file, ok_label, args.kind, combined_text)
+    print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
     print(
         NL + "---" + NL
-        + f"cross-review: reviewer={reviewer} round={args.round} elapsed={elapsed:.1f}s "
+        + f"cross-review: reviewer={ok_label} {skipped_clause}round={args.round} elapsed={wall_elapsed:.1f}s "
         + f"saved={saved_label} (personal subscription, $0 API)"
     )
     return 0

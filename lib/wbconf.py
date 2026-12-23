@@ -34,6 +34,8 @@ DEFAULTS: Dict[str, Any] = {
     "inject_skip_memories": [],
     "memory_trigger_ask": False,
     "review_ttl_minutes": 45,
+    "opus_review_model": "claude-opus-5-5-high",
+    "gemini_review_model": "gemini-4-carbon-high",
 }
 
 _PATH_KEYS = ("code_dir", "vault_dir", "codex_home", "gemini_home", "factorio_bin", "voice_profile")

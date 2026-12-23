@@ -5,10 +5,10 @@ description: Second-opinion review by the opposite model family using your perso
 
 # Cross-Family Review Loop
 
-Another model family reviews your work before the user sees it:
-- From **Antigravity CLI (`agy`)**: runs headless `codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` in an empty temp dir, no user config/MCP servers, shell tools, or execpolicy rules (your personal ChatGPT Plus subscription).
-- From **Codex CLI**: runs headless `agy --input-format stream-json --output-format stream-json --mode plan --sandbox --disable-slash-commands --settings '{"toolPermission":"strict"}'` in an empty temp dir (your personal Google AI subscription; every tool call is denied, the reviewer only reads the prompt). Because Codex's default `workspace-write` sandbox disables network and writes outside the workspace, run `cross-review` with escalated permissions outside the sandbox.
-- Explicit override: pass `--reviewer antigravity|codex|claude|gemini` if needed.
+Other model families review your work in parallel before the user sees it:
+- From **Antigravity CLI (`agy`)**: runs headless **Codex** (`codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false`, ChatGPT Plus subscription) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, Antigravity's separate `Claude and GPT models` quota pool, configurable via `"opus_review_model"` in `~/.config/factorio-workbench/config.json`) **in parallel** in isolated empty temp sandboxes. If either hits a subscription usage/quota limit, `cross-review` skips it and completes with the surviving reviewer. (If your authoring Antigravity session is running Claude, pass `--author-family claude` so `cross-review` pairs `codex + antigravity` Gemini instead of Opus.)
+- From **Codex CLI**: runs headless **Antigravity Gemini** (`agy`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) **in parallel** in isolated empty temp sandboxes with all tools denied (`permissions.deny` + `toolPermission: strict`), skipping either pool if quota-exhausted. Because Codex's default `workspace-write` sandbox disables network and writes outside the workspace, run `cross-review` with escalated permissions outside the sandbox.
+- Explicit single-reviewer override: pass `--reviewer antigravity|codex|opus|claude|gemini` if needed.
 
 ## When to run
 
