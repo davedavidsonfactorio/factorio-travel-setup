@@ -1,53 +1,44 @@
-# Factorio Workbench Rules
+# Factorio & Game Workbench Rules
 
-Personal, lean agent rules for Factorio 2.1 mod/scenario development on Ubuntu (Antigravity CLI + Codex CLI).
+Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D games on Ubuntu (`Antigravity Carbon` + `Codex CLI`, $0 API).
 
 ## Working style
 
 - Answer conversational questions in the first sentence.
 - Keep scope tied to what was asked; confirm before widening scope or changing architecture.
-- Report outcomes faithfully: cite actual test output, name any skipped check, never claim "fixed" without running verification.
-- Never commit secrets or API keys.
+- Report outcomes faithfully: cite actual test/adapter output, name skipped checks, never claim "fixed" without fresh verification.
+- Never commit secrets, API keys, or private host paths.
 
-## Tokenmaxxing & performance
+## Dual-model routing & tokenmaxxing
 
-- **Subagent discipline:** Default subagents to lighter models (`flash` / `flash_lite` in Antigravity, or `inherit` when full capability is needed; in Codex, keep the default/lighter model and normal reasoning effort). Never escalate to `pro` or `xhigh` effort unless explicitly asked. Keep subagents focused and short (< 30 tool calls).
-- **Short sessions:** After each milestone (design approved, feature green, PR opened), run `vault-log`, update the project's `Next session (start here)` block, and start a fresh session (`/clear`) instead of letting context grow past 150k tokens.
-- **Fast local feedback:** Run `factorio-run lua-check <mod-dir>` (50 ms Lua 5.2 + 2.x check) before launching Factorio; use `factorio-run test-load` / `factorio-run bench` / `factorio-run factorio` / `factorio-run blender` so verbose logs stay in `/tmp` while PASS/FAIL, timing, and full stack tracebacks enter context.
-- **Read surgically:** Use targeted `grep` / line-range reads instead of dumping whole logs or huge files.
+- **Role split:** **Codex** leads procedural Blender/3D assets, Cycles look-dev, and visual critique; **Carbon** (`agy`) leads multi-crate Rust/Bevy/WGSL/Lua integration and orchestration, with mutual `cross-review` both ways.
+- **Subagent discipline:** Default subagents to lighter models (`flash` / `flash_lite` in Antigravity, `inherit` when full capability is needed; default/lighter model in Codex). Never escalate to `pro` or `xhigh` unless asked; keep subagents < 30 tool calls.
+- **Quiet runners:** Use `factorio-run lua-check|test-load|bench|factorio|blender` for Lua/Cycles and `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` for Rust/Bevy (verifies CPU Lavapipe vs discrete Vulkan GPU; logs stay in `/tmp`).
+- **Surgical context:** Use targeted `grep`/line reads. After milestones, run `vault-log`, update `Next session (start here)` (`vault-compact <Topic>` when `> 25 KB`), and `/clear` before 150k tokens.
 
 ## Cross-family review rounds (personal subscriptions, $0 API)
 
-- Before handing over a design doc, implementation plan, or opening a PR (`gh pr create`), run `cross-review`:
-  - From Antigravity CLI (`agy`) -> automatically runs **Codex** (`codex exec`, ChatGPT Plus subscription) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, Antigravity's separate `Claude and GPT models` quota pool) **in parallel** across isolated read-only sandboxes, auto-skipping either reviewer if it hits a subscription usage/quota limit (pass `--author-family claude` if the authoring session itself is running Claude).
-  - From Codex CLI -> automatically runs headless **Antigravity Gemini** (`agy`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) **in parallel** across Antigravity's two quota pools (zero tools allowed; run `cross-review` with escalated permissions outside Codex's no-network sandbox so `agy` can reach Google and write the review marker).
-- Run `cross-review` in the background (`--kind plan|code|doc --goal "..." --file ...` or `--diff auto`).
-- Check every finding on evidence (Accept / Reject / Question). At most 2 rounds (`--round 2 --notes notes.md`).
-- Skip only for chat answers, read-only work, offline travel, or one-line fixes (`REVIEW_SKIP="<reason>"`).
+- Before handing over a plan, visual slice, PR (`gh pr create`), or `git push` to `main`, run `cross-review` in the background:
+  - From Antigravity (`agy`) -> runs **Codex** (`codex exec`, `codex:chatgpt`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, `agy:claude_gpt`) in parallel, caching pool cooldowns separately from `agy:gemini` (`--probe-quota` rechecks). Pass `--author-family claude` when authoring on Claude.
+  - From Codex -> runs headless **Antigravity Gemini** (`agy`, `agy:gemini`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) in parallel with zero tools (run outside Codex's no-network sandbox).
+  - Visual parity (`--kind visual --ref <ref.png> --image <cand.png>`) routes attachments to `codex exec -i` and fails closed on text-only routes.
+- Code pushes require a fresh committed-range `--kind code --repo . --diff auto` (`origin/main...HEAD` on `main`) marker (`Verdict: OK` or Round-2 `0`-Blocker pass) AND committed regular-blob manifest integrity (`pre-push` hook).
+- Evaluate findings on evidence (Accept / Reject / Question), max 2 rounds (`--round 2 --notes notes.md`). `REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or one-line fixes (never bypasses manifest checks).
 
 ## Waiting
 
 - Never run foreground `sleep >= 20s`, unbounded `while`/`until` loops, or `watch`.
-- Use `wait-for --timeout <min> -- <read-only check>` in the background (exits on condition, fail-match, stall, or timeout; ends with `RESULT: ...`).
-- Trust background notifications; do not poll output files.
+- Use `wait-for --timeout <min> -- <read-only check>` in the background and trust notifications.
 
 ## Workspaces (Orca or `wt`)
 
-- Repo edits go in a fresh worktree, never directly on a stale main clone:
-  - If `orca` is installed: `orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` and keep status current with `orca worktree set --comment "..."`.
-  - Otherwise on Ubuntu: `wt create <repo> <task>` and `wt set <task> --comment "..."` (`wt list`, `wt path`, `wt prune`).
-- Specs and plans live in `~/vault/Plans/` (or `~/code/plans/`), never committed to mod zips unless asked.
-- **Always push when green:** once tests and `cross-review` pass, push straight to `main` (or the active working branch) without asking; never leave finished work sitting unpushed locally.
-- **Clean up merged worktrees promptly:** right after merging a worktree branch to `main` and pushing, remove the worktree (`orca worktree rm --worktree "id:..." --delete-branch` or `wt rm <task>`) so Rust `target/` and build caches do not pile up across worktrees. Run `wb-clean --dry-run` / `wb-clean --prune-worktrees` when disk usage is high.
+- Edit in a fresh worktree (`orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` or `wt create <repo> <task>`); update `orca worktree set --comment "..."`.
+- Plans live in `~/vault/Plans/` (`wb-archive-lab` archives `/tmp` labs safely).
+- Push straight to `main` once green. Remove merged worktrees via `wb-rm-worktree` (guards unique `dist/`/`release/` files before `orca worktree rm` / `wt rm`); run `wb-clean` for Cargo/cache hygiene.
 
-## Vault, status & memory (`~/vault`)
+## Vault, memory & voice (`~/vault`)
 
-- Starting on a project/topic: run `vault-recall <topic>` first (one read-only call, < 8 KB). Use `wb-status` for overall workbench health.
-- After milestones: append terse `- ` bullets (no em dashes) with `vault-log "<Topic>" "<tags>"`. Never overwrite `Log/YYYY-MM-DD.md` directly. Run `vault-sync` to commit/push safely across offline/online travel.
-- Keep `Projects/<Topic>.md` dated status line + `## Next session (start here)` block current, and `Open Threads.md` items `- [ ] text ([[YYYY-MM-DD]])`.
-- Periodically check `memory-stale` to keep `MEMORY.md` lean and accurate.
-
-## Writing in your voice
-
-- Before drafting anything to send under your name (GitHub PR/issue comments, Discord, mod portal posts, forums, email), read `~/vault/Projects/Voice Profile.md` (`wbconf get voice_profile`). Present drafts paste-ready in a plain fenced code block (no `>` markers, no lead-in line inside it). Show drafts; never post without an explicit yes.
-- When you edit a draft or say it sounds off, append a dated line (`YYYY-MM-DD | the draft said | you wanted | lesson`) to the profile's `## Corrections log`. Never put secrets or personal data of others in the profile.
+- Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/tmp labs).
+- Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
+- Save project-scoped local memories via `wb-memory add` (`memory-stale` checks drift).
+- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks without `>`, never post without explicit yes, and log edits to `## Corrections log`.

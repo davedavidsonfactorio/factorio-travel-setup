@@ -9,6 +9,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 import platform
@@ -16,8 +19,15 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Set, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 NL = chr(10)
 REPO = Path(__file__).resolve().parent
@@ -25,6 +35,7 @@ sys.path.insert(0, str(REPO / "lib"))
 
 import wbclean
 import wbconf
+import wbverify
 from adapters import antigravity as antigravity_adapter
 from adapters import claude as claude_adapter
 from adapters import codex as codex_adapter
@@ -81,29 +92,141 @@ def gemini_dir(cfg: dict) -> Path:
     return Path(os.path.expanduser(str(gh))) / ".gemini"
 
 
+_ACTIVE_POST_STATES: Optional[Dict[str, dict]] = None
+_ACTIVE_PRE_SNAPSHOT: Optional[Dict[str, dict]] = None
+_ACTIVE_BEFORE_REPLACE_HOOK = None
+
+
+def _record_post_state(path: Path) -> None:
+    if _ACTIVE_POST_STATES is not None:
+        ap = os.path.abspath(str(path))
+        _ACTIVE_POST_STATES[ap] = _snapshot_single_path(Path(ap))
+
+
+def _assert_shared_config_unchanged(path: Path) -> None:
+    """Verify a shared user configuration file has not been modified concurrently since the pre-install snapshot."""
+    if _ACTIVE_PRE_SNAPSHOT is None:
+        return
+    ap = os.path.abspath(str(path))
+    if _ACTIVE_POST_STATES is not None and ap in _ACTIVE_POST_STATES:
+        return
+    expected = _ACTIVE_PRE_SNAPSHOT.get(ap)
+    if expected is not None and _snapshot_single_path(Path(ap)) != expected:
+        raise RuntimeError(
+            f"concurrent user modification detected on shared configuration file {path} during installation; "
+            "aborting and rolling back to preserve user edits"
+        )
+
+
+def _maybe_simulate_concurrent_edit(path: Path) -> None:
+    if _ACTIVE_BEFORE_REPLACE_HOOK is not None:
+        _ACTIVE_BEFORE_REPLACE_HOOK(path)
+
+
 def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> None:
     if dry:
         print(f"  [dry] {'link' if symlink else 'copy'} {dst} <- {src}")
         return
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.is_symlink() or dst.exists():
-        if dst.is_dir() and not dst.is_symlink():
-            shutil.rmtree(dst)
-        else:
-            dst.unlink()
+    sim_fail = os.environ.get("WB_SIMULATE_WRITE_FAIL") or ""
+
     if symlink:
-        dst.symlink_to(src)
-    elif src.is_dir():
-        shutil.copytree(src, dst)
-    else:
-        shutil.copy2(src, dst)
+        tmp_link = dst.parent / f".{dst.name}.{os.getpid()}.lnktmp"
+        if tmp_link.is_symlink() or tmp_link.exists():
+            _remove_existing_path(tmp_link)
+        tmp_link.symlink_to(src)
+        try:
+            if dst.is_dir() and not dst.is_symlink():
+                old_dir = dst.parent / f".{dst.name}.{os.getpid()}.old"
+                if old_dir.exists() or old_dir.is_symlink():
+                    _remove_existing_path(old_dir)
+                os.replace(dst, old_dir)
+                try:
+                    if sim_fail == "symlink_swap":
+                        raise OSError("Simulated symlink swap failure after moving directory aside")
+                    os.replace(tmp_link, dst)
+                    _record_post_state(dst)
+                except BaseException:
+                    if (old_dir.exists() or old_dir.is_symlink()) and not dst.exists():
+                        os.replace(old_dir, dst)
+                    raise
+                if old_dir.exists() or old_dir.is_symlink():
+                    _remove_existing_path(old_dir)
+            else:
+                os.replace(tmp_link, dst)
+                _record_post_state(dst)
+        finally:
+            if tmp_link.is_symlink() or tmp_link.exists():
+                _remove_existing_path(tmp_link)
+        return
+
+    if src.is_dir():
+        tmp_dir = dst.parent / f".{dst.name}.{os.getpid()}.dirtmp"
+        if tmp_dir.exists() or tmp_dir.is_symlink():
+            _remove_existing_path(tmp_dir)
+        try:
+            shutil.copytree(src, tmp_dir)
+            if sim_fail == "copytree":
+                raise OSError("Simulated copytree failure before swap")
+            old_dir = dst.parent / f".{dst.name}.{os.getpid()}.old"
+            if old_dir.exists() or old_dir.is_symlink():
+                _remove_existing_path(old_dir)
+            had_existing = dst.exists() or dst.is_symlink()
+            if had_existing:
+                os.replace(dst, old_dir)
+            try:
+                if sim_fail == "swap_after_move":
+                    raise OSError("Simulated swap failure after moving dst aside")
+                os.replace(tmp_dir, dst)
+                _record_post_state(dst)
+            except BaseException:
+                if had_existing and (old_dir.exists() or old_dir.is_symlink()) and not dst.exists():
+                    os.replace(old_dir, dst)
+                raise
+            if old_dir.exists() or old_dir.is_symlink():
+                _remove_existing_path(old_dir)
+        finally:
+            if tmp_dir.exists() or tmp_dir.is_symlink():
+                _remove_existing_path(tmp_dir)
+        return
+
+    tfd_p, tmp_p_s = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(tfd_p)
+    tmp_file = Path(tmp_p_s)
+    try:
+        shutil.copy2(src, tmp_file)
+        if sim_fail == "copy2":
+            raise OSError("Simulated copy2 failure before swap")
         if executable:
-            dst.chmod(dst.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            tmp_file.chmod(tmp_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if dst.is_dir() and not dst.is_symlink():
+            old_dir = dst.parent / f".{dst.name}.{os.getpid()}.old"
+            if old_dir.exists() or old_dir.is_symlink():
+                _remove_existing_path(old_dir)
+            os.replace(dst, old_dir)
+            try:
+                os.replace(tmp_file, dst)
+                _record_post_state(dst)
+            except BaseException:
+                os.replace(old_dir, dst)
+                raise
+            _remove_existing_path(old_dir)
+        else:
+            os.replace(tmp_file, dst)
+            _record_post_state(dst)
+    finally:
+        if os.path.lexists(tmp_file):
+            _remove_existing_path(tmp_file)
 
 
 def _upsert_block(path: Path, body: str, dry: bool) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing to write through symlinked configuration file: {path}")
+    if not dry:
+        _assert_shared_config_unchanged(path)
     block = BLOCK_BEGIN + NL + body.rstrip() + NL + BLOCK_END + NL
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    orig_mode = (path.lstat().st_mode & 0o777) if path.exists() else None
     if BLOCK_BEGIN in existing and BLOCK_END in existing:
         pre, rest = existing.split(BLOCK_BEGIN, 1)
         _, post = rest.split(BLOCK_END, 1)
@@ -122,11 +245,32 @@ def _upsert_block(path: Path, body: str, dry: bool) -> None:
         print(f"  [dry] update marked block in {path}")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(updated, encoding="utf-8")
+    target_mode = orig_mode if orig_mode is not None else 0o600
+    tfd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_s)
+    try:
+        try:
+            os.fchmod(tfd, 0o600)
+            wbconf.write_all_bytes(tfd, updated.encode("utf-8"))
+            os.fsync(tfd)
+            os.fchmod(tfd, target_mode)
+        finally:
+            os.close(tfd)
+        if os.environ.get("WB_SIMULATE_WRITE_FAIL") == "upsert_write":
+            raise OSError("Simulated _upsert_block write failure before swap")
+        _maybe_simulate_concurrent_edit(path)
+        if path.is_symlink():
+            raise RuntimeError(f"refusing to write through symlinked configuration file: {path}")
+        _assert_shared_config_unchanged(path)
+        os.replace(tmp, path)
+        _record_post_state(path)
+    finally:
+        if os.path.lexists(tmp):
+            _remove_existing_path(tmp)
 
 
 def _remove_block(path: Path) -> None:
-    if not path.exists():
+    if not path.exists() or path.is_symlink():
         return
     text = path.read_text(encoding="utf-8")
     if BLOCK_BEGIN not in text or BLOCK_END not in text:
@@ -151,13 +295,34 @@ def _load_json(path: Path) -> dict:
 
 
 def _save_json(path: Path, data: dict, dry: bool) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing to write through symlinked JSON configuration file: {path}")
     if dry:
         print(f"  [dry] write {path}")
         return
+    _assert_shared_config_unchanged(path)
+    orig_mode = (path.lstat().st_mode & 0o777) if path.exists() else 0o600
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + NL, encoding="utf-8")
-    os.replace(tmp, path)
+    jfd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_s)
+    try:
+        payload = (json.dumps(data, indent=2) + NL).encode("utf-8")
+        try:
+            os.fchmod(jfd, 0o600)
+            wbconf.write_all_bytes(jfd, payload)
+            os.fsync(jfd)
+            os.fchmod(jfd, orig_mode)
+        finally:
+            os.close(jfd)
+        _maybe_simulate_concurrent_edit(path)
+        if path.is_symlink():
+            raise RuntimeError(f"refusing to write through symlinked JSON configuration file: {path}")
+        _assert_shared_config_unchanged(path)
+        os.replace(tmp, path)
+        _record_post_state(path)
+    finally:
+        if os.path.lexists(tmp):
+            _remove_existing_path(tmp)
 
 
 def _claude_hooks(hooks_dir: Path) -> List[tuple]:
@@ -217,7 +382,11 @@ CLAUDE_ALLOW = [
     "Bash(wbconf *)",
     "Bash(wb-status*)",
     "Bash(wb-clean*)",
+    "Bash(wb-verify*)",
+    "Bash(wb-memory list*)",
+    "Bash(wb-memory import --preview*)",
     "Bash(vault-recall *)",
+    "Bash(vault-compact * --dry-run*)",
     "Bash(vault-log *)",
     "Bash(vault-sync*)",
     "Bash(memory-stale*)",
@@ -231,7 +400,12 @@ CLAUDE_ALLOW = [
 ]
 
 
-def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) -> None:
+def seed_vault(
+    vault_dir: Path,
+    dry: bool,
+    voice_profile: Path | None = None,
+    seeded_out: Dict[Path, str] | None = None,
+) -> None:
     if os.environ.get("WB_SKIP_VAULT_SEED") and not vault_dir.exists():
         # bootstrap's vault clone failed: keep ~/vault absent so the retry `git clone` can create it.
         print(f"  skip vault seed: {vault_dir} absent and WB_SKIP_VAULT_SEED set (clone your vault, then re-run install.sh)")
@@ -248,9 +422,37 @@ def seed_vault(vault_dir: Path, dry: bool, voice_profile: Path | None = None) ->
         dst = vault_dir / rel
         if not dst.exists():
             _place(tmpl / rel, dst, symlink=False, executable=False, dry=dry)
+            if not dry and seeded_out is not None and dst.is_file() and not dst.is_symlink():
+                seeded_out[Path(os.path.abspath(str(dst)))] = hashlib.sha256(dst.read_bytes()).hexdigest()
+        elif rel == ".gitignore" and dst.is_file() and not dst.is_symlink():
+            cur_gi = dst.read_text(encoding="utf-8", errors="replace")
+            gi_entries = {ln.strip() for ln in cur_gi.splitlines() if ln.strip() and not ln.lstrip().startswith("#")}
+            if "Projects/.vault-compact.lock" not in gi_entries and ".vault-compact.lock" not in gi_entries:
+                if dry:
+                    print(f"  [dry] add Projects/.vault-compact.lock to {dst}")
+                else:
+                    sep = "" if (not cur_gi or cur_gi.endswith(NL)) else NL
+                    updated_gi = (cur_gi + sep + "Projects/.vault-compact.lock" + NL).encode("utf-8")
+                    orig_gi_mode = dst.lstat().st_mode & 0o7777
+                    gfd, gtmp_s = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=str(dst.parent))
+                    gtmp = Path(gtmp_s)
+                    try:
+                        try:
+                            wbconf.write_all_bytes(gfd, updated_gi)
+                            os.fsync(gfd)
+                            os.fchmod(gfd, orig_gi_mode)
+                        finally:
+                            os.close(gfd)
+                        os.replace(gtmp, dst)
+                        _record_post_state(dst)
+                    finally:
+                        if os.path.lexists(gtmp):
+                            gtmp.unlink(missing_ok=True)
     vp_dst = voice_profile or (vault_dir / "Projects" / "Voice Profile.md")
     if not vp_dst.exists():
         _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
+        if not dry and seeded_out is not None and vp_dst.is_file() and not vp_dst.is_symlink():
+            seeded_out[Path(os.path.abspath(str(vp_dst)))] = hashlib.sha256(vp_dst.read_bytes()).hexdigest()
 
 
 VALID_HARNESSES = ("antigravity", "codex", "claude", "gemini")
@@ -294,15 +496,15 @@ def _orca_skills_cmd(orca_bin: str, harnesses: List[str]) -> List[str]:
     return cmd
 
 
-def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
+def _configure_orca_skills(harnesses: List[str], dry: bool) -> bool:
     orca_bin, _ = wbconf.find_orca_cli()
     if not orca_bin:
-        return
+        return False
     cmd = _orca_skills_cmd(orca_bin, harnesses)
     retry_cmd = " ".join(_orca_skills_cmd("orca", harnesses))
     if dry:
         print(f"  [dry] {' '.join(cmd)}")
-        return
+        return False
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
@@ -312,11 +514,14 @@ def _configure_orca_skills(harnesses: List[str], dry: bool) -> None:
                 f"WARN: orca skills install failed ({detail}); retry with '{retry_cmd}'",
                 file=sys.stderr,
             )
+            return False
+        return True
     except (OSError, subprocess.SubprocessError) as exc:
         print(
             f"WARN: orca skills install failed ({exc}); retry with '{retry_cmd}'",
             file=sys.stderr,
         )
+        return False
 
 
 def _antigravity_hooks_present(doc: dict, expected: List[tuple]) -> bool:
@@ -386,7 +591,7 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
     return False
 
 
-def cmd_install(args) -> int:
+def cmd_install(args, journal: dict | None = None) -> int:
     p = install_paths()
     if not p["config"].exists():
         _place(REPO / "config.example.json", p["config"], symlink=False, executable=False, dry=args.dry_run)
@@ -489,6 +694,9 @@ def cmd_install(args) -> int:
             antigravity_adapter.add_hook(ahs, name, ev, matcher, cmd)
         _save_json(agy_hooks_path, ahs, args.dry_run)
 
+    if not args.dry_run and os.environ.get("WB_SIMULATE_INSTALL_FAIL") == "mid":
+        raise RuntimeError("Simulated mid-install failure (WB_SIMULATE_INSTALL_FAIL=mid)")
+
     if "codex" in harnesses:
         _upsert_block(cd / "AGENTS.md", rules, args.dry_run)
         cs = _load_json(cd / "hooks.json")
@@ -519,12 +727,114 @@ def cmd_install(args) -> int:
 
     vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
     voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
-    seed_vault(vault_dir, args.dry_run, voice_profile=voice_profile)
-    _configure_orca_skills(harnesses, args.dry_run)
+    seeded_map = journal.setdefault("seeded_files", {}) if isinstance(journal, dict) else None
+    seed_vault(vault_dir, args.dry_run, voice_profile=voice_profile, seeded_out=seeded_map)
+    if not args.dry_run:
+        Path(wbconf.memory_dir(cfg)).mkdir(parents=True, mode=0o700, exist_ok=True)
+    orca_roots = [p["agents_skills"]]
+    if "claude" in harnesses:
+        orca_roots.append(p["claude_skills"])
+    if "antigravity" in harnesses:
+        orca_roots.append(antigravity_dir() / "config" / "skills")
+    orca_pre_snaps: Dict[Path, dict] = {}
+    orca_link_pre_snaps: Dict[Path, dict] = {}
+    orca_dir_existed: Dict[Path, bool] = {}
+    for sroot in orca_roots:
+        if sroot.is_symlink():
+            raise RuntimeError(f"refused writing through symlinked Orca skills root: {sroot}")
+    allowed_orca_skill_targets = {
+        (sk_n, os.path.join(os.path.realpath(str(r)), sk_n))
+        for r in orca_roots
+        if not r.is_symlink()
+        for sk_n in wbconf.ORCA_SKILLS
+        if not (r / sk_n).is_symlink()
+    }
+    allowed_orca_md_targets = {
+        (sk_n, os.path.join(t_dir, "SKILL.md"))
+        for (sk_n, t_dir) in allowed_orca_skill_targets
+    }
+    for sroot in orca_roots:
+        for sk_n in wbconf.ORCA_SKILLS:
+            sk_dir = sroot / sk_n
+            if sk_dir.is_symlink():
+                resolved_sk_dir = os.path.realpath(str(sk_dir))
+                if (sk_n, resolved_sk_dir) not in allowed_orca_skill_targets:
+                    raise RuntimeError(
+                        f"refused writing through external symlinked Orca skill directory: {sk_dir} -> {resolved_sk_dir}"
+                    )
+                if not args.dry_run:
+                    orca_dir_existed[sk_dir] = True
+                    orca_link_pre_snaps[sk_dir] = _snapshot_single_path(sk_dir)
+                continue
+            sk_md = sk_dir / "SKILL.md"
+            if sk_dir.is_dir() and sk_md.is_symlink():
+                resolved_sk_md = os.path.realpath(str(sk_md))
+                if (sk_n, resolved_sk_md) not in allowed_orca_md_targets:
+                    raise RuntimeError(
+                        f"refused writing through external symlinked Orca skill file: {sk_md} -> {resolved_sk_md}"
+                    )
+            if not args.dry_run:
+                orca_dir_existed[sk_dir] = sk_dir.exists()
+                orca_link_pre_snaps[sk_dir] = {"kind": "absent"}
+                orca_pre_snaps[sk_md] = _snapshot_single_path(sk_md) if sk_dir.is_dir() else {"kind": "absent"}
+    orca_ran = False
+    try:
+        orca_ran = _configure_orca_skills(harnesses, args.dry_run)
+    finally:
+        if not args.dry_run:
+            for sk_dir, pre_lnk_snap in orca_link_pre_snaps.items():
+                if sk_dir.is_symlink() or pre_lnk_snap.get("kind") == "symlink":
+                    cur_lnk_snap = _snapshot_single_path(sk_dir) if (sk_dir.is_symlink() or not sk_dir.exists()) else None
+                    if cur_lnk_snap is not None and cur_lnk_snap != pre_lnk_snap:
+                        if not orca_ran:
+                            _restore_single_path(sk_dir, pre_lnk_snap)
+                        _record_post_state(sk_dir)
+            for sk_md, pre_md_snap in orca_pre_snaps.items():
+                sk_dir = sk_md.parent
+                if sk_dir.is_symlink():
+                    continue
+                cur_md_snap = _snapshot_single_path(sk_md) if sk_dir.is_dir() else {"kind": "absent"}
+                if cur_md_snap != pre_md_snap:
+                    if not orca_ran:
+                        # Recover partial external Orca SKILL.md write immediately without deleting concurrent sibling user files!
+                        _restore_single_path(sk_md, pre_md_snap)
+                    _record_post_state(sk_md)
+                if not orca_ran and not orca_dir_existed.get(sk_dir, True) and sk_dir.is_dir():
+                    try:
+                        sk_dir.rmdir()
+                    except OSError:
+                        pass
+
+    if not args.dry_run:
+        xdg_root = Path(os.path.expanduser(os.environ.get("XDG_CONFIG_HOME") or str(home() / ".config")))
+        for shared_cfg in (home() / ".gitconfig", xdg_root / "git" / "config", home() / ".cargo" / "config.toml"):
+            _assert_shared_config_unchanged(shared_cfg)
+    git_hooks_state = wbverify.install_global_git_hooks(
+        home(), p["share"], str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, on_mutated=_record_post_state,
+    )
+    code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
+    if code_root.is_dir() and not code_root.is_symlink():
+        for crepo in sorted(code_root.iterdir()):
+            if crepo.is_dir() and not crepo.is_symlink() and (crepo / ".git").is_dir():
+                h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, os.path.realpath(crepo / ".git"))
+                if h_diag["ungated_hooks_dir"]:
+                    print(
+                        f"WARN: {crepo} sets local core.hooksPath ({h_diag['ungated_hooks_dir']}) without workbench pre-push; "
+                        f"run `wb-git-pre-push install --repo {crepo}` to gate protected pushes.",
+                        file=sys.stderr,
+                    )
+                if h_diag["shadowed_special_hooks"]:
+                    print(
+                        f"WARN: {crepo} has local {', '.join(h_diag['shadowed_special_hooks'])} hook(s) shadowed by global core.hooksPath; "
+                        f"run `wb-git-pre-push install --repo {crepo} --preserve-local-hooks` to keep them active.",
+                        file=sys.stderr,
+                    )
 
     cargo_managed = False
     if shutil.which("cargo") or (home() / ".cargo").is_dir():
         c_action, c_path = wbclean.upsert_cargo_config(home(), dry=args.dry_run)
+        if not args.dry_run and c_action == "updated":
+            _record_post_state(c_path)
         if c_action == "dry-run":
             print(f"  [dry] update managed block in {c_path}")
         elif c_action == "updated":
@@ -567,6 +877,7 @@ def cmd_install(args) -> int:
                 "antigravity_dir": str(antigravity_dir()),
                 "systemd": systemd_installed,
                 "cargo_config_managed": cargo_managed,
+                "git_hooks": git_hooks_state,
             },
             dry=False,
         )
@@ -585,6 +896,14 @@ def cmd_uninstall(_args) -> int:
     p = install_paths()
     manifest = _load_json(p["manifest"])
     cfg = wbconf.load(str(p["config"]))
+
+    # Restore repository-scoped and global Git `core.hooksPath` configs FIRST (before deleting `wb-git-pre-push` or `git-hooks/`)!
+    try:
+        wbverify.uninstall_tracked_repo_hooks(cfg=cfg)
+        wbverify.uninstall_global_git_hooks(home(), p["share"], manifest.get("git_hooks"))
+    except RuntimeError as exc:
+        print(f"ERROR: uninstall aborted before removing hook binaries: {exc}", file=sys.stderr)
+        return 1
 
     for f in manifest.get("files", []):
         fp = Path(f)
@@ -654,87 +973,112 @@ def cmd_uninstall(_args) -> int:
     return 0
 
 
-def cmd_check(_args) -> int:
+def cmd_check(_args, quiet_fast: bool = False) -> int:
     p = install_paths()
     cfg = wbconf.load(str(p["config"]))
     problems = 0
+    captured_lines: List[str] = []
 
     def line(ok: bool, label: str, detail: str, warn_only: bool = False):
         nonlocal problems
         tag = "OK  " if ok else ("WARN" if warn_only else "FAIL")
         if not ok and not warn_only:
             problems += 1
-        print(f"[{tag}] {label:18} {detail}")
+        msg = f"[{tag}] {label:18} {detail}"
+        if quiet_fast:
+            captured_lines.append(msg)
+        else:
+            print(msg)
 
     line(sys.version_info >= (3, 9), "python3", platform.python_version())
-    in_path = str(p["bin"]) in os.environ.get("PATH", "").split(os.pathsep)
-    line(in_path, "PATH", f"{p['bin']} {'on PATH' if in_path else 'NOT on PATH'}", warn_only=True)
+    if not quiet_fast:
+        in_path = str(p["bin"]) in os.environ.get("PATH", "").split(os.pathsep)
+        line(in_path, "PATH", f"{p['bin']} {'on PATH' if in_path else 'NOT on PATH'}", warn_only=True)
     line(p["manifest"].exists(), "installed", str(p["manifest"]))
 
     vault = Path(os.path.expanduser(cfg["vault_dir"]))
-    line((vault / "Log").is_dir() and (vault / "Projects").is_dir(), "vault", str(vault))
-
-    du = wbclean.disk_usage_info(cfg.get("code_dir") or home())
     line(
-        du["used_pct"] < 85.0,
-        "disk",
-        f"{du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}",
-        warn_only=True,
+        (vault / "Log").is_dir() and (vault / "Projects").is_dir(),
+        "vault",
+        str(vault),
+        warn_only=(os.environ.get("WB_SKIP_VAULT_SEED") == "1"),
     )
-    if shutil.which("cargo") or (home() / ".cargo").is_dir():
-        c_ok, c_detail = wbclean.cargo_config_status(home())
-        line(c_ok, "cargo-debug", c_detail, warn_only=True)
+
+    if not quiet_fast:
+        du = wbclean.disk_usage_info(cfg.get("code_dir") or home())
+        line(
+            du["used_pct"] < 85.0,
+            "disk",
+            f"{du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}",
+            warn_only=True,
+        )
+        if shutil.which("cargo") or (home() / ".cargo").is_dir():
+            c_ok, c_detail = wbclean.cargo_config_status(home())
+            line(c_ok, "cargo-debug", c_detail, warn_only=True)
 
     harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
-    harness_tools = [(HARNESS_BIN[h], False) for h in VALID_HARNESSES if h in harnesses]
-    orca_found: str | None = None
-    for tool, required in (
-        [("git", True)] + harness_tools + [
-            ("gh", False),
-            ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
-            ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
-            ("orca", False), ("tmux", False),
-        ]
-    ):
-        found = shutil.which(tool)
-        if tool == "orca":
-            found, saw_non_ide = wbconf.find_orca_cli()
-            orca_found = found
-            if not found and saw_non_ide:
-                line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
-                continue
-        line(bool(found), tool, found or "not installed", warn_only=not required)
+    if quiet_fast:
+        git_found = shutil.which("git")
+        line(bool(git_found), "git", git_found or "not installed", warn_only=False)
+    else:
+        harness_tools = [(HARNESS_BIN[h], False) for h in VALID_HARNESSES if h in harnesses]
+        orca_found: str | None = None
+        for tool, required in (
+            [("git", True)] + harness_tools + [
+                ("gh", False),
+                ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
+                ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
+                ("orca", False), ("tmux", False),
+            ]
+        ):
+            found = shutil.which(tool)
+            if tool == "orca":
+                ost = wbconf.orca_path_status(home())
+                orca_found = ost["cli"]
+                if ost["shadowed"]:
+                    line(
+                        False,
+                        tool,
+                        f"PATH 'orca' resolves to non-IDE {ost['which_orca']} (GNOME screen reader collision; prepend ~/.local/bin or run orca-install-ubuntu)",
+                        warn_only=True,
+                    )
+                    continue
+                if not orca_found and ost["saw_non_ide"]:
+                    line(False, tool, "found non-IDE 'orca' (GNOME screen reader?); run orca-install-ubuntu", warn_only=True)
+                    continue
+                found = orca_found
+            line(bool(found), tool, found or "not installed", warn_only=not required)
 
-    if orca_found:
-        missing_orca = wbconf.missing_orca_skills(home(), harnesses)
-        retry_cmd = " ".join(_orca_skills_cmd("orca", harnesses))
+        if orca_found:
+            missing_orca = wbconf.missing_orca_skills(home(), harnesses)
+            retry_cmd = " ".join(_orca_skills_cmd("orca", harnesses))
+            line(
+                not missing_orca,
+                "orca-skills",
+                ", ".join(wbconf.ORCA_SKILLS)
+                if not missing_orca
+                else f"missing {', '.join(missing_orca)} (run ./install.sh or {retry_cmd})",
+                warn_only=True,
+            )
+
+        g_name, g_email = wbconf.git_global_identity()
         line(
-            not missing_orca,
-            "orca-skills",
-            ", ".join(wbconf.ORCA_SKILLS)
-            if not missing_orca
-            else f"missing {', '.join(missing_orca)} (run ./install.sh or {retry_cmd})",
+            bool(g_name and g_email),
+            "git-identity",
+            f"{g_name} <{g_email}>" if (g_name and g_email) else "missing global user.name/user.email (required for vault-sync)",
             warn_only=True,
         )
 
-    g_name, g_email = wbconf.git_global_identity()
-    line(
-        bool(g_name and g_email),
-        "git-identity",
-        f"{g_name} <{g_email}>" if (g_name and g_email) else "missing global user.name/user.email (required for vault-sync)",
-        warn_only=True,
-    )
+        frun = p["bin"] / "factorio-run"
+        if frun.exists():
+            r = subprocess.run([str(frun), "which"], capture_output=True, text=True)
+            line(r.returncode == 0, "factorio", (r.stdout or r.stderr).strip(), warn_only=True)
 
-    frun = p["bin"] / "factorio-run"
-    if frun.exists():
-        r = subprocess.run([str(frun), "which"], capture_output=True, text=True)
-        line(r.returncode == 0, "factorio", (r.stdout or r.stderr).strip(), warn_only=True)
+        lab = lab_dir(cfg)
+        line((lab / "workbench" / "lab.py").is_file(), "factorio-agent-lab", str(lab), warn_only=True)
 
-    lab = lab_dir(cfg)
-    line((lab / "workbench" / "lab.py").is_file(), "factorio-agent-lab", str(lab), warn_only=True)
-
-    for w in _harness_warnings(harnesses):
-        line(False, "harnesses", w, warn_only=True)
+        for w in _harness_warnings(harnesses):
+            line(False, "harnesses", w, warn_only=True)
 
     if "antigravity" in harnesses:
         ad = antigravity_dir()
@@ -744,7 +1088,7 @@ def cmd_check(_args) -> int:
         has_hooks = agy_hooks.is_file() and _antigravity_hooks_present(_load_json(agy_hooks), _antigravity_hooks(p["hooks"]))
         line(has_rules and has_hooks, "antigravity-config", f"{gemini_md} + {agy_hooks}")
 
-    if "gemini" not in harnesses:
+    if not quiet_fast and "gemini" not in harnesses:
         gs_path = gemini_dir(cfg) / "settings.json"
         if gs_path.is_file() and _any_hook_present(_load_json(gs_path), _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])):
             line(False, "legacy-gemini-hooks", f"stale workbench hooks in {gs_path} (run ./install.sh to prune)", warn_only=True)
@@ -756,31 +1100,32 @@ def cmd_check(_args) -> int:
         has_rules = agents_md.is_file() and BLOCK_BEGIN in agents_md.read_text(encoding="utf-8", errors="replace")
         has_hooks = hooks_json.is_file() and _hooks_present(_load_json(hooks_json), _codex_hooks(p["hooks"]))
         line(has_rules and has_hooks, "codex-config", f"{agents_md} + {hooks_json}")
-        codex_toml = cd / "config.toml"
-        trusted_n, total_n = wbconf.codex_hooks_trust_status(codex_toml, hooks_json, _codex_hooks(p["hooks"]))
-        hooks_trusted = total_n > 0 and trusted_n == total_n
-        line(
-            hooks_trusted,
-            "codex-hooks-trust",
-            f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml}"
-            if hooks_trusted
-            else f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml} (run /hooks inside codex)",
-            warn_only=True,
-        )
-        override = cd / "AGENTS.override.md"
-        if override.is_file() and override.read_text(encoding="utf-8", errors="replace").strip():
-            line(False, "codex-override", f"{override} exists and overrides AGENTS.md in Codex", warn_only=True)
-        if platform.system() == "Linux" and shutil.which("codex"):
-            try:
-                sr = subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, text=True, timeout=5)
-                line(
-                    sr.returncode == 0,
-                    "codex-sandbox",
-                    "linux sandbox ok" if sr.returncode == 0 else f"failed (Ubuntu AppArmor/bubblewrap?): {(sr.stderr or sr.stdout).strip()[:120]}",
-                    warn_only=True,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                line(False, "codex-sandbox", str(exc)[:120], warn_only=True)
+        if not quiet_fast:
+            codex_toml = cd / "config.toml"
+            trusted_n, total_n = wbconf.codex_hooks_trust_status(codex_toml, hooks_json, _codex_hooks(p["hooks"]))
+            hooks_trusted = total_n > 0 and trusted_n == total_n
+            line(
+                hooks_trusted,
+                "codex-hooks-trust",
+                f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml}"
+                if hooks_trusted
+                else f"{trusted_n}/{total_n} workbench hook trust entries present in {codex_toml} (run /hooks inside codex)",
+                warn_only=True,
+            )
+            override = cd / "AGENTS.override.md"
+            if override.is_file() and override.read_text(encoding="utf-8", errors="replace").strip():
+                line(False, "codex-override", f"{override} exists and overrides AGENTS.md in Codex", warn_only=True)
+            if platform.system() == "Linux" and shutil.which("codex"):
+                try:
+                    sr = subprocess.run(["codex", "sandbox", "--", "true"], capture_output=True, text=True, timeout=5)
+                    line(
+                        sr.returncode == 0,
+                        "codex-sandbox",
+                        "linux sandbox ok" if sr.returncode == 0 else f"failed (Ubuntu AppArmor/bubblewrap?): {(sr.stderr or sr.stdout).strip()[:120]}",
+                        warn_only=True,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    line(False, "codex-sandbox", str(exc)[:120], warn_only=True)
 
     cr = p["bin"] / "cross-review"
     if cr.exists():
@@ -790,7 +1135,658 @@ def cmd_check(_args) -> int:
         )
         line(r.returncode == 0, "cross-review", (r.stdout or r.stderr).strip())
 
+    if os.environ.get("WB_SIMULATE_CHECK_FAIL") == "1":
+        line(False, "simulated-check", "WB_SIMULATE_CHECK_FAIL=1")
+
+    if quiet_fast and problems:
+        for cln in captured_lines:
+            print(cln, file=sys.stderr)
+
     return 1 if problems else 0
+
+
+def managed_inventory_paths() -> List[Path]:
+    """Return complete deduplicated list of workbench-owned files, symlinks, and directories."""
+    p = install_paths()
+    h = home()
+    cfg = wbconf.load(str(p["config"]))
+    prev_manifest = _load_json(p["manifest"])
+    cd = codex_dir(cfg)
+    gd = gemini_dir(cfg)
+    ad = antigravity_dir()
+
+    # Note: user-data directories (`memory_dir`, `vault_dir`) are NEVER recursively replaced on rollback;
+    # they are tracked separately as non-destructive create-if-absent entries.
+    targets: List[Path] = [
+        p["config"],
+        p["manifest"],
+        p["lib"],
+        p["hooks"],
+        p["share"] / "git-hooks",
+        p["share"] / "git-hooks-wrapped.json",
+        h / ".gitconfig",
+        wbclean.cargo_config_path(h),
+        p["claude_md"],
+        p["claude_settings"],
+        ad / "GEMINI.md",
+        ad / "config" / "hooks.json",
+        cd / "AGENTS.md",
+        cd / "hooks.json",
+        gd / "GEMINI.md",
+        gd / "settings.json",
+    ]
+
+    # Pre-existing custom core.hooksPath (including XDG git config, includes, & all numbered .wb-chained* backups)
+    targets.append(h / ".config" / "git" / "config")
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_cfg:
+        targets.append(Path(os.path.expanduser(xdg_cfg)) / "git" / "config")
+    _raw_hp, abs_hp = wbverify.resolve_global_configured_hooks_dir(h)
+    if abs_hp is not None:
+        targets.extend(wbverify.hook_inventory_paths_for_dir(abs_hp))
+    try:
+        for wd_prev in wbverify.load_tracked_global_wrapped_dirs(p["share"]):
+            targets.extend(wbverify.hook_inventory_paths_for_dir(Path(wd_prev)))
+    except RuntimeError:
+        pass
+
+    for src in sorted((REPO / "bin").iterdir()):
+        if src.is_file():
+            targets.append(p["bin"] / src.name)
+    for prev_f in prev_manifest.get("files") or []:
+        if isinstance(prev_f, str) and prev_f:
+            targets.append(Path(prev_f))
+
+    skill_roots = [p["agents_skills"], p["claude_skills"], ad / "config" / "skills"]
+    if gd.parent.resolve() != h.resolve():
+        skill_roots.append(gd / "skills")
+    all_skill_names = set(wbconf.ORCA_SKILLS)
+    all_skill_names.update(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
+    lab_sk = lab_dir(cfg) / "skills"
+    if lab_sk.is_dir():
+        all_skill_names.update(d.name for d in lab_sk.iterdir() if d.is_dir())
+    for sk_name in sorted(all_skill_names):
+        for sroot in skill_roots:
+            targets.append(sroot / sk_name)
+    for prev_s in prev_manifest.get("skills") or []:
+        if isinstance(prev_s, str) and prev_s:
+            targets.append(Path(prev_s))
+
+    for fname in ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer"):
+        targets.append(p["systemd_user"] / fname)
+    targets.append(Path(os.path.expanduser(cfg["vault_dir"])) / ".gitignore")
+
+    deduped: List[Path] = []
+    seen = set()
+    for t in targets:
+        key = os.path.abspath(str(t))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(Path(key))
+    return deduped
+
+
+def _snapshot_single_path(path: Path) -> dict:
+    if path.is_symlink():
+        return {"kind": "symlink", "link": os.readlink(path)}
+    if path.is_file():
+        st = path.lstat()
+        return {"kind": "file", "mode": st.st_mode & 0o7777, "bytes": path.read_bytes()}
+    if path.is_dir():
+        st = path.lstat()
+        entries = []
+        for child in sorted(path.iterdir(), key=lambda x: x.name):
+            entries.append((child.name, _snapshot_single_path(child)))
+        return {"kind": "dir", "mode": st.st_mode & 0o7777, "entries": entries}
+    return {"kind": "absent"}
+
+
+def _seeded_user_paths() -> Tuple[List[Path], List[Path]]:
+    """Return `(seed_only_files, create_only_dirs)` that must NEVER delete pre-existing or concurrent user files."""
+    p = install_paths()
+    cfg = wbconf.load(str(p["config"]))
+    vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
+    voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
+    mem_dir = Path(wbconf.memory_dir(cfg))
+
+    seed_files = [
+        vault_dir / "Open Threads.md",
+        vault_dir / "Templates" / "Project.md",
+        vault_dir / ".gitignore",
+        voice_profile,
+    ]
+    # Ordered deepest-first so empty newly-created child directories tidy cleanly before parent
+    create_dirs = [
+        mem_dir,
+        vault_dir / "Log",
+        vault_dir / "Projects",
+        vault_dir / "Plans",
+        vault_dir / "Templates",
+        vault_dir,
+    ]
+    return seed_files, create_dirs
+
+
+def _snapshot_systemd_timers(enable_systemd: bool) -> Dict[str, Tuple[bool, bool]]:
+    states: Dict[str, Tuple[bool, bool]] = {}
+    if not enable_systemd or platform.system() != "Linux" or not shutil.which("systemctl"):
+        return states
+    for unit in ("vault-backup.timer", "wb-clean.timer"):
+        en = subprocess.run(["systemctl", "--user", "is-enabled", unit], capture_output=True).returncode == 0
+        ac = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True).returncode == 0
+        states[unit] = (en, ac)
+    return states
+
+
+def _restore_systemd_timers(timer_states: Dict[str, Tuple[bool, bool]]) -> None:
+    if not timer_states or platform.system() != "Linux" or not shutil.which("systemctl"):
+        return
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
+    for unit, (was_enabled, was_active) in timer_states.items():
+        if not was_enabled:
+            subprocess.run(["systemctl", "--user", "disable", unit], check=False, capture_output=True)
+        else:
+            subprocess.run(["systemctl", "--user", "enable", unit], check=False, capture_output=True)
+        if not was_active:
+            subprocess.run(["systemctl", "--user", "stop", unit], check=False, capture_output=True)
+        else:
+            subprocess.run(["systemctl", "--user", "start", unit], check=False, capture_output=True)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
+
+
+def snapshot_managed_inventory(enable_systemd: bool = False) -> dict:
+    seed_files, create_dirs = _seeded_user_paths()
+    return {
+        "managed": [(path, _snapshot_single_path(path)) for path in managed_inventory_paths()],
+        "absent_seed_files": [fp for fp in seed_files if not fp.exists() and not fp.is_symlink()],
+        "absent_dirs": [dp for dp in create_dirs if not dp.exists() and not dp.is_symlink()],
+        "systemd_timers": _snapshot_systemd_timers(enable_systemd),
+    }
+
+
+def _remove_existing_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _lookup_recorded_post_snap(path: Path, post_map: Optional[Dict[str, dict]]) -> Optional[dict]:
+    if post_map is None:
+        return None
+    ap = os.path.abspath(str(path))
+    if ap in post_map:
+        return post_map[ap]
+    # Check if an ancestor directory was recorded as a whole tree (e.g. `_place` copytree of a skill dir)
+    cur = Path(ap)
+    parts: List[str] = []
+    while cur.parent != cur:
+        parts.append(cur.name)
+        cur = cur.parent
+        anc_s = str(cur)
+        if anc_s in post_map:
+            node = post_map[anc_s]
+            for seg in reversed(parts):
+                if node.get("kind") != "dir":
+                    return None
+                elist = dict(node.get("entries") or [])
+                if seg not in elist:
+                    return {"kind": "absent"}
+                node = elist[seg]
+            return node
+    # Check if any descendant path under `ap` was mutated: ONLY include explicitly journaled children!
+    prefix = ap + os.sep
+    desc = {k: v for k, v in post_map.items() if k.startswith(prefix)}
+    if desc and path.is_dir() and not path.is_symlink():
+        entries = []
+        seen_cnames = set()
+        for child in sorted(path.iterdir(), key=lambda x: x.name):
+            cs = _lookup_recorded_post_snap(child, post_map)
+            if cs is not None:
+                entries.append((child.name, cs))
+                seen_cnames.add(child.name)
+        for k, v in desc.items():
+            rel = k[len(prefix):]
+            if os.sep not in rel and rel and rel not in seen_cnames:
+                entries.append((rel, v))
+                seen_cnames.add(rel)
+        return {"kind": "dir", "mode": path.lstat().st_mode & 0o7777, "entries": entries, "partial_journal": True}
+    return None
+
+
+def _restore_single_path(
+    path: Path,
+    snap: dict,
+    post_snap: Optional[dict] = None,
+    has_post_journal: bool = False,
+) -> None:
+    cur_snap = _snapshot_single_path(path)
+    if cur_snap == snap:
+        return
+    if has_post_journal and post_snap is None:
+        # Installer never wrote to `path` -> preserve untouched!
+        return
+    if post_snap is not None and not post_snap.get("partial_journal") and post_snap == snap:
+        return
+    kind = snap["kind"]
+    if kind == "dir" and cur_snap["kind"] == "dir":
+        if post_snap is not None and post_snap.get("kind") != "dir":
+            print(f"WARN: preserving concurrent user directory replacement at {path} during rollback", file=sys.stderr)
+            return
+        post_entries = dict(post_snap["entries"]) if (post_snap and post_snap.get("kind") == "dir") else None
+        is_partial = bool(post_snap and post_snap.get("partial_journal"))
+        snap_map = dict(snap["entries"])
+        # 1. Restore pre-existing entries FIRST (primary files before `.wb-chained*` backups) so conflicts on `pre-push` are visible!
+        ordered_entries = sorted(
+            snap["entries"],
+            key=lambda kv: (1 if ".wb-chained" in kv[0] else 0),
+        )
+        for cname, csnap in ordered_entries:
+            if is_partial and post_entries is not None and cname not in post_entries:
+                continue
+            cpost = post_entries.get(cname, {"kind": "absent"}) if post_entries is not None else None
+            _restore_single_path(path / cname, csnap, post_snap=cpost, has_post_journal=(post_entries is not None))
+        # 2. Remove newly created installer entries, retaining `.wb-chained*` backups if sibling `pre-push` had a conflict!
+        for child in list(path.iterdir()):
+            cname = child.name
+            if cname not in snap_map:
+                if cname.startswith("pre-push.wb-chained") and "pre-push" in snap_map:
+                    if _snapshot_single_path(path / "pre-push") != snap_map["pre-push"]:
+                        print(f"WARN: retaining backup {child} because {path / 'pre-push'} had a concurrent edit conflict", file=sys.stderr)
+                        continue
+                if post_entries is not None and cname not in post_entries:
+                    continue
+                if post_entries is not None and _snapshot_single_path(child) != post_entries[cname]:
+                    print(f"WARN: preserving concurrent user edit at {child}", file=sys.stderr)
+                    continue
+                _remove_existing_path(child)
+        try:
+            os.chmod(path, snap["mode"])
+        except OSError:
+            pass
+        return
+
+    if kind == "absent" and cur_snap["kind"] == "dir" and post_snap and post_snap.get("partial_journal"):
+        # Directory was created during install, but only remove journaled children so concurrent user files survive!
+        post_entries = dict(post_snap.get("entries") or [])
+        for child in list(path.iterdir()):
+            cname = child.name
+            if cname not in post_entries:
+                continue
+            _restore_single_path(child, {"kind": "absent"}, post_snap=post_entries[cname], has_post_journal=True)
+        try:
+            path.rmdir()
+        except OSError:
+            pass
+        return
+
+    if post_snap is not None and cur_snap != post_snap:
+        print(f"WARN: preserving concurrent user edit at {path} during rollback", file=sys.stderr)
+        return
+
+    if kind == "absent":
+        _remove_existing_path(path)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "symlink":
+        _remove_existing_path(path)
+        os.symlink(snap["link"], path)
+        return
+    if kind == "file":
+        if path.is_symlink() or path.is_dir():
+            _remove_existing_path(path)
+        tfd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.rollback-", suffix=".tmp", dir=str(path.parent))
+        tmp = Path(tmp_s)
+        try:
+            try:
+                os.fchmod(tfd, 0o600)
+                wbconf.write_all_bytes(tfd, snap["bytes"])
+                os.fsync(tfd)
+                os.fchmod(tfd, snap["mode"])
+            finally:
+                os.close(tfd)
+            os.replace(tmp, path)
+        finally:
+            if os.path.lexists(tmp):
+                _remove_existing_path(tmp)
+        return
+    if kind == "dir":
+        _remove_existing_path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        for cname, csnap in snap["entries"]:
+            _restore_single_path(path / cname, csnap)
+        try:
+            os.chmod(path, snap["mode"])
+        except OSError:
+            pass
+
+
+def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapshot: dict | None = None) -> None:
+    if isinstance(snapshot, list):
+        for path, snap in snapshot:
+            _restore_single_path(Path(path), snap)
+        return
+
+    journal_states = (journal or {}).get("post_states") if isinstance(journal, dict) else None
+    post_map: Optional[Dict[str, dict]] = None
+    if isinstance(journal_states, dict):
+        # Strictly restrict rollback ownership to explicitly journaled installer mutations!
+        post_map = {os.path.abspath(str(k)): v for k, v in journal_states.items()}
+    elif isinstance(post_snapshot, dict):
+        post_map = {os.path.abspath(str(p)): s for p, s in (post_snapshot.get("managed") or [])}
+
+    has_journal = post_map is not None
+    pre_snap_by_abs = {os.path.abspath(str(p)): s for p, s in (snapshot.get("managed") or [])}
+    # Restore primary `pre-push` paths BEFORE `.wb-chained*` backups so any restoration conflict on `pre-push` retains its backup!
+    ordered_managed = sorted(
+        snapshot.get("managed") or [],
+        key=lambda kv: (1 if ".wb-chained" in Path(kv[0]).name else 0),
+    )
+    for path, snap in ordered_managed:
+        p_obj = Path(path)
+        if snap.get("kind") == "absent" and p_obj.name.startswith("pre-push.wb-chained") and p_obj.exists():
+            sib_pp = os.path.abspath(str(p_obj.parent / "pre-push"))
+            sib_pre = pre_snap_by_abs.get(sib_pp)
+            if sib_pre is not None and _snapshot_single_path(Path(sib_pp)) != sib_pre:
+                print(f"WARN: retaining backup {p_obj} because {sib_pp} had a concurrent edit conflict during rollback", file=sys.stderr)
+                continue
+        ps = _lookup_recorded_post_snap(p_obj, post_map) if has_journal else None
+        _restore_single_path(p_obj, snap, post_snap=ps, has_post_journal=has_journal)
+
+    # If ~/.gitconfig was preserved due to a concurrent user edit while our managed git-hooks dir was rolled back,
+    # unset `core.hooksPath` independently if it still points at our removed managed `git-hooks` directory!
+    h_dir = home()
+    gcfg = h_dir / ".gitconfig"
+    managed_gh = wbverify.managed_git_hooks_dir(install_paths()["share"])
+    if gcfg.is_file() and not gcfg.is_symlink() and not managed_gh.exists():
+        try:
+            git_env = dict(os.environ, HOME=str(h_dir))
+            r_hp = subprocess.run(
+                ["git", "config", "--file", str(gcfg), "--get", "core.hooksPath"],
+                capture_output=True, text=True, env=git_env, timeout=3,
+            )
+            cur_hp = os.path.expanduser(r_hp.stdout.strip()) if r_hp.returncode == 0 and r_hp.stdout.strip() else ""
+            if cur_hp and os.path.realpath(cur_hp) == os.path.realpath(managed_gh):
+                subprocess.run(
+                    ["git", "config", "--file", str(gcfg), "--unset", "core.hooksPath"],
+                    check=False, capture_output=True, env=git_env, timeout=3,
+                )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # Remove ONLY template files that were absent before install AND actually created by seed_vault with unchanged bytes
+    seeded_hashes = (journal or {}).get("seeded_files") if isinstance(journal, dict) else None
+    norm_seeded = {os.path.abspath(str(k)): v for k, v in (seeded_hashes or {}).items()} if seeded_hashes is not None else None
+    for fp in snapshot.get("absent_seed_files") or []:
+        abs_s = os.path.abspath(str(fp))
+        abs_fp = Path(abs_s)
+        if norm_seeded is not None:
+            expected_sha = norm_seeded.get(abs_s)
+            if not expected_sha:
+                continue
+            if abs_fp.is_file() and not abs_fp.is_symlink():
+                try:
+                    if hashlib.sha256(abs_fp.read_bytes()).hexdigest() == expected_sha:
+                        abs_fp.unlink()
+                except OSError:
+                    pass
+        elif abs_fp.is_file() and not abs_fp.is_symlink():
+            try:
+                abs_fp.unlink()
+            except OSError:
+                pass
+
+    # Non-destructively rmdir ONLY directories that were absent before install AND contain no user files
+    for dp in snapshot.get("absent_dirs") or []:
+        dp_obj = Path(dp)
+        if dp_obj.is_dir() and not dp_obj.is_symlink():
+            try:
+                dp_obj.rmdir()
+            except OSError:
+                pass
+
+    _restore_systemd_timers(snapshot.get("systemd_timers") or {})
+
+
+def _encode_snap_json(snap: dict) -> dict:
+    out = {"kind": snap["kind"]}
+    if snap["kind"] == "symlink":
+        out["link"] = snap["link"]
+    elif snap["kind"] == "file":
+        out["mode"] = snap["mode"]
+        out["b64"] = base64.b64encode(snap["bytes"]).decode("ascii")
+    elif snap["kind"] == "dir":
+        out["mode"] = snap["mode"]
+        out["entries"] = [[n, _encode_snap_json(s)] for n, s in snap["entries"]]
+    return out
+
+
+def _decode_snap_json(doc: dict) -> dict:
+    kind = doc["kind"]
+    if kind == "symlink":
+        return {"kind": "symlink", "link": doc["link"]}
+    if kind == "file":
+        return {"kind": "file", "mode": int(doc["mode"]), "bytes": base64.b64decode(doc["b64"].encode("ascii"))}
+    if kind == "dir":
+        return {"kind": "dir", "mode": int(doc["mode"]), "entries": [(n, _decode_snap_json(s)) for n, s in doc["entries"]]}
+    return {"kind": "absent"}
+
+
+def _serialize_inventory_json(inv: dict) -> dict:
+    return {
+        "managed": [[str(p), _encode_snap_json(s)] for p, s in (inv.get("managed") or [])],
+        "absent_seed_files": [str(p) for p in (inv.get("absent_seed_files") or [])],
+        "absent_dirs": [str(p) for p in (inv.get("absent_dirs") or [])],
+        "systemd_timers": {k: list(v) for k, v in (inv.get("systemd_timers") or {}).items()},
+    }
+
+
+def _deserialize_inventory_json(doc: dict) -> dict:
+    return {
+        "managed": [(Path(p), _decode_snap_json(s)) for p, s in (doc.get("managed") or [])],
+        "absent_seed_files": [Path(p) for p in (doc.get("absent_seed_files") or [])],
+        "absent_dirs": [Path(p) for p in (doc.get("absent_dirs") or [])],
+        "systemd_timers": {k: (bool(v[0]), bool(v[1])) for k, v in (doc.get("systemd_timers") or {}).items()},
+    }
+
+
+def _private_tx_dir() -> Path:
+    d = home() / ".cache" / "factorio-workbench" / "install-tx"
+    if d.is_symlink():
+        raise RuntimeError(f"refused symlinked transaction directory: {d}")
+    d.mkdir(parents=True, mode=0o700, exist_ok=True)
+    st = d.lstat()
+    if not stat.S_ISDIR(st.st_mode) or (hasattr(os, "getuid") and st.st_uid != os.getuid()):
+        raise RuntimeError(f"transaction directory {d} is not a private user-owned directory")
+    os.chmod(d, 0o700)
+    return d
+
+
+@contextmanager
+def _hold_tx_lock():
+    tx_dir = _private_tx_dir()
+    lock_p = tx_dir / ".tx.lock"
+    fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield tx_dir
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _clear_pending_rollback_unlocked(tx_dir: Path) -> None:
+    bp = tx_dir / "pending.json"
+    if bp.is_file() or bp.is_symlink():
+        bp.unlink(missing_ok=True)
+
+
+def _save_pending_rollback_bundle(
+    tx_dir: Path,
+    snapshot: dict,
+    post_snapshot: dict,
+    journal: dict,
+    tx_id: str = "",
+) -> None:
+    bp = tx_dir / "pending.json"
+    enc_post_states = {
+        os.path.abspath(str(k)): _encode_snap_json(v)
+        for k, v in ((journal.get("post_states") or {}).items())
+    }
+    doc = {
+        "ts": time.time(),
+        "home": os.path.realpath(str(home())),
+        "repo_real": os.path.realpath(str(REPO)),
+        "ppid": os.getppid(),
+        "tx_id": tx_id,
+        "snapshot": _serialize_inventory_json(snapshot),
+        "post_snapshot": _serialize_inventory_json(post_snapshot),
+        "journal": {
+            "seeded_files": {os.path.abspath(str(k)): v for k, v in (journal.get("seeded_files") or {}).items()},
+            "post_states": enc_post_states,
+        },
+    }
+    payload = (json.dumps(doc) + NL).encode("utf-8")
+    tf = tempfile.NamedTemporaryFile(mode="wb", dir=str(tx_dir), prefix=".pending-", suffix=".tmp", delete=False)
+    tmp_p = Path(tf.name)
+    try:
+        tf.close()
+        os.chmod(tmp_p, 0o600)
+        fd = os.open(str(tmp_p), os.O_WRONLY | os.O_TRUNC)
+        try:
+            wbconf.write_all_bytes(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_p, bp)
+        wbconf.fsync_dir(tx_dir)
+    except BaseException:
+        tmp_p.unlink(missing_ok=True)
+        raise
+
+
+def _peek_pending_rollback_unlocked(
+    tx_dir: Path,
+    req_tx_id: str = "",
+    read_only: bool = False,
+    max_age_s: float = 300.0,
+):
+    """Read explicitly paired (`tx_id`) pending rollback bundle WITHOUT deleting it until check passes or rollback finishes."""
+    if read_only:
+        return None
+    bp = tx_dir / "pending.json"
+    if not bp.is_file() or bp.is_symlink():
+        return None
+    try:
+        st = bp.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            bp.unlink(missing_ok=True)
+            return None
+        doc = json.loads(bp.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict):
+            bp.unlink(missing_ok=True)
+            return None
+        if (time.time() - float(doc.get("ts") or 0.0)) > max_age_s:
+            bp.unlink(missing_ok=True)
+            return None
+        if doc.get("home") != os.path.realpath(str(home())):
+            return None
+        # Deferred rollback bundles require an explicit non-empty `tx_id` pairing install and check!
+        saved_tx = str(doc.get("tx_id") or "").strip()
+        if not saved_tx:
+            bp.unlink(missing_ok=True)
+            return None
+        if doc.get("repo_real") and doc.get("repo_real") != os.path.realpath(str(REPO)):
+            return None
+        if saved_tx != req_tx_id:
+            return None
+        raw_j = doc.get("journal") or {}
+        dec_post_states = {
+            k: _decode_snap_json(v)
+            for k, v in ((raw_j.get("post_states") or {}).items())
+        }
+        return {
+            "snapshot": _deserialize_inventory_json(doc["snapshot"]),
+            "post_snapshot": _deserialize_inventory_json(doc["post_snapshot"]),
+            "journal": {
+                "seeded_files": raw_j.get("seeded_files") or {},
+                "post_states": dec_post_states,
+            },
+        }
+    except Exception:
+        bp.unlink(missing_ok=True)
+        return None
+
+
+def run_install_with_rollback(args, _before_replace_hook=None) -> int:
+    global _ACTIVE_POST_STATES, _ACTIVE_PRE_SNAPSHOT, _ACTIVE_BEFORE_REPLACE_HOOK
+    if getattr(args, "dry_run", False):
+        return cmd_install(args)
+    if getattr(args, "harnesses", None):
+        chosen = [x.strip().lower() for x in args.harnesses.split(",") if x.strip()]
+        if not chosen or [x for x in chosen if x not in VALID_HARNESSES]:
+            return cmd_install(args)
+    with _hold_tx_lock() as tx_dir:
+        _clear_pending_rollback_unlocked(tx_dir)
+        enable_sys = bool(getattr(args, "systemd", False))
+        snapshot = snapshot_managed_inventory(enable_systemd=enable_sys)
+        post_states: Dict[str, dict] = {}
+        journal: dict = {"seeded_files": {}, "post_states": post_states}
+        post_snapshot: Optional[dict] = None
+        _ACTIVE_POST_STATES = post_states
+        _ACTIVE_PRE_SNAPSHOT = {os.path.abspath(str(p)): s for p, s in (snapshot.get("managed") or [])}
+        _ACTIVE_BEFORE_REPLACE_HOOK = _before_replace_hook
+        try:
+            rc = cmd_install(args, journal=journal)
+            _ACTIVE_POST_STATES = None
+            _ACTIVE_PRE_SNAPSHOT = None
+            _ACTIVE_BEFORE_REPLACE_HOOK = None
+            if rc != 0:
+                print(f"ERROR: install failed (exit {rc}); rolling back full managed-file inventory.", file=sys.stderr)
+                restore_managed_inventory(snapshot, journal=journal, post_snapshot=None)
+                return rc
+            post_snapshot = snapshot_managed_inventory(enable_systemd=enable_sys)
+            tx_id = str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "").strip()
+            explicit_check = bool(getattr(args, "check_after", False))
+            if explicit_check or not tx_id:
+                # Default to immediate in-memory verification so standalone installs never persist `pending.json` on disk!
+                chk_rc = cmd_check(args, quiet_fast=not explicit_check)
+                if chk_rc != 0:
+                    print(
+                        f"ERROR: post-install check failed (exit {chk_rc}); rolling back full managed-file inventory.",
+                        file=sys.stderr,
+                    )
+                    restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+                    return chk_rc
+            else:
+                _save_pending_rollback_bundle(tx_dir, snapshot, post_snapshot, journal, tx_id=tx_id)
+            return 0
+        except SystemExit as sexc:
+            _ACTIVE_POST_STATES = None
+            _ACTIVE_PRE_SNAPSHOT = None
+            _ACTIVE_BEFORE_REPLACE_HOOK = None
+            code = sexc.code if isinstance(sexc.code, int) else (1 if sexc.code else 0)
+            if code != 0:
+                print(f"ERROR: install exited ({code}); rolling back full managed-file inventory.", file=sys.stderr)
+                restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+            raise
+        except BaseException as exc:
+            _ACTIVE_POST_STATES = None
+            _ACTIVE_PRE_SNAPSHOT = None
+            _ACTIVE_BEFORE_REPLACE_HOOK = None
+            print(f"ERROR: install interrupted/failed ({exc}); rolling back full managed-file inventory.", file=sys.stderr)
+            restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            return 1
 
 
 def main(argv: List[str]) -> int:
@@ -800,12 +1796,53 @@ def main(argv: List[str]) -> int:
     ap.add_argument("--systemd", action="store_true", help="Enable systemd --user vault-backup.timer on Linux")
     ap.add_argument("--harnesses", default=None, help="Comma-separated harnesses to save in config.json (e.g. antigravity,codex)")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without changing anything")
+    ap.add_argument("--check-after", action="store_true", help="Run `check` immediately after install and roll back full inventory on failure")
+    ap.add_argument("--tx-id", default="", help="Optional transaction identifier pairing install and check")
+    ap.add_argument("--read-only", action="store_true", help="Run diagnostic check without consuming or rolling back any pending install transaction")
     args = ap.parse_args(argv)
+    if args.dry_run and args.action != "install":
+        print(f"ERROR: --dry-run is only supported for 'install' (got action {args.action!r}).", file=sys.stderr)
+        return 2
     if args.action == "check":
-        return cmd_check(args)
+        if args.read_only:
+            return cmd_check(args)
+        req_tx = str(args.tx_id or os.environ.get("WB_INSTALL_TX_ID") or "")
+        with _hold_tx_lock() as tx_dir:
+            pending = _peek_pending_rollback_unlocked(tx_dir, req_tx_id=req_tx, read_only=bool(args.read_only))
+            try:
+                rc = cmd_check(args)
+            except KeyboardInterrupt:
+                # Never roll back or delete pending bundle on user SIGINT during diagnostic check!
+                raise
+            except BaseException as exc:
+                if pending is not None:
+                    print(
+                        f"ERROR: post-install check raised ({exc}); rolling back full managed-file inventory from preceding install.",
+                        file=sys.stderr,
+                    )
+                    restore_managed_inventory(
+                        pending["snapshot"], journal=pending.get("journal"), post_snapshot=pending.get("post_snapshot"),
+                    )
+                    _clear_pending_rollback_unlocked(tx_dir)
+                if isinstance(exc, SystemExit):
+                    raise
+                return 1
+            if pending is not None:
+                if rc != 0:
+                    print(
+                        f"ERROR: post-install check failed (exit {rc}); rolling back full managed-file inventory from preceding install.",
+                        file=sys.stderr,
+                    )
+                    restore_managed_inventory(
+                        pending["snapshot"], journal=pending.get("journal"), post_snapshot=pending.get("post_snapshot"),
+                    )
+                _clear_pending_rollback_unlocked(tx_dir)
+            return rc
     if args.action == "uninstall":
-        return cmd_uninstall(args)
-    return cmd_install(args)
+        with _hold_tx_lock() as tx_dir:
+            _clear_pending_rollback_unlocked(tx_dir)
+            return cmd_uninstall(args)
+    return run_install_with_rollback(args)
 
 
 if __name__ == "__main__":

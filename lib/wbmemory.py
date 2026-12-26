@@ -4,13 +4,20 @@ Stdlib only, Python 3.9+.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime
+import hashlib
 import json
 import math
 import os
 import re
 import sqlite3
-from typing import List, Optional, Pattern, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Pattern, Set, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 NL = chr(10)
 TAB = chr(9)
@@ -44,14 +51,115 @@ URL = re.compile(r"https?://\S+")
 TAG_LINE = re.compile(r"^\s*</?[A-Za-z_][\w-]*(\s[^>]*)?>")
 END = "(end of memory notes)"
 TRIGGER_SCORE = 1000.0
-CACHE_VERSION = "1"
-CACHE_TABLES = 16
+CACHE_VERSION = "3"
+CACHE_TABLES = 32
+
+
+def fast_git_common_dir(cwd: str | os.PathLike) -> str:
+    """Resolve `realpath(git_common_dir)` in ~20 microseconds without spawning `git`."""
+    if not cwd:
+        return ""
+    try:
+        cur = os.path.realpath(os.path.expanduser(os.fspath(cwd)))
+    except OSError:
+        return ""
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        dot_git = os.path.join(cur, ".git")
+        try:
+            if os.path.lexists(dot_git):
+                if os.path.islink(dot_git):
+                    return ""
+                if os.path.isdir(dot_git):
+                    head_p = os.path.join(dot_git, "HEAD")
+                    obj_p = os.path.join(dot_git, "objects")
+                    refs_p = os.path.join(dot_git, "refs")
+                    if (
+                        os.path.isfile(head_p) and not os.path.islink(head_p)
+                        and os.path.isdir(obj_p) and not os.path.islink(obj_p)
+                        and (not os.path.exists(refs_p) or (os.path.isdir(refs_p) and not os.path.islink(refs_p)))
+                    ):
+                        return os.path.realpath(dot_git)
+                    return ""
+                if os.path.isfile(dot_git):
+                    with open(dot_git, encoding="utf-8", errors="replace") as f:
+                        first = f.readline().strip()
+                    if first.startswith("gitdir:"):
+                        raw_gd = first[len("gitdir:"):].strip()
+                        gd = raw_gd if os.path.isabs(raw_gd) else os.path.join(cur, raw_gd)
+                        if os.path.islink(gd):
+                            return ""
+                        gd_real = os.path.realpath(gd)
+                        head_f = os.path.join(gd_real, "HEAD")
+                        backlink_f = os.path.join(gd_real, "gitdir")
+                        cdir_file = os.path.join(gd_real, "commondir")
+                        if (
+                            os.path.isfile(head_f) and not os.path.islink(head_f)
+                            and os.path.isfile(backlink_f) and not os.path.islink(backlink_f)
+                            and os.path.isfile(cdir_file) and not os.path.islink(cdir_file)
+                        ):
+                            with open(backlink_f, encoding="utf-8", errors="replace") as bf:
+                                back_raw = bf.readline().strip()
+                            back_joined = back_raw if os.path.isabs(back_raw) else os.path.join(gd_real, back_raw)
+                            if os.path.realpath(back_joined) == os.path.realpath(dot_git):
+                                with open(cdir_file, encoding="utf-8", errors="replace") as cf:
+                                    rel_common = cf.readline().strip()
+                                if rel_common:
+                                    joined = rel_common if os.path.isabs(rel_common) else os.path.join(gd_real, rel_common)
+                                    if not os.path.islink(joined):
+                                        cand_common = os.path.realpath(joined)
+                                        worktrees_parent = os.path.join(cand_common, "worktrees")
+                                        cand_refs = os.path.join(cand_common, "refs")
+                                        if (
+                                            (gd_real == cand_common or (os.path.dirname(gd_real) == worktrees_parent and not os.path.islink(worktrees_parent)))
+                                            and os.path.isfile(os.path.join(cand_common, "HEAD"))
+                                            and not os.path.islink(os.path.join(cand_common, "HEAD"))
+                                            and os.path.isdir(os.path.join(cand_common, "objects"))
+                                            and not os.path.islink(os.path.join(cand_common, "objects"))
+                                            and (not os.path.exists(cand_refs) or (os.path.isdir(cand_refs) and not os.path.islink(cand_refs)))
+                                        ):
+                                            return cand_common
+                # Stop discovery at any invalid/malformed nested `.git` boundary!
+                return ""
+            bare_head = os.path.join(cur, "HEAD")
+            bare_obj = os.path.join(cur, "objects")
+            bare_refs = os.path.join(cur, "refs")
+            if (
+                os.path.isfile(bare_head) and not os.path.islink(bare_head)
+                and os.path.isdir(bare_obj) and not os.path.islink(bare_obj)
+                and os.path.isdir(bare_refs) and not os.path.islink(bare_refs)
+            ):
+                return os.path.realpath(cur)
+        except OSError:
+            return ""
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return ""
+        cur = parent
+
+
+def project_id_from_common_dir(real_common_dir: str) -> str:
+    if not real_common_dir:
+        return ""
+    norm = os.path.realpath(real_common_dir)
+    base = os.path.basename(os.path.dirname(norm)) if os.path.basename(norm) == ".git" else os.path.basename(norm)
+    if base.endswith(".git") and len(base) > 4:
+        base = base[:-4]
+    clean_base = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-") or "repo"
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"{clean_base}-{digest}"
+
+
+def canonical_project_id(cwd: str | os.PathLike) -> str:
+    common = fast_git_common_dir(cwd)
+    return project_id_from_common_dir(common) if common else ""
 
 
 class Memory:
     __slots__ = (
         "path", "stem", "name", "description", "type", "as_of", "body",
-        "triggers", "source", "verified",
+        "triggers", "source", "verified", "scope", "project", "tags",
     )
 
     def __init__(
@@ -66,6 +174,9 @@ class Memory:
         triggers: Optional[List[Pattern]] = None,
         source: str = "",
         verified: Optional[datetime.date] = None,
+        scope: str = "",
+        project: str = "",
+        tags: str = "",
     ) -> None:
         self.path = path
         self.stem = stem
@@ -77,12 +188,17 @@ class Memory:
         self.triggers: List[Pattern] = triggers if triggers is not None else []
         self.source = source
         self.verified = verified
+        self.scope = scope
+        self.project = project
+        self.tags = tags
 
 
 def _unquote(v: str) -> str:
     v = v.strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-        v = v[1:-1]
+        q = v[0]
+        inner = v[1:-1]
+        return inner.replace("''", "'") if q == "'" else inner
     return v
 
 
@@ -188,6 +304,11 @@ def load_memories(memory_dir: str, today: Optional[datetime.date] = None) -> Lis
             return meta.get(k) or top.get(k) or ""
 
         verified = _valid_date(key("verified").strip())
+        scope_val = key("scope").strip().lower()
+        proj_val = key("project").strip()
+        tags_val = key("tags").strip()
+        if not scope_val and proj_val:
+            scope_val = "project"
         out.append(
             Memory(
                 path=path,
@@ -200,9 +321,32 @@ def load_memories(memory_dir: str, today: Optional[datetime.date] = None) -> Lis
                 triggers=_triggers(key("triggers")),
                 source=key("source"),
                 verified=verified,
+                scope=scope_val,
+                project=proj_val,
+                tags=tags_val,
             )
         )
     return out
+
+
+def filter_for_project(
+    memories: List[Memory],
+    active_project_id: str,
+    allow_untagged_legacy: bool = False,
+) -> List[Memory]:
+    """Return ONLY memories matching `active_project_id` (+ `global`); `0` memories when `active_project_id` is empty."""
+    if not active_project_id:
+        return []
+    kept: List[Memory] = []
+    for m in memories:
+        if m.scope == "global":
+            kept.append(m)
+        elif m.project:
+            if m.project == active_project_id:
+                kept.append(m)
+        elif allow_untagged_legacy and not m.scope:
+            kept.append(m)
+    return kept
 
 
 def content_words(text: str, limit: int = 64) -> List[str]:
@@ -243,10 +387,19 @@ QUERY = "SELECT rowid, -bm25(%s, 4.0, 3.0, 1.0) AS s FROM %s WHERE %s MATCH ? OR
 
 
 def _fts_rows(memories: List[Memory]) -> list:
-    return [
-        (i, " ".join(_topic_words(mem.name) + name_words(mem)), mem.description, mem.body)
+    # SQLite FTS5's built-in bm25() clamps IDF to 1e-6 whenever N <= 2*n (breaking 1-3 file corpora);
+    # 6 empty padding rows keep Robertson-Sparck-Jones IDF strictly positive on small personal stores.
+    rows = [
+        (
+            i,
+            " ".join(_topic_words(mem.name) + name_words(mem) + content_words(mem.tags)),
+            (mem.description + (" " + mem.tags if mem.tags else "")).strip(),
+            mem.body,
+        )
         for i, mem in enumerate(memories)
     ]
+    rows.extend((-k, "", "", "") for k in range(1, 7))
+    return rows
 
 
 def search(
@@ -262,7 +415,7 @@ def search(
     if cache is not None:
         rows = cache.query(memories, " OR ".join(terms))
         if rows is not None:
-            return [(memories[r], s) for r, s in rows if s >= min_score][:limit]
+            return [(memories[r], s) for r, s in rows if r >= 0 and s >= min_score][:limit]
     db = sqlite3.connect(":memory:")
     try:
         db.execute(FTS % "m")
@@ -272,7 +425,7 @@ def search(
         return []
     finally:
         db.close()
-    return [(memories[r], s) for r, s in rows if s >= min_score][:limit]
+    return [(memories[r], s) for r, s in rows if r >= 0 and s >= min_score][:limit]
 
 
 def _date(v: Optional[str]) -> Optional[datetime.date]:
@@ -285,15 +438,20 @@ def _to_json(m: Memory) -> str:
         m.as_of.isoformat() if m.as_of else None,
         m.body, [t.pattern for t in m.triggers], m.source,
         m.verified.isoformat() if m.verified else None,
+        m.scope, m.project, m.tags,
     ])
 
 
 def _from_json(text: str) -> Memory:
-    path, stem, name, description, type_, as_of, body, triggers, source, verified = json.loads(text)
+    items = json.loads(text)
+    path, stem, name, description, type_, as_of, body, triggers, source, verified = items[:10]
+    scope = items[10] if len(items) > 10 else ""
+    project = items[11] if len(items) > 11 else ""
+    tags = items[12] if len(items) > 12 else ""
     return Memory(
         path=path, stem=stem, name=name, description=description, type=type_,
         as_of=_date(as_of), body=body, triggers=[re.compile(t, re.I) for t in triggers],
-        source=source, verified=_date(verified),
+        source=source, verified=_date(verified), scope=scope, project=project, tags=tags,
     )
 
 
@@ -384,12 +542,29 @@ def open_cache(
             return [], None
     except OSError:
         return [], None
+    import wbconf as _wbc
+
+    _wbc.validate_private_memory_dir(memory_dir)
+    _wbc.validate_private_memory_dir(cache_path)
+    cache_dir = os.path.dirname(os.path.abspath(cache_path))
+    _wbc.ensure_private_dir_0700(cache_dir)
     fp = _fingerprint(memory_dir, today)
     if fp is None:
         return load_memories(memory_dir, today), None
     tmp = f"{cache_path}.{os.getpid()}.tmp"
+
+    def _tighten_sqlite_perms(base_db: str) -> None:
+        for suf in ("", "-wal", "-shm", "-journal"):
+            p_s = base_db + suf
+            if os.path.exists(p_s) and not os.path.islink(p_s):
+                try:
+                    os.chmod(p_s, 0o600)
+                except OSError:
+                    pass
+
     try:
         if os.path.exists(cache_path):
+            _tighten_sqlite_perms(cache_path)
             db = None
             try:
                 db = _connect(cache_path)
@@ -407,7 +582,11 @@ def open_cache(
             if db is not None:
                 db.close()
         memories = load_memories(memory_dir, today)
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        tfd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(tfd, 0o600)
+        finally:
+            os.close(tfd)
         new = _connect(tmp)
         try:
             new.execute("BEGIN")
@@ -422,7 +601,9 @@ def open_cache(
             new.execute("COMMIT")
         finally:
             new.close()
+        _tighten_sqlite_perms(tmp)
         os.replace(tmp, cache_path)
+        _tighten_sqlite_perms(cache_path)
         return memories, Cache(_connect(cache_path), cache_path)
     except (sqlite3.Error, OSError, ValueError, TypeError, re.error):
         _drop(tmp)
@@ -523,3 +704,64 @@ def render(
             started = True
             kept.append(hit)
     return (text + NL + END if text else text), kept
+
+
+@contextmanager
+def hold_memory_lock(memory_dir: str | os.PathLike) -> Iterator[None]:
+    """Acquire an exclusive process lock on `<memory_dir>/.wb-memory.lock` to serialize concurrent writes & index syncs."""
+    import wbconf as _wbc
+
+    mdir = _wbc.ensure_private_dir_0700(memory_dir)
+    lock_path = os.path.join(mdir, ".wb-memory.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def sync_memory_index_unlocked(memory_dir: str, today: Optional[datetime.date] = None) -> str:
+    """Rebuild `MEMORY.md` assuming caller already holds `hold_memory_lock(memory_dir)`."""
+    import wbconf as _wbc
+
+    _wbc.ensure_private_dir_0700(memory_dir)
+    mems = load_memories(memory_dir, today=today)
+    lines = ["# Workbench Local Memory Index", ""]
+    for m in mems:
+        fname = os.path.basename(m.path)
+        scope_tag = "global" if m.scope == "global" else (m.project or "legacy")
+        desc = f" - {m.description}" if m.description else ""
+        lines.append(f"- [{m.name}]({fname}) (`{scope_tag}`, {m.type or 'feedback'}){desc}")
+    idx_path = os.path.join(memory_dir, "MEMORY.md")
+    tmp = f"{idx_path}.{os.getpid()}.tmp"
+    payload = (NL.join(lines) + NL).encode("utf-8")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        total = len(payload)
+        off = 0
+        while off < total:
+            n = os.write(fd, payload[off:])
+            if n <= 0:
+                raise OSError("short write in sync_memory_index")
+            off += n
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, idx_path)
+    return idx_path
+
+
+def sync_memory_index(memory_dir: str, today: Optional[datetime.date] = None) -> str:
+    """Atomically rebuild `MEMORY.md` index in `memory_dir` under exclusive store lock."""
+    with hold_memory_lock(memory_dir):
+        return sync_memory_index_unlocked(memory_dir, today=today)

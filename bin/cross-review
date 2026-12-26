@@ -8,13 +8,15 @@ from contextlib import ExitStack
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 NL = chr(10)
 
@@ -22,15 +24,19 @@ for p in (
     os.path.expanduser("~/.local/share/factorio-workbench/lib"),
     os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
 ):
-    if os.path.isdir(p) and p not in sys.path:
+    if os.path.isfile(os.path.join(p, "wbconf.py")):
+        if p in sys.path:
+            sys.path.remove(p)
         sys.path.insert(0, p)
 
 import wbconf
 
-MAX_CHARS = 350_000
+MAX_CHARS = 1_045_000
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
 DEFAULT_GEMINI_MODEL = "gemini-4-carbon-high"
+VISION_CAPABLE_HARNESSES = {"codex"}
 
 DIFF_EXCLUDES = [
     ":(exclude)*.lock", ":(exclude)*-lock.json", ":(exclude)*-lock.yaml",
@@ -38,21 +44,15 @@ DIFF_EXCLUDES = [
     ":(exclude)*.png", ":(exclude)*.gif", ":(exclude)*.jpg", ":(exclude)*.jpeg",
     ":(exclude)*.webp", ":(exclude)*.tga", ":(exclude)*.exr", ":(exclude)*.hdr",
     ":(exclude)*.blend", ":(exclude)*.blend1", ":(exclude)*.zip",
-    ":(exclude)*.ogg", ":(exclude)*.wav", ":(exclude)*.flac",
+    ":(exclude)*.glb", ":(exclude)*.ktx2", ":(exclude)*.dds", ":(exclude)*.spv",
+    ":(exclude)*.ogg", ":(exclude)*.wav", ":(exclude)*.flac", ":(exclude)*.mp3", ":(exclude)*.mp4", ":(exclude)*.webm",
+    ":(exclude)*.so", ":(exclude)*.a", ":(exclude)*.rlib", ":(exclude)*.dll", ":(exclude)*.dylib",
     ":(exclude)*.ttf", ":(exclude)*.otf", ":(exclude)*.woff", ":(exclude)*.woff2",
     ":(exclude)*.pdf",
 ]
+DIFF_EXCLUDED_SUFFIXES = tuple(p[len(":(exclude)*"):].lower() for p in DIFF_EXCLUDES if p.startswith(":(exclude)*"))
 
-SECRET_PATTERNS = [
-    ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    ("GitHub token", r"\b(?:gh[pousr]_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,})"),
-    ("GitLab token", r"\bgl(?:pat|rt|dt|ptt|ft|imt|oas|agent|cbt|soat)-[0-9A-Za-z_-]{20,}"),
-    ("API key sk-", r"\bsk-[A-Za-z0-9_-]{20,}"),
-    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    ("Google OAuth token", r"\bya29\.[0-9A-Za-z_-]{20,}"),
-    ("JWT", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-]
+SECRET_PATTERNS = list(wbconf.SECRET_PATTERNS)
 
 AGY_DENIED_PERMISSIONS = [
     "command(*)",
@@ -65,23 +65,24 @@ AGY_DENIED_PERMISSIONS = [
 ]
 
 SYSTEM_PROMPT = """You are a senior engineer giving a second-opinion review on work produced by another AI coding agent
-(primarily Factorio 2.1 mod/scenario development, Python tooling, Lua 5.2 scripting, Blender sprite pipelines, and GitHub CI).
+(Factorio 2.1 Lua 5.2 mods, Rust/Bevy/Wesl/WGSL 3D game systems, Blender Cycles asset pipelines, Python tooling, and Linux CI).
 Find the problems that actually matter; skip style nitpicks and praise.
 
 IMPORTANT: You are running in an isolated zero-tool review sandbox with no filesystem, shell, or subagent access.
 Do NOT call any tools (no run_command, read_file, grep, web search, or subagents; every tool call is hard-denied and will abort your review).
-Review ONLY the text and diffs provided directly in this prompt.
+Review ONLY the text, diffs, and attached images provided directly in this prompt.
 
 Focus on:
 - Does it miss what was asked, or over-build beyond the ask?
-- Wrong assumptions about Factorio 2.1 API, headless mode, Lua 5.2, Blender Cycles GPU, or Linux/Ubuntu.
-- Correctness bugs, UPS/performance traps, determinism hazards, unhandled edge cases, security or data-loss risks.
+- Wrong assumptions about Factorio 2.1 API, Lua 5.2, Rust/Bevy/WGSL shaders, Blender Cycles GPU, or Linux/Ubuntu.
+- Correctness bugs, UPS/frame-time performance traps, determinism hazards, unhandled edge cases, security or data-loss risks.
+- For visual reviews: value distribution (luma range, highlight blowout, crushed shadows), silhouette clarity, HUD occlusion/overlap, and parity against any attached REFERENCE image(s).
 - A clearly simpler way to reach the same goal.
 
 Format:
 - Start with `Verdict: OK` or `Verdict: ISSUES`.
 - Group findings by severity: `Blocker`, `Major`, `Minor`, `Question`.
-- Every finding names its exact location (file:line or section), why it matters, and a concrete fix.
+- Every finding names its exact location (file:line, section, or image region), why it matters, and a concrete fix.
 - If you find nothing worth fixing, say `Verdict: OK` and stop."""
 
 RETRY_ZERO_TOOL_PREFIX = (
@@ -112,6 +113,7 @@ QUOTA_RX = re.compile(
     r"(?:http|status|code|error)[:/\s]+429\b|\b429\s+too many requests\b|"
     r"\bresource_exhausted\b|"
     r"quota exceeded|exceeded your quota|out of (?:model )?quota|quota limit|"
+    r"quota reached|third[- ]party quota|increase your limits|"
     r"exhausted[^\n]{0,40}quota|quota[^\n]{0,40}exhausted|starter quota|"
     r"out of prepaid ai credits|insufficient credits|spending limit|"
     r"model is overloaded|\boverloaded_error\b|(?:http|status|code|error)[:/\s]+529\b",
@@ -121,8 +123,34 @@ QUOTA_RX = re.compile(
 CODEX_ERR_LINE_RX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?(?:error|fatal|panicked)\s*[:\[]", re.IGNORECASE)
 
 VERDICT_OK_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*ok\b", re.IGNORECASE)
+VERDICT_ISSUES_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*issues\b", re.IGNORECASE)
+
+_BLOCKER_HEADING_RX = re.compile(
+    r"^\s*(?:#{1,6}\s*[*_`\s]*blockers?\b(?:\s*[:\-—]\s*(.*))?|[*_]{2}blockers?[*_]{2}\s*:?\s*(.*))$",
+    re.IGNORECASE,
+)
+_BARE_BLOCKER_HEADER_RX = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\[?blockers?\]?(?:\*\*|__|`)*\s*$",
+    re.IGNORECASE,
+)
+_OTHER_HEADING_RX = re.compile(
+    r"^\s*(?:#{1,6}\s+\S|[*_]{2}(?:majors?|minors?|questions?|notes?|verdict)\b)",
+    re.IGNORECASE,
+)
+_INLINE_BLOCKER_RX = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\[?blockers?\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$",
+    re.IGNORECASE,
+)
+_ANY_BLOCKER_WORD_RX = re.compile(r"\bblockers?\b", re.IGNORECASE)
+_EXPLICIT_NO_BLOCKER_LINE_RX = re.compile(
+    r"^\s*(?:[-*+#>]|\d+[.)])?\s*(?:[*_`]*blockers?[*_`]*\s*[:\-—]\s*(?:none|n/?a|nil|0)\.?|"
+    r"(?:0|no|zero)\s+blockers?\b.*)$",
+    re.IGNORECASE,
+)
+_NONE_TEXT_RX = re.compile(r"^\s*[-*+]?\s*(?:none|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$", re.IGNORECASE)
 
 ReviewerTarget = Tuple[str, str, Optional[str]]  # (label, harness, target_model)
+VisualAttachment = Tuple[str, bytes, str]  # (role, immutable_image_bytes, sandbox_filename)
 
 
 class ReviewerOutcome:
@@ -135,6 +163,7 @@ class ReviewerOutcome:
         text: str,
         detail: str,
         elapsed: float,
+        from_cache: bool = False,
     ) -> None:
         self.label = label
         self.harness = harness
@@ -143,13 +172,177 @@ class ReviewerOutcome:
         self.text = text
         self.detail = detail
         self.elapsed = elapsed
+        self.from_cache = from_cache
+
+
+class _SecretDetectedError(ValueError):
+    pass
 
 
 def check_secrets(label: str, text: str) -> Optional[str]:
     for kind, rx in SECRET_PATTERNS:
-        if re.search(rx, text):
+        if re.search(rx, text, re.ASCII):
             return f"refused: {kind} detected in {label}"
     return None
+
+
+def _detect_image_format(header: bytes) -> Optional[str]:
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp"
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    return None
+
+
+def prepare_visual_attachments(refs: List[str], images: List[str]) -> Tuple[List[VisualAttachment], str]:
+    """Validate regular non-symlink image files and return ordered sandbox attachments + prompt header."""
+    if not images:
+        raise ValueError("--kind visual requires at least one --image <candidate.png>")
+    ordered_inputs: List[Tuple[str, str]] = [("REFERENCE", r) for r in refs] + [("CANDIDATE", c) for c in images]
+    attachments: List[VisualAttachment] = []
+    manifest_lines = [
+        "Attached images in your current working directory (in attachment order):",
+    ]
+    for idx, (role, raw_path) in enumerate(ordered_inputs, 1):
+        expanded = os.path.expanduser(raw_path)
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            st_pre = os.lstat(expanded)
+            if stat.S_ISLNK(st_pre.st_mode):
+                raise ValueError(f"refused symlinked {role.lower()} image: {raw_path}")
+            if not stat.S_ISREG(st_pre.st_mode):
+                raise ValueError(f"refused non-regular {role.lower()} image: {raw_path}")
+            fd = os.open(expanded, open_flags)
+        except ValueError:
+            raise
+        except OSError as exc:
+            raise ValueError(f"cannot open {role.lower()} image {raw_path!r}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"refused non-regular {role.lower()} image: {raw_path}")
+            if st.st_size <= 0:
+                raise ValueError(f"refused empty {role.lower()} image: {raw_path}")
+            if st.st_size > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"refused oversized {role.lower()} image {raw_path} ({st.st_size} bytes > {MAX_IMAGE_BYTES} byte limit)"
+                )
+            chunks: List[bytes] = []
+            read_total = 0
+            while True:
+                buf = os.read(fd, 1024 * 1024)
+                if not buf:
+                    break
+                read_total += len(buf)
+                if read_total > MAX_IMAGE_BYTES:
+                    raise ValueError(f"refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)")
+                chunks.append(buf)
+            img_bytes = b"".join(chunks)
+        finally:
+            os.close(fd)
+        if not img_bytes:
+            raise ValueError(f"refused empty {role.lower()} image: {raw_path}")
+        detected_ext = _detect_image_format(img_bytes[:16])
+        if not detected_ext:
+            raise ValueError(f"refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)")
+        base_name = os.path.basename(expanded)
+        for sec_lbl, sec_txt in (
+            (f"{role.lower()} image path", raw_path),
+            (f"{role.lower()} image filename", base_name),
+            (f"{role.lower()} image metadata", img_bytes.decode("latin-1")),
+        ):
+            sec_err = check_secrets(sec_lbl, sec_txt)
+            if sec_err:
+                raise _SecretDetectedError(sec_err)
+        _stem, orig_ext = os.path.splitext(base_name)
+        ext_low = orig_ext.lower()
+        if ext_low in (".jpg", ".jpeg") and detected_ext == ".jpg":
+            final_ext = ext_low
+        else:
+            final_ext = detected_ext
+        sandbox_name = f"{idx:02d}_{role}{final_ext}"
+        attachments.append((role, img_bytes, sandbox_name))
+        manifest_lines.append(f"- `{sandbox_name}` -> **{role}**")
+
+    manifest_lines.extend([
+        "",
+        "Evaluate the CANDIDATE image(s) rigorously on:",
+        "1. Value distribution (overall luma distribution, highlight blowout, crushed shadow massing).",
+        "2. Silhouette clarity & material/layer separation at gameplay read distance.",
+        "3. HUD occlusion, text contrast, overlap, or framing collisions.",
+        "4. Reference parity against every attached REFERENCE image (if REFERENCE attachments are present).",
+    ])
+    return attachments, NL.join(manifest_lines)
+
+
+def reviewer_pool_key(label: str, harness: str, model: Optional[str]) -> Tuple[str, str, str]:
+    """Return `(provider, quota_pool, 'provider:quota_pool')` so `agy:claude_gpt` never suppresses `agy:gemini`."""
+    m = (model or "").strip().lower()
+    if harness == "antigravity":
+        if label == "opus" or any(k in m for k in ("claude", "opus", "sonnet", "haiku", "gpt")):
+            return "agy", "claude_gpt", "agy:claude_gpt"
+        return "agy", "gemini", "agy:gemini"
+    if harness == "codex":
+        return "codex", "chatgpt", "codex:chatgpt"
+    if harness == "claude":
+        return "claude", "anthropic", "claude:anthropic"
+    if harness == "gemini":
+        return "gemini", "google", "gemini:google"
+    return harness, "default", f"{harness}:default"
+
+
+def target_reviewer_family(label: str, harness: str, model: Optional[str]) -> str:
+    m = (model or "").strip().lower()
+    if harness == "codex" or "gpt" in m:
+        return "gpt"
+    if harness == "claude" or label == "opus" or any(k in m for k in ("claude", "opus", "sonnet", "haiku")):
+        return "claude"
+    return "gemini"
+
+
+def _detect_agy_settings_family(env: dict) -> str:
+    """Inspect ~/.gemini/antigravity-cli/settings.json so an active Claude session in agy doesn't self-review with Opus."""
+    home = env.get("HOME") or os.path.expanduser("~")
+    settings_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
+    try:
+        with open(settings_path, encoding="utf-8") as f:
+            doc = json.load(f)
+        if isinstance(doc, dict):
+            m = str(doc.get("model") or "").strip().lower()
+            if "claude" in m or "opus" in m or "sonnet" in m:
+                return "claude"
+            if "gpt" in m:
+                return "gpt"
+            if "gemini" in m or "neon" in m or "carbon" in m or "helium" in m or "hydrogen" in m or "orchestrator" in m:
+                return "gemini"
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def detect_author_family(
+    author_family: Optional[str],
+    env: dict,
+    cfg: Optional[dict] = None,
+) -> str:
+    loaded = cfg if cfg is not None else wbconf.load()
+    explicit = str(author_family or env.get("WB_AUTHOR_FAMILY") or loaded.get("author_family") or "").strip().lower()
+    if explicit in ("gemini", "claude", "gpt"):
+        return explicit
+    if any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI")):
+        return "gpt"
+    if env.get("CLAUDECODE") == "1":
+        return "claude"
+    if env.get("GEMINI_CLI") == "1":
+        return "gemini"
+    agy_fam = _detect_agy_settings_family(env)
+    if agy_fam in ("claude", "gpt", "gemini"):
+        return agy_fam
+    return "gemini"
 
 
 def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None) -> str:
@@ -174,26 +367,6 @@ def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None
         if h in harnesses:
             return h
     return order[0]
-
-
-def _detect_agy_settings_family(env: dict) -> str:
-    """Inspect ~/.gemini/antigravity-cli/settings.json so an active Claude session in agy doesn't self-review with Opus."""
-    home = env.get("HOME") or os.path.expanduser("~")
-    settings_path = os.path.join(home, ".gemini", "antigravity-cli", "settings.json")
-    try:
-        with open(settings_path, encoding="utf-8") as f:
-            doc = json.load(f)
-        if isinstance(doc, dict):
-            m = str(doc.get("model") or "").strip().lower()
-            if "claude" in m or "opus" in m or "sonnet" in m:
-                return "claude"
-            if "gpt" in m:
-                return "gpt"
-            if "gemini" in m or "neon" in m or "carbon" in m or "helium" in m or "hydrogen" in m or "orchestrator" in m:
-                return "gemini"
-    except (OSError, ValueError):
-        pass
-    return ""
 
 
 def pick_reviewers(
@@ -229,25 +402,12 @@ def pick_reviewers(
         )
         return [(primary, primary, model)], note
 
-    author = str(author_family or env.get("WB_AUTHOR_FAMILY") or loaded.get("author_family") or "").strip().lower()
-    if author:
-        # Explicit author family strictly overrides any inherited CODEX_* / CLAUDECODE env vars.
-        in_codex = author == "gpt"
-        in_claude = author == "claude"
-    else:
-        in_codex = any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI"))
-        in_claude = env.get("CLAUDECODE") == "1"
-        if not in_codex and not in_claude and env.get("GEMINI_CLI") != "1":
-            agy_fam = _detect_agy_settings_family(env)
-            if agy_fam == "claude":
-                in_claude = True
-            elif agy_fam == "gpt":
-                in_codex = True
-
+    resolved_author = detect_author_family(author_family, env, loaded)
+    in_codex = resolved_author == "gpt"
+    in_claude = resolved_author == "claude"
     primary = pick_reviewer(None, env, loaded)
 
     if in_claude:
-        # Never select opus when the authoring agent is Claude; explicitly pin gemini_model on antigravity.
         targets: List[ReviewerTarget] = []
         if "codex" in harnesses:
             targets.append(("codex", "codex", None))
@@ -262,7 +422,6 @@ def pick_reviewers(
             return [("antigravity", "antigravity", gemini_model), ("opus", "antigravity", opus_model)], None
         return [(primary, primary, None)], None
 
-    # Default (Antigravity CLI, Gemini CLI, or plain shell with Gemini author): pair Codex + Antigravity Opus.
     if "codex" in harnesses and "antigravity" in harnesses:
         return [("codex", "codex", None), ("opus", "antigravity", opus_model)], None
     if "codex" not in harnesses and "antigravity" in harnesses:
@@ -270,7 +429,7 @@ def pick_reviewers(
     return [(primary, primary, None)], None
 
 
-def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
+def build_prompt_checked(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> Tuple[str, bool]:
     chunks = [
         SYSTEM_PROMPT,
         NL + "---" + NL + f"Review kind: {args.kind} (round {args.round})",
@@ -287,55 +446,802 @@ def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
         chunks.append(NL + f"## {label}" + NL + text)
     full = NL.join(chunks)
     if len(full) > MAX_CHARS:
-        full = full[:MAX_CHARS] + NL + NL + "... [truncated at 350k chars]"
+        return full[:MAX_CHARS] + NL + NL + f"... [truncated at {MAX_CHARS // 1000}k chars]", True
+    return full, False
+
+
+def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
+    full, _ = build_prompt_checked(args, parts)
     return full
 
 
+GIT_EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+GIT_EMPTY_TREE_SHA256 = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+GIT_EMPTY_TREE_OID = GIT_EMPTY_TREE_SHA1
+GIT_ZERO_OID = "0" * 40
+
+
+def _repo_empty_tree_and_zero_oid(repo: str, sample_oid: str = "") -> Tuple[str, str]:
+    """Derive repository-format empty-tree OID and matching-width zero OID (supporting both SHA-1 and SHA-256 Git repos)."""
+    try:
+        r = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "hash-object", "-t", "tree", "/dev/null"],
+            capture_output=True, text=True, env=_git_no_replace_env(), timeout=5,
+        )
+        et = r.stdout.strip()
+        if r.returncode == 0 and len(et) in (40, 64):
+            return et, ("0" * len(et))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if len(sample_oid) == 64:
+        return GIT_EMPTY_TREE_SHA256, ("0" * 64)
+    return GIT_EMPTY_TREE_SHA1, ("0" * 40)
+
+
+def _git_no_replace_env() -> dict:
+    env = dict(os.environ)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env.pop("LANGUAGE", None)
+    for k in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
+        env.pop(k, None)
+    return env
+
+
 def resolve_diff_range(repo: str, diff_range: str) -> str:
+    stripped = (diff_range or "").strip()
+    if not stripped or stripped.startswith("-"):
+        raise ValueError(f"invalid --diff revision range: {diff_range!r}")
     if diff_range != "auto":
         return diff_range
+    nr_env = _git_no_replace_env()
     for candidate in ("origin/main", "origin/master", "main", "master"):
         r = subprocess.run(
-            ["git", "-C", repo, "rev-parse", "--verify", "--quiet", candidate],
-            capture_output=True, text=True, timeout=10,
+            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", candidate],
+            capture_output=True, text=True, env=nr_env, timeout=10,
         )
         if r.returncode == 0:
             head = subprocess.run(
-                ["git", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD"],
-                capture_output=True, text=True, timeout=10,
+                ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD"],
+                capture_output=True, text=True, env=nr_env, timeout=10,
             )
             if head.returncode == 0 and head.stdout.strip() != r.stdout.strip():
                 return f"{candidate}...HEAD"
-            return "HEAD"
+            if candidate.startswith("origin/"):
+                return "HEAD"
+    # Brand-new local branch/repo with no origin/main or origin/master yet -> full-tree initial review
+    head_chk = subprocess.run(
+        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        capture_output=True, text=True, env=nr_env, timeout=10,
+    )
+    if head_chk.returncode == 0:
+        orig_chk = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "for-each-ref", "--count=1", "refs/remotes/origin"],
+            capture_output=True, text=True, env=nr_env, timeout=10,
+        )
+        if orig_chk.returncode == 0 and not orig_chk.stdout.strip():
+            return "EMPTY..HEAD"
     return "HEAD"
 
 
-def read_diff(repo: str, diff_range: str) -> Tuple[str, str]:
-    resolved = resolve_diff_range(repo, diff_range)
-    stat = subprocess.run(
-        ["git", "-C", repo, "--no-pager", "diff", "--stat", resolved, "--"] + DIFF_EXCLUDES,
-        capture_output=True, text=True, timeout=30,
-    )
+def _resolve_commit_oid(repo: str, rev: str) -> str:
+    clean_rev = (rev or "").strip()
+    if not clean_rev or clean_rev.startswith("-"):
+        raise ValueError(f"invalid commit revision: {rev!r}")
     r = subprocess.run(
-        ["git", "-C", repo, "--no-pager", "diff", resolved, "--"] + DIFF_EXCLUDES,
-        capture_output=True, text=True, timeout=30,
+        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{clean_rev}^{{commit}}"],
+        capture_output=True, text=True, env=_git_no_replace_env(), timeout=10,
     )
-    if r.returncode != 0:
-        raise RuntimeError(f"git diff {resolved} failed: {r.stderr.strip()}")
-    body = r.stdout
-    if stat.returncode == 0 and stat.stdout.strip():
-        body = "### Diff stat" + NL + stat.stdout.strip() + NL + NL + "### Patch" + NL + body
+    if r.returncode != 0 or not r.stdout.strip():
+        raise RuntimeError(f"cannot resolve commit {rev!r} in {repo}")
+    return r.stdout.strip()
+
+
+_REVIEWABLE_SOURCE_EXTS = frozenset((
+    ".rs", ".lua", ".py", ".pyi", ".sh", ".bash", ".zsh", ".fish",
+    ".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".txt", ".rst",
+    ".wgsl", ".wesl", ".glsl", ".hlsl", ".vert", ".frag", ".comp",
+    ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm",
+    ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".css", ".scss", ".html", ".htm", ".xml", ".svg",
+    ".sql", ".graphql", ".proto", ".ron", ".kdl", ".nix", ".zig", ".go", ".java", ".kt", ".swift", ".rb", ".pl", ".pm",
+    ".cfg", ".ini", ".conf", ".service", ".timer", ".desktop", ".cmake", ".mk", ".lock", ".sum", ".mod", ".gradle", ".properties",
+))
+_REVIEWABLE_SOURCE_BASENAMES = frozenset((
+    "makefile", "gnumakefile", "dockerfile", "containerfile", "justfile", "rakefile", "gemfile", "procfile", "vagrantfile",
+    "license", "copying", "notice", "authors", "readme", "changelog", "sha256sums",
+))
+_REVIEWABLE_SCRIPT_PREFIXES = ("bin/", "hooks/", "lib/", "skills/", "tests/", "scripts/", ".github/")
+
+
+_BINARY_SIG_SIDECAR_EXTS = (".sig", ".gpg", ".pgp", ".ots", ".der", ".p7s", ".cms", ".cer", ".crt", ".bundle")
+
+
+def _is_reviewable_source_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    bname = os.path.basename(norm)
+    blow = bname.lower()
+    if blow.endswith(_BINARY_SIG_SIDECAR_EXTS):
+        return False
+    _stem, ext = os.path.splitext(blow)
+    if ext in _REVIEWABLE_SOURCE_EXTS or ext in (".asc", ".minisig", ".pem"):
+        return True
+    if blow in _REVIEWABLE_SOURCE_BASENAMES or blow.startswith("sha256sums") or bname.startswith("."):
+        return True
+    if not ext and norm.startswith(_REVIEWABLE_SCRIPT_PREFIXES):
+        return True
+    return False
+
+
+def _blobs_are_textual(diff_root: str, oids: List[str], nr_env: dict) -> bool:
+    """Stream at most 64 KiB from regular blob OIDs (`100644`/`100755`) to distinguish textual files (`#!` or NUL-free) from binaries."""
+    live_oids = [o for o in oids if o and not re.fullmatch(r"0+", o)]
+    if not live_oids:
+        return True
+    saw_nonempty = False
+    for oid in live_oids:
+        proc: Optional[subprocess.Popen] = None
+        try:
+            proc = subprocess.Popen(
+                ["git", "--no-replace-objects", "-C", diff_root, "cat-file", "blob", oid],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=nr_env,
+            )
+            assert proc.stdout is not None
+            chunks: List[bytes] = []
+            rem = 65536
+            while rem > 0:
+                buf = proc.stdout.read(rem)
+                if not buf:
+                    break
+                chunks.append(buf)
+                rem -= len(buf)
+            sample = b"".join(chunks)
+            eof_probe = proc.stdout.read(1) if rem == 0 else b""
+            proc.stdout.close()
+            if eof_probe:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+            if not eof_probe and rc != 0:
+                return True
+            if not sample:
+                continue
+            saw_nonempty = True
+            if sample.startswith(b"#!") or (b"\x00" not in sample):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait()
+                except OSError:
+                    pass
+            return True
+    return not saw_nonempty
+
+
+_executable_blobs_are_textual = _blobs_are_textual
+
+
+def _run_chunked_git_diff(
+    diff_root: str,
+    diff_args: List[str],
+    paths: List[str],
+    force_text: bool,
+    nr_env: dict,
+) -> Tuple[str, Set[str], int]:
+    if not paths:
+        return "", set(), 0
+    base_cmd: List[Any] = [
+        "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
+        "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+    ]
+    patch_cmd: List[Any] = list(base_cmd) + (["--text"] if force_text else []) + list(diff_args) + ["--"]
+    names_cmd: List[Any] = list(base_cmd) + ["--name-only", "-z"] + list(diff_args) + ["--"]
+    chunks: List[str] = []
+    matched: Set[str] = set()
+    diff_header_count = 0
+    for idx in range(0, len(paths), 512):
+        batch_bytes = [os.fsencode(p) for p in paths[idx:idx + 512]]
+        rn = subprocess.run(names_cmd + batch_bytes, capture_output=True, env=nr_env, timeout=30)
+        rp = subprocess.run(patch_cmd + batch_bytes, capture_output=True, env=nr_env, timeout=30)
+        if rn.returncode != 0 or rp.returncode != 0:
+            err_b = rp.stderr or rn.stderr
+            raise RuntimeError(f"git diff failed: {err_b.decode('utf-8', errors='replace').strip()}")
+        for tok_b in rn.stdout.split(b"\0"):
+            if tok_b:
+                matched.add(os.fsdecode(tok_b))
+        if rp.stdout:
+            decoded_chunk = rp.stdout.decode("utf-8", errors="surrogateescape")
+            diff_header_count += len(re.findall(r"^diff --git ", decoded_chunk, re.MULTILINE))
+            chunks.append(decoded_chunk)
+    return "".join(chunks), matched, diff_header_count
+
+
+def read_diff_detailed(
+    repo: str,
+    diff_range: str,
+    allow_tree_bind: bool = True,
+) -> Tuple[str, str, str, str, str, str]:
+    """Return `(resolved_label, diff_body, common_dir, base_oid, target_oid, target_tree_oid)`."""
+    nr_env = _git_no_replace_env()
+    resolved = resolve_diff_range(repo, diff_range)
+    common_dir = wbconf.git_common_dir(repo) or ""
+    base_oid = ""
+    target_oid = ""
+    target_tree_oid = ""
+    diff_args: List[str] = [resolved]
+
+    if "..." in resolved:
+        left_raw, right_raw = resolved.split("...", 1)
+        left = left_raw.strip() or "HEAD"
+        right = right_raw.strip() or "HEAD"
+        left_oid = _resolve_commit_oid(repo, left)
+        target_oid = _resolve_commit_oid(repo, right)
+        mb = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "merge-base", left_oid, target_oid],
+            capture_output=True, text=True, env=nr_env, timeout=10,
+        )
+        if mb.returncode != 0 or not mb.stdout.strip():
+            raise RuntimeError(f"git merge-base {left} {right} failed: {mb.stderr.strip()}")
+        base_oid = mb.stdout.strip()
+        diff_args = [f"{base_oid}..{target_oid}"]
+    elif ".." in resolved:
+        left_raw, right_raw = resolved.split("..", 1)
+        left = left_raw.strip() or "HEAD"
+        right = right_raw.strip() or "HEAD"
+        target_oid = _resolve_commit_oid(repo, right)
+        if left.upper() in ("EMPTY", "EMPTY_TREE", "ROOT") or left in (GIT_EMPTY_TREE_SHA1, GIT_EMPTY_TREE_SHA256) or re.fullmatch(r"0{40}|0{64}", left):
+            empty_tree_oid, zero_oid = _repo_empty_tree_and_zero_oid(repo, sample_oid=target_oid)
+            base_oid = zero_oid
+            diff_args = [empty_tree_oid, target_oid]
+        else:
+            base_oid = _resolve_commit_oid(repo, left)
+            diff_args = [f"{base_oid}..{target_oid}"]
+    else:
+        single_oid = _resolve_commit_oid(repo, resolved)
+        diff_args = [single_oid]
+
+    # Resolve repository toplevel and pass `--no-relative` so invoking from a subdirectory with `diff.relative=true` never omits outside files!
+    top_r = subprocess.run(
+        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
+        capture_output=True, text=True, env=nr_env, timeout=10,
+    )
+    diff_root = top_r.stdout.strip() if (top_r.returncode == 0 and top_r.stdout.strip()) else repo
+
+    full_stat_r = subprocess.run(
+        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--stat"] + diff_args,
+        capture_output=True, text=True, env=nr_env, timeout=30,
+    )
+    full_names_r = subprocess.run(
+        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-status"] + diff_args,
+        capture_output=True, text=True, env=nr_env, timeout=30,
+    )
+    name_only_z_r = subprocess.run(
+        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"] + diff_args,
+        capture_output=True, env=nr_env, timeout=30,
+    )
+    raw_z_r = subprocess.run(
+        [
+            "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
+            "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "-z",
+        ]
+        + diff_args,
+        capture_output=True, env=nr_env, timeout=30,
+    )
+    if raw_z_r.returncode != 0 or full_names_r.returncode != 0 or name_only_z_r.returncode != 0:
+        err_msg = (raw_z_r.stderr or name_only_z_r.stderr or b"").decode("utf-8", errors="replace").strip() or full_names_r.stderr.strip()
+        raise RuntimeError(f"git diff {resolved} failed: {err_msg}")
+
+    source_paths: List[str] = []
+    other_paths: List[str] = []
+    other_meta_lines: List[str] = []
+    enumerated_paths: Set[str] = set()
+    raw_tokens = raw_z_r.stdout.split(b"\0")
+    t_idx = 0
+    while t_idx + 1 < len(raw_tokens):
+        meta_b = raw_tokens[t_idx]
+        path_b = raw_tokens[t_idx + 1]
+        if not meta_b.startswith(b":"):
+            t_idx += 1
+            continue
+        t_idx += 2
+        if not path_b:
+            continue
+        path_tok = os.fsdecode(path_b)
+        enumerated_paths.add(path_tok)
+        meta_tok = meta_b.decode("ascii", errors="replace")
+        mparts = meta_tok[1:].split()
+        is_gitlink = len(mparts) >= 2 and (mparts[0] == "160000" or mparts[1] == "160000")
+        is_symlink = len(mparts) >= 2 and (mparts[0] == "120000" or mparts[1] == "120000")
+        is_reg_blob = len(mparts) >= 4 and (mparts[0] in ("100644", "100755") or mparts[1] in ("100644", "100755"))
+        is_known_source = _is_reviewable_source_path(path_tok)
+        is_textual_reg = (
+            is_reg_blob
+            and not is_known_source
+            and _blobs_are_textual(diff_root, [mparts[2], mparts[3]], nr_env)
+        )
+        if is_gitlink or is_symlink or is_known_source or is_textual_reg:
+            source_paths.append(path_tok)
+        elif os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
+            continue
+        else:
+            other_paths.append(path_tok)
+            if len(mparts) >= 5:
+                _sm, _dm, soid, doid, st_code = mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]
+                clean_p = path_tok.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+                other_meta_lines.append(f"- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)")
+
+    unfiltered_paths = {os.fsdecode(b) for b in name_only_z_r.stdout.split(b"\0") if b}
+    source_patch, matched_src, src_hdr_n = _run_chunked_git_diff(diff_root, diff_args, source_paths, force_text=True, nr_env=nr_env)
+    other_patch, matched_oth, oth_hdr_n = _run_chunked_git_diff(diff_root, diff_args, other_paths, force_text=False, nr_env=nr_env)
+    reconciliation_mismatch = (
+        enumerated_paths != unfiltered_paths
+        or matched_src != set(source_paths)
+        or matched_oth != set(other_paths)
+        or src_hdr_n != len(source_paths)
+        or oth_hdr_n != len(other_paths)
+        or bool(source_paths and not source_patch.strip())
+    )
+    has_unreviewable_source = (
+        reconciliation_mismatch
+        or ("\x00" in source_patch)
+        or bool(re.search(r"^Binary files .* differ$", source_patch, re.MULTILINE))
+    )
+    combined_raw = source_patch + (NL if (source_patch and other_patch and not source_patch.endswith(NL)) else "") + other_patch
+    # Replace any lone surrogate bytes for clean UTF-8 prompt assembly after checking NUL/binary markers on source_patch
+    raw_patch_clean = combined_raw.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+    if other_meta_lines:
+        meta_block = "### Non-Source / Binary Asset Metadata" + NL + NL.join(other_meta_lines)
+        raw_patch_clean = (raw_patch_clean.rstrip(NL) + NL + NL + meta_block + NL) if raw_patch_clean.strip() else (meta_block + NL)
+
+    has_any_tree_change = bool(unfiltered_paths)
+    body = raw_patch_clean
+    if full_stat_r.returncode == 0 and full_stat_r.stdout.strip():
+        patch_sec = raw_patch_clean if raw_patch_clean.strip() else f"(binary/lockfile-only changes; full file list:\n{full_names_r.stdout.strip()}\n)"
+        body = "### Diff stat (all changed files, unfiltered)" + NL + full_stat_r.stdout.strip() + NL + NL + "### Patch" + NL + patch_sec
+
+    # Only non-empty committed tree deltas (`base_oid != target_oid`, `has_any_tree_change`, and zero NUL/binary-hidden source files) bind `target_tree_oid`.
+    if (
+        allow_tree_bind
+        and common_dir
+        and base_oid
+        and target_oid
+        and base_oid != target_oid
+        and has_any_tree_change
+        and not has_unreviewable_source
+    ):
+        head_r = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True, text=True, env=nr_env, timeout=10,
+        )
+        head_oid = head_r.stdout.strip() if head_r.returncode == 0 else ""
+        wt_dirty = False
+        if head_oid and target_oid == head_oid:
+            st_r = subprocess.run(
+                ["git", "--no-replace-objects", "-C", repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
+                capture_output=True, text=True, env=nr_env, timeout=15,
+            )
+            wt_dirty = st_r.returncode != 0 or bool(st_r.stdout.strip())
+        if not wt_dirty:
+            tr_r = subprocess.run(
+                ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", f"{target_oid}^{{tree}}"],
+                capture_output=True, text=True, env=nr_env, timeout=10,
+            )
+            if tr_r.returncode == 0 and tr_r.stdout.strip():
+                target_tree_oid = tr_r.stdout.strip()
+
+    return resolved, body, common_dir, base_oid, target_oid, target_tree_oid
+
+
+def _read_exact_deadline(sel: selectors.BaseSelector, fd: int, nbytes: int, deadline_mono: float) -> bytes:
+    chunks: List[bytes] = []
+    rem = nbytes
+    while rem > 0:
+        wait_s = deadline_mono - time.monotonic()
+        if wait_s <= 0:
+            raise RuntimeError("timed out streaming git cat-file --batch during commit history secret scan")
+        if not sel.select(min(0.5, wait_s)):
+            continue
+        buf = os.read(fd, min(262144, rem))
+        if not buf:
+            raise RuntimeError("unexpected EOF from git cat-file --batch during commit history secret scan")
+        chunks.append(buf)
+        rem -= len(buf)
+    return b"".join(chunks)
+
+
+def _readline_deadline(sel: selectors.BaseSelector, fd: int, deadline_mono: float) -> Tuple[bytes, bytes]:
+    """Read one `\n`-terminated header line from `fd` under `deadline_mono`, returning `(line_without_nl, leftover_bytes)`."""
+    buf = bytearray()
+    while True:
+        nl_idx = buf.find(b"\n")
+        if nl_idx >= 0:
+            return bytes(buf[:nl_idx]), bytes(buf[nl_idx + 1:])
+        wait_s = deadline_mono - time.monotonic()
+        if wait_s <= 0:
+            raise RuntimeError("timed out waiting for git cat-file --batch header during commit history secret scan")
+        if not sel.select(min(0.5, wait_s)):
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            raise RuntimeError("unexpected EOF reading git cat-file --batch header during commit history secret scan")
+        buf.extend(chunk)
+        if len(buf) > 65536:
+            raise RuntimeError("oversized header from git cat-file --batch")
+
+
+def scan_commit_range_secrets(
+    repo: str,
+    base_oid: str,
+    target_commit_oid: str,
+    timeout_s: float = 30.0,
+) -> Optional[str]:
+    """Fail-closed, deadline-bounded secret scan across reachable commit messages, `-m -p -U0` added lines, and `-diff`/binary headers."""
+    if not target_commit_oid or base_oid == target_commit_oid:
+        return None
+    clean_t = target_commit_oid.strip()
+    clean_b = (base_oid or "").strip()
+    if clean_t.startswith("-") or clean_b.startswith("-"):
+        raise ValueError("invalid commit range for secret scan")
+    rev_spec = (
+        clean_t
+        if (not clean_b or re.fullmatch(r"0+", clean_b))
+        else f"{clean_b}..{clean_t}"
+    )
+    deadline_mono = time.monotonic() + max(1.0, timeout_s)
+    nr_env = _git_no_replace_env()
+
+    try:
+        top_r = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, env=nr_env,
+            timeout=max(1.0, min(5.0, deadline_mono - time.monotonic())),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"commit history root lookup failed ({repo}): {type(exc).__name__}") from exc
+    scan_root = top_r.stdout.strip() if (top_r.returncode == 0 and top_r.stdout.strip()) else repo
+
+    # 1. Scan all reachable commit messages (including merge commits)
+    try:
+        msg_r = subprocess.run(
+            ["git", "--no-replace-objects", "-C", scan_root, "--no-pager", "log", "--no-color", "--format=%H%n%B%x00", "--end-of-options", rev_spec],
+            capture_output=True, text=True, errors="replace", env=nr_env,
+            timeout=max(1.0, min(15.0, deadline_mono - time.monotonic())),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"commit history message scan failed ({rev_spec}): {type(exc).__name__}") from exc
+    if msg_r.returncode != 0:
+        raise RuntimeError(f"commit history message scan failed ({rev_spec}): {(msg_r.stderr or '').strip() or f'exit {msg_r.returncode}'}")
+    msg_err = check_secrets(f"reachable commit messages ({rev_spec})", msg_r.stdout)
+    if msg_err:
+        return msg_err
+
+    # 2. Stream `git log -m -p -U0 --full-index` under a `selectors` monotonic deadline watchdog:
+    #    - `-m` diffs merge commits against EVERY parent (catching secrets added & removed across merges)
+    #    - `-U0` inspects ONLY newly added lines (`+...`) and `diff --git` paths (never false-positiving on unchanged pre-existing lines!)
+    #    - `--full-index` captures `doid` whenever Git prints `Binary files ... differ` (covering `-diff` attributes & PNG/GLB headers!)
+    binary_doids: List[str] = []
+    seen_bin_doids: Set[str] = set()
+    index_doid_rx = re.compile(rb"^index ([0-9a-f]{40,64})\.\.([0-9a-f]{40,64})\b")
+
+    log_proc: Optional[subprocess.Popen] = None
+    log_sel: Optional[selectors.BaseSelector] = None
+    log_err_tf = tempfile.TemporaryFile(mode="w+b")
+    try:
+        log_proc = subprocess.Popen(
+            [
+                "git", "--no-replace-objects", "-C", scan_root, "--no-pager", "log", "--no-color", "--root", "-m", "-p", "-U0",
+                "--no-relative", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                "--format=", "--end-of-options", rev_spec,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=log_err_tf,
+            bufsize=0,
+            env=nr_env,
+        )
+        assert log_proc.stdout is not None
+        l_fd = log_proc.stdout.fileno()
+        log_sel = selectors.DefaultSelector()
+        log_sel.register(l_fd, selectors.EVENT_READ)
+        line_buf = bytearray()
+        added_batch: List[bytes] = []
+        added_batch_bytes = 0
+        cur_soid = ""
+        cur_doid = ""
+        in_hunk = False
+        saw_hunk_for_file = False
+        eof_log = False
+
+        def _finalize_file_diff() -> None:
+            nonlocal cur_soid, cur_doid, saw_hunk_for_file
+            if cur_doid and cur_doid != cur_soid and not saw_hunk_for_file:
+                if cur_doid not in seen_bin_doids:
+                    seen_bin_doids.add(cur_doid)
+                    binary_doids.append(cur_doid)
+            cur_soid = ""
+            cur_doid = ""
+            saw_hunk_for_file = False
+
+        def _flush_added_batch() -> Optional[str]:
+            nonlocal added_batch_bytes
+            if not added_batch:
+                return None
+            joined = b"\n".join(added_batch).decode("latin-1")
+            added_batch.clear()
+            added_batch_bytes = 0
+            return check_secrets(f"reachable commit diff ({rev_spec})", joined)
+
+        while not eof_log:
+            wait_s = deadline_mono - time.monotonic()
+            if wait_s <= 0:
+                raise RuntimeError(f"timed out scanning commit history patches ({rev_spec})")
+            if not log_sel.select(min(0.5, wait_s)):
+                continue
+            chunk = os.read(l_fd, 262144)
+            if not chunk:
+                eof_log = True
+                if line_buf:
+                    line_buf.extend(b"\n")
+            else:
+                line_buf.extend(chunk)
+
+            start_pos = 0
+            while True:
+                nl_pos = line_buf.find(b"\n", start_pos)
+                if nl_pos < 0:
+                    if start_pos > 0:
+                        del line_buf[:start_pos]
+                    # Guard against single multi-MB line without newline while preserving leading `+` added-line state inside hunks!
+                    if len(line_buf) > 1048576:
+                        if in_hunk and line_buf.startswith(b"+"):
+                            raw_long = bytes(line_buf[1:])
+                            l_err, next_carry = wbconf.scan_stream_window_secrets(
+                                f"reachable commit diff ({rev_spec})",
+                                raw_long,
+                            )
+                            if l_err:
+                                return l_err
+                            line_buf[:] = b"+" + next_carry
+                        else:
+                            line_buf[:] = b" " + bytes(line_buf[-64:])
+                    break
+                ln_b = bytes(line_buf[start_pos:nl_pos])
+                start_pos = nl_pos + 1
+                if ln_b.startswith(b"diff --git "):
+                    _finalize_file_diff()
+                    in_hunk = False
+                    added_batch.append(ln_b)
+                    added_batch_bytes += len(ln_b)
+                elif ln_b.startswith(b"@@ "):
+                    in_hunk = True
+                    saw_hunk_for_file = True
+                elif not in_hunk and ln_b.startswith(b"index "):
+                    m_idx = index_doid_rx.match(ln_b)
+                    if m_idx:
+                        cand_s = m_idx.group(1).decode("ascii")
+                        cand_d = m_idx.group(2).decode("ascii")
+                        cur_soid = "" if re.fullmatch(r"0+", cand_s) else cand_s
+                        cur_doid = "" if re.fullmatch(r"0+", cand_d) else cand_d
+                elif not in_hunk and ln_b.startswith(b"Binary files ") and ln_b.endswith(b" differ"):
+                    if cur_doid and cur_doid not in seen_bin_doids:
+                        seen_bin_doids.add(cur_doid)
+                        binary_doids.append(cur_doid)
+                elif in_hunk and ln_b.startswith(b"+"):
+                    added_batch.append(ln_b[1:])
+                    added_batch_bytes += len(ln_b)
+                if added_batch_bytes >= 262144:
+                    f_err = _flush_added_batch()
+                    if f_err:
+                        return f_err
+
+        _finalize_file_diff()
+        f_err = _flush_added_batch()
+        if f_err:
+            return f_err
+        rem_l = max(0.5, deadline_mono - time.monotonic())
+        rc_lp = log_proc.wait(timeout=rem_l)
+        if rc_lp != 0:
+            log_err_tf.seek(0)
+            err_lp = log_err_tf.read(4096).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"commit history patch scan failed ({rev_spec}): {err_lp or f'exit {rc_lp}'}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"commit history patch scan failed ({rev_spec}): {type(exc).__name__}") from exc
+    finally:
+        if log_sel is not None:
+            try:
+                log_sel.close()
+            except OSError:
+                pass
+        if log_proc is not None:
+            if log_proc.poll() is None:
+                try:
+                    log_proc.kill()
+                    log_proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if log_proc.stdout is not None:
+                try:
+                    log_proc.stdout.close()
+                except OSError:
+                    pass
+        try:
+            log_err_tf.close()
+        except OSError:
+            pass
+
+    if not binary_doids:
+        return None
+
+    # 3. Stream `-diff` / binary destination blobs one-request / one-response through `git cat-file --batch`
+    #    with read+write `selectors` deadline watchdog so reduced pipe capacity can never deadlock!
+    proc: Optional[subprocess.Popen] = None
+    sel: Optional[selectors.BaseSelector] = None
+    sel_w: Optional[selectors.BaseSelector] = None
+    cf_err_tf = tempfile.TemporaryFile(mode="w+b")
+    try:
+        proc = subprocess.Popen(
+            ["git", "--no-replace-objects", "-C", scan_root, "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=cf_err_tf,
+            bufsize=0,
+            env=nr_env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        in_fd = proc.stdin.fileno()
+        out_fd = proc.stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(out_fd, selectors.EVENT_READ)
+        sel_w = selectors.DefaultSelector()
+        sel_w.register(in_fd, selectors.EVENT_WRITE)
+        leftover = bytearray()
+
+        def _write_all_deadline(payload_b: bytes) -> None:
+            view = memoryview(payload_b)
+            off = 0
+            while off < len(view):
+                wait_s = deadline_mono - time.monotonic()
+                if wait_s <= 0:
+                    raise RuntimeError("timed out writing to git cat-file --batch during commit history secret scan")
+                if not sel_w.select(min(0.5, wait_s)):  # type: ignore[union-attr]
+                    continue
+                n_w = os.write(in_fd, view[off:])
+                if n_w <= 0:
+                    raise RuntimeError("broken pipe writing to git cat-file --batch during commit history secret scan")
+                off += n_w
+
+        def _pull_bytes(need: int) -> bytes:
+            if len(leftover) >= need:
+                res = bytes(leftover[:need])
+                del leftover[:need]
+                return res
+            have = bytes(leftover)
+            leftover.clear()
+            more = _read_exact_deadline(sel, out_fd, need - len(have), deadline_mono)  # type: ignore[arg-type]
+            return have + more
+
+        def _pull_header_line() -> str:
+            while True:
+                nl_pos = leftover.find(b"\n")
+                if nl_pos >= 0:
+                    line_b = bytes(leftover[:nl_pos])
+                    del leftover[:nl_pos + 1]
+                    return line_b.decode("ascii", errors="replace")
+                wait_s = deadline_mono - time.monotonic()
+                if wait_s <= 0:
+                    raise RuntimeError("timed out waiting for git cat-file --batch header during commit history secret scan")
+                if not sel.select(min(0.5, wait_s)):  # type: ignore[union-attr]
+                    continue
+                chunk = os.read(out_fd, 65536)
+                if not chunk:
+                    raise RuntimeError("unexpected EOF from git cat-file --batch during commit history secret scan")
+                leftover.extend(chunk)
+                if len(leftover) > 1048576:
+                    raise RuntimeError("oversized buffered header from git cat-file --batch")
+
+        for expected_oid in binary_doids:
+            _write_all_deadline((expected_oid + "\n").encode("ascii"))
+            hdr = _pull_header_line().strip()
+            hparts = hdr.split()
+            if len(hparts) < 3 or hparts[1] != "blob" or not hparts[2].isdigit():
+                raise RuntimeError(f"git cat-file --batch missing blob {expected_oid}: {hdr!r}")
+            bsize = int(hparts[2])
+            rem_b = bsize
+            carry = b""
+            while rem_b > 0:
+                step_n = min(262144, rem_b)
+                data = _pull_bytes(step_n)
+                rem_b -= len(data)
+                window = carry + data
+                b_err, carry = wbconf.scan_stream_window_secrets(
+                    f"reachable commit blob {expected_oid[:12]} ({rev_spec})",
+                    window,
+                )
+                if b_err:
+                    return b_err
+            trailing_nl = _pull_bytes(1)
+            if trailing_nl != b"\n":
+                raise RuntimeError(f"git cat-file --batch framing error on {expected_oid}")
+
+        sel_w.close()
+        sel_w = None
+        proc.stdin.close()
+        proc.stdin = None
+        rem_wait = max(0.5, deadline_mono - time.monotonic())
+        rc_cf = proc.wait(timeout=rem_wait)
+        if rc_cf != 0:
+            cf_err_tf.seek(0)
+            err_cf = cf_err_tf.read(4096).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git cat-file --batch exited {rc_cf}: {err_cf}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"commit history blob scan failed ({rev_spec}): {type(exc).__name__}") from exc
+    finally:
+        if sel_w is not None:
+            try:
+                sel_w.close()
+            except OSError:
+                pass
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        if proc is not None:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        try:
+            cf_err_tf.close()
+        except OSError:
+            pass
+    return None
+
+
+def read_diff(repo: str, diff_range: str) -> Tuple[str, str]:
+    resolved, body, _, _, _, _ = read_diff_detailed(repo, diff_range, allow_tree_bind=False)
     return resolved, body
 
 
-def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], dict]:
+def reviewer_command(
+    reviewer: str,
+    model: Optional[str],
+    images: Optional[List[str]] = None,
+) -> Tuple[List[str], dict]:
+    if images and reviewer not in VISION_CAPABLE_HARNESSES:
+        raise ValueError(
+            f"reviewer '{reviewer}' only accepts text in headless mode and cannot inspect --kind visual image attachments"
+        )
     env = dict(os.environ)
     env["WB_HEADLESS"] = "1"
+    env["WB_REVIEW_SANDBOX"] = "1"
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     env["CODEX_DISABLE_AUTO_MEMORY"] = "1"
     env["GEMINI_CLI_DISABLE_AUTO_MEMORY"] = "1"
     env["AGY_DISABLE_AUTO_MEMORY"] = "1"
-    # Strip nesting/session guards so a headless reviewer works cleanly when invoked inside an agent session.
     for k in (
         "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
         "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI",
@@ -350,8 +1256,6 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
             "--sandbox", "read-only",
             "--ephemeral",
             "--skip-git-repo-check",
-            # Skip $CODEX_HOME/config.toml (no user MCP servers) and execpolicy rules; disable shell tools so
-            # a prompt-injected diff cannot read ~/.ssh or ~/vault. Auth still uses CODEX_HOME.
             "--ignore-user-config",
             "--ignore-rules",
             "-c", "features.shell_tool=false",
@@ -360,6 +1264,8 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         ]
         if model:
             cmd += ["-m", model]
+        for img_name in images or ():
+            cmd += ["-i", img_name]
         cmd.append("-")
         return cmd, env
     if reviewer == "antigravity":
@@ -373,8 +1279,6 @@ def reviewer_command(reviewer: str, model: Optional[str]) -> Tuple[List[str], di
         }
         cmd = [
             exe,
-            # The prompt goes in as one stream-json user event on stdin (no argv length limit); the answer is
-            # the `result` event. Plan mode + strict permissions + explicit deny rules ensure no tool can run.
             "--input-format", "stream-json",
             "--output-format", "stream-json",
             "--mode", "plan",
@@ -459,15 +1363,13 @@ def parse_stream_result(stdout: str) -> Tuple[bool, str]:
 
 
 def extract_cli_error(harness: str, stdout: str, stderr: str, prompt: str, parsed_error: str = "") -> Tuple[str, str]:
-    """Return (classification_surface, display_detail) strictly from the CLI's own error surface
-    (never echoed prompts or streamed assistant/thinking deltas)."""
+    """Return (classification_surface, display_detail) strictly from the CLI's own error surface."""
     if harness == "antigravity":
         if parsed_error:
             return parsed_error, parsed_error
         err = (stderr or "").strip()
         if err:
             return err, err
-        # Never inspect stream-json stdout text_delta events for quota strings; fail closed if no result event arrived.
         return "", "agy exited non-zero without a stream-json result event"
     if harness == "codex":
         err = stderr or ""
@@ -482,15 +1384,12 @@ def extract_cli_error(harness: str, stdout: str, stderr: str, prompt: str, parse
                 last_ln = (err.strip().splitlines() or ["codex exited non-zero"])[-1]
                 return "", last_ln[:300]
             post = err[idx + used_len:]
-            # Post-prompt stderr can contain streamed thinking/assistant tokens before a crash; only classify
-            # explicit CLI error lines (e.g. `ERROR: You've hit your usage limit...`).
             err_lines = [ln.strip() for ln in post.splitlines() if CODEX_ERR_LINE_RX.match(ln)]
             if err_lines:
                 joined = NL.join(err_lines)
                 return joined, joined
             last_ln = (post.strip().splitlines() or ["codex exited non-zero"])[-1]
             return "", last_ln[:300]
-        # Even if a future Codex changes its banner format, strip any verbatim prompt echo before classifying.
         scrubbed = err.replace(prompt, "")
         if prompt.endswith(NL):
             scrubbed = scrubbed.replace(prompt.rstrip(NL), "")
@@ -605,6 +1504,7 @@ class _RunningReviewer:
         cmd: List[str],
         env: dict,
         root_dir: str,
+        attachments: Optional[List[VisualAttachment]] = None,
         attempt: int = 1,
         started_at: float = 0.0,
     ) -> None:
@@ -614,6 +1514,7 @@ class _RunningReviewer:
         self.cmd = cmd
         self.env = env
         self.root_dir = root_dir
+        self.attachments = list(attachments or ())
         self.attempt = attempt
         self.started_at = started_at
         self.active_Prompt = ""
@@ -627,6 +1528,10 @@ def _spawn_attempt(state: _RunningReviewer, prompt_text: str) -> None:
     sub = os.path.join(state.root_dir, f"attempt-{state.attempt}")
     work = os.path.join(sub, "sandbox")
     os.makedirs(work, exist_ok=True)
+    for _role, img_bytes, sandbox_name in state.attachments:
+        dst_img = os.path.join(work, sandbox_name)
+        with open(dst_img, "wb") as img_wf:
+            img_wf.write(img_bytes)
     in_path = os.path.join(sub, "stdin.txt")
     out_path = os.path.join(sub, "stdout.txt")
     err_path = os.path.join(sub, "stderr.txt")
@@ -664,7 +1569,6 @@ def _evaluate_finished(state: _RunningReviewer, rc: int, elapsed: float) -> Tupl
 
     if rc != 0:
         surface, detail = extract_cli_error(state.harness, stdout, stderr, state.active_Prompt)
-        # Also inspect parsed agy result error when agy exits non-zero after printing stream-json.
         if state.harness == "antigravity":
             _, msg, status, raw_err = _parse_agy_result(stdout)
             if raw_err:
@@ -683,7 +1587,6 @@ def _evaluate_finished(state: _RunningReviewer, rc: int, elapsed: float) -> Tupl
             if status == "SUCCESS" and review_or_err == "agy returned an empty review" and state.attempt == 1:
                 return None, True
             surface, _ = extract_cli_error("antigravity", stdout, stderr, state.active_Prompt, parsed_error=raw_err or review_or_err)
-            # Empty review is never quota.
             kind = "error" if review_or_err == "agy returned an empty review" else classify_cli_failure(surface)
             if kind == "bad_flags":
                 return ReviewerOutcome(state.label, state.harness, state.model, "bad_flags", "", _bad_flags_message(state.harness, state.label, review_or_err), elapsed), False
@@ -704,18 +1607,49 @@ def _evaluate_finished(state: _RunningReviewer, rc: int, elapsed: float) -> Tupl
     return ReviewerOutcome(state.label, state.harness, state.model, "ok", review_text.strip(), "", elapsed), False
 
 
-def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[List[ReviewerOutcome], float]:
-    prepared: List[Tuple[str, str, Optional[str], List[str], dict]] = []
-    for label, harness, target_model in targets:
-        cmd, env = reviewer_command(harness, target_model)
-        prepared.append((label, harness, target_model, cmd, env))
+def run_reviewers_parallel(
+    targets: List[ReviewerTarget],
+    prompt: str,
+    attachments: Optional[List[VisualAttachment]] = None,
+    probe_quota: bool = False,
+) -> Tuple[List[ReviewerOutcome], float]:
+    image_names = [sandbox_name for _role, _src, sandbox_name in (attachments or ())]
+    now_epoch = time.time()
+    active_cooldowns = {} if probe_quota else wbconf.load_active_quota_cooldowns(now=now_epoch)
+
+    ordered_results: List[Optional[ReviewerOutcome]] = [None] * len(targets)
+    prepared: List[Tuple[int, str, str, Optional[str], List[str], dict]] = []
+
+    for idx, (label, harness, target_model) in enumerate(targets):
+        _prov, _pool, pool_key = reviewer_pool_key(label, harness, target_model)
+        cached = active_cooldowns.get(pool_key)
+        if cached is not None:
+            rem = max(0.0, float(cached.get("expires_at") or 0.0) - now_epoch)
+            rem_s = wbconf.format_duration_short(rem)
+            reason = str(cached.get("reason") or "quota limit cached")
+            ordered_results[idx] = ReviewerOutcome(
+                label=label,
+                harness=harness,
+                model=target_model,
+                kind="quota",
+                text="",
+                detail=f"cross-review unavailable ({label}): cached quota cooldown for {pool_key} ({rem_s} remaining; {reason}; pass --probe-quota to recheck)",
+                elapsed=0.0,
+                from_cache=True,
+            )
+            continue
+        cmd, env = reviewer_command(harness, target_model, images=image_names if image_names else None)
+        prepared.append((idx, label, harness, target_model, cmd, env))
+
+    if not prepared:
+        return [o for o in ordered_results if o is not None], 0.0
 
     t0 = time.monotonic()
     deadline = t0 + REVIEW_TIMEOUT_S
-    states: List[_RunningReviewer] = []
+    states: List[Tuple[int, _RunningReviewer]] = []
 
     with ExitStack() as stack:
-        for label, harness, target_model, cmd, env in prepared:
+        for idx, label, harness, target_model, cmd, env in prepared:
             root = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"cross-review-{label}-"))
             st = _RunningReviewer(
                 label=label,
@@ -724,10 +1658,11 @@ def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[
                 cmd=cmd,
                 env=env,
                 root_dir=root,
+                attachments=attachments,
                 attempt=1,
                 started_at=time.monotonic(),
             )
-            states.append(st)
+            states.append((idx, st))
 
         old_handlers = {}
         for sig_name in ("SIGTERM", "SIGHUP"):
@@ -740,13 +1675,13 @@ def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[
                     pass
 
         try:
-            for st in states:
+            for _idx, st in states:
                 st.started_at = time.monotonic()
                 _spawn_attempt(st, prompt)
 
             while True:
                 hard_abort = False
-                for st in states:
+                for _idx, st in states:
                     if st.outcome is not None or st.proc is None:
                         continue
                     rc = st.proc.poll()
@@ -768,12 +1703,12 @@ def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[
                         hard_abort = True
                         break
 
-                if hard_abort or all(st.outcome is not None for st in states):
+                if hard_abort or all(st.outcome is not None for _idx, st in states):
                     break
 
                 if time.monotonic() >= deadline:
                     now = time.monotonic()
-                    for st in states:
+                    for _idx, st in states:
                         if st.outcome is None:
                             _terminate_proc_group(st.proc)
                             st.outcome = ReviewerOutcome(
@@ -786,28 +1721,224 @@ def run_reviewers_parallel(targets: List[ReviewerTarget], prompt: str) -> Tuple[
                 time.sleep(0.05)
         finally:
             now = time.monotonic()
-            for st in states:
+            for idx, st in states:
                 _terminate_proc_group(st.proc)
                 if st.outcome is None:
                     st.outcome = ReviewerOutcome(
                         st.label, st.harness, st.model, "aborted", "",
                         "aborted after sibling hard failure", now - st.started_at,
                     )
+                ordered_results[idx] = st.outcome
             for sig_num, prev in old_handlers.items():
                 try:
                     signal.signal(sig_num, prev)
                 except (ValueError, OSError):
                     pass
 
+    # Persist pool-keyed quota cooldown updates safely across processes
+    now_done = time.time()
+    pool_updates: Dict[str, Optional[Dict[str, Any]]] = {}
+    for _idx, st in states:
+        out = st.outcome
+        if out is None or out.from_cache:
+            continue
+        prov, pool, pool_key = reviewer_pool_key(out.label, out.harness, out.model)
+        if out.kind == "quota":
+            ttl_s = wbconf.parse_quota_cooldown_seconds(out.detail, now=now_done)
+            first_line = (out.detail.splitlines() or ["subscription quota limit"])[0][:240]
+            pool_updates[pool_key] = {
+                "provider": prov,
+                "quota_pool": pool,
+                "recorded_at": now_done,
+                "expires_at": now_done + ttl_s,
+                "reason": first_line,
+            }
+        elif out.kind == "ok":
+            pool_updates[pool_key] = None
+
+    if pool_updates:
+        try:
+            wbconf.update_quota_cooldowns(pool_updates, now=now_done)
+        except OSError:
+            pass
+
     wall = time.monotonic() - t0
-    return [st.outcome for st in states if st.outcome is not None], wall
+    return [o for o in ordered_results if o is not None], wall
+
+
+def _first_verdict_kind(review_text: str) -> str:
+    """Return 'ok', 'issues', or '' based on the first non-empty line."""
+    for ln in (review_text or "").splitlines():
+        if ln.strip():
+            if VERDICT_OK_RX.match(ln):
+                return "ok"
+            if VERDICT_ISSUES_RX.match(ln):
+                return "issues"
+            return ""
+    return ""
 
 
 def _is_verdict_ok(review_text: str) -> bool:
-    for ln in (review_text or "").splitlines():
-        if ln.strip():
-            return bool(VERDICT_OK_RX.match(ln))
+    return _first_verdict_kind(review_text) == "ok"
+
+
+def _has_unresolved_blocker(review_text: str) -> bool:
+    in_blocker_sec = False
+    sec_lines: List[str] = []
+    for raw_ln in (review_text or "").splitlines():
+        ln = raw_ln.strip()
+        m_head = _BLOCKER_HEADING_RX.match(raw_ln)
+        if m_head:
+            # Finalize any preceding open blocker section before resetting!
+            if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+                return True
+            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
+            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
+                return True
+            in_blocker_sec = True
+            sec_lines = [inline_tail] if inline_tail else []
+            continue
+        if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+            if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+                return True
+            in_blocker_sec = True
+            sec_lines = []
+            continue
+        if in_blocker_sec:
+            if _OTHER_HEADING_RX.match(raw_ln):
+                if not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                    return True
+                in_blocker_sec = False
+                sec_lines = []
+            elif ln:
+                sec_lines.append(ln)
+        m_in = _INLINE_BLOCKER_RX.match(raw_ln)
+        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
+            return True
+        if not in_blocker_sec and _ANY_BLOCKER_WORD_RX.search(raw_ln) and not _EXPLICIT_NO_BLOCKER_LINE_RX.match(raw_ln):
+            return True
+    if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+        return True
     return False
+
+
+_NON_BLOCKER_SEVERITY_RX = re.compile(
+    r"(?:#{1,6}\s*[*_`\s]*(?:majors?|minors?|questions?|notes?)\b|"
+    r"^\s*(?:[-*+]|\d+[.)])?\s*[*_`]*\[?(?:majors?|minors?|questions?|notes?)\]?[*_`]*\s*[:\-—])",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FINDING_ITEM_RX = re.compile(r"^\s*(?:[-*+]\s+\S|\d+[.)]\s+\S)", re.MULTILINE)
+
+
+def _is_consistent_ok(review_text: str) -> bool:
+    return _is_verdict_ok(review_text) and not _has_unresolved_blocker(review_text)
+
+
+def _has_substantive_issues_body(review_text: str) -> bool:
+    text = review_text or ""
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(non_empty) < 2:
+        return False
+    body_after_verdict = NL.join(non_empty[1:])
+    return bool(_NON_BLOCKER_SEVERITY_RX.search(body_after_verdict) and _FINDING_ITEM_RX.search(body_after_verdict))
+
+
+def _prior_round_receipt_key(kind: str, common_dir: str, files: List[str]) -> str:
+    import hashlib as _hl
+    if common_dir:
+        raw_k = f"{os.path.realpath(common_dir)}\0{kind}"
+    else:
+        norm_f = "\0".join(sorted(os.path.realpath(os.path.expanduser(f)) for f in files))
+        raw_k = f"files\0{kind}\0{norm_f}"
+    return _hl.sha256(raw_k.encode("utf-8", errors="surrogateescape")).hexdigest()
+
+
+def _has_prior_round1_evidence(
+    kind: str,
+    common_dir: str,
+    base_oid: str,
+    files: List[str],
+    notes_path: Optional[str],
+    ttl_minutes: float = 45.0,
+    now: Optional[float] = None,
+) -> bool:
+    """Require non-empty resolution `--notes` AND a fresh verified Round-1 opposite-family receipt matching scope, repo, and base."""
+    if not notes_path:
+        return False
+    notes_real = os.path.expanduser(notes_path)
+    if os.path.islink(notes_real) or not os.path.isfile(notes_real):
+        return False
+    try:
+        with open(notes_real, encoding="utf-8", errors="replace") as nf:
+            if not nf.read(8192).strip():
+                return False
+    except OSError:
+        return False
+
+    now_s = now if now is not None else time.time()
+    state = wbconf.state_dir("cross-review")
+    receipt_p = os.path.join(state, "rounds-r1", _prior_round_receipt_key(kind, common_dir, files) + ".json")
+    if not os.path.isfile(receipt_p) or os.path.islink(receipt_p):
+        return False
+    try:
+        with open(receipt_p, encoding="utf-8") as rf:
+            doc = json.load(rf)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("round") != 1 or doc.get("opposite_family_ok") is not True or doc.get("kind") != kind:
+        return False
+    try:
+        ts = float(doc.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if not (0.0 <= (now_s - ts) <= max(60.0, float(ttl_minutes) * 60.0)):
+        return False
+    cur_scope = wbconf.review_scope()
+    doc_scope = str(doc.get("scope") or "")
+    if (cur_scope or doc_scope) and doc_scope != cur_scope:
+        return False
+    real_cd = os.path.realpath(common_dir) if common_dir else ""
+    if kind == "code":
+        doc_cd = str(doc.get("git_common_dir") or "")
+        if not real_cd or not doc_cd or os.path.realpath(doc_cd) != real_cd:
+            return False
+        if str(doc.get("base_oid") or "") != str(base_oid or ""):
+            return False
+    elif files:
+        want_f = {os.path.realpath(os.path.expanduser(f)) for f in files}
+        got_f = {os.path.realpath(str(x)) for x in (doc.get("files") or []) if isinstance(x, str)}
+        if want_f != got_f:
+            return False
+    return True
+
+
+def evaluate_review_verdict(
+    ok_outcomes: List[ReviewerOutcome],
+    round_num: int,
+    author_family: str,
+    round2_eligible: bool = False,
+) -> Tuple[str, bool, bool]:
+    """Return `(verdict_tag, has_blockers, opposite_family_ok)`.
+
+    verdict_tag is:
+      - 'ok' if all ok_outcomes returned Verdict: OK with zero contradictory Blocker findings
+      - 'adjudicated_ok' if round_num >= 2, round2_eligible (prior Round-1 record + non-empty notes), valid headers + substantive body, and 0 Blockers
+      - 'issues' otherwise
+    """
+    if not ok_outcomes:
+        return "issues", True, False
+    opposite_ok = any(target_reviewer_family(o.label, o.harness, o.model) != author_family for o in ok_outcomes)
+    all_ok = all(_is_consistent_ok(o.text) for o in ok_outcomes)
+    if all_ok:
+        return "ok", False, opposite_ok
+    any_invalid_header = any(_first_verdict_kind(o.text) not in ("ok", "issues") for o in ok_outcomes)
+    any_empty_issues = any(_first_verdict_kind(o.text) == "issues" and not _has_substantive_issues_body(o.text) for o in ok_outcomes)
+    has_blockers = any_invalid_header or any_empty_issues or any(_has_unresolved_blocker(o.text) for o in ok_outcomes)
+    if round_num >= 2 and round2_eligible and not has_blockers:
+        return "adjudicated_ok", False, opposite_ok
+    return "issues", has_blockers, opposite_ok
 
 
 def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
@@ -829,19 +1960,52 @@ def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
     return (NL + NL).join(blocks)
 
 
-def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -> Optional[str]:
+def write_marker(
+    files: List[str],
+    reviewer: str,
+    kind: str,
+    review_text: str,
+    round_num: int = 1,
+    verdict: str = "ok",
+    has_blockers: bool = False,
+    opposite_family_ok: bool = True,
+    common_dir: str = "",
+    base_oid: str = "",
+    target_commit_oid: str = "",
+    target_tree_oid: str = "",
+) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
         raw = os.environ.get(key) or ""
         cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:64]
         if cleaned:
             names.add(cleaned)
-    if scope := wbconf.review_scope():
-        names.add(scope)
+    cur_scope = wbconf.review_scope()
+    if cur_scope:
+        names.add(cur_scope)
+    now_ts = time.time()
+    authorizes_push = bool(
+        kind == "code"
+        and common_dir
+        and target_tree_oid
+        and opposite_family_ok
+        and not has_blockers
+        and verdict in ("ok", "adjudicated_ok")
+    )
     payload = {
-        "ts": time.time(),
+        "ts": now_ts,
         "reviewer": reviewer,
         "kind": kind,
+        "round": int(round_num),
+        "verdict": verdict,
+        "has_blockers": bool(has_blockers),
+        "opposite_family_ok": bool(opposite_family_ok),
+        "scope": cur_scope,
+        "authorizes_push": authorizes_push,
+        "git_common_dir": common_dir,
+        "base_oid": base_oid,
+        "target_commit_oid": target_commit_oid,
+        "target_tree_oid": target_tree_oid if kind == "code" else "",
         "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
     }
     try:
@@ -852,6 +2016,25 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f)
             os.replace(tmp, path)
+        if int(round_num) == 1 and opposite_family_ok is True:
+            rounds_dir = os.path.join(state, "rounds-r1")
+            os.makedirs(rounds_dir, exist_ok=True)
+            rec_path = os.path.join(rounds_dir, _prior_round_receipt_key(kind, common_dir, files) + ".json")
+            wbconf.atomic_write_json(rec_path, payload, fsync_parent=False)
+        if kind == "code" and common_dir and target_tree_oid and opposite_family_ok:
+            wbconf.write_code_review_marker(
+                common_dir=common_dir,
+                tree_oid=target_tree_oid,
+                target_commit_oid=target_commit_oid,
+                base_oid=base_oid,
+                kind="code",
+                verdict=verdict,
+                authorizes_push=authorizes_push,
+                has_blockers=has_blockers,
+                reviewer=reviewer,
+                round_num=round_num,
+                now=now_ts,
+            )
         last_path = os.path.join(state, "last-review.md")
         tmp_md = f"{last_path}.{os.getpid()}.tmp"
         with open(tmp_md, "w", encoding="utf-8") as f:
@@ -869,20 +2052,47 @@ def write_marker(files: List[str], reviewer: str, kind: str, review_text: str) -
 
 def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(description="Cross-family parallel second-opinion review via personal Antigravity/Codex (or Claude/Gemini) CLIs.")
-    ap.add_argument("--kind", choices=("plan", "code", "doc"), required=True)
-    ap.add_argument("--goal", required=True, help="What was asked and its constraints")
+    ap.add_argument("--kind", choices=("plan", "code", "doc", "visual"), default=None)
+    ap.add_argument("--goal", default=None, help="What was asked and its constraints")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
+    ap.add_argument("--image", action="append", default=[], help="Candidate image for --kind visual (repeatable)")
+    ap.add_argument("--ref", action="append", default=[], help="Reference image for --kind visual (repeatable)")
     ap.add_argument("--repo", default=".", help="Git repo for --diff")
     ap.add_argument("--diff", default=None, help="Git diff range (e.g. auto, origin/main...HEAD, or HEAD)")
-    ap.add_argument("--round", type=int, default=1)
+    ap.add_argument("--round", type=int, choices=(1, 2), default=1)
     ap.add_argument("--notes", default=None, help="Round 1 resolution notes for round 2")
     ap.add_argument("--reviewer", choices=("antigravity", "codex", "opus", "claude", "gemini"), default=None)
     ap.add_argument("--model", default=None, help="Optional explicit model override for reviewer CLI")
     ap.add_argument("--author-family", choices=("gemini", "claude", "gpt"), default=None, help="Optional calling model family override")
+    ap.add_argument("--probe-quota", action="store_true", help="Ignore cached quota cooldowns and force a live probe")
     ap.add_argument("--dry-run", action="store_true", help="Print chosen reviewer(s) and prompt size without calling CLI")
     args = ap.parse_args(argv)
 
+    standalone_probe = bool(args.probe_quota and not args.kind and not args.goal and not args.file and not args.diff and not args.image)
+    if standalone_probe:
+        args.kind = "doc"
+        args.goal = "Quota health probe"
+    else:
+        if not args.kind or not args.goal:
+            ap.error("the following arguments are required: --kind, --goal")
+
+    if (args.image or args.ref) and args.kind != "visual":
+        print("cross-review: --image and --ref are only valid with --kind visual", file=sys.stderr)
+        return 2
+
+    attachments: List[VisualAttachment] = []
     parts: List[Tuple[str, str]] = []
+    if args.kind == "visual":
+        try:
+            attachments, visual_header = prepare_visual_attachments(args.ref, args.image)
+        except _SecretDetectedError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 3
+        except ValueError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 2
+        parts.append(("Visual Attachments & Evaluation Criteria", visual_header))
+
     for fpath in args.file:
         real = os.path.expanduser(fpath)
         with open(real, encoding="utf-8", errors="replace") as f:
@@ -893,39 +2103,83 @@ def main(argv: List[str]) -> int:
             return 3
         parts.append((f"File: {fpath}", content))
 
+    common_dir = ""
+    base_oid = ""
+    target_commit_oid = ""
+    target_tree_oid = ""
+
     if args.diff:
+        allow_tree_bind = bool(args.kind == "code" and not args.file)
         try:
-            resolved, diff_text = read_diff(os.path.expanduser(args.repo), args.diff)
-        except RuntimeError as e:
+            resolved, diff_text, common_dir, base_oid, target_commit_oid, target_tree_oid = read_diff_detailed(
+                os.path.expanduser(args.repo), args.diff, allow_tree_bind=allow_tree_bind,
+            )
+        except (RuntimeError, ValueError) as e:
             print(f"cross-review: {e}", file=sys.stderr)
             return 2
         err = check_secrets(f"diff {resolved}", diff_text)
         if err:
             print(f"cross-review: {err}", file=sys.stderr)
             return 3
+        try:
+            hist_err = scan_commit_range_secrets(os.path.expanduser(args.repo), base_oid, target_commit_oid)
+        except (RuntimeError, ValueError) as e:
+            print(f"cross-review: {e}", file=sys.stderr)
+            return 2
+        if hist_err:
+            print(f"cross-review: {hist_err}", file=sys.stderr)
+            return 3
         parts.append((f"Git diff ({resolved})", diff_text or "(empty diff)"))
+    elif standalone_probe:
+        parts.append(("Quota probe", "Reply immediately with `Verdict: OK`."))
 
     if not parts:
-        print("cross-review: pass at least one --file or --diff", file=sys.stderr)
+        print("cross-review: pass at least one --file, --diff, or --image", file=sys.stderr)
         return 2
 
-    targets, note = pick_reviewers(args.reviewer, args.model, os.environ, author_family=args.author_family)
+    cfg = wbconf.load()
+    author_fam = detect_author_family(args.author_family, os.environ, cfg)
+    targets, note = pick_reviewers(args.reviewer, args.model, os.environ, cfg=cfg, author_family=args.author_family)
+
+    if args.kind == "visual":
+        if args.reviewer and any(h not in VISION_CAPABLE_HARNESSES for _l, h, _m in targets):
+            bad_labels = ",".join(l for l, h, _m in targets if h not in VISION_CAPABLE_HARNESSES)
+            print(
+                f"cross-review: --kind visual requires a vision-attachment-capable reviewer (codex); "
+                f"requested reviewer '{bad_labels}' only accepts text in headless mode",
+                file=sys.stderr,
+            )
+            return 2
+        targets = [(l, h, m) for l, h, m in targets if h in VISION_CAPABLE_HARNESSES]
+        if not targets:
+            print(
+                "cross-review: no vision-attachment-capable opposite-family reviewer available for --kind visual "
+                "(headless agy/claude/gemini routes are text-only; run from Carbon/shell or pass --reviewer codex)",
+                file=sys.stderr,
+            )
+            return 2
+
     if note:
         print(note, file=sys.stderr)
     try:
-        prompt = build_prompt(args, parts)
+        prompt, was_truncated = build_prompt_checked(args, parts)
     except ValueError as e:
         print(f"cross-review: {e}", file=sys.stderr)
         return 3
+    if was_truncated:
+        target_tree_oid = ""
 
     reviewer_label = "+".join(label for label, _, _ in targets)
     if args.dry_run:
-        print(f"DRY-RUN reviewer={reviewer_label} chars={len(prompt)} files={len(args.file)} diff={bool(args.diff)}")
+        img_clause = f" images={len(attachments)}" if attachments else ""
+        print(f"DRY-RUN reviewer={reviewer_label} chars={len(prompt)} files={len(args.file)} diff={bool(args.diff)}{img_clause}")
         return 0
 
     try:
-        outcomes, wall_elapsed = run_reviewers_parallel(targets, prompt)
-    except OSError as e:
+        outcomes, wall_elapsed = run_reviewers_parallel(
+            targets, prompt, attachments=attachments, probe_quota=args.probe_quota,
+        )
+    except (OSError, ValueError) as e:
         print(f"cross-review unavailable: {e}", file=sys.stderr)
         return 4
 
@@ -956,7 +2210,31 @@ def main(argv: List[str]) -> int:
     if quota_outcomes:
         skipped_clause = "skipped=" + ",".join(f"{o.label}(quota)" for o in quota_outcomes) + " "
 
-    saved = write_marker(args.file, ok_label, args.kind, combined_text)
+    ttl_cfg = float(cfg.get("review_ttl_minutes") or 45.0)
+    r2_eligible = (
+        args.round >= 2
+        and not standalone_probe
+        and _has_prior_round1_evidence(args.kind, common_dir, base_oid, args.file, args.notes, ttl_minutes=ttl_cfg)
+    )
+    verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
+        ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible,
+    )
+    saved = None
+    if not standalone_probe:
+        saved = write_marker(
+            args.file,
+            ok_label,
+            args.kind,
+            combined_text,
+            round_num=args.round,
+            verdict=verdict_tag,
+            has_blockers=has_blockers,
+            opposite_family_ok=opposite_ok,
+            common_dir=common_dir,
+            base_oid=base_oid,
+            target_commit_oid=target_commit_oid,
+            target_tree_oid=target_tree_oid,
+        )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
     print(

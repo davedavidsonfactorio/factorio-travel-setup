@@ -33,6 +33,12 @@ RULES = [
         "hint": "Use `orca worktree create` (if Orca is installed) or `wt create <repo> <task>` instead of raw `git worktree add`.",
     },
     {
+        "id": "raw-worktree-rm",
+        "pattern": r"\b(?:orca|orca-ide)\b[^\x0a|;&]*\bworktree\s+rm\b|\bwt\s+rm\b",
+        "unless": r"\bwb-rm-worktree\b",
+        "hint": "Use `wb-rm-worktree` instead of raw `orca worktree rm` / `wt rm` so unique gitignored `dist/` or `release/` artifacts are SHA-256 checked before removal.",
+    },
+    {
         "id": "verbose-factorio",
         "pattern": r"(?:^|[;&|]\s*)(?:\S*/)?factorio\s+.*--(?:test-scenario|benchmark|create|scenario2map|dump-data|dump-prototype-locale|dump-icon-sprites)\b",
         "unless": r"\bfactorio-run\b|>\s*\S",
@@ -43,6 +49,18 @@ RULES = [
         "pattern": r"(?:^|[;&|]\s*)blender\s+.*(?:-b|--background)\b",
         "unless": r"\bfactorio-run\b|>\s*\S",
         "hint": "Use `factorio-run blender ...` so Cycles sample logs don't bloat context.",
+    },
+    {
+        "id": "verbose-cargo-test",
+        "pattern": r"(?:^|[;&|]\s*)cargo\s+test\b",
+        "unless": r"\bwb-run\b|>\s*\S",
+        "hint": "Use `wb-run cargo-test ...` so green crate compile/test lines stay in `/tmp/wb-logs/` while warnings, failing panics, and totals enter context.",
+    },
+    {
+        "id": "verbose-cargo-clippy",
+        "pattern": r"(?:^|[;&|]\s*)cargo\s+clippy\b",
+        "unless": r"\bwb-run\b|>\s*\S",
+        "hint": "Use `wb-run clippy ...` so full build logs stay in `/tmp/wb-logs/` while compiler/clippy diagnostics enter context.",
     },
 ]
 

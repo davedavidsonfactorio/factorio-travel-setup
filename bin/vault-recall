@@ -18,6 +18,7 @@ for p in (
         sys.path.insert(0, p)
 
 import wbconf
+import wbvault
 
 STOP = set(
     """a an the and or of on in at to for from with by about is are was be it this that these those we our
@@ -76,6 +77,8 @@ def ref_time(day, edit):
 def load_pages(vault):
     pages = {}
     for p in sorted(glob.glob(os.path.join(vault, "Projects", "*.md"))):
+        if p.endswith(" - History.md"):
+            continue
         try:
             pages[os.path.basename(p)[:-3]] = (p, open(p, encoding="utf-8", errors="replace").read())
         except OSError:
@@ -120,11 +123,12 @@ def status_line(text):
 
 
 def start_here(text, today):
-    m = re.search(r"^## Next session \(start here\)([^\x0a]*)\x0a(.*?)(?=^## |\Z)", text, re.S | re.M | re.I)
-    if not m:
+    head_line, fenced_block = wbvault.extract_start_here_heading_and_body(text)
+    if fenced_block is None or not head_line:
         return None, []
-    heading_date = max(dates_in(m.group(1), today), default="")
-    block = m.group(2).strip(NL)
+    m_head = re.match(r"^##\s+Next session \(start here\)(.*)$", head_line, re.I)
+    heading_date = max(dates_in(m_head.group(1) if m_head else "", today), default="")
+    block = fenced_block.strip(NL)
     lines = [l for l in block.splitlines() if l.strip()]
     own = [max(dates_in(l, today), default="") for l in lines]
     dated = [d for d in own if d] + ([heading_date] if heading_date else [])
@@ -254,8 +258,17 @@ def recall(topic, vault, days=30, today=None, skip=None):
         path, text = pages[page]
         edit = last_edit(vault, path)
         also = ", ".join(ranked[1:4])
-        o.add("head", [f"Page: Projects/{page}.md (last edited {edit:%Y-%m-%d %H:%M})"
-                       + (f"   also matching: {also}" if also else "")])
+        head_lines = [
+            f"Page: Projects/{page}.md (last edited {edit:%Y-%m-%d %H:%M})"
+            + (f"   also matching: {also}" if also else "")
+        ]
+        bloat = wbvault.project_bloat_info(path, text=text)
+        if bloat:
+            head_lines.append(
+                f'Warning: Projects/{page}.md is {bloat["size_human"]} ({bloat["start_here_lines"]} start-here lines); '
+                f'run `vault-compact "{page}"`.'
+            )
+        o.add("head", head_lines)
         st, _, others = status_line(text)
         if st:
             o.add("status", ["## Status line" + (f" ({others} older)" if others > 0 else ""), st])

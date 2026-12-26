@@ -5,12 +5,15 @@ Stdlib only, Python 3.9+. Used by `bin/wb-clean`, `bin/wb-status`, `hooks/wait-g
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
@@ -23,6 +26,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 import wbconf
 
 NL = chr(10)
+
+OWNED_WB_LOG_NAME_RX = re.compile(
+    r"^(?:factorio-run|factorio-workbench|cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$"
+)
+
+
+def is_owned_workbench_log_name(filename: str) -> bool:
+    return bool(OWNED_WB_LOG_NAME_RX.match(filename or ""))
+
 
 CARGO_BLOCK_BEGIN = "# factorio-workbench: begin"
 CARGO_BLOCK_END = "# factorio-workbench: end"
@@ -1014,6 +1026,11 @@ def clean_orca_worktrees(
             skipped.append({"name": name, "path": str(path), "reason": "git-error"})
             continue
 
+        dist_check = inspect_unique_dist_artifacts(path)
+        if not dist_check["ok"]:
+            skipped.append({"name": name, "path": str(path), "reason": "unique-dist-artifacts"})
+            continue
+
         is_clean, is_merged, base = git_worktree_merge_state(
             path, require_remote=auto_mode, check_ignored=True
         )
@@ -1058,7 +1075,7 @@ def clean_orca_worktrees(
             # Recheck git identity, cleanliness, ignored files, ancestry AND Orca activity right before rm
             head1, branch1 = _git_head_and_branch(path)
             is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
-            if head1 != head0 or branch1 != branch0 or not is_clean2 or not is_merged2:
+            if head1 != head0 or branch1 != branch0 or not is_clean2 or not is_merged2 or not inspect_unique_dist_artifacts(path)["ok"]:
                 skipped.append({"name": name, "path": str(path), "reason": "changed-before-rm"})
                 return
             ps_recheck = _orca_json(cli, ["worktree", "ps"])
@@ -1160,6 +1177,26 @@ def clean_dev_caches(
                             actions.append({"kind": "tmp-log", "path": str(entry), "bytes": sz})
                 except OSError:
                     continue
+            wb_logs_dir = tdir / "wb-logs"
+            if wb_logs_dir.is_dir() and not wb_logs_dir.is_symlink():
+                try:
+                    wb_dir_st = wb_logs_dir.lstat()
+                except OSError:
+                    wb_dir_st = None
+                if wb_dir_st is not None and wb_dir_st.st_uid == os.getuid():
+                    wb_root = os.path.realpath(wb_logs_dir)
+                    for log_entry in wb_logs_dir.iterdir():
+                        if not is_owned_workbench_log_name(log_entry.name) or log_entry.is_symlink() or not log_entry.is_file():
+                            continue
+                        try:
+                            st = log_entry.lstat()
+                            if st.st_uid == os.getuid() and st.st_mtime < tcutoff:
+                                sz = _delete_path(log_entry, wb_root, dry_run=dry_run, errors=errors)
+                                if sz > 0:
+                                    freed_bytes += sz
+                                    actions.append({"kind": "tmp-wb-log", "path": str(log_entry), "bytes": sz})
+                        except OSError:
+                            continue
         except OSError as exc:
             errors.append(f"tmp scan failed {tdir}: {exc}")
 
@@ -1177,6 +1214,58 @@ def clean_dev_caches(
                     actions.append({"kind": "wt-prune", "path": str(cards_file), "bytes": 0, "count": len(stale_keys)})
         except (OSError, ValueError) as exc:
             errors.append(f"wt cards prune failed: {exc}")
+
+    # Purge abandoned (> 300s or malformed) install rollback transaction bundles under `.tx.lock`
+    tx_dir = h / ".cache" / "factorio-workbench" / "install-tx"
+    tx_pending = tx_dir / "pending.json"
+    if tx_dir.is_dir() and not tx_dir.is_symlink() and os.path.lexists(tx_pending):
+        lock_fd: Optional[int] = None
+        locked_tx = False
+        try:
+            lock_p = tx_dir / ".tx.lock"
+            if not lock_p.is_symlink():
+                lock_fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_tx = True
+                    except BlockingIOError:
+                        locked_tx = False
+                else:
+                    locked_tx = True
+            if locked_tx and os.path.lexists(tx_pending):
+                check_now = time.time() if now is None else max(now, time.time())
+                st_tx = tx_pending.lstat()
+                stale_tx = tx_pending.is_symlink()
+                if not stale_tx and tx_pending.is_file():
+                    try:
+                        tx_doc = json.loads(tx_pending.read_text(encoding="utf-8"))
+                        tx_ts = float(tx_doc.get("ts") or 0.0) if isinstance(tx_doc, dict) else 0.0
+                        if not isinstance(tx_doc, dict) or not str(tx_doc.get("tx_id") or "").strip() or (check_now - tx_ts > 300.0):
+                            stale_tx = True
+                    except (OSError, ValueError, TypeError):
+                        stale_tx = True
+                elif not stale_tx:
+                    stale_tx = (check_now - st_tx.st_mtime > 300.0)
+                if stale_tx:
+                    sz_tx = 0 if tx_pending.is_symlink() else st_tx.st_size
+                    if not dry_run:
+                        tx_pending.unlink(missing_ok=True)
+                    freed_bytes += sz_tx
+                    actions.append({"kind": "abandoned-install-tx", "path": str(tx_pending), "bytes": sz_tx})
+        except OSError as exc:
+            errors.append(f"install-tx cleanup failed: {exc}")
+        finally:
+            if lock_fd is not None:
+                if locked_tx and fcntl is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
 
     return {"freed_bytes": freed_bytes, "actions": actions, "errors": errors}
 
@@ -1196,6 +1285,385 @@ def load_last_run() -> Optional[Dict[str, Any]]:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _sha256_regular_file(path: Path) -> Optional[str]:
+    h = hashlib.sha256()
+    try:
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def resolve_primary_repo_root(wt_path: str | Path) -> Optional[Path]:
+    """Resolve independent non-bare primary checkout root for a linked worktree (returns None for bare repos)."""
+    wp = Path(wt_path)
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(wp), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode == 0:
+            seen_first_entry = False
+            cur_wt: Optional[Path] = None
+            cur_bare = False
+            for ln in r.stdout.splitlines() + [""]:
+                if not ln.strip():
+                    if cur_wt is not None:
+                        if not seen_first_entry:
+                            seen_first_entry = True
+                            if cur_bare:
+                                return None
+                            if (cur_wt / ".git").is_dir():
+                                return Path(os.path.realpath(cur_wt))
+                        elif not cur_bare and (cur_wt / ".git").is_dir():
+                            return Path(os.path.realpath(cur_wt))
+                    cur_wt = None
+                    cur_bare = False
+                    continue
+                if ln.startswith("worktree "):
+                    cur_wt = Path(ln[len("worktree "):].strip())
+                elif ln.strip() == "bare":
+                    cur_bare = True
+            return None
+    except (OSError, subprocess.SubprocessError):
+        pass
+    common = wbconf.git_common_dir(wp)
+    if common and os.path.basename(common) == ".git":
+        cand = Path(os.path.realpath(os.path.dirname(common)))
+        if (cand / ".git").is_dir():
+            return cand
+    return None
+
+
+def inspect_unique_dist_artifacts(
+    wt_path: str | Path,
+    primary_repo: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Compare any files under `dist/` or `release/` in `wt_path` by relative path + SHA-256 against primary repo."""
+    wp = Path(os.path.realpath(os.path.expanduser(str(wt_path))))
+    primary = Path(os.path.realpath(os.path.expanduser(str(primary_repo)))) if primary_repo else resolve_primary_repo_root(wp)
+    if primary is not None and os.path.realpath(primary) == os.path.realpath(wp):
+        # Never bypass artifact protection by comparing a worktree against itself!
+        primary = None
+
+    unique: List[Dict[str, Any]] = []
+    unsafe: List[str] = []
+
+    for sub_name in ("dist", "release"):
+        sub = wp / sub_name
+        try:
+            st_sub = sub.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            unsafe.append(f"cannot stat {sub}: {exc}")
+            continue
+        if stat.S_ISLNK(st_sub.st_mode):
+            unsafe.append(f"{sub_name} is a symlink ({sub})")
+            continue
+        if stat.S_ISREG(st_sub.st_mode):
+            unsafe.append(f"{sub_name} is a file rather than directory ({sub})")
+            continue
+        if not stat.S_ISDIR(st_sub.st_mode):
+            unsafe.append(f"{sub_name} is a special file ({sub})")
+            continue
+
+        def _on_walk_err(exc: OSError) -> None:
+            unsafe.append(f"unreadable directory inside {sub_name}/: {exc}")
+
+        primary_real = os.path.realpath(primary) if primary is not None else ""
+        wt_real = os.path.realpath(wp)
+
+        for root, dirs, files in os.walk(sub, followlinks=False, onerror=_on_walk_err):
+            root_p = Path(root)
+            kept_dirs: List[str] = []
+            for d in sorted(dirs):
+                dp = root_p / d
+                try:
+                    dst = dp.lstat()
+                except OSError as exc:
+                    unsafe.append(f"cannot stat {dp}: {exc}")
+                    continue
+                if stat.S_ISLNK(dst.st_mode):
+                    unsafe.append(f"symlink directory inside {sub_name}/: {dp.relative_to(wp).as_posix()}")
+                    continue
+                if not stat.S_ISDIR(dst.st_mode):
+                    unsafe.append(f"special entry inside {sub_name}/: {dp.relative_to(wp).as_posix()}")
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+
+            for fn in sorted(files):
+                fp = root_p / fn
+                rel = fp.relative_to(wp).as_posix()
+                try:
+                    fst = fp.lstat()
+                except OSError as exc:
+                    unsafe.append(f"cannot stat {rel}: {exc}")
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    unsafe.append(f"symlink file inside {sub_name}/: {rel}")
+                    continue
+                if not stat.S_ISREG(fst.st_mode):
+                    unsafe.append(f"non-regular file inside {sub_name}/: {rel}")
+                    continue
+                wt_sha = _sha256_regular_file(fp)
+                if not wt_sha:
+                    unsafe.append(f"unreadable file inside {sub_name}/: {rel}")
+                    continue
+                wt_exec = bool(fst.st_mode & 0o111)
+
+                p_sha = None
+                p_exec = False
+                p_exists = False
+                if primary is not None:
+                    # Reject any intermediate symlink in primary/rel or comparison file resolving inside wt_real
+                    cur_p = primary
+                    has_sym_comp = False
+                    for comp in rel.split("/"):
+                        cur_p = cur_p / comp
+                        if cur_p.is_symlink():
+                            has_sym_comp = True
+                            break
+                    pf = primary / rel
+                    if not has_sym_comp and pf.exists():
+                        pf_real = os.path.realpath(pf)
+                        inside_primary = pf_real == primary_real or pf_real.startswith(primary_real + os.sep)
+                        inside_removed_wt = pf_real == wt_real or pf_real.startswith(wt_real + os.sep)
+                        if inside_primary and not inside_removed_wt and pf.is_file() and not pf.is_symlink():
+                            p_exists = True
+                            p_sha = _sha256_regular_file(pf)
+                            p_exec = bool(pf.lstat().st_mode & 0o111)
+                if p_sha != wt_sha or (p_exists and p_exec != wt_exec):
+                    reason = "missing-in-primary" if not p_exists else ("sha256-differs" if p_sha != wt_sha else "exec-mode-differs")
+                    unique.append({
+                        "rel_path": rel,
+                        "src_path": str(fp),
+                        "sha256": wt_sha,
+                        "is_exec": wt_exec,
+                        "bytes": fst.st_size,
+                        "reason": reason,
+                    })
+
+    return {
+        "ok": len(unique) == 0 and len(unsafe) == 0,
+        "unique": unique,
+        "unsafe": unsafe,
+        "primary_repo": str(primary) if primary else "",
+    }
+
+
+def _resolve_projected_realpath(raw_dest: Path) -> Tuple[str, bool]:
+    """Resolve `realpath` of `raw_dest` even before leaf directories exist, detecting symlinked leaf/ancestors."""
+    abs_p = Path(os.path.abspath(str(raw_dest)))
+    has_symlink_component = False
+    cur = abs_p
+    tail_parts: List[str] = []
+    while not cur.exists() and not cur.is_symlink():
+        if cur.parent == cur:
+            break
+        tail_parts.append(cur.name)
+        cur = cur.parent
+    check = cur
+    while True:
+        if check.is_symlink():
+            has_symlink_component = True
+            break
+        if check.parent == check:
+            break
+        check = check.parent
+    base_real = os.path.realpath(cur)
+    if tail_parts:
+        projected = os.path.join(base_real, *reversed(tail_parts))
+    else:
+        projected = base_real
+    return os.path.normpath(projected), has_symlink_component
+
+
+def _resolve_worktree_gitdir_real(wt_path: str | Path) -> str:
+    """Resolve the administrative `<common_dir>/worktrees/<id>` directory for a linked worktree (if any)."""
+    dot_git = Path(wt_path) / ".git"
+    try:
+        if dot_git.is_file() and not dot_git.is_symlink():
+            first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.startswith("gitdir:"):
+                raw = first[len("gitdir:"):].strip()
+                joined = raw if os.path.isabs(raw) else os.path.join(str(wt_path), raw)
+                return os.path.realpath(joined)
+    except (OSError, IndexError):
+        pass
+    return ""
+
+
+def preserve_dist_artifacts(
+    wt_path: str | Path,
+    inspection: Dict[str, Any],
+    preserve_dir: str | Path,
+    dry_run: bool = False,
+) -> Tuple[bool, List[str], List[str]]:
+    """Copy unique `dist/`/`release/` artifacts to `preserve_dir`, rejecting targets inside `wt_path`, its admin `gitdir`, or conflicts."""
+    wt_real = os.path.realpath(os.path.expanduser(str(wt_path)))
+    wt_gitdir_real = _resolve_worktree_gitdir_real(wt_real)
+    raw_dest = Path(os.path.expanduser(str(preserve_dir)))
+    dest_real, has_sym = _resolve_projected_realpath(raw_dest)
+
+    if has_sym or raw_dest.is_symlink():
+        return False, [], [f"--preserve-dist target or ancestor traverses a symlink: {preserve_dir}"]
+    if dest_real == wt_real or dest_real.startswith(wt_real + os.sep):
+        return False, [], [f"--preserve-dist target resolves inside removed worktree ({dest_real} inside {wt_real})"]
+    if wt_gitdir_real and (dest_real == wt_gitdir_real or dest_real.startswith(wt_gitdir_real + os.sep)):
+        return False, [], [
+            f"--preserve-dist target resolves inside worktree administrative gitdir removed with worktree ({dest_real} inside {wt_gitdir_real})"
+        ]
+    if inspection.get("unsafe"):
+        return False, [], [f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"]
+
+    unique_items: List[Dict[str, Any]] = list(inspection.get("unique") or [])
+    if not unique_items:
+        return True, [], []
+
+    copied: List[str] = []
+    errors: List[str] = []
+
+    if not dry_run:
+        try:
+            Path(dest_real).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return False, [], [f"cannot create --preserve-dist directory {dest_real}: {exc}"]
+        recheck_real = os.path.realpath(dest_real)
+        if (
+            recheck_real != dest_real
+            or recheck_real == wt_real
+            or recheck_real.startswith(wt_real + os.sep)
+            or (wt_gitdir_real and (recheck_real == wt_gitdir_real or recheck_real.startswith(wt_gitdir_real + os.sep)))
+        ):
+            return False, [], [f"--preserve-dist directory escaped expected realpath: {recheck_real}"]
+
+    for item in unique_items:
+        rel = str(item["rel_path"])
+        src_p = Path(item["src_path"])
+        expected_sha = str(item["sha256"])
+        dst_p = Path(dest_real) / rel
+        dst_proj, dst_has_sym = _resolve_projected_realpath(dst_p)
+        if dst_has_sym:
+            errors.append(f"--preserve-dist destination traverses a symlink: {dst_p}")
+            continue
+        if dst_proj == wt_real or dst_proj.startswith(wt_real + os.sep):
+            errors.append(f"--preserve-dist artifact destination resolves inside removed worktree ({dst_proj} inside {wt_real})")
+            continue
+        if wt_gitdir_real and (dst_proj == wt_gitdir_real or dst_proj.startswith(wt_gitdir_real + os.sep)):
+            errors.append(
+                f"--preserve-dist artifact destination resolves inside removed worktree gitdir ({dst_proj} inside {wt_gitdir_real})"
+            )
+            continue
+
+        # Verify no existing intermediate directory under dest_real is a symlink
+        cur_sub = Path(dest_real)
+        bad_sub = False
+        for part in rel.split("/")[:-1]:
+            cur_sub = cur_sub / part
+            if cur_sub.is_symlink():
+                errors.append(f"refusing symlinked subdirectory inside --preserve-dist: {cur_sub}")
+                bad_sub = True
+                break
+        if bad_sub:
+            continue
+
+        try:
+            src_st = src_p.lstat()
+            if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                errors.append(f"refusing non-regular source artifact during copy: {src_p}")
+                continue
+            src_mode = (src_st.st_mode & 0o777) or 0o644
+        except OSError as exc:
+            errors.append(f"cannot stat source artifact {src_p}: {exc}")
+            continue
+
+        if dst_p.exists() or dst_p.is_symlink():
+            if dst_p.is_symlink() or not dst_p.is_file():
+                errors.append(f"refusing conflicting non-regular target in --preserve-dist: {dst_p}")
+                continue
+            existing_sha = _sha256_regular_file(dst_p)
+            if existing_sha != expected_sha:
+                errors.append(f"refusing conflicting overwrite in --preserve-dist (SHA-256 differs): {dst_p}")
+                continue
+            if (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111):
+                errors.append(f"refusing conflicting target with mismatched executable permissions in --preserve-dist: {dst_p}")
+                continue
+            copied.append(str(dst_p))
+            continue
+
+        if dry_run:
+            copied.append(str(dst_p))
+            continue
+
+        try:
+            dst_p.parent.mkdir(parents=True, exist_ok=True)
+            parent_real = os.path.realpath(dst_p.parent)
+            if not (parent_real == dest_real or parent_real.startswith(dest_real + os.sep)):
+                errors.append(f"destination parent escaped --preserve-dist boundary: {dst_p.parent}")
+                continue
+            fd, tmp_s = tempfile.mkstemp(
+                dir=str(dst_p.parent),
+                prefix=f".{dst_p.name}.",
+                suffix=".tmp",
+            )
+            tmp_p = Path(tmp_s)
+            h = hashlib.sha256()
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                    with open(src_p, "rb") as rf:
+                        while True:
+                            chunk = rf.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                            wbconf.write_all_bytes(fd, chunk)
+                    os.fchmod(fd, src_mode)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if h.hexdigest() != expected_sha:
+                    errors.append(f"source file changed during copy: {src_p}")
+                    continue
+                # Atomic no-replace publication via hardlink (`os.link`) so concurrent runs never silently overwrite conflicts
+                try:
+                    os.link(tmp_p, dst_p)
+                except FileExistsError:
+                    if (
+                        dst_p.is_symlink()
+                        or not dst_p.is_file()
+                        or _sha256_regular_file(dst_p) != expected_sha
+                        or (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111)
+                    ):
+                        errors.append(f"refusing conflicting concurrent overwrite in --preserve-dist: {dst_p}")
+                        continue
+                    copied.append(str(dst_p))
+                    continue
+            finally:
+                if os.path.lexists(tmp_p):
+                    tmp_p.unlink(missing_ok=True)
+            wbconf.fsync_dir(dst_p.parent)
+            verified_sha = _sha256_regular_file(dst_p)
+            if verified_sha != expected_sha or (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111):
+                errors.append(f"copied SHA-256 or executable permission verification failed for {dst_p}")
+                continue
+            copied.append(str(dst_p))
+        except OSError as exc:
+            errors.append(f"failed preserving {rel} -> {dst_p}: {exc}")
+
+    return len(errors) == 0, copied, errors
 
 
 _SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;&|\n])+")

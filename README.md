@@ -1,6 +1,6 @@
 # factorio-travel-setup
 
-Portable, Ubuntu-native personal agent workbench for **Factorio 2.1 mod & scenario development** using personal **Antigravity CLI (`agy`, Google AI Pro/Ultra)** + **Codex CLI (ChatGPT Plus)** subscriptions (zero API keys, zero macOS/work dependencies).
+Portable, Ubuntu-native personal multi-agent workbench for **Factorio 2.1 mod & scenario development** and **Rust / Bevy / Wesl / Blender 3D game engineering** using personal **Antigravity CLI (`agy`, Google AI Pro/Ultra — Gemini Carbon)** + **Codex CLI (ChatGPT Plus/Pro)** subscriptions (zero API keys, zero third-party pip packages).
 
 ## One-command full Ubuntu setup
 
@@ -82,15 +82,21 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
-- `wb-status` — full workbench cockpit (Factorio, Blender/GPU, disk/cleanup, Orca, vault sync, worktrees, hooks, reviews)
+- `wb-status [--deep]` — fast `<= 150 ms` warm session-triage cockpit (`380 ms` internal cold-probe scheduling deadline; unpushed `main`, unmerged/dirty/detached worktrees, review markers, `tree_oid`-cached manifest checks, quota pools; `--deep` verifies full disk SHA-256 hashes & unarchived `/tmp/*lab*` dirs)
+- `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan ...` — quiet Cargo test/clippy runner + single-record runtime-verified CPU Lavapipe (`LP_NUM_THREADS=$(nproc)`) vs discrete hardware Vulkan GPU runner (`/tmp/wb-logs/`)
+- `cross-review --kind plan|code|doc|visual ...` — parallel opposite-family review (`--kind visual --ref <ref.png> --image <cand.png>` via `codex exec -i`; pool-keyed `quota-cooldowns.json` cache with `--probe-quota`)
+- `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware Git `pre-push` gate enforcing fresh `--kind code` review markers (`git_common_dir` + `tree_oid`) and committed-tree regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json`
+- `wb-rm-worktree <selector> [--preserve-dist <dir>] [--delete-branch]` — safe worktree removal guarding unique `dist/` & `release/` artifacts by SHA-256 before `orca worktree rm` / `wt rm`
+- `wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite]` — hardened `/tmp` lab archiver (secret-scrubbed, no symlinks/dotfiles, staged SHA-256 `ARCHIVE_MANIFEST.json`)
+- `wb-memory add "<title>" --tags "..." [--global]` / `wb-memory import --preview|--apply` — private local project-scoped FTS5 memory store (`~/.local/share/factorio-workbench/memory/`)
+- `vault-compact <Topic> [--dry-run]` — lockfile-serialized, fence-aware `Projects/<Topic>.md` compactor archiving older dated blocks to `Projects/<Topic> - History.md`
 - `wb-clean [--dry-run] [--prune-worktrees]` — sweep stale Cargo build artifacts, caches, and merged clean idle Orca worktrees
 - `orca-install-ubuntu` — install or update Orca desktop + CLI `.deb` on Ubuntu
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)
 - `vault-sync` — offline-safe commit + pull --rebase + push for `~/vault`
-- `cross-review --kind code --goal "..." --diff auto` — run opposite-family review
 - `factorio-run lua-check <dir>` / `test-load <mod>` / `bench <mod> --save <file.zip>` / `factorio ...` / `blender ...`
 - `blender-gpu-check` — verify NVIDIA driver & Cycles OptiX/CUDA backend
-- `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wt prune`
+- `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wb-rm-worktree my-feature`
 - `memory-stale` — check stale/undated memories and `MEMORY.md` bloat
 - `hook-timings` — inspect hook p50/p95 latency

@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""wb-verify: verify committed-tree regular-blob integrity across SHA256SUMS*, *glb_manifest.json,
+and ARCHIVE_MANIFEST.json (rejecting gitignored/untracked files, staged-only files, symlinks, and gitlinks).
+
+Usage:
+  wb-verify [--repo <dir>] [--rev <commit-or-ref>] [--deep] [--json]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import List
+
+for p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(p) and p not in sys.path:
+        sys.path.insert(0, p)
+
+import wbverify
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(description="Verify committed-tree regular-blob manifest integrity.")
+    ap.add_argument("--repo", default=".", help="Git repository path (default: .)")
+    ap.add_argument("--rev", default="HEAD", help="Commit/ref to inspect (default: HEAD)")
+    ap.add_argument(
+        "--deep",
+        action="store_true",
+        help="Verify full SHA-256 hashes of committed blobs (and working-tree disk files when --rev resolves to HEAD)",
+    )
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    repo = os.path.abspath(os.path.expanduser(args.repo))
+    rev_oid = wbverify.resolve_commit_oid(repo, args.rev)
+    head_oid = wbverify.resolve_commit_oid(repo, "HEAD")
+    check_disk = bool(args.deep and (args.rev == "HEAD" or (rev_oid and head_oid and rev_oid == head_oid)))
+    res = wbverify.verify_committed_tree_manifests(
+        repo, rev=args.rev, verify_hashes=args.deep, check_disk_hashes=check_disk,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+
+    if res["ok"]:
+        hash_n = int(res.get("hash_verified_assets") or 0)
+        path_n = int(res.get("path_only_assets") or 0)
+        disk_bit = (", disk:checked" if check_disk else ", disk:skipped (non-HEAD --rev)") if args.deep else ""
+        mode_note = f"{hash_n} hash-verified, {path_n} path-only{disk_bit}"
+        print(
+            f"OK: wb-verify {args.rev} (tree {res['tree_oid'][:12]}): "
+            f"{res['manifests_checked']} manifest(s), {res['assets_checked']} regular committed blob(s) verified ({mode_note})."
+        )
+        return 0
+
+    print(
+        f"FAIL: wb-verify {args.rev} (tree {res['tree_oid'][:12] or '?'}): {len(res['errors'])} error(s):",
+        file=sys.stderr,
+    )
+    for err in res["errors"]:
+        print(f"  - {err}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

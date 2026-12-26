@@ -1,0 +1,1001 @@
+#!/usr/bin/env python3
+"""wb-run: quiet, context-saving Rust/Cargo & runtime-verified Bevy GPU/Lavapipe runner.
+
+Streams full stdout/stderr directly to a private user-owned log file under `/tmp/wb-logs/`
+(override with `WB_LOG_DIR`), kills whole process groups on timeout, suppresses green Cargo noise
+while keeping compiler diagnostics and failing test panics, and verifies single-record runtime
+Vulkan GPU vs CPU Lavapipe adapter selection for Bevy workloads.
+
+Usage:
+  wb-run cargo-test [--timeout SEC] [cargo test args...]
+  wb-run clippy [--timeout SEC] [cargo clippy args...]
+  wb-run bevy-lavapipe [--timeout SEC] [--] <cmd...>
+  wb-run bevy-vulkan [--timeout SEC] [--] <cmd...>
+"""
+from __future__ import annotations
+
+from collections import deque
+import glob
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, Iterable, List, Optional, Tuple
+
+NL = chr(10)
+MAX_PRINT_LINES = 140
+_OWNED_LOG_NAME_RX = re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$")
+
+ANSI_RX = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+CONFLICTING_GPU_ENV_KEYS = (
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "LIBGL_ALWAYS_SOFTWARE",
+    "MESA_LOADER_DRIVER_OVERRIDE",
+    "WGPU_ADAPTER_NAME",
+    "WGPU_BACKEND",
+    "WGPU_POWER_PREFERENCE",
+)
+
+SOFTWARE_TOKENS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader", "warppipe")
+LAVAPIPE_TOKENS = ("llvmpipe", "lavapipe")
+
+_ENUMERATION_PREFIX_RX = re.compile(
+    r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core)\b",
+    re.IGNORECASE,
+)
+_POSITIVE_SELECTION_PREFIX_RX = re.compile(
+    r"(?:\bbevy_render::renderer\b|\bselected[_ ]adapter\b|\busing[_ ]adapter\b)",
+    re.IGNORECASE,
+)
+_ADAPTER_INFO_RX = re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}")
+_SELECTED_KV_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$", re.IGNORECASE)
+_SELECTED_KV_HEAD_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*", re.IGNORECASE)
+
+_CARGO_GREEN_NOISE_RX = re.compile(
+    r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|"
+    r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|"
+    r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)"
+)
+_DIAG_START_RX = re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)")
+_DIAG_CONT_RX = re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)")
+_TEST_SUMMARY_RX = re.compile(
+    r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"
+)
+_BEVY_KEEP_RX = re.compile(
+    r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)",
+    re.IGNORECASE,
+)
+
+
+def _effective_nproc() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            n = len(os.sched_getaffinity(0))
+            if n > 0:
+                return n
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def _ensure_private_dir(
+    cand: str,
+    uid: int,
+    enforce_chmod: bool = True,
+    reject_group_world_write: bool = False,
+) -> bool:
+    try:
+        created = False
+        if not os.path.exists(cand) and not os.path.islink(cand):
+            os.makedirs(cand, mode=0o700, exist_ok=True)
+            created = True
+        st = os.lstat(cand)
+        if os.path.islink(cand) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            return False
+        if (created or enforce_chmod) and (st.st_mode & 0o077) != 0:
+            os.chmod(cand, 0o700)
+            st = os.lstat(cand)
+        if reject_group_world_write and (st.st_mode & 0o022) != 0:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def log_dir() -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    explicit = os.environ.get("WB_LOG_DIR")
+    if explicit:
+        d = os.path.expanduser(explicit)
+        if _ensure_private_dir(d, uid, enforce_chmod=False, reject_group_world_write=True):
+            return d
+        raise OSError(f"WB_LOG_DIR {d!r} must be a user-owned non-symlink directory without group/world write permissions")
+
+    base_tmp = tempfile.gettempdir()
+    for cand in (
+        os.path.join(base_tmp, "wb-logs"),
+        os.path.join(base_tmp, f"wb-logs-{uid}"),
+    ):
+        if _ensure_private_dir(cand, uid, enforce_chmod=True):
+            return cand
+    return tempfile.mkdtemp(prefix=f"wb-logs-{uid}-")
+
+
+def prune_logs(d: str, max_age_s: int = 86400, keep_recent: int = 40) -> None:
+    """Prune only `wb-run`-generated `.log` files (`<subcmd>-YYYYMMDD-HHMMSS-*.log`), leaving unrelated user logs untouched."""
+    try:
+        entries = []
+        for name in os.listdir(d):
+            if not _OWNED_LOG_NAME_RX.match(name):
+                continue
+            full = os.path.join(d, name)
+            try:
+                if not os.path.islink(full):
+                    entries.append((os.path.getmtime(full), full))
+            except OSError:
+                continue
+        entries.sort(reverse=True)
+        cutoff = time.time() - max_age_s
+        for mtime, full in entries[keep_recent:]:
+            if mtime < cutoff:
+                try:
+                    os.unlink(full)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _open_exclusive_log_fd(tag: str) -> Tuple[int, str]:
+    d = log_dir()
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    fd, path = tempfile.mkstemp(prefix=f"{tag}-{stamp}-", suffix=".log", dir=d)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    prune_logs(d)
+    return fd, path
+
+
+def _open_exclusive_log(tag: str) -> str:
+    fd, path = _open_exclusive_log_fd(tag)
+    os.close(fd)
+    return path
+
+
+def _parse_positive_timeout(raw_val: str, flag_name: str = "--timeout") -> float:
+    try:
+        val = float(raw_val)
+    except ValueError as exc:
+        raise ValueError(f"{flag_name} must be a finite positive number (got {raw_val!r})") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{flag_name} must be a finite number > 0 seconds (got {raw_val!r})")
+    return val
+
+
+def _read_env_timeout() -> float:
+    raw = (os.environ.get("WB_RUN_TIMEOUT") or "").strip()
+    if not raw:
+        return 0.0
+    return _parse_positive_timeout(raw, flag_name="WB_RUN_TIMEOUT")
+
+
+def _split_timeout(argv: List[str], strip_leading_dashdash: bool = False) -> Tuple[float, List[str]]:
+    timeout = _read_env_timeout()
+    rest: List[str] = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--":
+            if strip_leading_dashdash:
+                rest.extend(argv[i + 1:])
+            else:
+                rest.extend(argv[i:])
+            break
+        if argv[i] == "--timeout" and i + 1 < len(argv):
+            timeout = _parse_positive_timeout(argv[i + 1])
+            i += 2
+        elif argv[i].startswith("--timeout="):
+            timeout = _parse_positive_timeout(argv[i].split("=", 1)[1])
+            i += 1
+        else:
+            rest.extend(argv[i:])
+            break
+    return timeout, rest
+
+
+def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except OSError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+
+
+def _pgid_has_live_members(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    # Ignore pure zombie groups where leader is already zombie and no live tasks remain
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            stat_p = f"/proc/{entry}/stat"
+            try:
+                raw = open(stat_p, encoding="utf-8", errors="replace").read()
+                rparen = raw.rfind(")")
+                if rparen > 0:
+                    fields = raw[rparen + 2:].split()
+                    if len(fields) >= 3 and int(fields[2]) == pgid and fields[0] != "Z":
+                        return True
+            except (OSError, ValueError):
+                continue
+        return False
+    except OSError:
+        return True
+
+
+def _terminate_process_group(pgid: int, proc: subprocess.Popen, grace_s: float = 1.5) -> None:
+    """Send SIGTERM to process group `pgid` and escalate to SIGKILL if ANY group member (even after launcher exit) survives."""
+    _kill_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.1, grace_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+        if not _pgid_has_live_members(pgid):
+            break
+        time.sleep(0.05)
+    if _pgid_has_live_members(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            _kill_group(proc, signal.SIGKILL)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def run_process_group_to_log(
+    cmd: List[str],
+    env: dict,
+    timeout_s: float,
+    log_path: str,
+    log_fd: Optional[int] = None,
+) -> Tuple[int, bool]:
+    """Stream subprocess stdout+stderr directly into `log_fd` (or `log_path`) without reopening by pathname or buffering in RAM."""
+    proc: Optional[subprocess.Popen] = None
+    pgid = 0
+    sig_count = [0]
+    received_sig = [0]
+
+    def _forward(signum, _frame):
+        sig_count[0] += 1
+        received_sig[0] = signum
+        if proc is None:
+            return
+        if sig_count[0] == 1:
+            _kill_group(proc, signum)
+        elif sig_count[0] == 2:
+            _kill_group(proc, signal.SIGTERM)
+        else:
+            _kill_group(proc, signal.SIGKILL)
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _forward)
+    signal.signal(signal.SIGTERM, _forward)
+    try:
+        log_stream = os.fdopen(os.dup(log_fd), "wb") if log_fd is not None else open(log_path, "ab")
+        with log_stream as log_f:
+            if received_sig[0]:
+                log_f.write(b"INTERRUPTED\n")
+                return 128 + received_sig[0], False
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            pgid = proc.pid
+            if received_sig[0]:
+                _kill_group(proc, received_sig[0])
+            deadline = (time.monotonic() + timeout_s) if timeout_s > 0 else None
+            while True:
+                if received_sig[0]:
+                    _terminate_process_group(pgid, proc, grace_s=1.0)
+                    log_f.write(b"\nINTERRUPTED\n")
+                    return 128 + received_sig[0], False
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        _terminate_process_group(pgid, proc, grace_s=1.5)
+                        log_f.write(f"\nTIMEOUT: killed process group after {timeout_s}s\n".encode("utf-8"))
+                        return 124, True
+                    step = min(0.15, rem)
+                else:
+                    step = 0.15
+                try:
+                    rc = proc.wait(timeout=step)
+                    if received_sig[0]:
+                        _terminate_process_group(pgid, proc, grace_s=1.0)
+                        log_f.write(b"\nINTERRUPTED\n")
+                        return 128 + received_sig[0], False
+                    return rc, False
+                except subprocess.TimeoutExpired:
+                    continue
+    finally:
+        if pgid > 0 and _pgid_has_live_members(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        signal.signal(signal.SIGINT, prev_int if prev_int is not None else signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, prev_term if prev_term is not None else signal.SIG_DFL)
+
+
+def _iter_log_lines(log_source: str | int, max_line_chars: int = 8192) -> Iterable[str]:
+    """Stream log lines from open `log_fd` or `log_path` with bounded per-line allocation (`max_line_chars`)."""
+    read_step = 32768
+    if isinstance(log_source, int):
+        os.lseek(log_source, 0, os.SEEK_SET)
+        stream = os.fdopen(os.dup(log_source), encoding="utf-8", errors="replace")
+    else:
+        stream = open(log_source, encoding="utf-8", errors="replace")
+    with stream as f:
+        while True:
+            part = f.readline(read_step)
+            if not part:
+                break
+            if part.endswith("\n"):
+                clean = part.rstrip("\r\n")
+                yield (clean[:max_line_chars] + " ...[truncated]") if len(clean) > max_line_chars else clean
+                continue
+            kept = part[:max_line_chars]
+            was_truncated = len(part) > max_line_chars
+            while True:
+                more = f.readline(read_step)
+                if not more:
+                    break
+                more_clean = more[:-1] if more.endswith("\n") else more
+                if len(kept) < max_line_chars:
+                    rem = max_line_chars - len(kept)
+                    if len(more_clean) > rem:
+                        was_truncated = True
+                    kept += more_clean[:rem]
+                elif more_clean:
+                    was_truncated = True
+                if more.endswith("\n"):
+                    break
+            kept = kept.rstrip("\r\n")
+            yield (kept + " ...[truncated]") if was_truncated else kept
+
+
+_ADAPTER_BOUNDARY_HEAD_RX = re.compile(
+    r"(?:AdapterInfo|\bselected[_ ]adapter\b|\busing[_ ]adapter\b|\badapter_selected\b)",
+    re.IGNORECASE,
+)
+
+
+def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536) -> Iterable[str]:
+    """Stream 100% of every log line in bounded O(1) memory for adapter verification (never splitting declarations or oversized JSON)."""
+    read_step = 32768
+    max_json_chars = 262144
+    eff_window = max(16384, int(window_chars))
+    if isinstance(log_source, int):
+        os.lseek(log_source, 0, os.SEEK_SET)
+        stream = os.fdopen(os.dup(log_source), encoding="utf-8", errors="replace")
+    else:
+        stream = open(log_source, encoding="utf-8", errors="replace")
+    with stream as f:
+        while True:
+            part = f.readline(read_step)
+            if not part:
+                break
+            if part.endswith("\n"):
+                yield part.rstrip("\r\n")
+                continue
+
+            # Single-line JSON events (`{...}`) require intact framing up to `max_json_chars`, failing closed if oversized
+            lead_clean = ANSI_RX.sub("", part).lstrip()
+            if lead_clean.startswith("{"):
+                jbuf = part
+                prev_jtail = part[-64:]
+                saw_adapter_tok = any(t in part for t in ("selected_adapter", "adapter_selected"))
+                hit_jeol = False
+                while not hit_jeol:
+                    more_j = f.readline(read_step)
+                    if not more_j:
+                        hit_jeol = True
+                        break
+                    if not saw_adapter_tok:
+                        probe_j = prev_jtail + more_j
+                        if any(t in probe_j for t in ("selected_adapter", "adapter_selected")):
+                            saw_adapter_tok = True
+                    prev_jtail = more_j[-64:]
+                    if len(jbuf) < max_json_chars:
+                        if more_j.endswith("\n"):
+                            jbuf += more_j.rstrip("\r\n")
+                            hit_jeol = True
+                            break
+                        jbuf += more_j
+                    else:
+                        if more_j.endswith("\n"):
+                            hit_jeol = True
+                            break
+                if len(jbuf) >= max_json_chars:
+                    if saw_adapter_tok:
+                        yield "selected_adapter ...[truncated]"
+                elif jbuf:
+                    yield jbuf
+                continue
+
+            buf = part
+            line_has_positive_sel = False
+            hit_eol = False
+            while not hit_eol:
+                while len(buf) < eff_window:
+                    more = f.readline(read_step)
+                    if not more:
+                        hit_eol = True
+                        break
+                    if more.endswith("\n"):
+                        buf += more.rstrip("\r\n")
+                        hit_eol = True
+                        break
+                    buf += more
+                if hit_eol:
+                    if buf:
+                        yield buf
+                    break
+                all_heads = list(_ADAPTER_BOUNDARY_HEAD_RX.finditer(buf))
+                last_m = all_heads[-1] if all_heads else None
+                if last_m is not None and last_m.start() >= 64:
+                    # Cut immediately BEFORE `last_m` so the declaration receives a fresh full `eff_window` in the next iteration!
+                    cut = last_m.start()
+                elif last_m is not None:
+                    # `last_m` begins at the very start of `buf` and the line still hasn't hit `\n` after `eff_window` chars:
+                    # check if the declaration itself is still unclosed (unclosed `AdapterInfo {` or unclosed quote / trailing `key=val`)!
+                    decl_slice = buf[last_m.start():]
+                    head_low = last_m.group(0).lower()
+                    unclosed_struct = head_low.startswith("adapterinfo") and ("{" in decl_slice and "}" not in decl_slice)
+                    unclosed_quotes = (decl_slice.count('"') % 2) == 1
+                    tail_probe = buf[-512:]
+                    trailing_kv = bool(re.search(r"\b(?:name|device_type|backend|driver|driver_info)=\S*$", tail_probe))
+                    if unclosed_struct or unclosed_quotes or trailing_kv:
+                        # Single adapter declaration exceeds bounded parser capacity -> emit indeterminate truncated sentinel & drain line!
+                        yield "selected_adapter ...[truncated]"
+                        while True:
+                            dr = f.readline(read_step)
+                            if not dr or dr.endswith("\n"):
+                                break
+                        break
+                    cut = len(buf) - 128
+                else:
+                    cut = len(buf) - 128
+                emit_seg = buf[:cut]
+                if not line_has_positive_sel:
+                    clean_seg = ANSI_RX.sub("", emit_seg)
+                    if _POSITIVE_SELECTION_PREFIX_RX.search(clean_seg) and not _ENUMERATION_PREFIX_RX.search(clean_seg):
+                        line_has_positive_sel = True
+                yield emit_seg
+                rem_tail = buf[cut:]
+                buf = ("bevy_render::renderer: " + rem_tail) if line_has_positive_sel else rem_tail
+
+
+def filter_cargo_lines(lines: Iterable[str]) -> Tuple[List[str], Dict[str, int], List[str], int]:
+    """Stream-filter Cargo lines with separate bounded collections for ordinary warnings vs critical errors/panics."""
+    ordinary_lines: List[str] = []
+    critical_lines: deque = deque(maxlen=MAX_PRINT_LINES)
+    kept_total = 0
+    tail = deque(maxlen=40)
+    totals = {"suites": 0, "passed": 0, "failed": 0, "ignored": 0}
+    in_diag = False
+    in_error_diag = False
+    in_failures = False
+
+    def _keep(ln: str, critical: bool = False) -> None:
+        nonlocal kept_total
+        kept_total += 1
+        if critical:
+            critical_lines.append(ln)
+        elif len(ordinary_lines) < MAX_PRINT_LINES:
+            ordinary_lines.append(ln)
+
+    for raw_ln in lines:
+        clean = ANSI_RX.sub("", raw_ln)
+        tail.append(clean)
+        m_sum = _TEST_SUMMARY_RX.search(clean)
+        if m_sum:
+            in_failures = False
+            in_diag = False
+            in_error_diag = False
+            totals["suites"] += 1
+            totals["passed"] += int(m_sum.group(2))
+            totals["failed"] += int(m_sum.group(3))
+            totals["ignored"] += int(m_sum.group(4))
+            if m_sum.group(1) == "FAILED":
+                _keep(clean, critical=True)
+            continue
+
+        if clean.strip() == "failures:" or (clean.strip().startswith("---- ") and clean.strip().endswith(" stdout ---") or clean.strip().startswith("---- ") and clean.strip().endswith(" stdout ----")):
+            in_failures = True
+            in_diag = False
+            in_error_diag = False
+            _keep(clean, critical=True)
+            continue
+
+        if in_failures:
+            _keep(clean, critical=True)
+            continue
+
+        if _DIAG_START_RX.match(clean):
+            in_diag = True
+            in_error_diag = clean.lstrip().startswith("error")
+            _keep(clean, critical=in_error_diag)
+            continue
+
+        if in_diag:
+            if not clean.strip():
+                in_diag = False
+                in_error_diag = False
+                continue
+            if _DIAG_CONT_RX.match(clean) or clean.startswith("   "):
+                _keep(clean, critical=in_error_diag)
+                continue
+            in_diag = False
+            in_error_diag = False
+
+        if _CARGO_GREEN_NOISE_RX.match(clean):
+            continue
+
+        if any(k in clean for k in ("FAILED", "panicked at", "error:", "error[", "TIMEOUT:")):
+            _keep(clean, critical=True)
+
+    crit_list = list(critical_lines)
+    keep_ord = max(0, MAX_PRINT_LINES - len(crit_list))
+    kept = ordinary_lines[:keep_ord] + crit_list
+
+    return kept, totals, list(tail), kept_total
+
+
+def filter_cargo_output(raw_output: str) -> Tuple[List[str], Dict[str, int]]:
+    kept, totals, _, _ = filter_cargo_lines(raw_output.splitlines())
+    return kept, totals
+
+
+def _parse_adapter_struct_fields(body: str) -> Dict[str, str]:
+    def _str_field(key: str) -> str:
+        m = re.search(rf'\b{key}\s*:\s*"([^"]*)"', body)
+        return m.group(1).strip() if m else ""
+
+    def _ident_field(key: str) -> str:
+        m = re.search(rf'\b{key}\s*:\s*"?([A-Za-z0-9_]+)"?', body)
+        return m.group(1).strip() if m else ""
+
+    return {
+        "name": _str_field("name"),
+        "device_type": _ident_field("device_type"),
+        "driver": _str_field("driver"),
+        "driver_info": _str_field("driver_info"),
+        "backend": _ident_field("backend"),
+    }
+
+
+def _adapter_identity_key(rec: Dict[str, str]) -> Tuple[str, str, str, str, str]:
+    return (
+        rec.get("name", "").strip().lower(),
+        rec.get("device_type", "").strip().lower(),
+        rec.get("backend", "").strip().lower(),
+        rec.get("driver", "").strip().lower(),
+        rec.get("driver_info", "").strip().lower(),
+    )
+
+
+def extract_selected_adapter_records_from_lines(lines: Iterable[str]) -> List[Dict[str, str]]:
+    """Parse structured single-record selected-adapter lines with O(1) retention (first record + first distinct conflict)."""
+    records: List[Dict[str, str]] = []
+    seen_keys = set()
+
+    def _remember(rec: Dict[str, str]) -> bool:
+        key = _adapter_identity_key(rec)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            records.append(rec)
+        return len(records) >= 2
+
+    for raw_ln in lines:
+        clean = ANSI_RX.sub("", raw_ln).strip()
+        if not clean:
+            continue
+        if clean.endswith(" ...[truncated]") and any(
+            tok in clean for tok in ("AdapterInfo", "selected_adapter", "adapter_selected", "SELECTED_ADAPTER")
+        ):
+            _remember({
+                "name": "<truncated-adapter-line>",
+                "device_type": "Truncated",
+                "backend": "Unknown",
+                "driver": "",
+                "driver_info": "",
+            })
+            if len(records) >= 2:
+                break
+            continue
+
+        # Format B: structured single-line JSON event
+        if clean.startswith("{") and clean.endswith("}"):
+            try:
+                obj = json.loads(clean)
+                if isinstance(obj, dict):
+                    rec_obj = None
+                    if obj.get("event") in ("selected_adapter", "adapter_selected"):
+                        rec_obj = obj
+                    elif isinstance(obj.get("selected_adapter"), dict):
+                        rec_obj = obj["selected_adapter"]
+                    if isinstance(rec_obj, dict):
+                        if _remember({
+                            "name": str(rec_obj.get("name") or "").strip(),
+                            "device_type": str(rec_obj.get("device_type") or "").strip(),
+                            "driver": str(rec_obj.get("driver") or "").strip(),
+                            "driver_info": str(rec_obj.get("driver_info") or "").strip(),
+                            "backend": str(rec_obj.get("backend") or "").strip(),
+                        }):
+                            break
+                        continue
+            except ValueError:
+                pass
+
+        # Format A: Bevy `bevy_render::renderer` / `Selected adapter` `AdapterInfo { ... }` struct record(s)
+        all_ai = list(_ADAPTER_INFO_RX.finditer(clean))
+        if all_ai:
+            first_prefix = clean[:all_ai[0].start()]
+            capture_all_on_line = bool(
+                _POSITIVE_SELECTION_PREFIX_RX.search(first_prefix) and not _ENUMERATION_PREFIX_RX.search(first_prefix)
+            )
+            capturing = capture_all_on_line
+            hit_any = False
+            stop_now = False
+            for idx_ai, m_ai in enumerate(all_ai):
+                if not capturing:
+                    seg_pre = first_prefix if idx_ai == 0 else clean[all_ai[idx_ai - 1].end():m_ai.start()]
+                    if _POSITIVE_SELECTION_PREFIX_RX.search(seg_pre) and not _ENUMERATION_PREFIX_RX.search(seg_pre):
+                        capturing = True
+                if not capturing:
+                    continue
+                parsed = _parse_adapter_struct_fields(m_ai.group(1))
+                if parsed.get("name") or parsed.get("device_type") or parsed.get("backend"):
+                    hit_any = True
+                    if _remember(parsed):
+                        stop_now = True
+                        break
+            if stop_now:
+                break
+
+        # Format C: Explicit `SELECTED_ADAPTER: name="..." device_type=... backend=...` (supports multiple declarations per line)
+        kv_heads = list(_SELECTED_KV_HEAD_RX.finditer(clean))
+        if kv_heads and not _ENUMERATION_PREFIX_RX.search(clean[:kv_heads[0].start()]):
+            stop_kv = False
+            for idx_kv, mkv in enumerate(kv_heads):
+                seg_end = kv_heads[idx_kv + 1].start() if (idx_kv + 1) < len(kv_heads) else len(clean)
+                tail = clean[mkv.end():seg_end].lstrip()
+                m_lead_ai = re.match(r"^AdapterInfo\s*\{[^}]*\}\s*", tail)
+                if m_lead_ai:
+                    tail = tail[m_lead_ai.end():].lstrip()
+                    if not tail:
+                        continue
+
+                def _kv_val(m_obj: Optional[re.Match]) -> str:
+                    if not m_obj:
+                        return ""
+                    raw_v = m_obj.group(1) if m_obj.group(1) is not None else (m_obj.group(2) or "")
+                    return raw_v.strip()
+
+                name_m = re.search(r'\bname=(?:"([^"]*)"|(\S+))', tail)
+                dt_m = re.search(r'\bdevice_type=(?:"([^"]*)"|([A-Za-z0-9_]+))', tail)
+                bk_m = re.search(r'\bbackend=(?:"([^"]*)"|([A-Za-z0-9_]+))', tail)
+                dr_m = re.search(r'\bdriver=(?:"([^"]*)"|(\S+))', tail)
+                di_m = re.search(r'\bdriver_info=(?:"([^"]*)"|(\S+))', tail)
+                rec = {
+                    "name": _kv_val(name_m),
+                    "device_type": _kv_val(dt_m),
+                    "backend": _kv_val(bk_m),
+                    "driver": _kv_val(dr_m),
+                    "driver_info": _kv_val(di_m),
+                }
+                if not (rec["name"] or rec["device_type"] or rec["backend"]):
+                    rec = {
+                        "name": f"<incomplete-selected-adapter-{idx_kv}>",
+                        "device_type": "Unknown",
+                        "backend": "Unknown",
+                        "driver": "",
+                        "driver_info": "",
+                    }
+                if _remember(rec):
+                    stop_kv = True
+                    break
+            if stop_kv:
+                break
+
+    return records
+
+
+def extract_selected_adapter_records(raw_output: str) -> List[Dict[str, str]]:
+    return extract_selected_adapter_records_from_lines(raw_output.splitlines())
+
+
+def _is_software_record(rec: Dict[str, str]) -> bool:
+    dt = rec.get("device_type", "").lower()
+    combined = f"{rec.get('name', '')} {rec.get('driver', '')} {rec.get('driver_info', '')}".lower()
+    return dt == "cpu" or any(tok in combined for tok in SOFTWARE_TOKENS)
+
+
+def verify_adapter_records(mode: str, records: List[Dict[str, str]]) -> Tuple[bool, str]:
+    if not records:
+        return False, "[UNVERIFIED-ADAPTER] No structured selected-adapter record found in runtime output."
+
+    # Reject ambiguous runs that selected distinct conflicting adapters (matching `_remember()` identity key!)
+    distinct_keys = {_adapter_identity_key(rec) for rec in records}
+    if len(distinct_keys) > 1:
+        return False, f"[UNVERIFIED-ADAPTER] Multiple distinct selected-adapter records emitted ({len(distinct_keys)})."
+
+    if mode == "bevy-lavapipe":
+        for rec in records:
+            dt = rec.get("device_type", "").lower()
+            bk = rec.get("backend", "").lower()
+            combined = f"{rec.get('name', '')} {rec.get('driver', '')} {rec.get('driver_info', '')}".lower()
+            has_lvp = any(tok in combined for tok in LAVAPIPE_TOKENS)
+            if bk != "vulkan" or dt != "cpu" or not has_lvp:
+                return (
+                    False,
+                    f"[UNVERIFIED-ADAPTER] Expected Vulkan CPU Lavapipe/llvmpipe software adapter, "
+                    f"but runtime selected {rec.get('name') or '?'} (device_type={rec.get('device_type') or '?'}, "
+                    f"backend={rec.get('backend') or '?'}).",
+                )
+        return True, "[CPU-LAVAPIPE: VERIFIED - functional/CI only, invalid for GPU ms budgets]"
+
+    if mode == "bevy-vulkan":
+        for rec in records:
+            bk = rec.get("backend", "").lower()
+            dt = rec.get("device_type", "").lower()
+            name = rec.get("name", "").strip()
+            if bk != "vulkan" or dt != "discretegpu" or not name or _is_software_record(rec):
+                return (
+                    False,
+                    f"[UNVERIFIED-ADAPTER] Expected hardware Vulkan DiscreteGpu, "
+                    f"but runtime selected {name or '?'} (device_type={rec.get('device_type') or '?'}, "
+                    f"backend={rec.get('backend') or '?'}).",
+                )
+        return True, f"[HW-VULKAN: VERIFIED {records[-1]['name'].strip()}]"
+
+    return False, f"[UNVERIFIED-ADAPTER] Unknown adapter verification mode: {mode}"
+
+
+def _find_lavapipe_icd() -> Optional[str]:
+    explicit = os.environ.get("WB_LAVAPIPE_ICD")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+    mach = platform.machine().lower()
+    arch_Aliases = ("x86_64", "amd64") if mach in ("x86_64", "amd64") else ((mach,) if mach else ())
+    candidates: List[str] = []
+    for pattern in (
+        "/usr/share/vulkan/icd.d/lvp_icd*.json",
+        "/etc/vulkan/icd.d/lvp_icd*.json",
+    ):
+        candidates.extend(sorted(glob.glob(pattern)))
+    if not candidates:
+        return None
+    # Prefer native 64-bit / host-arch ICD manifest over multiarch 32-bit i686 manifest, then arch-neutral `lvp_icd.json`
+    for c in candidates:
+        bn = os.path.basename(c).lower()
+        if any(a in bn for a in arch_Aliases):
+            return c
+    for c in candidates:
+        bn = os.path.basename(c).lower()
+        if bn == "lvp_icd.json" or not any(x in bn for x in ("i686", "i386", "armhf")):
+            return c
+    return candidates[0]
+
+
+def prepare_bevy_env(mode: str, base_env: Optional[dict] = None) -> dict:
+    env = dict(base_env if base_env is not None else os.environ)
+    for k in CONFLICTING_GPU_ENV_KEYS:
+        env.pop(k, None)
+
+    cur_log = env.get("RUST_LOG", "").strip()
+    if not cur_log:
+        env["RUST_LOG"] = "info,wgpu_hal=warn,wgpu_core=warn,bevy_render::renderer=info"
+    else:
+        directives = [d.strip() for d in cur_log.split(",") if d.strip()]
+        renderer_lvls = [d.split("=", 1)[1].strip().lower() for d in directives if d.startswith("bevy_render::renderer=") and "=" in d]
+        if not renderer_lvls or renderer_lvls[-1] not in ("info", "debug", "trace"):
+            kept_d = [d for d in directives if not d.startswith("bevy_render::renderer=")]
+            kept_d.append("bevy_render::renderer=info")
+            env["RUST_LOG"] = ",".join(kept_d)
+
+    if mode == "bevy-lavapipe":
+        env["LP_NUM_THREADS"] = str(_effective_nproc())
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        env["WGPU_BACKEND"] = "vulkan"
+        lvp_icd = _find_lavapipe_icd()
+        if lvp_icd:
+            env["VK_DRIVER_FILES"] = lvp_icd
+            env["VK_ICD_FILENAMES"] = lvp_icd
+    elif mode == "bevy-vulkan":
+        env["WGPU_BACKEND"] = "vulkan"
+        env["WGPU_POWER_PREFERENCE"] = "high"
+        hw_icd = os.environ.get("WB_HW_VULKAN_ICD")
+        if hw_icd and os.path.isfile(hw_icd):
+            env["VK_DRIVER_FILES"] = hw_icd
+            env["VK_ICD_FILENAMES"] = hw_icd
+    return env
+
+
+def cmd_cargo(sub: str, argv: List[str]) -> int:
+    cargo = shutil.which("cargo")
+    if not cargo:
+        print("wb-run: cargo not found on PATH", file=sys.stderr)
+        return 1
+    try:
+        timeout_s, rest = _split_timeout(argv, strip_leading_dashdash=False)
+    except ValueError as exc:
+        print(f"wb-run {sub}: {exc}", file=sys.stderr)
+        return 2
+    cargo_sub = "test" if sub == "cargo-test" else "clippy"
+    try:
+        log_fd, log_path = _open_exclusive_log_fd(sub)
+    except OSError as exc:
+        print(f"wb-run {sub}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        t0 = time.monotonic()
+        rc, timed_out = run_process_group_to_log([cargo, cargo_sub] + rest, dict(os.environ), timeout_s, log_path, log_fd=log_fd)
+        elapsed = time.monotonic() - t0
+        kept, totals, tail, kept_total = filter_cargo_lines(_iter_log_lines(log_fd))
+    finally:
+        os.close(log_fd)
+    if rc != 0 and not kept:
+        kept = tail
+        kept_total = len(tail)
+    for ln in kept:
+        print(ln)
+    if kept_total > len(kept):
+        print(f"... ({kept_total - len(kept)} more diagnostic lines in {log_path})")
+
+    summary_bits = ""
+    if sub == "cargo-test" and totals["suites"] > 0:
+        print(
+            f"test totals: {totals['passed']} passed; {totals['failed']} failed; "
+            f"{totals['ignored']} ignored ({totals['suites']} suite(s))"
+        )
+        summary_bits = (
+            f" suites={totals['suites']} passed={totals['passed']} "
+            f"failed={totals['failed']} ignored={totals['ignored']}"
+        )
+    to_bit = " timeout=true" if timed_out else ""
+    print(f"RESULT: {sub} exit={rc}{summary_bits} elapsed={elapsed:.1f}s{to_bit} full_log={log_path}")
+    return rc
+
+
+def cmd_bevy(mode: str, argv: List[str]) -> int:
+    try:
+        timeout_s, rest = _split_timeout(argv, strip_leading_dashdash=True)
+    except ValueError as exc:
+        print(f"wb-run {mode}: {exc}", file=sys.stderr)
+        return 2
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        print(f"Usage: wb-run {mode} [--timeout SEC] -- <cmd...>", file=sys.stderr)
+        return 2
+    child_env = prepare_bevy_env(mode)
+    try:
+        log_fd, log_path = _open_exclusive_log_fd(mode)
+    except OSError as exc:
+        print(f"wb-run {mode}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        t0 = time.monotonic()
+        try:
+            rc, timed_out = run_process_group_to_log(rest, child_env, timeout_s, log_path, log_fd=log_fd)
+        except OSError as exc:
+            print(f"wb-run {mode}: failed launching {rest[0]!r}: {exc}", file=sys.stderr)
+            return 1
+        elapsed = time.monotonic() - t0
+
+        if timed_out:
+            print(f"[TIMEOUT] Killed process group after {timeout_s}s (full_log={log_path})")
+            return 124
+
+        records = extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(log_fd))
+        verified, banner = verify_adapter_records(mode, records)
+        print(banner)
+
+        ordinary_lines: List[str] = []
+        critical_lines: deque = deque(maxlen=40)
+        kept_total = 0
+        tail = deque(maxlen=30)
+        panic_follow = 0
+        crit_rx = re.compile(r"(FAIL|ERROR|panic|panicked at|thread\s+'|Traceback)", re.IGNORECASE)
+        for raw_ln in _iter_log_lines(log_fd):
+            clean = ANSI_RX.sub("", raw_ln)
+            tail.append(clean)
+            is_crit = bool(crit_rx.search(clean))
+            if is_crit:
+                panic_follow = 12
+            elif panic_follow > 0 and clean.strip():
+                is_crit = True
+                panic_follow -= 1
+            else:
+                panic_follow = 0
+
+            if is_crit:
+                kept_total += 1
+                critical_lines.append(clean)
+            elif _BEVY_KEEP_RX.search(clean):
+                kept_total += 1
+                if len(ordinary_lines) < MAX_PRINT_LINES:
+                    ordinary_lines.append(clean)
+    finally:
+        os.close(log_fd)
+
+    crit_list = list(critical_lines)
+    kept = ordinary_lines[:max(0, MAX_PRINT_LINES - len(crit_list))] + crit_list
+    if (rc != 0 or not verified) and not kept:
+        kept = list(tail)
+        kept_total = len(kept)
+    for ln in kept:
+        print(ln)
+    if kept_total > len(kept):
+        print(f"... ({kept_total - len(kept)} more lines in {log_path})")
+
+    final_rc = rc if rc != 0 else (0 if verified else 2)
+    print(f"RESULT: {mode} exit={final_rc} cmd_exit={rc} verified={str(verified).lower()} elapsed={elapsed:.1f}s full_log={log_path}")
+    return final_rc
+
+
+def main(argv: List[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    sub = argv[0]
+    if sub in ("cargo-test", "clippy"):
+        return cmd_cargo(sub, argv[1:])
+    if sub in ("bevy-lavapipe", "bevy-vulkan"):
+        return cmd_bevy(sub, argv[1:])
+    print(f"wb-run: unknown subcommand {sub!r} (expected cargo-test, clippy, bevy-lavapipe, or bevy-vulkan)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

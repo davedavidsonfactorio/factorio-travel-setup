@@ -18,7 +18,9 @@ for p in (
     os.path.expanduser("~/.local/share/factorio-workbench/lib"),
     os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
 ):
-    if os.path.isdir(p) and p not in sys.path:
+    if os.path.isdir(p):
+        if p in sys.path:
+            sys.path.remove(p)
         sys.path.insert(0, p)
 
 import wbconf
@@ -60,7 +62,7 @@ def _locked(state, session):
 
 
 def decide(event, cfg, state, now):
-    if event.get("headless"):
+    if os.environ.get("WB_REVIEW_SANDBOX") == "1" or event.get("headless"):
         return None
     ev = event.get("event")
     if ev == "prompt":
@@ -72,9 +74,26 @@ def decide(event, cfg, state, now):
     if not raw.strip():
         return None
 
-    mem_dir = wbconf.memory_dir(cfg)
-    if not os.path.isdir(mem_dir):
+    eff_cwd = event.get("cwd") or os.getcwd()
+    active_proj = wbmemory.canonical_project_id(eff_cwd)
+    if not active_proj:
         return None
+
+    mem_dir = wbconf.memory_dir(cfg)
+    try:
+        wbconf.validate_private_memory_dir(mem_dir, cfg)
+        wbconf.validate_private_memory_dir(state, cfg)
+    except ValueError:
+        return None
+    if not os.path.isdir(mem_dir) or os.path.islink(mem_dir):
+        return None
+    try:
+        wbconf.ensure_private_dir_0700(mem_dir, cfg)
+        wbconf.ensure_private_dir_0700(state, cfg)
+    except (OSError, ValueError):
+        return None
+
+    allow_untagged = (os.environ.get("WB_ALLOW_UNTAGGED_MEMORIES") == "1") or bool(cfg.get("allow_untagged_legacy_memories"))
 
     session = _session(event)
     with _locked(state, session):
@@ -82,7 +101,8 @@ def decide(event, cfg, state, now):
         path = os.path.join(state, session + ".json")
         already = _read_state(path)
         cache_path = os.path.join(state, "fts-cache.sqlite")
-        memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
+        all_memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
+        memories = wbmemory.filter_for_project(all_memories, active_proj, allow_untagged_legacy=allow_untagged)
         try:
             if not memories:
                 return None
@@ -143,7 +163,13 @@ def decide(event, cfg, state, now):
 
 
 def handle(event):
-    return decide(event, wbconf.load(), wbconf.state_dir("memory-inject"), datetime.datetime.now())
+    cfg = wbconf.load()
+    cand_state = os.path.join(wbconf.state_root(), "memory-inject")
+    try:
+        wbconf.validate_private_memory_dir(cand_state, cfg)
+    except ValueError:
+        return None
+    return decide(event, cfg, wbconf.state_dir("memory-inject"), datetime.datetime.now())
 
 
 if __name__ == "__main__":
