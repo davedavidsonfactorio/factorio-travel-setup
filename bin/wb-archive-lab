@@ -150,7 +150,7 @@ def _snapshot_existing_dir_inventory(dir_fd:int,rel_prefix:str="")->Dict[str,Tup
      if not b:break
      h.update(b)
    finally:os.close(ffd)
-   snap[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,h.hexdigest())
+   snap[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,h.hexdigest(),bool(st.st_mode&0o111))
   else:snap[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,str(st.st_mtime_ns))
  return snap
 def _open_or_create_nofollow_chain(base_real:str,rel_parts:List[str])->int:
@@ -188,7 +188,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
     exp_rec=expected_inv.get(rel_c)
     if exp_rec is None or exp_rec[0]!=cfmt or exp_rec[1]!=cst.st_dev or exp_rec[2]!=cst.st_ino:return False
     if stat.S_ISREG(cst.st_mode):
-     if exp_rec[3]!=cst.st_size:return False
+     if exp_rec[3]!=cst.st_size or(len(exp_rec)>=6 and exp_rec[5]!=bool(cst.st_mode&0o111)):return False
      rfd_c=os.open(nm,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0),dir_fd=dfd);hc=hashlib.sha256()
      try:
       while True:
@@ -373,13 +373,13 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
     if not mpub:
      try:os.unlink(mtmp_nm,dir_fd=stage_dir_fd)
      except OSError:pass
-   expected_staged_inv=_snapshot_existing_dir_inventory(stage_dir_fd);expected_reg_files={k:(v[0],v[1])for k,v in first_pass_meta.items()};expected_reg_files["ARCHIVE_MANIFEST.json"]=(manifest_sha,len(manifest_bytes));seen_staged_regs=set()
+   expected_staged_inv=_snapshot_existing_dir_inventory(stage_dir_fd);expected_reg_files={k:(v[0],v[1],bool(v[2]))for k,v in first_pass_meta.items()};expected_reg_files["ARCHIVE_MANIFEST.json"]=(manifest_sha,len(manifest_bytes),False);seen_staged_regs=set()
    for s_rel,s_rec in expected_staged_inv.items():
     s_fmt=s_rec[0]
     if s_fmt==stat.S_IFDIR:continue
     if s_fmt!=stat.S_IFREG or s_rel not in expected_reg_files:preserve_stage_on_err=True;raise _ConcurrentMutationError(f"unexpected entry appeared in staging directory: {s_rel}")
-    exp_s_sha,exp_s_len=expected_reg_files[s_rel]
-    if s_rec[3]!=exp_s_len or s_rec[4]!=exp_s_sha:preserve_stage_on_err=True;raise _ConcurrentMutationError(f"staged file digest mismatch during staging: {s_rel}")
+    exp_s_sha,exp_s_len,exp_s_exec=expected_reg_files[s_rel]
+    if s_rec[3]!=exp_s_len or s_rec[4]!=exp_s_sha or s_rec[5]!=exp_s_exec:preserve_stage_on_err=True;raise _ConcurrentMutationError(f"staged file digest or permission mismatch during staging: {s_rel}")
     seen_staged_regs.add(s_rel)
    if seen_staged_regs!=set(expected_reg_files):raise _ConcurrentMutationError("staged directory missing expected files")
    for walk_root,_wdirs,_wfiles in os.walk(stage_dir,topdown=False):wbconf.fsync_dir(walk_root,strict=True)

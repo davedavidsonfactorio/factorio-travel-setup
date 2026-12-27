@@ -1239,22 +1239,32 @@ def clean_dev_caches(
                     locked_tx = True
             if locked_tx and os.path.lexists(tx_pending):
                 check_now = time.time() if now is None else max(now, time.time())
-                st_tx = tx_pending.lstat()
-                stale_tx = tx_pending.is_symlink()
-                if not stale_tx and tx_pending.is_file():
+                tx_wal = tx_dir / "journal.jsonl"
+                stale_tx = False
+                if tx_pending.is_symlink() or not tx_pending.is_file() or os.path.lexists(tx_wal):
+                    if tx_pending.is_symlink() or not tx_pending.is_file():
+                        errors.append(f"preserved non-regular install recovery bundle: {tx_pending}")
+                else:
                     try:
+                        st_tx = tx_pending.lstat()
                         tx_doc = json.loads(tx_pending.read_text(encoding="utf-8"))
-                        tx_ts = float(tx_doc.get("ts") or 0.0) if isinstance(tx_doc, dict) else 0.0
-                        if isinstance(tx_doc, dict) and tx_doc.get("rollback_incomplete") is True:
-                            stale_tx = False
-                        elif not isinstance(tx_doc, dict) or not str(tx_doc.get("tx_id") or "").strip() or (check_now - tx_ts > 300.0):
-                            stale_tx = True
-                    except (OSError, ValueError, TypeError):
-                        stale_tx = True
-                elif not stale_tx:
-                    stale_tx = (check_now - st_tx.st_mtime > 300.0)
+                        if (
+                            not isinstance(tx_doc, dict)
+                            or not str(tx_doc.get("tx_id") or "").strip()
+                            or "ts" not in tx_doc
+                            or ("snapshot" in tx_doc and not isinstance(tx_doc["snapshot"], dict))
+                        ):
+                            errors.append(f"preserved malformed install recovery bundle: {tx_pending}")
+                        else:
+                            tx_ts = float(tx_doc["ts"])
+                            if tx_doc.get("rollback_incomplete") is True or tx_doc.get("install_in_progress") is True:
+                                stale_tx = False
+                            elif tx_ts > 0.0 and (check_now - tx_ts > 300.0):
+                                stale_tx = True
+                    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+                        errors.append(f"preserved unreadable or damaged install recovery bundle {tx_pending}: {exc}")
                 if stale_tx:
-                    sz_tx = 0 if tx_pending.is_symlink() else st_tx.st_size
+                    sz_tx = st_tx.st_size
                     if not dry_run:
                         tx_pending.unlink(missing_ok=True)
                     freed_bytes += sz_tx

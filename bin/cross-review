@@ -187,121 +187,95 @@ def check_secrets(label: str, text: str) -> Optional[str]:
 
 
 def _detect_image_format(header: bytes) -> Optional[str]:
-    if header.startswith(b"\x89PNG\r\n\x1a\n"):
-        return ".png"
-    if header.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
-        return ".webp"
-    if header.startswith((b"GIF87a", b"GIF89a")):
-        return ".gif"
-    return None
+ if header.startswith(b'\x89PNG\r\n\x1a\n'):
+  return '.png'
+ if header.startswith(b'\xff\xd8\xff'):
+  return '.jpg'
+ if len(header) >= 12 and header[:4] == b'RIFF' and (header[8:12] == b'WEBP'):
+  return '.webp'
+ if header.startswith((b'GIF87a', b'GIF89a')):
+  return '.gif'
+ return None
 
 
 def prepare_visual_attachments(refs: List[str], images: List[str]) -> Tuple[List[VisualAttachment], str]:
-    """Validate regular non-symlink image files and return ordered sandbox attachments + prompt header."""
-    if not images:
-        raise ValueError("--kind visual requires at least one --image <candidate.png>")
-    ordered_inputs: List[Tuple[str, str]] = [("REFERENCE", r) for r in refs] + [("CANDIDATE", c) for c in images]
-    attachments: List[VisualAttachment] = []
-    manifest_lines = [
-        "Attached images in your current working directory (in attachment order):",
-    ]
-    for idx, (role, raw_path) in enumerate(ordered_inputs, 1):
-        expanded = os.path.expanduser(raw_path)
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        try:
-            st_pre = os.lstat(expanded)
-            if stat.S_ISLNK(st_pre.st_mode):
-                raise ValueError(f"refused symlinked {role.lower()} image: {raw_path}")
-            if not stat.S_ISREG(st_pre.st_mode):
-                raise ValueError(f"refused non-regular {role.lower()} image: {raw_path}")
-            fd = os.open(expanded, open_flags)
-        except ValueError:
-            raise
-        except OSError as exc:
-            raise ValueError(f"cannot open {role.lower()} image {raw_path!r}: {exc}") from exc
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise ValueError(f"refused non-regular {role.lower()} image: {raw_path}")
-            if st.st_size <= 0:
-                raise ValueError(f"refused empty {role.lower()} image: {raw_path}")
-            if st.st_size > MAX_IMAGE_BYTES:
-                raise ValueError(
-                    f"refused oversized {role.lower()} image {raw_path} ({st.st_size} bytes > {MAX_IMAGE_BYTES} byte limit)"
-                )
-            chunks: List[bytes] = []
-            read_total = 0
-            while True:
-                buf = os.read(fd, 1024 * 1024)
-                if not buf:
-                    break
-                read_total += len(buf)
-                if read_total > MAX_IMAGE_BYTES:
-                    raise ValueError(f"refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)")
-                chunks.append(buf)
-            img_bytes = b"".join(chunks)
-        finally:
-            os.close(fd)
-        if not img_bytes:
-            raise ValueError(f"refused empty {role.lower()} image: {raw_path}")
-        detected_ext = _detect_image_format(img_bytes[:16])
-        if not detected_ext:
-            raise ValueError(f"refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)")
-        base_name = os.path.basename(expanded)
-        for sec_lbl, sec_txt in (
-            (f"{role.lower()} image path", raw_path),
-            (f"{role.lower()} image filename", base_name),
-            (f"{role.lower()} image metadata", img_bytes.decode("latin-1")),
-        ):
-            sec_err = check_secrets(sec_lbl, sec_txt)
-            if sec_err:
-                raise _SecretDetectedError(sec_err)
-        _stem, orig_ext = os.path.splitext(base_name)
-        ext_low = orig_ext.lower()
-        if ext_low in (".jpg", ".jpeg") and detected_ext == ".jpg":
-            final_ext = ext_low
-        else:
-            final_ext = detected_ext
-        sandbox_name = f"{idx:02d}_{role}{final_ext}"
-        attachments.append((role, img_bytes, sandbox_name))
-        manifest_lines.append(f"- `{sandbox_name}` -> **{role}**")
-
-    manifest_lines.extend([
-        "",
-        "Evaluate the CANDIDATE image(s) rigorously on:",
-        "1. Value distribution (overall luma distribution, highlight blowout, crushed shadow massing).",
-        "2. Silhouette clarity & material/layer separation at gameplay read distance.",
-        "3. HUD occlusion, text contrast, overlap, or framing collisions.",
-        "4. Reference parity against every attached REFERENCE image (if REFERENCE attachments are present).",
-    ])
-    return attachments, NL.join(manifest_lines)
+ if not images:
+  raise ValueError('--kind visual requires at least one --image <candidate.png>')
+ ordered_inputs: List[Tuple[str, str]] = [('REFERENCE', r) for r in refs] + [('CANDIDATE', c) for c in images];attachments: List[VisualAttachment] = [];manifest_lines = ['Attached images in your current working directory (in attachment order):']
+ for idx, (role, raw_path) in enumerate(ordered_inputs, 1):
+  expanded = os.path.expanduser(raw_path);open_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+  try:
+   st_pre = os.lstat(expanded)
+   if stat.S_ISLNK(st_pre.st_mode):
+    raise ValueError(f'refused symlinked {role.lower()} image: {raw_path}')
+   if not stat.S_ISREG(st_pre.st_mode):
+    raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
+   fd = os.open(expanded, open_flags)
+  except ValueError:
+   raise
+  except OSError as exc:
+   raise ValueError(f'cannot open {role.lower()} image {raw_path!r}: {exc}') from exc
+  try:
+   st = os.fstat(fd)
+   if not stat.S_ISREG(st.st_mode):
+    raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
+   if st.st_size <= 0:
+    raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
+   if st.st_size > MAX_IMAGE_BYTES:
+    raise ValueError(f'refused oversized {role.lower()} image {raw_path} ({st.st_size} bytes > {MAX_IMAGE_BYTES} byte limit)')
+   chunks: List[bytes] = [];read_total = 0
+   while True:
+    buf = os.read(fd, 1024 * 1024)
+    if not buf:
+     break
+    read_total += len(buf)
+    if read_total > MAX_IMAGE_BYTES:
+     raise ValueError(f'refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)')
+    chunks.append(buf)
+   img_bytes = b''.join(chunks)
+  finally:
+   os.close(fd)
+  if not img_bytes:
+   raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
+  detected_ext = _detect_image_format(img_bytes[:16])
+  if not detected_ext:
+   raise ValueError(f'refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)')
+  base_name = os.path.basename(expanded)
+  for sec_lbl, sec_txt in ((f'{role.lower()} image path', raw_path), (f'{role.lower()} image filename', base_name), (f'{role.lower()} image metadata', img_bytes.decode('latin-1'))):
+   sec_err = check_secrets(sec_lbl, sec_txt)
+   if sec_err:
+    raise _SecretDetectedError(sec_err)
+  _stem, orig_ext = os.path.splitext(base_name);ext_low = orig_ext.lower()
+  if ext_low in ('.jpg', '.jpeg') and detected_ext == '.jpg':
+   final_ext = ext_low
+  else:
+   final_ext = detected_ext
+  sandbox_name = f'{idx:02d}_{role}{final_ext}';attachments.append((role, img_bytes, sandbox_name));manifest_lines.append(f'- `{sandbox_name}` -> **{role}**')
+ manifest_lines.extend(['', 'Evaluate the CANDIDATE image(s) rigorously on:', '1. Value distribution (overall luma distribution, highlight blowout, crushed shadow massing).', '2. Silhouette clarity & material/layer separation at gameplay read distance.', '3. HUD occlusion, text contrast, overlap, or framing collisions.', '4. Reference parity against every attached REFERENCE image (if REFERENCE attachments are present).']);return (attachments, NL.join(manifest_lines))
 
 
 def reviewer_pool_key(label: str, harness: str, model: Optional[str]) -> Tuple[str, str, str]:
-    """Return `(provider, quota_pool, 'provider:quota_pool')` so `agy:claude_gpt` never suppresses `agy:gemini`."""
-    m = (model or "").strip().lower()
-    if harness == "antigravity":
-        if label == "opus" or any(k in m for k in ("claude", "opus", "sonnet", "haiku", "gpt")):
-            return "agy", "claude_gpt", "agy:claude_gpt"
-        return "agy", "gemini", "agy:gemini"
-    if harness == "codex":
-        return "codex", "chatgpt", "codex:chatgpt"
-    if harness == "claude":
-        return "claude", "anthropic", "claude:anthropic"
-    if harness == "gemini":
-        return "gemini", "google", "gemini:google"
-    return harness, "default", f"{harness}:default"
+ m = (model or '').strip().lower()
+ if harness == 'antigravity':
+  if label == 'opus' or any((k in m for k in ('claude', 'opus', 'sonnet', 'haiku', 'gpt'))):
+   return ('agy', 'claude_gpt', 'agy:claude_gpt')
+  return ('agy', 'gemini', 'agy:gemini')
+ if harness == 'codex':
+  return ('codex', 'chatgpt', 'codex:chatgpt')
+ if harness == 'claude':
+  return ('claude', 'anthropic', 'claude:anthropic')
+ if harness == 'gemini':
+  return ('gemini', 'google', 'gemini:google')
+ return (harness, 'default', f'{harness}:default')
 
 
 def target_reviewer_family(label: str, harness: str, model: Optional[str]) -> str:
-    m = (model or "").strip().lower()
-    if harness == "codex" or "gpt" in m:
-        return "gpt"
-    if harness == "claude" or label == "opus" or any(k in m for k in ("claude", "opus", "sonnet", "haiku")):
-        return "claude"
-    return "gemini"
+ m = (model or '').strip().lower()
+ if harness == 'codex' or 'gpt' in m:
+  return 'gpt'
+ if harness == 'claude' or label == 'opus' or any((k in m for k in ('claude', 'opus', 'sonnet', 'haiku'))):
+  return 'claude'
+ return 'gemini'
 
 
 def _detect_agy_settings_family(env: dict) -> str:
@@ -324,25 +298,20 @@ def _detect_agy_settings_family(env: dict) -> str:
     return ""
 
 
-def detect_author_family(
-    author_family: Optional[str],
-    env: dict,
-    cfg: Optional[dict] = None,
-) -> str:
-    loaded = cfg if cfg is not None else wbconf.load()
-    explicit = str(author_family or env.get("WB_AUTHOR_FAMILY") or loaded.get("author_family") or "").strip().lower()
-    if explicit in ("gemini", "claude", "gpt"):
-        return explicit
-    if any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_SANDBOX", "CODEX_CI")):
-        return "gpt"
-    if env.get("CLAUDECODE") == "1":
-        return "claude"
-    if env.get("GEMINI_CLI") == "1":
-        return "gemini"
-    agy_fam = _detect_agy_settings_family(env)
-    if agy_fam in ("claude", "gpt", "gemini"):
-        return agy_fam
-    return "gemini"
+def detect_author_family(author_family: Optional[str], env: dict, cfg: Optional[dict]=None) -> str:
+ loaded = cfg if cfg is not None else wbconf.load();explicit = str(author_family or env.get('WB_AUTHOR_FAMILY') or loaded.get('author_family') or '').strip().lower()
+ if explicit in ('gemini', 'claude', 'gpt'):
+  return explicit
+ if any((env.get(k) for k in ('CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'CODEX_SANDBOX', 'CODEX_CI'))):
+  return 'gpt'
+ if env.get('CLAUDECODE') == '1':
+  return 'claude'
+ if env.get('GEMINI_CLI') == '1':
+  return 'gemini'
+ agy_fam = _detect_agy_settings_family(env)
+ if agy_fam in ('claude', 'gpt', 'gemini'):
+  return agy_fam
+ return 'gemini'
 
 
 def pick_reviewer(explicit: Optional[str], env: dict, cfg: Optional[dict] = None) -> str:
@@ -429,24 +398,20 @@ def pick_reviewers(
 
 
 def build_prompt_checked(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> Tuple[str, bool]:
-    chunks = [
-        SYSTEM_PROMPT,
-        NL + "---" + NL + f"Review kind: {args.kind} (round {args.round})",
-        f"Goal: {args.goal}",
-    ]
-    if args.notes:
-        with open(os.path.expanduser(args.notes), encoding="utf-8", errors="replace") as f:
-            notes = f.read()
-        err = check_secrets(args.notes, notes)
-        if err:
-            raise ValueError(err)
-        chunks.append(NL + f"## Notes from previous round ({args.notes})" + NL + notes)
-    for label, text in parts:
-        chunks.append(NL + f"## {label}" + NL + text)
-    full = NL.join(chunks)
-    if len(full) > MAX_CHARS:
-        return full[:MAX_CHARS] + NL + NL + f"... [truncated at {MAX_CHARS // 1000}k chars]", True
-    return full, False
+ chunks = [SYSTEM_PROMPT, NL + '---' + NL + f'Review kind: {args.kind} (round {args.round})', f'Goal: {args.goal}']
+ if args.notes:
+  with open(os.path.expanduser(args.notes), encoding='utf-8', errors='replace') as f:
+   notes = f.read()
+  err = check_secrets(args.notes, notes)
+  if err:
+   raise ValueError(err)
+  chunks.append(NL + f'## Notes from previous round ({args.notes})' + NL + notes)
+ for label, text in parts:
+  chunks.append(NL + f'## {label}' + NL + text)
+ full = NL.join(chunks)
+ if len(full) > MAX_CHARS:
+  return (full[:MAX_CHARS] + NL + NL + f'... [truncated at {MAX_CHARS // 1000}k chars]', True)
+ return (full, False)
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -460,32 +425,23 @@ GIT_EMPTY_TREE_OID = GIT_EMPTY_TREE_SHA1
 GIT_ZERO_OID = "0" * 40
 
 
-def _repo_empty_tree_and_zero_oid(repo: str, sample_oid: str = "") -> Tuple[str, str]:
-    """Derive repository-format empty-tree OID and matching-width zero OID (supporting both SHA-1 and SHA-256 Git repos)."""
-    try:
-        r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "hash-object", "-t", "tree", "/dev/null"],
-            capture_output=True, text=True, env=_git_no_replace_env(), timeout=5,
-        )
-        et = r.stdout.strip()
-        if r.returncode == 0 and len(et) in (40, 64):
-            return et, ("0" * len(et))
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if len(sample_oid) == 64:
-        return GIT_EMPTY_TREE_SHA256, ("0" * 64)
-    return GIT_EMPTY_TREE_SHA1, ("0" * 40)
+def _repo_empty_tree_and_zero_oid(repo: str, sample_oid: str='') -> Tuple[str, str]:
+ try:
+  r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'hash-object', '-t', 'tree', '/dev/null'], capture_output=True, text=True, env=_git_no_replace_env(), timeout=5);et = r.stdout.strip()
+  if r.returncode == 0 and len(et) in (40, 64):
+   return (et, '0' * len(et))
+ except (OSError, subprocess.SubprocessError):
+  pass
+ if len(sample_oid) == 64:
+  return (GIT_EMPTY_TREE_SHA256, '0' * 64)
+ return (GIT_EMPTY_TREE_SHA1, '0' * 40)
 
 
 def _git_no_replace_env() -> dict:
-    env = dict(os.environ)
-    env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    env["LC_ALL"] = "C"
-    env["LANG"] = "C"
-    env.pop("LANGUAGE", None)
-    for k in ("GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
-        env.pop(k, None)
-    return env
+ env = dict(os.environ);env['GIT_NO_REPLACE_OBJECTS'] = '1';env['LC_ALL'] = 'C';env['LANG'] = 'C';env.pop('LANGUAGE', None)
+ for k in ('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'):
+  env.pop(k, None)
+ return env
 
 
 def resolve_diff_range(repo: str, diff_range: str) -> str:
@@ -524,16 +480,13 @@ def resolve_diff_range(repo: str, diff_range: str) -> str:
 
 
 def _resolve_commit_oid(repo: str, rev: str) -> str:
-    clean_rev = (rev or "").strip()
-    if not clean_rev or clean_rev.startswith("-"):
-        raise ValueError(f"invalid commit revision: {rev!r}")
-    r = subprocess.run(
-        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{clean_rev}^{{commit}}"],
-        capture_output=True, text=True, env=_git_no_replace_env(), timeout=10,
-    )
-    if r.returncode != 0 or not r.stdout.strip():
-        raise RuntimeError(f"cannot resolve commit {rev!r} in {repo}")
-    return r.stdout.strip()
+ clean_rev = (rev or '').strip()
+ if not clean_rev or clean_rev.startswith('-'):
+  raise ValueError(f'invalid commit revision: {rev!r}')
+ r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{clean_rev}^{{commit}}'], capture_output=True, text=True, env=_git_no_replace_env(), timeout=10)
+ if r.returncode != 0 or not r.stdout.strip():
+  raise RuntimeError(f'cannot resolve commit {rev!r} in {repo}')
+ return r.stdout.strip()
 
 
 _REVIEWABLE_SOURCE_EXTS = frozenset((
@@ -556,885 +509,554 @@ _BINARY_SIG_SIDECAR_EXTS = (".sig", ".gpg", ".pgp", ".ots", ".der", ".p7s", ".cm
 
 
 def _is_reviewable_source_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
-    bname = os.path.basename(norm)
-    blow = bname.lower()
-    if blow.endswith(_BINARY_SIG_SIDECAR_EXTS):
-        return False
-    _stem, ext = os.path.splitext(blow)
-    if ext in _REVIEWABLE_SOURCE_EXTS or ext in (".asc", ".minisig", ".pem"):
-        return True
-    if blow in _REVIEWABLE_SOURCE_BASENAMES or blow.startswith("sha256sums") or bname.startswith("."):
-        return True
-    if not ext and norm.startswith(_REVIEWABLE_SCRIPT_PREFIXES):
-        return True
-    return False
+ norm = rel_path.replace('\\', '/')
+ while norm.startswith('./'):
+  norm = norm[2:]
+ bname = os.path.basename(norm);blow = bname.lower()
+ if blow.endswith(_BINARY_SIG_SIDECAR_EXTS):
+  return False
+ _stem, ext = os.path.splitext(blow)
+ if ext in _REVIEWABLE_SOURCE_EXTS or ext in ('.asc', '.minisig', '.pem'):
+  return True
+ if blow in _REVIEWABLE_SOURCE_BASENAMES or blow.startswith('sha256sums') or bname.startswith('.'):
+  return True
+ if not ext and norm.startswith(_REVIEWABLE_SCRIPT_PREFIXES):
+  return True
+ return False
 
 
-def _classify_textual_blobs_batch(
-    diff_root: str,
-    oids: List[str],
-    nr_env: dict,
-    timeout_s: float = 15.0,
-) -> Dict[str, Optional[bool]]:
-    """Classify regular blob OIDs via batched `git cat-file --batch` under a shared monotonic `selectors` deadline.
+def _classify_single_blob_prefix(diff_root: str, oid: str, nr_env: dict, deadline_mono: float, sample_bytes: int=65536) -> Tuple[Optional[bool], bool]:
+ proc: Optional[subprocess.Popen] = None;sel: Optional[selectors.BaseSelector] = None
+ try:
+  if deadline_mono - time.monotonic() <= 0:
+   return (None, False)
+  proc = subprocess.Popen(['git', '--no-replace-objects', '-C', diff_root, 'cat-file', 'blob', oid], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=nr_env);assert proc.stdout is not None;out_fd = proc.stdout.fileno();sel = selectors.DefaultSelector();sel.register(out_fd, selectors.EVENT_READ);buf = bytearray()
+  while len(buf) < sample_bytes:
+   rem = deadline_mono - time.monotonic()
+   if rem <= 0:
+    return (None, False)
+   if not sel.select(min(0.25, rem)):
+    continue
+   chunk = os.read(out_fd, sample_bytes - len(buf))
+   if not chunk:
+    break
+   buf.extend(chunk)
+  if not buf:
+   rc = proc.wait(timeout=max(0.2, deadline_mono - time.monotonic()));return (None, True) if rc == 0 else (None, False)
+  return (bool(buf.startswith(b'#!') or b'\x00' not in buf), True)
+ except (OSError, subprocess.SubprocessError, TimeoutError):
+  return (None, False)
+ finally:
+  if sel is not None:
+   try:
+    sel.close()
+   except OSError:
+    pass
+  if proc is not None:
+   if proc.stdout is not None:
+    try:
+     proc.stdout.close()
+    except OSError:
+     pass
+   if proc.poll() is None:
+    try:
+     proc.kill();proc.wait(timeout=1)
+    except (OSError, subprocess.SubprocessError):
+     pass
 
-    Returns `{oid: True (non-empty textual) | False (non-empty binary) | None (empty blob)}`.
-    """
-    unique_oids = list(dict.fromkeys(o for o in oids if o and not re.fullmatch(r"0+", o)))
-    if not unique_oids:
-        return {}
-    deadline_mono = time.monotonic() + max(1.0, timeout_s)
-    results: Dict[str, Optional[bool]] = {}
-    idx = 0
-    while idx < len(unique_oids):
-        proc: Optional[subprocess.Popen] = None
-        sel_r: Optional[selectors.BaseSelector] = None
-        sel_w: Optional[selectors.BaseSelector] = None
-        try:
-            proc = subprocess.Popen(
-                ["git", "--no-replace-objects", "-C", diff_root, "cat-file", "--batch"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                env=nr_env,
-            )
-            assert proc.stdin is not None and proc.stdout is not None
-            in_fd = proc.stdin.fileno()
-            out_fd = proc.stdout.fileno()
-            sel_r = selectors.DefaultSelector()
-            sel_r.register(out_fd, selectors.EVENT_READ)
-            sel_w = selectors.DefaultSelector()
-            sel_w.register(in_fd, selectors.EVENT_WRITE)
-            leftover = bytearray()
 
-            def _write_oid(oid_s: str) -> None:
-                data_b = (oid_s + "\n").encode("ascii")
-                off = 0
-                while off < len(data_b):
-                    rem_w = deadline_mono - time.monotonic()
-                    if rem_w <= 0:
-                        raise TimeoutError("blob classification timed out")
-                    if not sel_w.select(min(0.25, rem_w)):
-                        continue
-                    nw = os.write(in_fd, data_b[off:])
-                    if nw <= 0:
-                        raise OSError("broken pipe to git cat-file --batch")
-                    off += nw
-
-            def _read_header() -> str:
-                while True:
-                    nl_p = leftover.find(b"\n")
-                    if nl_p >= 0:
-                        hb = bytes(leftover[:nl_p])
-                        del leftover[:nl_p + 1]
-                        return hb.decode("ascii", errors="replace")
-                    rem_r = deadline_mono - time.monotonic()
-                    if rem_r <= 0:
-                        raise TimeoutError("blob classification timed out")
-                    if not sel_r.select(min(0.25, rem_r)):
-                        continue
-                    chunk = os.read(out_fd, 65536)
-                    if not chunk:
-                        raise EOFError("unexpected EOF from git cat-file --batch")
-                    leftover.extend(chunk)
-
-            def _pull_n(nbytes: int) -> bytes:
-                if len(leftover) >= nbytes:
-                    out_b = bytes(leftover[:nbytes])
-                    del leftover[:nbytes]
-                    return out_b
-                parts_b = [bytes(leftover)]
-                need = nbytes - len(leftover)
-                leftover.clear()
-                while need > 0:
-                    rem_r = deadline_mono - time.monotonic()
-                    if rem_r <= 0:
-                        raise TimeoutError("blob classification timed out")
-                    if not sel_r.select(min(0.25, rem_r)):
-                        continue
-                    chunk = os.read(out_fd, min(262144, need))
-                    if not chunk:
-                        raise EOFError("unexpected EOF from git cat-file --batch")
-                    parts_b.append(chunk)
-                    need -= len(chunk)
-                return b"".join(parts_b)
-
-            while idx < len(unique_oids):
-                cur_oid = unique_oids[idx]
-                _write_oid(cur_oid)
-                hdr_parts = _read_header().strip().split()
-                if len(hdr_parts) < 3 or hdr_parts[1] != "blob" or not hdr_parts[2].isdigit():
-                    results[cur_oid] = True
-                    idx += 1
-                    continue
-                bsize = int(hdr_parts[2])
-                sample_len = min(65536, bsize)
-                sample = _pull_n(sample_len) if sample_len > 0 else b""
-                if not sample:
-                    results[cur_oid] = None
-                else:
-                    results[cur_oid] = bool(sample.startswith(b"#!") or (b"\x00" not in sample))
-                idx += 1
-                rem_drain = (bsize - sample_len) + 1
-                while rem_drain > 0:
-                    step = min(1048576, rem_drain)
-                    _ = _pull_n(step)
-                    rem_drain -= step
-        except (OSError, subprocess.SubprocessError, TimeoutError, EOFError):
-            while idx < len(unique_oids):
-                results[unique_oids[idx]] = True
-                idx += 1
-        finally:
-            for s_obj in (sel_w, sel_r):
-                if s_obj is not None:
-                    try:
-                        s_obj.close()
-                    except OSError:
-                        pass
-            if proc is not None:
-                for pipe_obj in (proc.stdin, proc.stdout):
-                    if pipe_obj is not None:
-                        try:
-                            pipe_obj.close()
-                        except OSError:
-                            pass
-                if proc.poll() is None:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-    return results
+def _classify_textual_blobs_batch(diff_root: str, oids: List[str], nr_env: dict, timeout_s: float=15.0, _status_out: Optional[Dict[str, Any]]=None, max_inline_blob_bytes: int=12582912, max_total_drain_bytes: int=33554432) -> Dict[str, Optional[bool]]:
+ if _status_out is not None:_status_out['complete'] = True;_status_out['bytes_read'] = 0
+ unique_oids = list(dict.fromkeys((o for o in oids if o and (not re.fullmatch('0+', o)))))
+ if not unique_oids:return {}
+ deadline_mono = time.monotonic() + max(0.05, timeout_s);results: Dict[str, Optional[bool]] = {};drained_total = 0;idx = 0
+ while idx < len(unique_oids):
+  if drained_total >= max_total_drain_bytes:
+   verdict_b, ok_b = _classify_single_blob_prefix(diff_root, unique_oids[idx], nr_env, deadline_mono)
+   if not ok_b:
+    if _status_out is not None:_status_out['complete'] = False
+    break
+   results[unique_oids[idx]] = verdict_b;drained_total += 65536
+   if _status_out is not None:_status_out['bytes_read'] = drained_total
+   idx += 1;continue
+  proc: Optional[subprocess.Popen] = None;sel_r: Optional[selectors.BaseSelector] = None;sel_w: Optional[selectors.BaseSelector] = None
+  try:
+   if deadline_mono - time.monotonic() <= 0:raise TimeoutError('blob classification timed out')
+   proc = subprocess.Popen(['git', '--no-replace-objects', '-C', diff_root, 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, env=nr_env);assert proc.stdin is not None and proc.stdout is not None;in_fd, out_fd = (proc.stdin.fileno(), proc.stdout.fileno());sel_r, sel_w = (selectors.DefaultSelector(), selectors.DefaultSelector());sel_r.register(out_fd, selectors.EVENT_READ);sel_w.register(in_fd, selectors.EVENT_WRITE);leftover = bytearray()
+   def _write_oid(oid_s: str) -> None:
+    data_b = (oid_s + '\n').encode('ascii');off = 0
+    while off < len(data_b):
+     rem_w = deadline_mono - time.monotonic()
+     if rem_w <= 0:raise TimeoutError('blob classification timed out')
+     if not sel_w.select(min(0.25, rem_w)):continue
+     nw = os.write(in_fd, data_b[off:])
+     if nw <= 0:raise OSError('broken pipe to git cat-file --batch')
+     off += nw
+   def _read_header() -> str:
+    while True:
+     nl_p = leftover.find(b'\n')
+     if nl_p >= 0:hb = bytes(leftover[:nl_p]);del leftover[:nl_p + 1];return hb.decode('ascii', errors='replace')
+     rem_r = deadline_mono - time.monotonic()
+     if rem_r <= 0:raise TimeoutError('blob classification timed out')
+     if not sel_r.select(min(0.25, rem_r)):continue
+     chunk = os.read(out_fd, 65536)
+     if not chunk:raise EOFError('unexpected EOF from git cat-file --batch')
+     leftover.extend(chunk)
+   def _pull_n(nbytes: int) -> bytes:
+    if len(leftover) >= nbytes:out_b = bytes(leftover[:nbytes]);del leftover[:nbytes];return out_b
+    parts_b = [bytes(leftover)];need = nbytes - len(leftover);leftover.clear()
+    while need > 0:
+     rem_r = deadline_mono - time.monotonic()
+     if rem_r <= 0:raise TimeoutError('blob classification timed out')
+     if not sel_r.select(min(0.25, rem_r)):continue
+     chunk = os.read(out_fd, min(262144, need))
+     if not chunk:raise EOFError('unexpected EOF from git cat-file --batch')
+     parts_b.append(chunk);need -= len(chunk)
+    return b''.join(parts_b)
+   while idx < len(unique_oids):
+    cur_oid = unique_oids[idx];_write_oid(cur_oid);hdr_parts = _read_header().strip().split()
+    if len(hdr_parts) < 3 or hdr_parts[1] != 'blob' or (not hdr_parts[2].isdigit()):
+     if _status_out is not None:_status_out['complete'] = False
+     idx += 1;continue
+    bsize = int(hdr_parts[2]);sample_len = min(65536, bsize);sample = _pull_n(sample_len) if sample_len > 0 else b'';results[cur_oid] = None if not sample else bool(sample.startswith(b'#!') or b'\x00' not in sample);idx += 1;drained_total += sample_len
+    if _status_out is not None:_status_out['bytes_read'] = drained_total
+    rem_drain = bsize - sample_len + 1
+    if bsize > max_inline_blob_bytes or (drained_total + rem_drain) > max_total_drain_bytes:break
+    while rem_drain > 0:step = min(262144, rem_drain);_ = _pull_n(step);rem_drain -= step;drained_total += step
+    if _status_out is not None:_status_out['bytes_read'] = drained_total
+  except (OSError, subprocess.SubprocessError, TimeoutError, EOFError):
+   if _status_out is not None:_status_out['complete'] = False
+   break
+  finally:
+   for s_obj in (sel_w, sel_r):
+    if s_obj is not None:
+     try:s_obj.close()
+     except OSError:pass
+   if proc is not None:
+    for pipe_obj in (proc.stdin, proc.stdout):
+     if pipe_obj is not None:
+      try:pipe_obj.close()
+      except OSError:pass
+    if proc.poll() is None:
+     try:proc.kill();proc.wait(timeout=2)
+     except (OSError, subprocess.SubprocessError):pass
+ return results
 
 
 def _blobs_are_textual(diff_root: str, oids: List[str], nr_env: dict) -> bool:
-    """Classify regular blob OIDs (`100644`/`100755`) via deadline-bounded batched `git cat-file --batch`."""
-    live_oids = [o for o in oids if o and not re.fullmatch(r"0+", o)]
-    if not live_oids:
-        return True
-    batch_map = _classify_textual_blobs_batch(diff_root, live_oids, nr_env)
-    saw_nonempty = False
-    for oid in live_oids:
-        verdict = batch_map.get(oid)
-        if verdict is None:
-            continue
-        saw_nonempty = True
-        if verdict:
-            return True
-    return not saw_nonempty
+ live_oids = [o for o in oids if o and (not re.fullmatch('0+', o))]
+ if not live_oids:
+  return True
+ batch_map = _classify_textual_blobs_batch(diff_root, live_oids, nr_env);saw_nonempty = False
+ for oid in live_oids:
+  verdict = batch_map.get(oid)
+  if verdict is None:
+   continue
+  saw_nonempty = True
+  if verdict:
+   return True
+ return not saw_nonempty
 
 
 _executable_blobs_are_textual = _blobs_are_textual
 
 
-def _run_chunked_git_diff_bounded(
-    diff_root: str,
-    diff_args: List[str],
-    paths: List[str],
-    force_text: bool,
-    nr_env: dict,
-    max_patch_bytes: Optional[int] = None,
-) -> Tuple[str, Set[str], int, bool]:
-    if not paths:
-        return "", set(), 0, False
-    cap_bytes = max(4096, int(max_patch_bytes if max_patch_bytes is not None else (MAX_CHARS * 4)))
-    base_cmd: List[Any] = [
-        "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
-        "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
-    ]
-    patch_cmd: List[Any] = list(base_cmd) + (["--text"] if force_text else []) + list(diff_args) + ["--"]
-    names_cmd: List[Any] = list(base_cmd) + ["--name-only", "-z"] + list(diff_args) + ["--"]
-    chunks: List[str] = []
-    matched: Set[str] = set()
-    diff_header_count = 0
-    total_bytes = 0
-    stream_truncated = False
-    for idx in range(0, len(paths), 512):
-        batch_bytes = [os.fsencode(p) for p in paths[idx:idx + 512]]
-        rn = subprocess.run(names_cmd + batch_bytes, capture_output=True, env=nr_env, timeout=30)
-        if rn.returncode != 0:
-            raise RuntimeError(f"git diff failed: {rn.stderr.decode('utf-8', errors='replace').strip()}")
-        for tok_b in rn.stdout.split(b"\0"):
-            if tok_b:
-                matched.add(os.fsdecode(tok_b))
-        if stream_truncated:
-            continue
-        p_deadline = time.monotonic() + 30.0
-        proc_p: Optional[subprocess.Popen] = None
-        sel_p: Optional[selectors.BaseSelector] = None
-        err_tf = tempfile.TemporaryFile(mode="w+b")
-        batch_buf = bytearray()
-        capped_this_batch = False
-        try:
-            proc_p = subprocess.Popen(
-                patch_cmd + batch_bytes,
-                stdout=subprocess.PIPE,
-                stderr=err_tf,
-                bufsize=0,
-                env=nr_env,
-            )
-            assert proc_p.stdout is not None
-            p_fd = proc_p.stdout.fileno()
-            sel_p = selectors.DefaultSelector()
-            sel_p.register(p_fd, selectors.EVENT_READ)
-            while True:
-                rem_t = p_deadline - time.monotonic()
-                if rem_t <= 0:
-                    raise RuntimeError("git diff patch stream timed out")
-                if not sel_p.select(min(0.25, rem_t)):
-                    continue
-                raw_c = os.read(p_fd, 65536)
-                if not raw_c:
-                    break
-                rem_cap = cap_bytes - total_bytes
-                if len(raw_c) > rem_cap:
-                    if rem_cap > 0:
-                        batch_buf.extend(raw_c[:rem_cap])
-                        total_bytes += rem_cap
-                    stream_truncated = True
-                    capped_this_batch = True
-                    break
-                batch_buf.extend(raw_c)
-                total_bytes += len(raw_c)
-            if capped_this_batch:
-                try:
-                    proc_p.kill()
-                except OSError:
-                    pass
-                proc_p.wait(timeout=2)
-            else:
-                rc_p = proc_p.wait(timeout=max(1.0, p_deadline - time.monotonic()))
-                if rc_p != 0:
-                    err_tf.seek(0)
-                    err_s = err_tf.read(4096).decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"git diff failed: {err_s or f'exit {rc_p}'}")
-        finally:
-            if sel_p is not None:
-                try:
-                    sel_p.close()
-                except OSError:
-                    pass
-            if proc_p is not None:
-                if proc_p.stdout is not None:
-                    try:
-                        proc_p.stdout.close()
-                    except OSError:
-                        pass
-                if proc_p.poll() is None:
-                    try:
-                        proc_p.kill()
-                        proc_p.wait(timeout=2)
-                    except (OSError, subprocess.SubprocessError):
-                        pass
-            try:
-                err_tf.close()
-            except OSError:
-                pass
-        if batch_buf:
-            decoded_chunk = bytes(batch_buf).decode("utf-8", errors="surrogateescape")
-            diff_header_count += len(re.findall(r"^diff --git ", decoded_chunk, re.MULTILINE))
-            chunks.append(decoded_chunk)
-    return "".join(chunks), matched, diff_header_count, stream_truncated
+def _run_chunked_git_diff_bounded(diff_root: str, diff_args: List[str], paths: List[str], force_text: bool, nr_env: dict, max_patch_bytes: Optional[int]=None) -> Tuple[str, Set[str], int, bool]:
+ if not paths:
+  return ('', set(), 0, False)
+ cap_bytes = max(4096, int(max_patch_bytes if max_patch_bytes is not None else MAX_CHARS * 4));base_cmd: List[Any] = ['git', '--literal-pathspecs', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none'];patch_cmd: List[Any] = list(base_cmd) + (['--text'] if force_text else []) + list(diff_args) + ['--'];names_cmd: List[Any] = list(base_cmd) + ['--name-only', '-z'] + list(diff_args) + ['--'];chunks: List[str] = [];matched: Set[str] = set();diff_header_count = 0;total_bytes = 0;stream_truncated = False
+ for idx in range(0, len(paths), 512):
+  batch_bytes = [os.fsencode(p) for p in paths[idx:idx + 512]];rn = subprocess.run(names_cmd + batch_bytes, capture_output=True, env=nr_env, timeout=30)
+  if rn.returncode != 0:
+   raise RuntimeError(f"git diff failed: {rn.stderr.decode('utf-8', errors='replace').strip()}")
+  for tok_b in rn.stdout.split(b'\x00'):
+   if tok_b:
+    matched.add(os.fsdecode(tok_b))
+  if stream_truncated:
+   continue
+  p_deadline = time.monotonic() + 30.0;proc_p: Optional[subprocess.Popen] = None;sel_p: Optional[selectors.BaseSelector] = None;err_tf = tempfile.TemporaryFile(mode='w+b');batch_buf = bytearray();capped_this_batch = False
+  try:
+   proc_p = subprocess.Popen(patch_cmd + batch_bytes, stdout=subprocess.PIPE, stderr=err_tf, bufsize=0, env=nr_env);assert proc_p.stdout is not None;p_fd = proc_p.stdout.fileno();sel_p = selectors.DefaultSelector();sel_p.register(p_fd, selectors.EVENT_READ)
+   while True:
+    rem_t = p_deadline - time.monotonic()
+    if rem_t <= 0:
+     raise RuntimeError('git diff patch stream timed out')
+    if not sel_p.select(min(0.25, rem_t)):
+     continue
+    raw_c = os.read(p_fd, 65536)
+    if not raw_c:
+     break
+    rem_cap = cap_bytes - total_bytes
+    if len(raw_c) > rem_cap:
+     if rem_cap > 0:
+      batch_buf.extend(raw_c[:rem_cap]);total_bytes += rem_cap
+     stream_truncated = True;capped_this_batch = True;break
+    batch_buf.extend(raw_c);total_bytes += len(raw_c)
+   if capped_this_batch:
+    try:
+     proc_p.kill()
+    except OSError:
+     pass
+    proc_p.wait(timeout=2)
+   else:
+    rc_p = proc_p.wait(timeout=max(1.0, p_deadline - time.monotonic()))
+    if rc_p != 0:
+     err_tf.seek(0);err_s = err_tf.read(4096).decode('utf-8', errors='replace').strip();raise RuntimeError(f"git diff failed: {err_s or f'exit {rc_p}'}")
+  finally:
+   if sel_p is not None:
+    try:
+     sel_p.close()
+    except OSError:
+     pass
+   if proc_p is not None:
+    if proc_p.stdout is not None:
+     try:
+      proc_p.stdout.close()
+     except OSError:
+      pass
+    if proc_p.poll() is None:
+     try:
+      proc_p.kill();proc_p.wait(timeout=2)
+     except (OSError, subprocess.SubprocessError):
+      pass
+   try:
+    err_tf.close()
+   except OSError:
+    pass
+  if batch_buf:
+   decoded_chunk = bytes(batch_buf).decode('utf-8', errors='surrogateescape');diff_header_count += len(re.findall('^diff --git ', decoded_chunk, re.MULTILINE));chunks.append(decoded_chunk)
+ return (''.join(chunks), matched, diff_header_count, stream_truncated)
 
 
-def _run_chunked_git_diff(
-    diff_root: str,
-    diff_args: List[str],
-    paths: List[str],
-    force_text: bool,
-    nr_env: dict,
-) -> Tuple[str, Set[str], int]:
-    patch_txt, matched, hdr_n, _trunc = _run_chunked_git_diff_bounded(
-        diff_root, diff_args, paths, force_text, nr_env,
-    )
-    return patch_txt, matched, hdr_n
+def _run_chunked_git_diff(diff_root: str, diff_args: List[str], paths: List[str], force_text: bool, nr_env: dict) -> Tuple[str, Set[str], int]:
+ patch_txt, matched, hdr_n, _trunc = _run_chunked_git_diff_bounded(diff_root, diff_args, paths, force_text, nr_env);return (patch_txt, matched, hdr_n)
 
 
-def read_diff_detailed(
-    repo: str,
-    diff_range: str,
-    allow_tree_bind: bool = True,
-) -> Tuple[str, str, str, str, str, str]:
-    """Return `(resolved_label, diff_body, common_dir, base_oid, target_oid, target_tree_oid)`."""
-    nr_env = _git_no_replace_env()
-    resolved = resolve_diff_range(repo, diff_range)
-    common_dir = wbconf.git_common_dir(repo) or ""
-    base_oid = ""
-    target_oid = ""
-    target_tree_oid = ""
-    diff_args: List[str] = [resolved]
-
-    if "..." in resolved:
-        left_raw, right_raw = resolved.split("...", 1)
-        left = left_raw.strip() or "HEAD"
-        right = right_raw.strip() or "HEAD"
-        left_oid = _resolve_commit_oid(repo, left)
-        target_oid = _resolve_commit_oid(repo, right)
-        mb = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "merge-base", left_oid, target_oid],
-            capture_output=True, text=True, env=nr_env, timeout=10,
-        )
-        if mb.returncode != 0 or not mb.stdout.strip():
-            raise RuntimeError(f"git merge-base {left} {right} failed: {mb.stderr.strip()}")
-        base_oid = mb.stdout.strip()
-        diff_args = [f"{base_oid}..{target_oid}"]
-    elif ".." in resolved:
-        left_raw, right_raw = resolved.split("..", 1)
-        left = left_raw.strip() or "HEAD"
-        right = right_raw.strip() or "HEAD"
-        target_oid = _resolve_commit_oid(repo, right)
-        if left.upper() in ("EMPTY", "EMPTY_TREE", "ROOT") or left in (GIT_EMPTY_TREE_SHA1, GIT_EMPTY_TREE_SHA256) or re.fullmatch(r"0{40}|0{64}", left):
-            empty_tree_oid, zero_oid = _repo_empty_tree_and_zero_oid(repo, sample_oid=target_oid)
-            base_oid = zero_oid
-            diff_args = [empty_tree_oid, target_oid]
-        else:
-            base_oid = _resolve_commit_oid(repo, left)
-            diff_args = [f"{base_oid}..{target_oid}"]
-    else:
-        single_oid = _resolve_commit_oid(repo, resolved)
-        diff_args = [single_oid]
-
-    top_r = subprocess.run(
-        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
-        capture_output=True, text=True, env=nr_env, timeout=10,
-    )
-    diff_root = top_r.stdout.strip() if (top_r.returncode == 0 and top_r.stdout.strip()) else repo
-
-    full_stat_r = subprocess.run(
-        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--stat"] + diff_args,
-        capture_output=True, text=True, env=nr_env, timeout=30,
-    )
-    full_names_r = subprocess.run(
-        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-status"] + diff_args,
-        capture_output=True, text=True, env=nr_env, timeout=30,
-    )
-    name_only_z_r = subprocess.run(
-        ["git", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--name-only", "-z"] + diff_args,
-        capture_output=True, env=nr_env, timeout=30,
-    )
-    raw_z_r = subprocess.run(
-        [
-            "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
-            "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--raw", "-z",
-        ]
-        + diff_args,
-        capture_output=True, env=nr_env, timeout=30,
-    )
-    if raw_z_r.returncode != 0 or full_names_r.returncode != 0 or name_only_z_r.returncode != 0:
-        err_msg = (raw_z_r.stderr or name_only_z_r.stderr or b"").decode("utf-8", errors="replace").strip() or full_names_r.stderr.strip()
-        raise RuntimeError(f"git diff {resolved} failed: {err_msg}")
-
-    source_paths: List[str] = []
-    other_paths: List[str] = []
-    other_meta_lines: List[str] = []
-    enumerated_paths: Set[str] = set()
-    pending_unknown_regs: List[Tuple[str, List[str]]] = []
-    pending_unknown_oids: List[str] = []
-    raw_tokens = raw_z_r.stdout.split(b"\0")
-    t_idx = 0
-    while t_idx + 1 < len(raw_tokens):
-        meta_b = raw_tokens[t_idx]
-        path_b = raw_tokens[t_idx + 1]
-        if not meta_b.startswith(b":"):
-            t_idx += 1
-            continue
-        t_idx += 2
-        if not path_b:
-            continue
-        path_tok = os.fsdecode(path_b)
-        enumerated_paths.add(path_tok)
-        meta_tok = meta_b.decode("ascii", errors="replace")
-        mparts = meta_tok[1:].split()
-        is_gitlink = len(mparts) >= 2 and (mparts[0] == "160000" or mparts[1] == "160000")
-        is_symlink = len(mparts) >= 2 and (mparts[0] == "120000" or mparts[1] == "120000")
-        is_reg_blob = len(mparts) >= 4 and (mparts[0] in ("100644", "100755") or mparts[1] in ("100644", "100755"))
-        is_known_source = _is_reviewable_source_path(path_tok)
-        if is_gitlink or is_symlink or is_known_source:
-            source_paths.append(path_tok)
-        elif is_reg_blob:
-            pending_unknown_regs.append((path_tok, mparts))
-            for cand_oid in (mparts[2], mparts[3]):
-                if cand_oid and not re.fullmatch(r"0+", cand_oid):
-                    pending_unknown_oids.append(cand_oid)
-        elif os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
-            continue
-        else:
-            other_paths.append(path_tok)
-            if len(mparts) >= 5:
-                _sm, _dm, soid, doid, st_code = mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]
-                clean_p = path_tok.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
-                other_meta_lines.append(f"- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)")
-
-    if pending_unknown_regs:
-        batch_verdicts = _classify_textual_blobs_batch(diff_root, pending_unknown_oids, nr_env)
-        for path_tok, mparts in pending_unknown_regs:
-            live_pair = [o for o in (mparts[2], mparts[3]) if o and not re.fullmatch(r"0+", o)]
-            saw_ne = False
-            is_txt = False
-            for o in live_pair:
-                v = batch_verdicts.get(o)
-                if v is None:
-                    continue
-                saw_ne = True
-                if v:
-                    is_txt = True
-                    break
-            if not live_pair or not saw_ne or is_txt:
-                source_paths.append(path_tok)
-            elif os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
-                continue
-            else:
-                other_paths.append(path_tok)
-                if len(mparts) >= 5:
-                    _sm, _dm, soid, doid, st_code = mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]
-                    clean_p = path_tok.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
-                    other_meta_lines.append(f"- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)")
-
-    unfiltered_paths = {os.fsdecode(b) for b in name_only_z_r.stdout.split(b"\0") if b}
-    patch_budget = max(4096, int(MAX_CHARS * 4))
-    source_patch, matched_src, src_hdr_n, src_trunc = _run_chunked_git_diff_bounded(
-        diff_root, diff_args, source_paths, force_text=True, nr_env=nr_env, max_patch_bytes=patch_budget,
-    )
-    rem_budget = max(4096, patch_budget - len(source_patch.encode("utf-8", errors="surrogateescape")))
-    other_patch, matched_oth, oth_hdr_n, oth_trunc = _run_chunked_git_diff_bounded(
-        diff_root, diff_args, other_paths, force_text=False, nr_env=nr_env, max_patch_bytes=rem_budget,
-    )
-    patch_stream_truncated = bool(src_trunc or oth_trunc)
-    reconciliation_mismatch = (
-        enumerated_paths != unfiltered_paths
-        or matched_src != set(source_paths)
-        or matched_oth != set(other_paths)
-        or (not patch_stream_truncated and (src_hdr_n != len(source_paths) or oth_hdr_n != len(other_paths)))
-        or bool(source_paths and not source_patch.strip())
-    )
-    has_unreviewable_source = (
-        patch_stream_truncated
-        or reconciliation_mismatch
-        or ("\x00" in source_patch)
-        or bool(re.search(r"^Binary files .* differ$", source_patch, re.MULTILINE))
-    )
-    combined_raw = source_patch + (NL if (source_patch and other_patch and not source_patch.endswith(NL)) else "") + other_patch
-    raw_patch_clean = combined_raw.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
-    if patch_stream_truncated:
-        trunc_banner = (
-            f"> **WARNING - INCOMPLETE PATCH COVERAGE:** Git diff patch stream exceeded {patch_budget} bytes and was "
-            f"stopped early across {len(unfiltered_paths)} changed file(s) (`{src_hdr_n + oth_hdr_n}` file header(s) captured). "
-            "Incomplete patch coverage CANNOT authorize protected code pushes."
-        )
-        raw_patch_clean = trunc_banner + NL + NL + raw_patch_clean.rstrip(NL) + NL + NL + "[... PATCH STREAM TRUNCATED AT BYTE CAP ...]" + NL
-    if other_meta_lines:
-        meta_block = "### Non-Source / Binary Asset Metadata" + NL + NL.join(other_meta_lines)
-        raw_patch_clean = (raw_patch_clean.rstrip(NL) + NL + NL + meta_block + NL) if raw_patch_clean.strip() else (meta_block + NL)
-
-    has_any_tree_change = bool(unfiltered_paths)
-    body = raw_patch_clean
-    if full_stat_r.returncode == 0 and full_stat_r.stdout.strip():
-        patch_sec = raw_patch_clean if raw_patch_clean.strip() else f"(binary/lockfile-only changes; full file list:\n{full_names_r.stdout.strip()}\n)"
-        body = "### Diff stat (all changed files, unfiltered)" + NL + full_stat_r.stdout.strip() + NL + NL + "### Patch" + NL + patch_sec
-
-    if (
-        allow_tree_bind
-        and common_dir
-        and base_oid
-        and target_oid
-        and base_oid != target_oid
-        and has_any_tree_change
-        and not has_unreviewable_source
-    ):
-        head_r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            capture_output=True, text=True, env=nr_env, timeout=10,
-        )
-        head_oid = head_r.stdout.strip() if head_r.returncode == 0 else ""
-        wt_dirty = False
-        if head_oid and target_oid == head_oid:
-            st_r = subprocess.run(
-                ["git", "--no-replace-objects", "-C", repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"],
-                capture_output=True, text=True, env=nr_env, timeout=15,
-            )
-            wt_dirty = st_r.returncode != 0 or bool(st_r.stdout.strip())
-        if not wt_dirty:
-            tr_r = subprocess.run(
-                ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", f"{target_oid}^{{tree}}"],
-                capture_output=True, text=True, env=nr_env, timeout=10,
-            )
-            if tr_r.returncode == 0 and tr_r.stdout.strip():
-                target_tree_oid = tr_r.stdout.strip()
-
-    return resolved, body, common_dir, base_oid, target_oid, target_tree_oid
+def read_diff_detailed(repo: str, diff_range: str, allow_tree_bind: bool=True) -> Tuple[str, str, str, str, str, str]:
+ nr_env = _git_no_replace_env();resolved = resolve_diff_range(repo, diff_range);common_dir = wbconf.git_common_dir(repo) or '';base_oid = '';target_oid = '';target_tree_oid = '';diff_args: List[str] = [resolved]
+ if '...' in resolved:
+  left_raw, right_raw = resolved.split('...', 1);left = left_raw.strip() or 'HEAD';right = right_raw.strip() or 'HEAD';left_oid = _resolve_commit_oid(repo, left);target_oid = _resolve_commit_oid(repo, right);mb = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'merge-base', left_oid, target_oid], capture_output=True, text=True, env=nr_env, timeout=10)
+  if mb.returncode != 0 or not mb.stdout.strip():
+   raise RuntimeError(f'git merge-base {left} {right} failed: {mb.stderr.strip()}')
+  base_oid = mb.stdout.strip();diff_args = [f'{base_oid}..{target_oid}']
+ elif '..' in resolved:
+  left_raw, right_raw = resolved.split('..', 1);left = left_raw.strip() or 'HEAD';right = right_raw.strip() or 'HEAD';target_oid = _resolve_commit_oid(repo, right)
+  if left.upper() in ('EMPTY', 'EMPTY_TREE', 'ROOT') or left in (GIT_EMPTY_TREE_SHA1, GIT_EMPTY_TREE_SHA256) or re.fullmatch('0{40}|0{64}', left):
+   empty_tree_oid, zero_oid = _repo_empty_tree_and_zero_oid(repo, sample_oid=target_oid);base_oid = zero_oid;diff_args = [empty_tree_oid, target_oid]
+  else:
+   base_oid = _resolve_commit_oid(repo, left);diff_args = [f'{base_oid}..{target_oid}']
+ else:
+  single_oid = _resolve_commit_oid(repo, resolved);diff_args = [single_oid]
+ top_r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, env=nr_env, timeout=10);diff_root = top_r.stdout.strip() if top_r.returncode == 0 and top_r.stdout.strip() else repo;full_stat_r = subprocess.run(['git', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--stat'] + diff_args, capture_output=True, text=True, env=nr_env, timeout=30);full_names_r = subprocess.run(['git', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--name-status'] + diff_args, capture_output=True, text=True, env=nr_env, timeout=30);name_only_z_r = subprocess.run(['git', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--name-only', '-z'] + diff_args, capture_output=True, env=nr_env, timeout=30);raw_z_r = subprocess.run(['git', '--literal-pathspecs', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--raw', '-z'] + diff_args, capture_output=True, env=nr_env, timeout=30)
+ if raw_z_r.returncode != 0 or full_names_r.returncode != 0 or name_only_z_r.returncode != 0:
+  err_msg = (raw_z_r.stderr or name_only_z_r.stderr or b'').decode('utf-8', errors='replace').strip() or full_names_r.stderr.strip();raise RuntimeError(f'git diff {resolved} failed: {err_msg}')
+ source_paths: List[str] = [];other_paths: List[str] = [];other_meta_lines: List[str] = [];enumerated_paths: Set[str] = set();pending_unknown_regs: List[Tuple[str, List[str]]] = [];pending_unknown_oids: List[str] = [];raw_tokens = raw_z_r.stdout.split(b'\x00');t_idx = 0
+ while t_idx + 1 < len(raw_tokens):
+  meta_b = raw_tokens[t_idx];path_b = raw_tokens[t_idx + 1]
+  if not meta_b.startswith(b':'):
+   t_idx += 1;continue
+  t_idx += 2
+  if not path_b:
+   continue
+  path_tok = os.fsdecode(path_b);enumerated_paths.add(path_tok);meta_tok = meta_b.decode('ascii', errors='replace');mparts = meta_tok[1:].split();is_gitlink = len(mparts) >= 2 and (mparts[0] == '160000' or mparts[1] == '160000');is_symlink = len(mparts) >= 2 and (mparts[0] == '120000' or mparts[1] == '120000');is_reg_blob = len(mparts) >= 4 and (mparts[0] in ('100644', '100755') or mparts[1] in ('100644', '100755'));is_known_source = _is_reviewable_source_path(path_tok)
+  if is_gitlink or is_symlink or is_known_source:
+   source_paths.append(path_tok)
+  elif is_reg_blob:
+   pending_unknown_regs.append((path_tok, mparts))
+   for cand_oid in (mparts[2], mparts[3]):
+    if cand_oid and (not re.fullmatch('0+', cand_oid)):
+     pending_unknown_oids.append(cand_oid)
+  elif os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
+   continue
+  else:
+   other_paths.append(path_tok)
+   if len(mparts) >= 5:
+    _sm, _dm, soid, doid, st_code = (mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]);clean_p = path_tok.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
+ cls_incomplete = False
+ if pending_unknown_regs:
+  cls_status: Dict[str, bool] = {};batch_verdicts = _classify_textual_blobs_batch(diff_root, pending_unknown_oids, nr_env, _status_out=cls_status)
+  if not cls_status.get('complete', True):
+   cls_incomplete = True
+  for path_tok, mparts in pending_unknown_regs:
+   live_pair = [o for o in (mparts[2], mparts[3]) if o and (not re.fullmatch('0+', o))];saw_ne = False;is_txt = False;missing_cls = False
+   for o in live_pair:
+    if o not in batch_verdicts:
+     missing_cls = True;continue
+    v = batch_verdicts[o]
+    if v is None:
+     continue
+    saw_ne = True
+    if v:
+     is_txt = True;break
+   if missing_cls:
+    cls_incomplete = True
+    if os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
+     continue
+    other_paths.append(path_tok)
+    if len(mparts) >= 5:
+     _sm, _dm, soid, doid, st_code = (mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]);clean_p = path_tok.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}` [classification timed out])')
+   elif not live_pair or not saw_ne or is_txt:
+    source_paths.append(path_tok)
+   elif os.path.basename(path_tok).lower().endswith(DIFF_EXCLUDED_SUFFIXES):
+    continue
+   else:
+    other_paths.append(path_tok)
+    if len(mparts) >= 5:
+     _sm, _dm, soid, doid, st_code = (mparts[0], mparts[1], mparts[2], mparts[3], mparts[4]);clean_p = path_tok.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
+ unfiltered_paths = {os.fsdecode(b) for b in name_only_z_r.stdout.split(b'\x00') if b};patch_budget = max(4096, int(MAX_CHARS * 4));source_patch, matched_src, src_hdr_n, src_trunc = _run_chunked_git_diff_bounded(diff_root, diff_args, source_paths, force_text=True, nr_env=nr_env, max_patch_bytes=patch_budget);rem_budget = max(4096, patch_budget - len(source_patch.encode('utf-8', errors='surrogateescape')));other_patch, matched_oth, oth_hdr_n, oth_trunc = _run_chunked_git_diff_bounded(diff_root, diff_args, other_paths, force_text=False, nr_env=nr_env, max_patch_bytes=rem_budget);patch_stream_truncated = bool(src_trunc or oth_trunc);reconciliation_mismatch = cls_incomplete or enumerated_paths != unfiltered_paths or matched_src != set(source_paths) or (matched_oth != set(other_paths)) or (not patch_stream_truncated and (src_hdr_n != len(source_paths) or oth_hdr_n != len(other_paths))) or bool(source_paths and (not source_patch.strip()));has_unreviewable_source = patch_stream_truncated or reconciliation_mismatch or '\x00' in source_patch or bool(re.search('^Binary files .* differ$', source_patch, re.MULTILINE));combined_raw = source_patch + (NL if source_patch and other_patch and (not source_patch.endswith(NL)) else '') + other_patch;raw_patch_clean = combined_raw.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace')
+ if patch_stream_truncated:
+  trunc_banner = f'> **WARNING - INCOMPLETE PATCH COVERAGE:** Git diff patch stream exceeded {patch_budget} bytes and was stopped early across {len(unfiltered_paths)} changed file(s) (`{src_hdr_n + oth_hdr_n}` file header(s) captured). Incomplete patch coverage CANNOT authorize protected code pushes.';raw_patch_clean = trunc_banner + NL + NL + raw_patch_clean.rstrip(NL) + NL + NL + '[... PATCH STREAM TRUNCATED AT BYTE CAP ...]' + NL
+ if other_meta_lines:
+  meta_block = '### Non-Source / Binary Asset Metadata' + NL + NL.join(other_meta_lines);raw_patch_clean = raw_patch_clean.rstrip(NL) + NL + NL + meta_block + NL if raw_patch_clean.strip() else meta_block + NL
+ has_any_tree_change = bool(unfiltered_paths);body = raw_patch_clean
+ if full_stat_r.returncode == 0 and full_stat_r.stdout.strip():
+  patch_sec = raw_patch_clean if raw_patch_clean.strip() else f'(binary/lockfile-only changes; full file list:\n{full_names_r.stdout.strip()}\n)';body = '### Diff stat (all changed files, unfiltered)' + NL + full_stat_r.stdout.strip() + NL + NL + '### Patch' + NL + patch_sec
+ if allow_tree_bind and common_dir and base_oid and target_oid and (base_oid != target_oid) and has_any_tree_change and (not has_unreviewable_source):
+  head_r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], capture_output=True, text=True, env=nr_env, timeout=10);head_oid = head_r.stdout.strip() if head_r.returncode == 0 else '';wt_dirty = False
+  if head_oid and target_oid == head_oid:
+   st_r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none'], capture_output=True, text=True, env=nr_env, timeout=15);wt_dirty = st_r.returncode != 0 or bool(st_r.stdout.strip())
+  if not wt_dirty:
+   tr_r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--verify', '--quiet', f'{target_oid}^{{tree}}'], capture_output=True, text=True, env=nr_env, timeout=10)
+   if tr_r.returncode == 0 and tr_r.stdout.strip():
+    target_tree_oid = tr_r.stdout.strip()
+ return (resolved, body, common_dir, base_oid, target_oid, target_tree_oid)
 
 
 def _read_exact_deadline(sel: selectors.BaseSelector, fd: int, nbytes: int, deadline_mono: float) -> bytes:
-    chunks: List[bytes] = []
-    rem = nbytes
-    while rem > 0:
-        wait_s = deadline_mono - time.monotonic()
-        if wait_s <= 0:
-            raise RuntimeError("timed out streaming git cat-file --batch during commit history secret scan")
-        if not sel.select(min(0.5, wait_s)):
-            continue
-        buf = os.read(fd, min(262144, rem))
-        if not buf:
-            raise RuntimeError("unexpected EOF from git cat-file --batch during commit history secret scan")
-        chunks.append(buf)
-        rem -= len(buf)
-    return b"".join(chunks)
+ chunks: List[bytes] = [];rem = nbytes
+ while rem > 0:
+  wait_s = deadline_mono - time.monotonic()
+  if wait_s <= 0:
+   raise RuntimeError('timed out streaming git cat-file --batch during commit history secret scan')
+  if not sel.select(min(0.5, wait_s)):
+   continue
+  buf = os.read(fd, min(262144, rem))
+  if not buf:
+   raise RuntimeError('unexpected EOF from git cat-file --batch during commit history secret scan')
+  chunks.append(buf);rem -= len(buf)
+ return b''.join(chunks)
 
 
 def _readline_deadline(sel: selectors.BaseSelector, fd: int, deadline_mono: float) -> Tuple[bytes, bytes]:
-    """Read one `\n`-terminated header line from `fd` under `deadline_mono`, returning `(line_without_nl, leftover_bytes)`."""
-    buf = bytearray()
-    while True:
-        nl_idx = buf.find(b"\n")
-        if nl_idx >= 0:
-            return bytes(buf[:nl_idx]), bytes(buf[nl_idx + 1:])
-        wait_s = deadline_mono - time.monotonic()
-        if wait_s <= 0:
-            raise RuntimeError("timed out waiting for git cat-file --batch header during commit history secret scan")
-        if not sel.select(min(0.5, wait_s)):
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            raise RuntimeError("unexpected EOF reading git cat-file --batch header during commit history secret scan")
-        buf.extend(chunk)
-        if len(buf) > 65536:
-            raise RuntimeError("oversized header from git cat-file --batch")
+ buf = bytearray()
+ while True:
+  nl_idx = buf.find(b'\n')
+  if nl_idx >= 0:
+   return (bytes(buf[:nl_idx]), bytes(buf[nl_idx + 1:]))
+  wait_s = deadline_mono - time.monotonic()
+  if wait_s <= 0:
+   raise RuntimeError('timed out waiting for git cat-file --batch header during commit history secret scan')
+  if not sel.select(min(0.5, wait_s)):
+   continue
+  chunk = os.read(fd, 4096)
+  if not chunk:
+   raise RuntimeError('unexpected EOF reading git cat-file --batch header during commit history secret scan')
+  buf.extend(chunk)
+  if len(buf) > 65536:
+   raise RuntimeError('oversized header from git cat-file --batch')
 
 
-def scan_commit_range_secrets(
-    repo: str,
-    base_oid: str,
-    target_commit_oid: str,
-    timeout_s: float = 30.0,
-) -> Optional[str]:
-    """Fail-closed, deadline-bounded secret scan across reachable commit messages, `-m -p -U0` added lines, and `-diff`/binary headers."""
-    if not target_commit_oid or base_oid == target_commit_oid:
-        return None
-    clean_t = target_commit_oid.strip()
-    clean_b = (base_oid or "").strip()
-    if clean_t.startswith("-") or clean_b.startswith("-"):
-        raise ValueError("invalid commit range for secret scan")
-    rev_spec = (
-        clean_t
-        if (not clean_b or re.fullmatch(r"0+", clean_b))
-        else f"{clean_b}..{clean_t}"
-    )
-    deadline_mono = time.monotonic() + max(1.0, timeout_s)
-    nr_env = _git_no_replace_env()
+def scan_commit_range_secrets(repo: str, base_oid: str, target_commit_oid: str, timeout_s: float=30.0) -> Optional[str]:
+ if not target_commit_oid or base_oid == target_commit_oid:
+  return None
+ clean_t = target_commit_oid.strip();clean_b = (base_oid or '').strip()
+ if clean_t.startswith('-') or clean_b.startswith('-'):
+  raise ValueError('invalid commit range for secret scan')
+ rev_spec = clean_t if not clean_b or re.fullmatch('0+', clean_b) else f'{clean_b}..{clean_t}';deadline_mono = time.monotonic() + max(1.0, timeout_s);nr_env = _git_no_replace_env()
+ try:
+  top_r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, env=nr_env, timeout=max(1.0, min(5.0, deadline_mono - time.monotonic())))
+ except (OSError, subprocess.SubprocessError) as exc:
+  raise RuntimeError(f'commit history root lookup failed ({repo}): {type(exc).__name__}') from exc
+ scan_root = top_r.stdout.strip() if top_r.returncode == 0 and top_r.stdout.strip() else repo
+ try:
+  msg_r = subprocess.run(['git', '--no-replace-objects', '-C', scan_root, '--no-pager', 'log', '--no-color', '--format=%H%n%B%x00', '--end-of-options', rev_spec], capture_output=True, text=True, errors='replace', env=nr_env, timeout=max(1.0, min(15.0, deadline_mono - time.monotonic())))
+ except (OSError, subprocess.SubprocessError) as exc:
+  raise RuntimeError(f'commit history message scan failed ({rev_spec}): {type(exc).__name__}') from exc
+ if msg_r.returncode != 0:
+  raise RuntimeError(f"commit history message scan failed ({rev_spec}): {(msg_r.stderr or '').strip() or f'exit {msg_r.returncode}'}")
+ msg_err = check_secrets(f'reachable commit messages ({rev_spec})', msg_r.stdout)
+ if msg_err:
+  return msg_err
+ binary_doids: List[str] = [];seen_bin_doids: Set[str] = set();index_doid_rx = re.compile(b'^index ([0-9a-f]{40,64})\\.\\.([0-9a-f]{40,64})\\b');log_proc: Optional[subprocess.Popen] = None;log_sel: Optional[selectors.BaseSelector] = None;log_err_tf = tempfile.TemporaryFile(mode='w+b')
+ try:
+  log_proc = subprocess.Popen(['git', '--no-replace-objects', '-C', scan_root, '--no-pager', 'log', '--no-color', '--root', '-m', '-p', '-U0', '--no-relative', '--full-index', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--format=', '--end-of-options', rev_spec], stdout=subprocess.PIPE, stderr=log_err_tf, bufsize=0, env=nr_env);assert log_proc.stdout is not None;l_fd = log_proc.stdout.fileno();log_sel = selectors.DefaultSelector();log_sel.register(l_fd, selectors.EVENT_READ);line_buf = bytearray();added_batch: List[bytes] = [];added_batch_bytes = 0;cur_soid = '';cur_doid = '';in_hunk = False;saw_hunk_for_file = False;eof_log = False
 
-    try:
-        top_r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, env=nr_env,
-            timeout=max(1.0, min(5.0, deadline_mono - time.monotonic())),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"commit history root lookup failed ({repo}): {type(exc).__name__}") from exc
-    scan_root = top_r.stdout.strip() if (top_r.returncode == 0 and top_r.stdout.strip()) else repo
+  def _finalize_file_diff() -> None:
+   nonlocal cur_soid, cur_doid, saw_hunk_for_file
+   if cur_doid and cur_doid != cur_soid and (not saw_hunk_for_file):
+    if cur_doid not in seen_bin_doids:
+     seen_bin_doids.add(cur_doid);binary_doids.append(cur_doid)
+   cur_soid = '';cur_doid = '';saw_hunk_for_file = False
 
-    try:
-        msg_r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", scan_root, "--no-pager", "log", "--no-color", "--format=%H%n%B%x00", "--end-of-options", rev_spec],
-            capture_output=True, text=True, errors="replace", env=nr_env,
-            timeout=max(1.0, min(15.0, deadline_mono - time.monotonic())),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"commit history message scan failed ({rev_spec}): {type(exc).__name__}") from exc
-    if msg_r.returncode != 0:
-        raise RuntimeError(f"commit history message scan failed ({rev_spec}): {(msg_r.stderr or '').strip() or f'exit {msg_r.returncode}'}")
-    msg_err = check_secrets(f"reachable commit messages ({rev_spec})", msg_r.stdout)
-    if msg_err:
-        return msg_err
-
-    binary_doids: List[str] = []
-    seen_bin_doids: Set[str] = set()
-    index_doid_rx = re.compile(rb"^index ([0-9a-f]{40,64})\.\.([0-9a-f]{40,64})\b")
-
-    log_proc: Optional[subprocess.Popen] = None
-    log_sel: Optional[selectors.BaseSelector] = None
-    log_err_tf = tempfile.TemporaryFile(mode="w+b")
-    try:
-        log_proc = subprocess.Popen(
-            [
-                "git", "--no-replace-objects", "-C", scan_root, "--no-pager", "log", "--no-color", "--root", "-m", "-p", "-U0",
-                "--no-relative", "--full-index", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
-                "--format=", "--end-of-options", rev_spec,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=log_err_tf,
-            bufsize=0,
-            env=nr_env,
-        )
-        assert log_proc.stdout is not None
-        l_fd = log_proc.stdout.fileno()
-        log_sel = selectors.DefaultSelector()
-        log_sel.register(l_fd, selectors.EVENT_READ)
-        line_buf = bytearray()
-        added_batch: List[bytes] = []
-        added_batch_bytes = 0
-        cur_soid = ""
-        cur_doid = ""
-        in_hunk = False
-        saw_hunk_for_file = False
-        eof_log = False
-
-        def _finalize_file_diff() -> None:
-            nonlocal cur_soid, cur_doid, saw_hunk_for_file
-            if cur_doid and cur_doid != cur_soid and not saw_hunk_for_file:
-                if cur_doid not in seen_bin_doids:
-                    seen_bin_doids.add(cur_doid)
-                    binary_doids.append(cur_doid)
-            cur_soid = ""
-            cur_doid = ""
-            saw_hunk_for_file = False
-
-        def _flush_added_batch() -> Optional[str]:
-            nonlocal added_batch_bytes
-            if not added_batch:
-                return None
-            joined = b"\n".join(added_batch).decode("latin-1")
-            added_batch.clear()
-            added_batch_bytes = 0
-            return check_secrets(f"reachable commit diff ({rev_spec})", joined)
-
-        while not eof_log:
-            wait_s = deadline_mono - time.monotonic()
-            if wait_s <= 0:
-                raise RuntimeError(f"timed out scanning commit history patches ({rev_spec})")
-            if not log_sel.select(min(0.5, wait_s)):
-                continue
-            chunk = os.read(l_fd, 262144)
-            if not chunk:
-                eof_log = True
-                if line_buf:
-                    line_buf.extend(b"\n")
-            else:
-                line_buf.extend(chunk)
-
-            start_pos = 0
-            while True:
-                nl_pos = line_buf.find(b"\n", start_pos)
-                if nl_pos < 0:
-                    if start_pos > 0:
-                        del line_buf[:start_pos]
-                    if len(line_buf) > 1048576:
-                        if in_hunk and line_buf.startswith(b"+"):
-                            raw_long = bytes(line_buf[1:])
-                            l_err, next_carry = wbconf.scan_stream_window_secrets(
-                                f"reachable commit diff ({rev_spec})",
-                                raw_long,
-                            )
-                            if l_err:
-                                return l_err
-                            line_buf[:] = b"+" + next_carry
-                        else:
-                            line_buf[:] = b" " + bytes(line_buf[-64:])
-                    break
-                ln_b = bytes(line_buf[start_pos:nl_pos])
-                start_pos = nl_pos + 1
-                if ln_b.startswith(b"diff --git "):
-                    _finalize_file_diff()
-                    in_hunk = False
-                    added_batch.append(ln_b)
-                    added_batch_bytes += len(ln_b)
-                elif ln_b.startswith(b"@@ "):
-                    in_hunk = True
-                    saw_hunk_for_file = True
-                elif not in_hunk and ln_b.startswith(b"index "):
-                    m_idx = index_doid_rx.match(ln_b)
-                    if m_idx:
-                        cand_s = m_idx.group(1).decode("ascii")
-                        cand_d = m_idx.group(2).decode("ascii")
-                        cur_soid = "" if re.fullmatch(r"0+", cand_s) else cand_s
-                        cur_doid = "" if re.fullmatch(r"0+", cand_d) else cand_d
-                elif not in_hunk and ln_b.startswith(b"Binary files ") and ln_b.endswith(b" differ"):
-                    if cur_doid and cur_doid not in seen_bin_doids:
-                        seen_bin_doids.add(cur_doid)
-                        binary_doids.append(cur_doid)
-                elif in_hunk and ln_b.startswith(b"+"):
-                    added_batch.append(ln_b[1:])
-                    added_batch_bytes += len(ln_b)
-                if added_batch_bytes >= 262144:
-                    f_err = _flush_added_batch()
-                    if f_err:
-                        return f_err
-
-        _finalize_file_diff()
-        f_err = _flush_added_batch()
-        if f_err:
-            return f_err
-        rem_l = max(0.5, deadline_mono - time.monotonic())
-        rc_lp = log_proc.wait(timeout=rem_l)
-        if rc_lp != 0:
-            log_err_tf.seek(0)
-            err_lp = log_err_tf.read(4096).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"commit history patch scan failed ({rev_spec}): {err_lp or f'exit {rc_lp}'}")
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"commit history patch scan failed ({rev_spec}): {type(exc).__name__}") from exc
-    finally:
-        if log_sel is not None:
-            try:
-                log_sel.close()
-            except OSError:
-                pass
-        if log_proc is not None:
-            if log_proc.poll() is None:
-                try:
-                    log_proc.kill()
-                    log_proc.wait(timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            if log_proc.stdout is not None:
-                try:
-                    log_proc.stdout.close()
-                except OSError:
-                    pass
-        try:
-            log_err_tf.close()
-        except OSError:
-            pass
-
-    if not binary_doids:
-        return None
-
-    proc: Optional[subprocess.Popen] = None
-    sel: Optional[selectors.BaseSelector] = None
-    sel_w: Optional[selectors.BaseSelector] = None
-    cf_err_tf = tempfile.TemporaryFile(mode="w+b")
-    try:
-        proc = subprocess.Popen(
-            ["git", "--no-replace-objects", "-C", scan_root, "cat-file", "--batch"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=cf_err_tf,
-            bufsize=0,
-            env=nr_env,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        in_fd = proc.stdin.fileno()
-        out_fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(out_fd, selectors.EVENT_READ)
-        sel_w = selectors.DefaultSelector()
-        sel_w.register(in_fd, selectors.EVENT_WRITE)
-        leftover = bytearray()
-
-        def _write_all_deadline(payload_b: bytes) -> None:
-            view = memoryview(payload_b)
-            off = 0
-            while off < len(view):
-                wait_s = deadline_mono - time.monotonic()
-                if wait_s <= 0:
-                    raise RuntimeError("timed out writing to git cat-file --batch during commit history secret scan")
-                if not sel_w.select(min(0.5, wait_s)):
-                    continue
-                n_w = os.write(in_fd, view[off:])
-                if n_w <= 0:
-                    raise RuntimeError("broken pipe writing to git cat-file --batch during commit history secret scan")
-                off += n_w
-
-        def _pull_bytes(need: int) -> bytes:
-            if len(leftover) >= need:
-                res = bytes(leftover[:need])
-                del leftover[:need]
-                return res
-            have = bytes(leftover)
-            leftover.clear()
-            more = _read_exact_deadline(sel, out_fd, need - len(have), deadline_mono)
-            return have + more
-
-        def _pull_header_line() -> str:
-            while True:
-                nl_pos = leftover.find(b"\n")
-                if nl_pos >= 0:
-                    line_b = bytes(leftover[:nl_pos])
-                    del leftover[:nl_pos + 1]
-                    return line_b.decode("ascii", errors="replace")
-                wait_s = deadline_mono - time.monotonic()
-                if wait_s <= 0:
-                    raise RuntimeError("timed out waiting for git cat-file --batch header during commit history secret scan")
-                if not sel.select(min(0.5, wait_s)):
-                    continue
-                chunk = os.read(out_fd, 65536)
-                if not chunk:
-                    raise RuntimeError("unexpected EOF from git cat-file --batch during commit history secret scan")
-                leftover.extend(chunk)
-                if len(leftover) > 1048576:
-                    raise RuntimeError("oversized buffered header from git cat-file --batch")
-
-        for expected_oid in binary_doids:
-            _write_all_deadline((expected_oid + "\n").encode("ascii"))
-            hdr = _pull_header_line().strip()
-            hparts = hdr.split()
-            if len(hparts) < 3 or hparts[1] != "blob" or not hparts[2].isdigit():
-                raise RuntimeError(f"git cat-file --batch missing blob {expected_oid}: {hdr!r}")
-            bsize = int(hparts[2])
-            rem_b = bsize
-            carry = b""
-            while rem_b > 0:
-                step_n = min(262144, rem_b)
-                data = _pull_bytes(step_n)
-                rem_b -= len(data)
-                window = carry + data
-                b_err, carry = wbconf.scan_stream_window_secrets(
-                    f"reachable commit blob {expected_oid[:12]} ({rev_spec})",
-                    window,
-                )
-                if b_err:
-                    return b_err
-            trailing_nl = _pull_bytes(1)
-            if trailing_nl != b"\n":
-                raise RuntimeError(f"git cat-file --batch framing error on {expected_oid}")
-
-        sel_w.close()
-        sel_w = None
-        proc.stdin.close()
-        proc.stdin = None
-        rem_wait = max(0.5, deadline_mono - time.monotonic())
-        rc_cf = proc.wait(timeout=rem_wait)
-        if rc_cf != 0:
-            cf_err_tf.seek(0)
-            err_cf = cf_err_tf.read(4096).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"git cat-file --batch exited {rc_cf}: {err_cf}")
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"commit history blob scan failed ({rev_spec}): {type(exc).__name__}") from exc
-    finally:
-        if sel_w is not None:
-            try:
-                sel_w.close()
-            except OSError:
-                pass
-        if sel is not None:
-            try:
-                sel.close()
-            except OSError:
-                pass
-        if proc is not None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-        try:
-            cf_err_tf.close()
-        except OSError:
-            pass
+  def _flush_added_batch() -> Optional[str]:
+   nonlocal added_batch_bytes
+   if not added_batch:
     return None
+   joined = b'\n'.join(added_batch).decode('latin-1');added_batch.clear();added_batch_bytes = 0;return check_secrets(f'reachable commit diff ({rev_spec})', joined)
+  while not eof_log:
+   wait_s = deadline_mono - time.monotonic()
+   if wait_s <= 0:
+    raise RuntimeError(f'timed out scanning commit history patches ({rev_spec})')
+   if not log_sel.select(min(0.5, wait_s)):
+    continue
+   chunk = os.read(l_fd, 262144)
+   if not chunk:
+    eof_log = True
+    if line_buf:
+     line_buf.extend(b'\n')
+   else:
+    line_buf.extend(chunk)
+   start_pos = 0
+   while True:
+    nl_pos = line_buf.find(b'\n', start_pos)
+    if nl_pos < 0:
+     if start_pos > 0:
+      del line_buf[:start_pos]
+     if len(line_buf) > 1048576:
+      if in_hunk and line_buf.startswith(b'+'):
+       raw_long = bytes(line_buf[1:]);l_err, next_carry = wbconf.scan_stream_window_secrets(f'reachable commit diff ({rev_spec})', raw_long)
+       if l_err:
+        return l_err
+       line_buf[:] = b'+' + next_carry
+      else:
+       line_buf[:] = b' ' + bytes(line_buf[-64:])
+     break
+    ln_b = bytes(line_buf[start_pos:nl_pos]);start_pos = nl_pos + 1
+    if ln_b.startswith(b'diff --git '):
+     _finalize_file_diff();in_hunk = False;added_batch.append(ln_b);added_batch_bytes += len(ln_b)
+    elif ln_b.startswith(b'@@ '):
+     in_hunk = True;saw_hunk_for_file = True
+    elif not in_hunk and ln_b.startswith(b'index '):
+     m_idx = index_doid_rx.match(ln_b)
+     if m_idx:
+      cand_s = m_idx.group(1).decode('ascii');cand_d = m_idx.group(2).decode('ascii');cur_soid = '' if re.fullmatch('0+', cand_s) else cand_s;cur_doid = '' if re.fullmatch('0+', cand_d) else cand_d
+    elif not in_hunk and ln_b.startswith(b'Binary files ') and ln_b.endswith(b' differ'):
+     if cur_doid and cur_doid not in seen_bin_doids:
+      seen_bin_doids.add(cur_doid);binary_doids.append(cur_doid)
+    elif in_hunk and ln_b.startswith(b'+'):
+     added_batch.append(ln_b[1:]);added_batch_bytes += len(ln_b)
+    if added_batch_bytes >= 262144:
+     f_err = _flush_added_batch()
+     if f_err:
+      return f_err
+  _finalize_file_diff();f_err = _flush_added_batch()
+  if f_err:
+   return f_err
+  rem_l = max(0.5, deadline_mono - time.monotonic());rc_lp = log_proc.wait(timeout=rem_l)
+  if rc_lp != 0:
+   log_err_tf.seek(0);err_lp = log_err_tf.read(4096).decode('utf-8', errors='replace').strip();raise RuntimeError(f"commit history patch scan failed ({rev_spec}): {err_lp or f'exit {rc_lp}'}")
+ except (OSError, subprocess.SubprocessError) as exc:
+  raise RuntimeError(f'commit history patch scan failed ({rev_spec}): {type(exc).__name__}') from exc
+ finally:
+  if log_sel is not None:
+   try:
+    log_sel.close()
+   except OSError:
+    pass
+  if log_proc is not None:
+   if log_proc.poll() is None:
+    try:
+     log_proc.kill();log_proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+     pass
+   if log_proc.stdout is not None:
+    try:
+     log_proc.stdout.close()
+    except OSError:
+     pass
+  try:
+   log_err_tf.close()
+  except OSError:
+   pass
+ if not binary_doids:
+  return None
+ proc: Optional[subprocess.Popen] = None;sel: Optional[selectors.BaseSelector] = None;sel_w: Optional[selectors.BaseSelector] = None;cf_err_tf = tempfile.TemporaryFile(mode='w+b')
+ try:
+  proc = subprocess.Popen(['git', '--no-replace-objects', '-C', scan_root, 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=cf_err_tf, bufsize=0, env=nr_env);assert proc.stdin is not None and proc.stdout is not None;in_fd = proc.stdin.fileno();out_fd = proc.stdout.fileno();sel = selectors.DefaultSelector();sel.register(out_fd, selectors.EVENT_READ);sel_w = selectors.DefaultSelector();sel_w.register(in_fd, selectors.EVENT_WRITE);leftover = bytearray()
+
+  def _write_all_deadline(payload_b: bytes) -> None:
+   view = memoryview(payload_b);off = 0
+   while off < len(view):
+    wait_s = deadline_mono - time.monotonic()
+    if wait_s <= 0:
+     raise RuntimeError('timed out writing to git cat-file --batch during commit history secret scan')
+    if not sel_w.select(min(0.5, wait_s)):
+     continue
+    n_w = os.write(in_fd, view[off:])
+    if n_w <= 0:
+     raise RuntimeError('broken pipe writing to git cat-file --batch during commit history secret scan')
+    off += n_w
+
+  def _pull_bytes(need: int) -> bytes:
+   if len(leftover) >= need:
+    res = bytes(leftover[:need]);del leftover[:need];return res
+   have = bytes(leftover);leftover.clear();more = _read_exact_deadline(sel, out_fd, need - len(have), deadline_mono);return have + more
+
+  def _pull_header_line() -> str:
+   while True:
+    nl_pos = leftover.find(b'\n')
+    if nl_pos >= 0:
+     line_b = bytes(leftover[:nl_pos]);del leftover[:nl_pos + 1];return line_b.decode('ascii', errors='replace')
+    wait_s = deadline_mono - time.monotonic()
+    if wait_s <= 0:
+     raise RuntimeError('timed out waiting for git cat-file --batch header during commit history secret scan')
+    if not sel.select(min(0.5, wait_s)):
+     continue
+    chunk = os.read(out_fd, 65536)
+    if not chunk:
+     raise RuntimeError('unexpected EOF from git cat-file --batch during commit history secret scan')
+    leftover.extend(chunk)
+    if len(leftover) > 1048576:
+     raise RuntimeError('oversized buffered header from git cat-file --batch')
+  for expected_oid in binary_doids:
+   _write_all_deadline((expected_oid + '\n').encode('ascii'));hdr = _pull_header_line().strip();hparts = hdr.split()
+   if len(hparts) < 3 or hparts[1] != 'blob' or (not hparts[2].isdigit()):
+    raise RuntimeError(f'git cat-file --batch missing blob {expected_oid}: {hdr!r}')
+   bsize = int(hparts[2]);rem_b = bsize;carry = b''
+   while rem_b > 0:
+    step_n = min(262144, rem_b);data = _pull_bytes(step_n);rem_b -= len(data);window = carry + data;b_err, carry = wbconf.scan_stream_window_secrets(f'reachable commit blob {expected_oid[:12]} ({rev_spec})', window)
+    if b_err:
+     return b_err
+   trailing_nl = _pull_bytes(1)
+   if trailing_nl != b'\n':
+    raise RuntimeError(f'git cat-file --batch framing error on {expected_oid}')
+  sel_w.close();sel_w = None;proc.stdin.close();proc.stdin = None;rem_wait = max(0.5, deadline_mono - time.monotonic());rc_cf = proc.wait(timeout=rem_wait)
+  if rc_cf != 0:
+   cf_err_tf.seek(0);err_cf = cf_err_tf.read(4096).decode('utf-8', errors='replace').strip();raise RuntimeError(f'git cat-file --batch exited {rc_cf}: {err_cf}')
+ except (OSError, subprocess.SubprocessError) as exc:
+  raise RuntimeError(f'commit history blob scan failed ({rev_spec}): {type(exc).__name__}') from exc
+ finally:
+  if sel_w is not None:
+   try:
+    sel_w.close()
+   except OSError:
+    pass
+  if sel is not None:
+   try:
+    sel.close()
+   except OSError:
+    pass
+  if proc is not None:
+   if proc.stdin is not None:
+    try:
+     proc.stdin.close()
+    except OSError:
+     pass
+   if proc.poll() is None:
+    try:
+     proc.kill();proc.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+     pass
+   if proc.stdout is not None:
+    try:
+     proc.stdout.close()
+    except OSError:
+     pass
+  try:
+   cf_err_tf.close()
+  except OSError:
+   pass
+ return None
 
 
 def read_diff(repo: str, diff_range: str) -> Tuple[str, str]:
@@ -1982,15 +1604,14 @@ def run_reviewers_parallel(
 
 
 def _first_verdict_kind(review_text: str) -> str:
-    """Return 'ok', 'issues', or '' based on the first non-empty line."""
-    for ln in (review_text or "").splitlines():
-        if ln.strip():
-            if VERDICT_OK_RX.match(ln):
-                return "ok"
-            if VERDICT_ISSUES_RX.match(ln):
-                return "issues"
-            return ""
-    return ""
+ for ln in (review_text or '').splitlines():
+  if ln.strip():
+   if VERDICT_OK_RX.match(ln):
+    return 'ok'
+   if VERDICT_ISSUES_RX.match(ln):
+    return 'issues'
+   return ''
+ return ''
 
 
 def _is_verdict_ok(review_text: str) -> bool:
@@ -1998,42 +1619,35 @@ def _is_verdict_ok(review_text: str) -> bool:
 
 
 def _has_unresolved_blocker(review_text: str) -> bool:
-    in_blocker_sec = False
-    sec_lines: List[str] = []
-    for raw_ln in (review_text or "").splitlines():
-        ln = raw_ln.strip()
-        m_head = _BLOCKER_HEADING_RX.match(raw_ln)
-        if m_head:
-            if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
-                return True
-            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
-            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
-                return True
-            in_blocker_sec = True
-            sec_lines = [inline_tail] if inline_tail else []
-            continue
-        if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
-            if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
-                return True
-            in_blocker_sec = True
-            sec_lines = []
-            continue
-        if in_blocker_sec:
-            if _OTHER_HEADING_RX.match(raw_ln):
-                if not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                    return True
-                in_blocker_sec = False
-                sec_lines = []
-            elif ln:
-                sec_lines.append(ln)
-        m_in = _INLINE_BLOCKER_RX.match(raw_ln)
-        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
-            return True
-        if not in_blocker_sec and _ANY_BLOCKER_WORD_RX.search(raw_ln) and not _EXPLICIT_NO_BLOCKER_LINE_RX.match(raw_ln):
-            return True
-    if in_blocker_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
-        return True
-    return False
+ in_blocker_sec = False;sec_lines: List[str] = []
+ for raw_ln in (review_text or '').splitlines():
+  ln = raw_ln.strip();m_head = _BLOCKER_HEADING_RX.match(raw_ln)
+  if m_head:
+   if in_blocker_sec and (not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   inline_tail = (m_head.group(1) or m_head.group(2) or '').strip()
+   if inline_tail and (not _NONE_TEXT_RX.match(inline_tail)):
+    return True
+   in_blocker_sec = True;sec_lines = [inline_tail] if inline_tail else [];continue
+  if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+   if in_blocker_sec and (not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   in_blocker_sec = True;sec_lines = [];continue
+  if in_blocker_sec:
+   if _OTHER_HEADING_RX.match(raw_ln):
+    if not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines)):
+     return True
+    in_blocker_sec = False;sec_lines = []
+   elif ln:
+    sec_lines.append(ln)
+  m_in = _INLINE_BLOCKER_RX.match(raw_ln)
+  if m_in and (not _NONE_TEXT_RX.match(m_in.group(1))):
+   return True
+  if not in_blocker_sec and _ANY_BLOCKER_WORD_RX.search(raw_ln) and (not _EXPLICIT_NO_BLOCKER_LINE_RX.match(raw_ln)):
+   return True
+ if in_blocker_sec and (not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+  return True
+ return False
 
 
 _NON_BLOCKER_HEADING_RX = re.compile(
@@ -2060,380 +1674,277 @@ _OK_EXPLICIT_CLEAN_LINE_RX = re.compile(
 
 
 def _has_non_blocker_findings(review_text: str) -> bool:
-    in_sec = False
-    sec_lines: List[str] = []
-    for raw_ln in (review_text or "").splitlines():
-        ln = raw_ln.strip()
-        m_head = _NON_BLOCKER_HEADING_RX.match(raw_ln)
-        if m_head:
-            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                return True
-            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
-            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
-                return True
-            in_sec = True
-            sec_lines = [inline_tail] if inline_tail else []
-            continue
-        if _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln):
-            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                return True
-            in_sec = True
-            sec_lines = []
-            continue
-        if in_sec:
-            if _OTHER_HEADING_RX.match(raw_ln) or _BLOCKER_HEADING_RX.match(raw_ln) or _BARE_BLOCKER_HEADER_RX.match(raw_ln):
-                if sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                    return True
-                in_sec = False
-                sec_lines = []
-            elif ln:
-                sec_lines.append(ln)
-        m_in = _INLINE_NON_BLOCKER_RX.match(raw_ln)
-        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
-            return True
-    if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-        return True
-    return False
+ in_sec = False;sec_lines: List[str] = []
+ for raw_ln in (review_text or '').splitlines():
+  ln = raw_ln.strip();m_head = _NON_BLOCKER_HEADING_RX.match(raw_ln)
+  if m_head:
+   if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   inline_tail = (m_head.group(1) or m_head.group(2) or '').strip()
+   if inline_tail and (not _NONE_TEXT_RX.match(inline_tail)):
+    return True
+   in_sec = True;sec_lines = [inline_tail] if inline_tail else [];continue
+  if _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln):
+   if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   in_sec = True;sec_lines = [];continue
+  if in_sec:
+   if _OTHER_HEADING_RX.match(raw_ln) or _BLOCKER_HEADING_RX.match(raw_ln) or _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+    if sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+     return True
+    in_sec = False;sec_lines = []
+   elif ln:
+    sec_lines.append(ln)
+  m_in = _INLINE_NON_BLOCKER_RX.match(raw_ln)
+  if m_in and (not _NONE_TEXT_RX.match(m_in.group(1))):
+   return True
+ if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+  return True
+ return False
 
 
 def _is_consistent_ok(review_text: str) -> bool:
-    if not _is_verdict_ok(review_text) or _has_unresolved_blocker(review_text) or _has_non_blocker_findings(review_text):
-        return False
-    non_empty = [ln for ln in (review_text or "").splitlines() if ln.strip()]
-    if not non_empty or not VERDICT_OK_RX.match(non_empty[0]):
-        return False
-    in_sec = False
-    sec_lines: List[str] = []
-    for raw_ln in non_empty[1:]:
-        m_bh = _BLOCKER_HEADING_RX.match(raw_ln)
-        m_nh = _NON_BLOCKER_HEADING_RX.match(raw_ln)
-        is_bare = bool(_BARE_BLOCKER_HEADER_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln))
-        if m_bh or m_nh or is_bare:
-            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
-                return False
-            mh = m_bh or m_nh
-            tail = ((mh.group(1) or mh.group(2) or "").strip()) if mh else ""
-            if tail and not _NONE_TEXT_RX.match(tail):
-                return False
-            in_sec = True
-            sec_lines = [tail] if tail else []
-            continue
-        if in_sec:
-            if _NONE_TEXT_RX.match(raw_ln.strip()):
-                sec_lines.append(raw_ln.strip())
-                continue
-            if not sec_lines:
-                return False
-            in_sec = False
-            sec_lines = []
-        if not _OK_EXPLICIT_CLEAN_LINE_RX.match(raw_ln):
-            return False
-    if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
-        return False
-    return True
+ if not _is_verdict_ok(review_text) or _has_unresolved_blocker(review_text) or _has_non_blocker_findings(review_text):
+  return False
+ non_empty = [ln for ln in (review_text or '').splitlines() if ln.strip()]
+ if not non_empty or not VERDICT_OK_RX.match(non_empty[0]):
+  return False
+ in_sec = False;sec_lines: List[str] = []
+ for raw_ln in non_empty[1:]:
+  m_bh = _BLOCKER_HEADING_RX.match(raw_ln);m_nh = _NON_BLOCKER_HEADING_RX.match(raw_ln);is_bare = bool(_BARE_BLOCKER_HEADER_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln))
+  if m_bh or m_nh or is_bare:
+   if in_sec and (not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return False
+   mh = m_bh or m_nh;tail = (mh.group(1) or mh.group(2) or '').strip() if mh else ''
+   if tail and (not _NONE_TEXT_RX.match(tail)):
+    return False
+   in_sec = True;sec_lines = [tail] if tail else [];continue
+  if in_sec:
+   if _NONE_TEXT_RX.match(raw_ln.strip()):
+    sec_lines.append(raw_ln.strip());continue
+   if not sec_lines:
+    return False
+   in_sec = False;sec_lines = []
+  if not _OK_EXPLICIT_CLEAN_LINE_RX.match(raw_ln):
+   return False
+ if in_sec and (not sec_lines or not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+  return False
+ return True
 
 
 def _has_substantive_blocker_findings(review_text: str) -> bool:
-    in_sec = False
-    sec_lines: List[str] = []
-    for raw_ln in (review_text or "").splitlines():
-        ln = raw_ln.strip()
-        m_head = _BLOCKER_HEADING_RX.match(raw_ln)
-        if m_head:
-            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                return True
-            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
-            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
-                return True
-            in_sec = True
-            sec_lines = [inline_tail] if inline_tail else []
-            continue
-        if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
-            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                return True
-            in_sec = True
-            sec_lines = []
-            continue
-        if in_sec:
-            if _OTHER_HEADING_RX.match(raw_ln):
-                if sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-                    return True
-                in_sec = False
-                sec_lines = []
-            elif ln:
-                sec_lines.append(ln)
-        m_in = _INLINE_BLOCKER_RX.match(raw_ln)
-        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
-            return True
-    if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
-        return True
-    return False
+ in_sec = False;sec_lines: List[str] = []
+ for raw_ln in (review_text or '').splitlines():
+  ln = raw_ln.strip();m_head = _BLOCKER_HEADING_RX.match(raw_ln)
+  if m_head:
+   if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   inline_tail = (m_head.group(1) or m_head.group(2) or '').strip()
+   if inline_tail and (not _NONE_TEXT_RX.match(inline_tail)):
+    return True
+   in_sec = True;sec_lines = [inline_tail] if inline_tail else [];continue
+  if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+   if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+    return True
+   in_sec = True;sec_lines = [];continue
+  if in_sec:
+   if _OTHER_HEADING_RX.match(raw_ln):
+    if sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+     return True
+    in_sec = False;sec_lines = []
+   elif ln:
+    sec_lines.append(ln)
+  m_in = _INLINE_BLOCKER_RX.match(raw_ln)
+  if m_in and (not _NONE_TEXT_RX.match(m_in.group(1))):
+   return True
+ if in_sec and sec_lines and (not all((_NONE_TEXT_RX.match(x) for x in sec_lines))):
+  return True
+ return False
 
 
 def _has_substantive_issues_body(review_text: str) -> bool:
-    text = review_text or ""
-    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if len(non_empty) < 2:
-        return False
-    body_after_verdict = NL.join(non_empty[1:])
-    return _has_substantive_blocker_findings(body_after_verdict) or _has_non_blocker_findings(body_after_verdict)
+ text = review_text or '';non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+ if len(non_empty) < 2:
+  return False
+ body_after_verdict = NL.join(non_empty[1:]);return _has_substantive_blocker_findings(body_after_verdict) or _has_non_blocker_findings(body_after_verdict)
 
 
 def _resolve_checkout_series(repo: str) -> Tuple[str, str]:
-    """Return `(checkout_root_realpath, branch_short_or_empty)` for binding Round-1 -> Round-2 code review receipts."""
-    if not repo:
-        return "", ""
-    nr_env = _git_no_replace_env()
-    checkout_root = ""
-    branch_name = ""
-    try:
-        tr = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, env=nr_env, timeout=5,
-        )
-        if tr.returncode == 0 and tr.stdout.strip():
-            checkout_root = os.path.realpath(tr.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
-        pass
-    if not checkout_root:
-        checkout_root = os.path.realpath(os.path.expanduser(repo))
-    try:
-        br = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "symbolic-ref", "--quiet", "--short", "HEAD"],
-            capture_output=True, text=True, env=nr_env, timeout=5,
-        )
-        if br.returncode == 0 and br.stdout.strip():
-            branch_name = br.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return checkout_root, branch_name
+ if not repo:
+  return ('', '')
+ nr_env = _git_no_replace_env();checkout_root = '';branch_name = ''
+ try:
+  tr = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, env=nr_env, timeout=5)
+  if tr.returncode == 0 and tr.stdout.strip():
+   checkout_root = os.path.realpath(tr.stdout.strip())
+ except (OSError, subprocess.SubprocessError):
+  pass
+ if not checkout_root:
+  checkout_root = os.path.realpath(os.path.expanduser(repo))
+ try:
+  br = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'symbolic-ref', '--quiet', '--short', 'HEAD'], capture_output=True, text=True, env=nr_env, timeout=5)
+  if br.returncode == 0 and br.stdout.strip():
+   branch_name = br.stdout.strip()
+ except (OSError, subprocess.SubprocessError):
+  pass
+ return (checkout_root, branch_name)
 
 
 def _is_commit_ancestor(repo: str, anc_oid: str, desc_oid: str) -> bool:
-    if not repo or not anc_oid or not desc_oid:
-        return False
-    if anc_oid == desc_oid:
-        return True
-    try:
-        r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "merge-base", "--is-ancestor", "--end-of-options", anc_oid, desc_oid],
-            capture_output=True, env=_git_no_replace_env(), timeout=5,
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+ if not repo or not anc_oid or (not desc_oid):
+  return False
+ if anc_oid == desc_oid:
+  return True
+ try:
+  r = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'merge-base', '--is-ancestor', '--end-of-options', anc_oid, desc_oid], capture_output=True, env=_git_no_replace_env(), timeout=5);return r.returncode == 0
+ except (OSError, subprocess.SubprocessError):
+  return False
 
 
 def _changed_paths_for_range(repo: str, base_oid: str, target_oid: str) -> Optional[Set[str]]:
-    if not repo or not target_oid:
-        return None
-    if base_oid == target_oid:
-        return set()
-    nr_env = _git_no_replace_env()
-    try:
-        tr = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, env=nr_env, timeout=5,
-        )
-        diff_root = tr.stdout.strip() if tr.returncode == 0 and tr.stdout.strip() else repo
-        if not base_oid or re.fullmatch(r"0+", base_oid):
-            empty_tr, _z = _repo_empty_tree_and_zero_oid(diff_root, sample_oid=target_oid)
-            dargs = [empty_tr, target_oid]
-        else:
-            dargs = [f"{base_oid}..{target_oid}"]
-        r = subprocess.run(
-            [
-                "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
-                "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames",
-                "--ignore-submodules=none", "--name-only", "-z", "--end-of-options",
-            ] + dargs,
-            capture_output=True, env=nr_env, timeout=10,
-        )
-        if r.returncode != 0:
-            return None
-        return {os.fsdecode(b) for b in r.stdout.split(b"\0") if b}
-    except Exception:
-        return None
+ if not repo or not target_oid:
+  return None
+ if base_oid == target_oid:
+  return set()
+ nr_env = _git_no_replace_env()
+ try:
+  tr = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, env=nr_env, timeout=5);diff_root = tr.stdout.strip() if tr.returncode == 0 and tr.stdout.strip() else repo
+  if not base_oid or re.fullmatch('0+', base_oid):
+   empty_tr, _z = _repo_empty_tree_and_zero_oid(diff_root, sample_oid=target_oid);dargs = [empty_tr, target_oid]
+  else:
+   dargs = [f'{base_oid}..{target_oid}']
+  r = subprocess.run(['git', '--literal-pathspecs', '--no-replace-objects', '-C', diff_root, '--no-pager', 'diff', '--no-color', '--no-relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', '--end-of-options'] + dargs, capture_output=True, env=nr_env, timeout=10)
+  if r.returncode != 0:
+   return None
+  return {os.fsdecode(b) for b in r.stdout.split(b'\x00') if b}
+ except Exception:
+  return None
 
 
 def _is_test_only_relpath(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
-    bname = os.path.basename(norm).lower()
-    return (
-        norm.startswith(("tests/", "test/"))
-        or "/tests/" in norm
-        or bname.startswith("test_")
-        or bname.endswith(("_test.py", "_test.rs", "_test.lua", ".spec.ts", ".test.ts"))
-    )
+ norm = rel_path.replace('\\', '/').lstrip('./');bname = os.path.basename(norm).lower();return norm.startswith(('tests/', 'test/')) or '/tests/' in norm or bname.startswith('test_') or bname.endswith(('_test.py', '_test.rs', '_test.lua', '.spec.ts', '.test.ts'))
 
 
-def _prior_round_receipt_key(
-    kind: str,
-    common_dir: str,
-    files: List[str],
-    checkout_root: str = "",
-    branch_name: str = "",
-) -> str:
-    import hashlib as _hl
-    if common_dir:
-        if checkout_root or branch_name:
-            raw_k = f"{os.path.realpath(common_dir)}\0{os.path.realpath(checkout_root) if checkout_root else ''}\0{branch_name}\0{kind}"
-        else:
-            raw_k = f"{os.path.realpath(common_dir)}\0{kind}"
-    else:
-        norm_f = "\0".join(sorted(os.path.realpath(os.path.expanduser(f)) for f in files))
-        raw_k = f"files\0{kind}\0{norm_f}"
-    return _hl.sha256(raw_k.encode("utf-8", errors="surrogateescape")).hexdigest()
+def _prior_round_receipt_key(kind: str, common_dir: str, files: List[str], checkout_root: str='', branch_name: str='') -> str:
+ import hashlib as _hl
+ if common_dir:
+  if checkout_root or branch_name:
+   raw_k = f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root) if checkout_root else '')}\x00{branch_name}\x00{kind}"
+  else:
+   raw_k = f'{os.path.realpath(common_dir)}\x00{kind}'
+ else:
+  norm_f = '\x00'.join(sorted((os.path.realpath(os.path.expanduser(f)) for f in files)));raw_k = f'files\x00{kind}\x00{norm_f}'
+ return _hl.sha256(raw_k.encode('utf-8', errors='surrogateescape')).hexdigest()
 
 
 @contextmanager
-def _hold_round_series_lock(kind: str, common_dir: str, files: List[str], repo: str = ""):
-    state = wbconf.state_dir("cross-review")
-    rounds_dir = os.path.join(state, "rounds-r1")
-    os.makedirs(rounds_dir, exist_ok=True)
-    co_root, br_nm = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
-    rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=co_root, branch_name=br_nm)
-    lock_p = os.path.join(rounds_dir, f".{rkey}.lock")
-    fd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        if wbconf.fcntl is not None:
-            wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_EX)
-        yield rkey
-    finally:
-        if wbconf.fcntl is not None:
-            try:
-                wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_UN)
-            except OSError:
-                pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+def _hold_round_series_lock(kind: str, common_dir: str, files: List[str], repo: str=''):
+ fd: Optional[int] = None
+ try:
+  state = wbconf.state_dir('cross-review');rounds_dir = os.path.join(state, 'rounds-r1');os.makedirs(rounds_dir, exist_ok=True);co_root, br_nm = _resolve_checkout_series(repo) if kind == 'code' and repo else ('', '');rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=co_root, branch_name=br_nm);lock_p = os.path.join(rounds_dir, f'.{rkey}.lock');fd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 384)
+  if wbconf.fcntl is not None:
+   wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_EX)
+ except OSError:
+  if fd is not None:
+   try:
+    os.close(fd)
+   except OSError:
+    pass
+  yield None;return
+ try:
+  yield rkey
+ finally:
+  if wbconf.fcntl is not None:
+   try:
+    wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_UN)
+   except OSError:
+    pass
+  try:
+   os.close(fd)
+  except OSError:
+   pass
 
 
-def _has_prior_round1_evidence(
-    kind: str,
-    common_dir: str,
-    base_oid: str,
-    files: List[str],
-    notes_path: Optional[str],
-    ttl_minutes: float = 45.0,
-    now: Optional[float] = None,
-    repo: str = "",
-    target_commit_oid: str = "",
-    target_tree_oid: str = "",
-    was_truncated: bool = False,
-) -> bool:
-    """Require non-empty `--notes`, complete untruncated coverage, AND a fresh Round-1 receipt bound to this review series with target continuity."""
-    if was_truncated or not notes_path:
-        return False
-    if kind == "code" and (not common_dir or not base_oid or not target_commit_oid or base_oid == target_commit_oid or not target_tree_oid):
-        return False
-    notes_real = os.path.expanduser(notes_path)
-    if os.path.islink(notes_real) or not os.path.isfile(notes_real):
-        return False
-    try:
-        with open(notes_real, encoding="utf-8", errors="replace") as nf:
-            if not nf.read(8192).strip():
-                return False
-    except OSError:
-        return False
-
-    now_s = now if now is not None else time.time()
-    state = wbconf.state_dir("cross-review")
-    cur_checkout, cur_branch = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
-    rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=cur_checkout, branch_name=cur_branch)
-    receipt_p = os.path.join(state, "rounds-r1", rkey + ".json")
-    if not os.path.isfile(receipt_p) or os.path.islink(receipt_p):
-        return False
-    try:
-        with open(receipt_p, encoding="utf-8") as rf:
-            doc = json.load(rf)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(doc, dict):
-        return False
-    if (
-        doc.get("round") != 1
-        or doc.get("opposite_family_ok") is not True
-        or doc.get("valid_review") is not True
-        or doc.get("kind") != kind
-        or doc.get("was_truncated") is True
-    ):
-        return False
-    try:
-        ts = float(doc.get("ts") or 0.0)
-    except (TypeError, ValueError):
-        return False
-    if not (0.0 <= (now_s - ts) <= max(60.0, float(ttl_minutes) * 60.0)):
-        return False
-    cur_scope = wbconf.review_scope()
-    doc_scope = str(doc.get("scope") or "")
-    if (cur_scope or doc_scope) and doc_scope != cur_scope:
-        return False
-    real_cd = os.path.realpath(common_dir) if common_dir else ""
-    if kind == "code":
-        doc_cd = str(doc.get("git_common_dir") or "")
-        if not real_cd or not doc_cd or os.path.realpath(doc_cd) != real_cd:
-            return False
-        if str(doc.get("base_oid") or "") != str(base_oid or ""):
-            return False
-        r1_target_oid = str(doc.get("target_commit_oid") or "").strip()
-        r1_tree_oid = str(doc.get("target_tree_oid") or "").strip()
-        if not r1_target_oid or not r1_tree_oid or r1_target_oid == base_oid:
-            return False
-        doc_checkout = str(doc.get("checkout_root") or "")
-        doc_branch = str(doc.get("branch") or "")
-        if not doc_checkout or not cur_checkout or os.path.realpath(doc_checkout) != os.path.realpath(cur_checkout):
-            return False
-        if doc_branch != cur_branch:
-            return False
-        if not repo or not _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
-            return False
-        if r1_target_oid != target_commit_oid:
-            r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid)
-            delta_paths = _changed_paths_for_range(repo, r1_target_oid, target_commit_oid)
-            if r1_paths is None or delta_paths is None:
-                return False
-            if any((dp not in r1_paths and not _is_test_only_relpath(dp)) for dp in delta_paths):
-                return False
-    elif files:
-        want_f = {os.path.realpath(os.path.expanduser(f)) for f in files}
-        got_f = {os.path.realpath(str(x)) for x in (doc.get("files") or []) if isinstance(x, str)}
-        if want_f != got_f:
-            return False
-    return True
+def _has_prior_round1_evidence(kind: str, common_dir: str, base_oid: str, files: List[str], notes_path: Optional[str], ttl_minutes: float=45.0, now: Optional[float]=None, repo: str='', target_commit_oid: str='', target_tree_oid: str='', was_truncated: bool=False) -> bool:
+ if was_truncated or not notes_path:
+  return False
+ if kind == 'code' and (not common_dir or not base_oid or (not target_commit_oid) or (base_oid == target_commit_oid) or (not target_tree_oid)):
+  return False
+ notes_real = os.path.expanduser(notes_path)
+ if os.path.islink(notes_real) or not os.path.isfile(notes_real):
+  return False
+ try:
+  with open(notes_real, encoding='utf-8', errors='replace') as nf:
+   if not nf.read(8192).strip():
+    return False
+ except OSError:
+  return False
+ now_s = now if now is not None else time.time()
+ try:
+  state = wbconf.state_dir('cross-review')
+ except OSError:
+  return False
+ cur_checkout, cur_branch = _resolve_checkout_series(repo) if kind == 'code' and repo else ('', '');rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=cur_checkout, branch_name=cur_branch);receipt_p = os.path.join(state, 'rounds-r1', rkey + '.json')
+ if not os.path.isfile(receipt_p) or os.path.islink(receipt_p):
+  return False
+ try:
+  with open(receipt_p, encoding='utf-8') as rf:
+   doc = json.load(rf)
+ except (OSError, ValueError):
+  return False
+ if not isinstance(doc, dict):
+  return False
+ if doc.get('round') != 1 or doc.get('opposite_family_ok') is not True or doc.get('valid_review') is not True or (doc.get('kind') != kind) or (doc.get('was_truncated') is True):
+  return False
+ try:
+  ts = float(doc.get('ts') or 0.0)
+ except (TypeError, ValueError):
+  return False
+ if not 0.0 <= now_s - ts <= max(60.0, float(ttl_minutes) * 60.0):
+  return False
+ cur_scope = wbconf.review_scope();doc_scope = str(doc.get('scope') or '')
+ if (cur_scope or doc_scope) and doc_scope != cur_scope:
+  return False
+ real_cd = os.path.realpath(common_dir) if common_dir else ''
+ if kind == 'code':
+  doc_cd = str(doc.get('git_common_dir') or '')
+  if not real_cd or not doc_cd or os.path.realpath(doc_cd) != real_cd:
+   return False
+  if str(doc.get('base_oid') or '') != str(base_oid or ''):
+   return False
+  r1_target_oid = str(doc.get('target_commit_oid') or '').strip();r1_tree_oid = str(doc.get('target_tree_oid') or '').strip()
+  if not r1_target_oid or not r1_tree_oid or r1_target_oid == base_oid:
+   return False
+  doc_checkout = str(doc.get('checkout_root') or '');doc_branch = str(doc.get('branch') or '')
+  if not doc_checkout or not cur_checkout or os.path.realpath(doc_checkout) != os.path.realpath(cur_checkout):
+   return False
+  if doc_branch != cur_branch:
+   return False
+  if not repo or not _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
+   return False
+  if r1_target_oid != target_commit_oid:
+   r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid);delta_paths = _changed_paths_for_range(repo, r1_target_oid, target_commit_oid)
+   if r1_paths is None or delta_paths is None:
+    return False
+   if any((dp not in r1_paths and (not _is_test_only_relpath(dp)) for dp in delta_paths)):
+    return False
+ elif files:
+  want_f = {os.path.realpath(os.path.expanduser(f)) for f in files};got_f = {os.path.realpath(str(x)) for x in doc.get('files') or [] if isinstance(x, str)}
+  if want_f != got_f:
+   return False
+ return True
 
 
-def evaluate_review_verdict(
-    ok_outcomes: List[ReviewerOutcome],
-    round_num: int,
-    author_family: str,
-    round2_eligible: bool = False,
-) -> Tuple[str, bool, bool]:
-    """Return `(verdict_tag, has_blockers, opposite_family_ok)`.
-
-    verdict_tag is:
-      - 'ok' if all ok_outcomes returned Verdict: OK with zero contradictory Blocker findings
-      - 'adjudicated_ok' if round_num >= 2, round2_eligible (prior Round-1 record + non-empty notes), valid headers + substantive body, and 0 Blockers
-      - 'issues' otherwise
-    """
-    if not ok_outcomes:
-        return "issues", True, False
-    opposite_ok = any(target_reviewer_family(o.label, o.harness, o.model) != author_family for o in ok_outcomes)
-    all_ok = all(_is_consistent_ok(o.text) for o in ok_outcomes)
-    if all_ok:
-        return "ok", False, opposite_ok
-    any_invalid_header = any(_first_verdict_kind(o.text) not in ("ok", "issues") for o in ok_outcomes)
-    any_contradictory_ok = any(
-        _first_verdict_kind(o.text) == "ok" and not _is_consistent_ok(o.text)
-        for o in ok_outcomes
-    )
-    any_empty_issues = any(_first_verdict_kind(o.text) == "issues" and not _has_substantive_issues_body(o.text) for o in ok_outcomes)
-    has_blockers = any_invalid_header or any_contradictory_ok or any_empty_issues or any(_has_unresolved_blocker(o.text) for o in ok_outcomes)
-    if round_num >= 2 and round2_eligible and not has_blockers:
-        return "adjudicated_ok", False, opposite_ok
-    return "issues", has_blockers, opposite_ok
+def evaluate_review_verdict(ok_outcomes: List[ReviewerOutcome], round_num: int, author_family: str, round2_eligible: bool=False) -> Tuple[str, bool, bool]:
+ if not ok_outcomes:
+  return ('issues', True, False)
+ opposite_ok = any((target_reviewer_family(o.label, o.harness, o.model) != author_family for o in ok_outcomes));all_ok = all((_is_consistent_ok(o.text) for o in ok_outcomes))
+ if all_ok:
+  return ('ok', False, opposite_ok)
+ any_invalid_header = any((_first_verdict_kind(o.text) not in ('ok', 'issues') for o in ok_outcomes));any_contradictory_ok = any((_first_verdict_kind(o.text) == 'ok' and (not _is_consistent_ok(o.text)) for o in ok_outcomes));any_empty_issues = any((_first_verdict_kind(o.text) == 'issues' and (not _has_substantive_issues_body(o.text)) for o in ok_outcomes));has_blockers = any_invalid_header or any_contradictory_ok or any_empty_issues or any((_has_unresolved_blocker(o.text) for o in ok_outcomes))
+ if round_num >= 2 and round2_eligible and (not has_blockers):
+  return ('adjudicated_ok', False, opposite_ok)
+ return ('issues', has_blockers, opposite_ok)
 
 
 def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
@@ -2456,12 +1967,12 @@ def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
 
 
 def _is_substantive_valid_outcome(review_text: str) -> bool:
-    vk = _first_verdict_kind(review_text)
-    if vk == "ok":
-        return _is_consistent_ok(review_text)
-    if vk == "issues":
-        return _has_substantive_issues_body(review_text)
-    return False
+ vk = _first_verdict_kind(review_text)
+ if vk == 'ok':
+  return _is_consistent_ok(review_text)
+ if vk == 'issues':
+  return _has_substantive_issues_body(review_text)
+ return False
 
 
 def write_marker(
@@ -2480,6 +1991,7 @@ def write_marker(
     repo: str = "",
     was_truncated: bool = False,
     valid_review: bool = True,
+    preserve_existing_tree_auth: bool = False,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2548,7 +2060,7 @@ def write_marker(
             )
             rec_path = os.path.join(rounds_dir, rec_key + ".json")
             wbconf.atomic_write_json(rec_path, payload, fsync_parent=False)
-        if kind == "code" and common_dir and target_tree_oid and opposite_family_ok:
+        if kind == "code" and common_dir and target_tree_oid and opposite_family_ok and not preserve_existing_tree_auth:
             wbconf.write_code_review_marker(
                 common_dir=common_dir,
                 tree_oid=target_tree_oid,
@@ -2768,11 +2280,12 @@ def main(argv: List[str]) -> int:
     repo_arg = os.path.expanduser(args.repo) if args.diff else ""
     all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
     saved = None
-    series_lock_ctx = nullcontext() if standalone_probe else _hold_round_series_lock(args.kind, common_dir, args.file, repo=repo_arg)
-    with series_lock_ctx:
+    series_lock_ctx = nullcontext(None) if standalone_probe else _hold_round_series_lock(args.kind, common_dir, args.file, repo=repo_arg)
+    with series_lock_ctx as locked_rkey:
         r2_eligible = (
             args.round >= 2
             and not standalone_probe
+            and locked_rkey is not None
             and _has_prior_round1_evidence(
                 args.kind,
                 common_dir,
@@ -2788,6 +2301,21 @@ def main(argv: List[str]) -> int:
         )
         verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
             ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible,
+        )
+        keep_tree_auth = bool(
+            args.kind == "code"
+            and args.round >= 2
+            and not r2_eligible
+            and not has_blockers
+            and all_valid_review
+            and opposite_ok
+            and not was_truncated
+            and common_dir
+            and target_tree_oid
+            and wbconf.has_authorizing_code_review(
+                common_dir, target_tree_oid, ttl_minutes=ttl_cfg,
+                base_oid=base_oid, target_commit_oid=target_commit_oid,
+            )
         )
         if not standalone_probe:
             saved = write_marker(
@@ -2806,6 +2334,7 @@ def main(argv: List[str]) -> int:
                 repo=repo_arg,
                 was_truncated=was_truncated,
                 valid_review=all_valid_review,
+                preserve_existing_tree_auth=keep_tree_auth,
             )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"

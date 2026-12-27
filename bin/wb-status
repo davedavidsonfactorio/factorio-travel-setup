@@ -4,1908 +4,1237 @@
 Usage:
   wb-status [--deep]
 """
-from __future__ import annotations
-
-import glob
-import hashlib
-import json
-import os
-import platform
-import re
-import shlex
-import shutil
-import subprocess
-import sys
-import threading
-import time
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-NL = chr(10)
-
-for p in (
-    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
-):
-    if os.path.isdir(p) and p not in sys.path:
-        sys.path.insert(0, p)
-
-import wbclean
-import wbconf
-import wbhook
-import wbvault
-import wbverify
-
-DEFAULT_BUDGET_MS = 145.0
-COLD_BOOTSTRAP_BUDGET_MS = 580.0
-DEFAULT_REPO_TIMEOUT_S = 0.085
-DEFAULT_TOOL_TIMEOUT_S = 0.055
-COLD_TOOL_TIMEOUT_S = 0.220
-DEEP_REPO_TIMEOUT_S = 20.0
-DEEP_LAB_MIN_BYTES = 10 * 1024 * 1024
-
+from __future__ import annotations;import glob;import hashlib;import json;import os;import platform;import re;import shlex;import shutil;import subprocess;import sys;import threading;import time;from pathlib import Path;from typing import Any, Callable, Dict, List, Optional, Set, Tuple;NL = chr(10)
+for p in (os.path.expanduser('~/.local/share/factorio-workbench/lib'), os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')):
+ if os.path.isdir(p) and p not in sys.path:
+  sys.path.insert(0, p)
+import wbclean;import wbconf;import wbhook;import wbvault;import wbverify;DEFAULT_BUDGET_MS = 145.0;COLD_BOOTSTRAP_BUDGET_MS = 580.0;DEFAULT_REPO_TIMEOUT_S = 0.085;DEFAULT_TOOL_TIMEOUT_S = 0.055;COLD_TOOL_TIMEOUT_S = 0.22;DEEP_REPO_TIMEOUT_S = 20.0;DEEP_LAB_MIN_BYTES = 10 * 1024 * 1024
 
 class _Deadline:
-    def __init__(self, started: float, budget_ms: float, deep: bool, cold_bootstrap: bool = False) -> None:
-        self.started = started
-        self.deep = deep
-        self.cold_bootstrap = cold_bootstrap
-        self.deadline = (started + 60.0) if deep else (started + max(0.0, budget_ms) / 1000.0)
 
-    def tool_cap(self, deep_cap: float = 2.5) -> float:
-        if self.deep:
-            return deep_cap
-        return COLD_TOOL_TIMEOUT_S if self.cold_bootstrap else DEFAULT_TOOL_TIMEOUT_S
+ def __init__(self, started: float, budget_ms: float, deep: bool, cold_bootstrap: bool=False) -> None:
+  self.started = started;self.deep = deep;self.cold_bootstrap = cold_bootstrap;self.deadline = started + 60.0 if deep else started + max(0.0, budget_ms) / 1000.0
 
-    def expired(self) -> bool:
-        return (not self.deep) and (time.perf_counter() >= self.deadline)
+ def tool_cap(self, deep_cap: float=2.5) -> float:
+  if self.deep:
+   return deep_cap
+  return COLD_TOOL_TIMEOUT_S if self.cold_bootstrap else DEFAULT_TOOL_TIMEOUT_S
 
-    def remaining(self, cap_s: float) -> float:
-        if self.deep:
-            return cap_s
-        rem = self.deadline - time.perf_counter()
-        return max(0.005, min(cap_s, rem))
+ def expired(self) -> bool:
+  return not self.deep and time.perf_counter() >= self.deadline
 
+ def remaining(self, cap_s: float) -> float:
+  if self.deep:
+   return cap_s
+  rem = self.deadline - time.perf_counter();return max(0.005, min(cap_s, rem))
+_CACHE_LOCK = threading.Lock();_PROBE_PROCS_LOCK = threading.Lock();_PROBE_TASK_GROUP_LOCAL = threading.local()
 
-_CACHE_LOCK = threading.Lock()
-_PROBE_PROCS_LOCK = threading.Lock()
-_PROBE_TASK_GROUP_LOCAL = threading.local()
+class _ProbeGroup:
 
+ def __init__(self, parent: Optional['_ProbeGroup']=None) -> None:
+  self.parent = parent;self.cancelled = False;self.entries: Set[Tuple[subprocess.Popen, int]] = set()
 
-def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int] = None) -> None:
-    eff_pgid = pgid if pgid is not None else proc.pid
-    try:
-        if hasattr(os, "killpg") and eff_pgid > 0:
-            os.killpg(eff_pgid, 9)
-        elif proc.poll() is None:
-            proc.kill()
-    except OSError:
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    try:
-        proc.wait(timeout=0.1)
-    except subprocess.SubprocessError:
-        pass
+ def chain(self) -> List['_ProbeGroup']:
+  out: List[_ProbeGroup] = [];cur: Optional[_ProbeGroup] = self
+  while cur is not None:
+   out.append(cur);cur = cur.parent
+  return out
 
+def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int]=None) -> None:
+ eff_pgid = pgid if pgid is not None else proc.pid
+ try:
+  if hasattr(os, 'killpg') and eff_pgid > 0:
+   os.killpg(eff_pgid, 9)
+  elif proc.poll() is None:
+   proc.kill()
+ except OSError:
+  if proc.poll() is None:
+   try:
+    proc.kill()
+   except OSError:
+    pass
+ try:
+  proc.wait(timeout=0.1)
+ except subprocess.SubprocessError:
+  pass
 
-def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
-    pgid = proc.pid
-    group_entries: Optional[Set[Tuple[subprocess.Popen, int]]] = getattr(_PROBE_TASK_GROUP_LOCAL, "entries", None)
-    entry = (proc, pgid)
-    if group_entries is not None:
-        with _PROBE_PROCS_LOCK:
-            group_entries.add(entry)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        return proc.returncode, out or "", err or ""
-    except BaseException:
-        _terminate_probe_proc(proc, pgid)
-        raise
-    finally:
-        if group_entries is not None:
-            with _PROBE_PROCS_LOCK:
-                group_entries.discard(entry)
+def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, str]]=None) -> Tuple[int, str, str]:
+ cur_group: Optional[_ProbeGroup] = getattr(_PROBE_TASK_GROUP_LOCAL, 'group', None);groups = cur_group.chain() if cur_group is not None else []
+ if groups:
+  with _PROBE_PROCS_LOCK:
+   if any((g.cancelled for g in groups)):
+    raise subprocess.TimeoutExpired(cmd, timeout)
+ proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True);pgid = proc.pid;entry = (proc, pgid)
+ if groups:
+  cancelled_after_spawn = False
+  with _PROBE_PROCS_LOCK:
+   if any((g.cancelled for g in groups)):
+    cancelled_after_spawn = True
+   else:
+    for g in groups:
+     g.entries.add(entry)
+  if cancelled_after_spawn:
+   _terminate_probe_proc(proc, pgid);raise subprocess.TimeoutExpired(cmd, timeout)
+ try:
+  out, err = proc.communicate(timeout=timeout);return (proc.returncode, out or '', err or '')
+ except BaseException:
+  _terminate_probe_proc(proc, pgid);raise
+ finally:
+  if groups:
+   with _PROBE_PROCS_LOCK:
+    for g in groups:
+     g.entries.discard(entry)
 
+def _run_daemon_tasks(tasks: Dict[Any, Callable[[], Any]], timeout_s: float, max_workers: int=6) -> Tuple[Dict[Any, Any], Set[Any]]:
+ if not tasks:
+  return ({}, set())
+ results: Dict[Any, Any] = {};done_keys: Set[Any] = set();lock = threading.Lock();items = list(tasks.items());cursor = [0];pending = [len(items)];closed = [False];all_done = threading.Event();worker_deadline = time.perf_counter() + max(0.001, timeout_s);parent_group: Optional[_ProbeGroup] = getattr(_PROBE_TASK_GROUP_LOCAL, 'group', None);group = _ProbeGroup(parent=parent_group);group_chain = group.chain()
 
-def _run_daemon_tasks(
-    tasks: Dict[Any, Callable[[], Any]],
-    timeout_s: float,
-    max_workers: int = 6,
-) -> Tuple[Dict[Any, Any], Set[Any]]:
-    """Run callables concurrently on bounded daemon threads, terminating task-group probe process groups on deadline."""
-    if not tasks:
-        return {}, set()
-    results: Dict[Any, Any] = {}
-    done_keys: Set[Any] = set()
-    lock = threading.Lock()
-    items = list(tasks.items())
-    cursor = [0]
-    pending = [len(items)]
-    closed = [False]
-    all_done = threading.Event()
-    worker_deadline = time.perf_counter() + max(0.001, timeout_s)
-    group_entries: Set[Tuple[subprocess.Popen, int]] = set()
-    parent_entries: Optional[Set[Tuple[subprocess.Popen, int]]] = getattr(_PROBE_TASK_GROUP_LOCAL, "entries", None)
-
-    def _worker() -> None:
-        _PROBE_TASK_GROUP_LOCAL.entries = group_entries
-        while True:
-            with lock:
-                if closed[0] or time.perf_counter() >= worker_deadline or cursor[0] >= len(items):
-                    return
-                idx = cursor[0]
-                cursor[0] = idx + 1
-            k, fn = items[idx]
-            val = None
-            ok = False
-            try:
-                val = fn()
-                ok = True
-            except Exception:
-                ok = False
-            with lock:
-                if not closed[0] and ok:
-                    results[k] = val
-                    done_keys.add(k)
-                pending[0] -= 1
-                if pending[0] <= 0:
-                    all_done.set()
-
-    n_threads = max(1, min(max_workers, len(items)))
-    for _ in range(n_threads):
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-    finished_all = all_done.wait(timeout=max(0.001, timeout_s))
-    with lock:
-        closed[0] = True
-        snap_res, snap_done = dict(results), set(done_keys)
-    if not finished_all:
-        with _PROBE_PROCS_LOCK:
-            lingering = list(group_entries)
-        for lproc, lpgid in lingering:
-            _terminate_probe_proc(lproc, lpgid)
-    elif parent_entries is not None:
-        with _PROBE_PROCS_LOCK:
-            parent_entries.difference_update(group_entries)
-    return snap_res, snap_done
-
+ def _worker() -> None:
+  _PROBE_TASK_GROUP_LOCAL.group = group
+  while True:
+   with _PROBE_PROCS_LOCK:
+    grp_cancelled = any((g.cancelled for g in group_chain))
+   with lock:
+    if closed[0] or grp_cancelled or time.perf_counter() >= worker_deadline or (cursor[0] >= len(items)):
+     return
+    idx = cursor[0];cursor[0] = idx + 1
+   k, fn = items[idx];val = None;ok = False
+   try:
+    val = fn();ok = True
+   except Exception:
+    ok = False
+   with lock:
+    if not closed[0] and ok:
+     results[k] = val;done_keys.add(k)
+    pending[0] -= 1
+    if pending[0] <= 0:
+     all_done.set()
+ n_threads = max(1, min(max_workers, len(items)))
+ for _ in range(n_threads):
+  t = threading.Thread(target=_worker, daemon=True);t.start()
+ finished_all = all_done.wait(timeout=max(0.001, timeout_s))
+ with lock:
+  closed[0] = True;snap_res, snap_done = (dict(results), set(done_keys))
+ with _PROBE_PROCS_LOCK:
+  anc_cancelled = any((g.cancelled for g in group_chain))
+  if not finished_all or anc_cancelled:
+   group.cancelled = True;lingering = list(group.entries)
+  else:
+   lingering = []
+   if parent_group is not None:
+    for anc_g in parent_group.chain():
+     anc_g.entries.difference_update(group.entries)
+ for lproc, lpgid in lingering:
+  _terminate_probe_proc(lproc, lpgid)
+ return (snap_res, snap_done)
 
 def _fast_git_common_dir(path: str | Path) -> Optional[str]:
-    cur = os.path.realpath(os.path.expanduser(str(path)))
-    if os.path.isfile(cur):
-        cur = os.path.dirname(cur)
-    while True:
-        dot_git = os.path.join(cur, ".git")
-        if os.path.isdir(dot_git) and not os.path.islink(dot_git):
-            return os.path.realpath(dot_git)
-        if os.path.isfile(dot_git):
-            try:
-                first = open(dot_git, encoding="utf-8", errors="replace").readline().strip()
-            except OSError:
-                first = ""
-            if first.startswith("gitdir:"):
-                raw_gd = first[len("gitdir:"):].strip()
-                gitdir = os.path.realpath(raw_gd if os.path.isabs(raw_gd) else os.path.join(cur, raw_gd))
-                commondir_f = os.path.join(gitdir, "commondir")
-                if os.path.isfile(commondir_f):
-                    try:
-                        rel_cd = open(commondir_f, encoding="utf-8", errors="replace").readline().strip()
-                        if rel_cd:
-                            return os.path.realpath(rel_cd if os.path.isabs(rel_cd) else os.path.join(gitdir, rel_cd))
-                    except OSError:
-                        pass
-                return gitdir
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None
-        cur = parent
-
+ cur = os.path.realpath(os.path.expanduser(str(path)))
+ if os.path.isfile(cur):
+  cur = os.path.dirname(cur)
+ while True:
+  dot_git = os.path.join(cur, '.git')
+  if os.path.isdir(dot_git) and (not os.path.islink(dot_git)):
+   return os.path.realpath(dot_git)
+  if os.path.isfile(dot_git):
+   try:
+    first = open(dot_git, encoding='utf-8', errors='replace').readline().strip()
+   except OSError:
+    first = ''
+   if first.startswith('gitdir:'):
+    raw_gd = first[len('gitdir:'):].strip();gitdir = os.path.realpath(raw_gd if os.path.isabs(raw_gd) else os.path.join(cur, raw_gd));commondir_f = os.path.join(gitdir, 'commondir')
+    if os.path.isfile(commondir_f):
+     try:
+      rel_cd = open(commondir_f, encoding='utf-8', errors='replace').readline().strip()
+      if rel_cd:
+       return os.path.realpath(rel_cd if os.path.isabs(rel_cd) else os.path.join(gitdir, rel_cd))
+     except OSError:
+      pass
+    return gitdir
+  parent = os.path.dirname(cur)
+  if parent == cur:
+   return None
+  cur = parent
 
 def _probe_cache_path() -> str:
-    return os.path.join(wbconf.state_dir("wb-status"), "probes.json")
-
+ return os.path.join(wbconf.state_dir('wb-status'), 'probes.json')
 
 def _load_json_dict(path: str) -> Dict[str, Any]:
-    if not os.path.isfile(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        return doc if isinstance(doc, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
+ if not os.path.isfile(path):
+  return {}
+ try:
+  with open(path, encoding='utf-8') as f:
+   doc = json.load(f)
+  return doc if isinstance(doc, dict) else {}
+ except (OSError, ValueError):
+  return {}
 
 def _save_json_dict(path: str, data: Dict[str, Any]) -> None:
-    try:
-        with _CACHE_LOCK:
-            frozen = json.loads(json.dumps(data))
-        wbconf.atomic_write_json(path, frozen, fsync_parent=False)
-    except (OSError, TypeError, ValueError):
-        pass
+ try:
+  with _CACHE_LOCK:
+   frozen = json.loads(json.dumps(data))
+  wbconf.atomic_write_json(path, frozen, fsync_parent=False)
+ except (OSError, TypeError, ValueError):
+  pass
 
-
-def _exe_fingerprint(path: str, snap_root: str = "/snap") -> str:
-    try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
-        extra = ""
-        if st.st_size <= 65536:
-            with open(real, "rb") as f:
-                extra = ":" + hashlib.sha256(f.read()).hexdigest()[:16]
-        snap_bin_prefix = snap_root.rstrip(os.sep) + os.sep + "bin" + os.sep
-        if path.startswith(snap_bin_prefix) or real.endswith("/usr/bin/snap"):
-            snap_yaml = os.path.join(snap_root, os.path.basename(path), "current", "meta", "snap.yaml")
-            if os.path.isfile(snap_yaml):
-                sy_real = os.path.realpath(snap_yaml)
-                sy_st = os.stat(sy_real)
-                extra += f":snap={sy_real}:{sy_st.st_mtime_ns}:{sy_st.st_size}"
-        return f"{real}:{st.st_mtime_ns}:{st.st_size}{extra}"
-    except OSError:
-        return path
-
+def _exe_fingerprint(path: str, snap_root: str='/snap') -> str:
+ try:
+  real = os.path.realpath(path);st = os.stat(real);extra = ''
+  if st.st_size <= 65536:
+   with open(real, 'rb') as f:
+    extra = ':' + hashlib.sha256(f.read()).hexdigest()[:16]
+  snap_bin_prefix = snap_root.rstrip(os.sep) + os.sep + 'bin' + os.sep
+  if path.startswith(snap_bin_prefix) or real.endswith('/usr/bin/snap'):
+   snap_yaml = os.path.join(snap_root, os.path.basename(path), 'current', 'meta', 'snap.yaml')
+   if os.path.isfile(snap_yaml):
+    sy_real = os.path.realpath(snap_yaml);sy_st = os.stat(sy_real);extra += f':snap={sy_real}:{sy_st.st_mtime_ns}:{sy_st.st_size}'
+  return f'{real}:{st.st_mtime_ns}:{st.st_size}{extra}'
+ except OSError:
+  return path
 
 def _no_replace_git_env() -> Dict[str, str]:
-    env = dict(os.environ)
-    env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    return env
+ env = dict(os.environ);env['GIT_NO_REPLACE_OBJECTS'] = '1';return env
 
-
-def _run_line_checked(cmd: List[str], timeout: float = 2.0) -> Tuple[Optional[int], str, bool]:
-    """Return `(returncode_or_none, first_nonempty_line, timed_out)`."""
-    run_cmd = list(cmd)
-    if run_cmd and run_cmd[0] == "git" and "--no-replace-objects" not in run_cmd:
-        run_cmd.insert(1, "--no-replace-objects")
-    try:
-        rc, out_s, _err_s = _run_tracked_probe(run_cmd, timeout=timeout, env=_no_replace_git_env())
-        first = ""
-        for ln in out_s.splitlines():
-            if ln.strip():
-                first = ln.strip()
-                break
-        return rc, first, False
-    except subprocess.TimeoutExpired:
-        return None, "", True
-    except (OSError, subprocess.SubprocessError):
-        return None, "", False
-
+def _run_line_checked(cmd: List[str], timeout: float=2.0) -> Tuple[Optional[int], str, bool]:
+ run_cmd = list(cmd)
+ if run_cmd and run_cmd[0] == 'git' and ('--no-replace-objects' not in run_cmd):
+  run_cmd.insert(1, '--no-replace-objects')
+ try:
+  rc, out_s, _err_s = _run_tracked_probe(run_cmd, timeout=timeout, env=_no_replace_git_env());first = ''
+  for ln in out_s.splitlines():
+   if ln.strip():
+    first = ln.strip();break
+  return (rc, first, False)
+ except subprocess.TimeoutExpired:
+  return (None, '', True)
+ except (OSError, subprocess.SubprocessError):
+  return (None, '', False)
 
 def _find_factorio_fast(cfg: dict) -> Optional[str]:
-    candidates = [
-        os.environ.get("FACTORIO_BIN"),
-        cfg.get("factorio_bin"),
-        shutil.which("factorio"),
-        os.path.expanduser("~/.local/opt/factorio/bin/x64/factorio"),
-        os.path.expanduser("~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio"),
-        "/opt/factorio/bin/x64/factorio",
-        os.path.expanduser(
-            "~/Library/Application Support/Steam/steamapps/common/Factorio/factorio.app/Contents/MacOS/factorio"
-        ),
-    ]
-    for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    return None
-
+ candidates = [os.environ.get('FACTORIO_BIN'), cfg.get('factorio_bin'), shutil.which('factorio'), os.path.expanduser('~/.local/opt/factorio/bin/x64/factorio'), os.path.expanduser('~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio'), '/opt/factorio/bin/x64/factorio', os.path.expanduser('~/Library/Application Support/Steam/steamapps/common/Factorio/factorio.app/Contents/MacOS/factorio')]
+ for c in candidates:
+  if c and os.path.isfile(c) and os.access(c, os.X_OK):
+   return c
+ return None
 
 def _cached_orca_status(probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline) -> Dict[str, Any]:
-    now_s = time.time()
+ now_s = time.time()
 
-    def _is_ide(cand: str) -> Optional[bool]:
-        fp = _exe_fingerprint(cand)
-        key = f"orca_ide:{fp}"
-        cached = probes.get(key)
-        if not dl.deep:
-            if isinstance(cached, bool):
-                return cached
-            if isinstance(cached, dict) and (now_s - float(cached.get("deferred_ts") or 0)) < 60.0:
-                return None
-        if dl.expired():
-            return None
-        try:
-            _rc_o, out_o, err_o = _run_tracked_probe([cand, "--help"], timeout=dl.remaining(dl.tool_cap(3.0)))
-            out_low = (out_o + err_o).lower()
-            val = "worktree" in out_low or "agent-context" in out_low
-            probes[key] = val
-            dirty_flag[0] = True
-            return val
-        except subprocess.TimeoutExpired:
-            probes[key] = {"deferred_ts": now_s}
-            dirty_flag[0] = True
-            return None
-        except (OSError, subprocess.SubprocessError):
-            return False
+ def _is_ide(cand: str) -> Optional[bool]:
+  fp = _exe_fingerprint(cand);key = f'orca_ide:{fp}';cached = probes.get(key)
+  if not dl.deep:
+   if isinstance(cached, bool):
+    return cached
+   if isinstance(cached, dict) and now_s - float(cached.get('deferred_ts') or 0) < 60.0:
+    return None
+  if dl.expired():
+   return None
+  try:
+   _rc_o, out_o, err_o = _run_tracked_probe([cand, '--help'], timeout=dl.remaining(dl.tool_cap(3.0)));out_low = (out_o + err_o).lower();val = 'worktree' in out_low or 'agent-context' in out_low;probes[key] = val;dirty_flag[0] = True;return val
+  except subprocess.TimeoutExpired:
+   probes[key] = {'deferred_ts': now_s};dirty_flag[0] = True;return None
+  except (OSError, subprocess.SubprocessError):
+   return False
+ h = Path(os.path.expanduser('~'));which_orca = shutil.which('orca');saw_non_ide = False;shadowed = False
+ if which_orca:
+  verdict = _is_ide(which_orca)
+  if verdict is True:
+   return {'cli': which_orca, 'which_orca': which_orca, 'path_ok': True, 'shadowed': False, 'saw_non_ide': False}
+  if verdict is False:
+   saw_non_ide = True;shadowed = True
+ shim_cand = str(h / '.config' / 'orca' / 'linux-orca-cli-shim' / 'orca')
+ for cand in (shutil.which('orca-ide'), shim_cand):
+  if not cand or cand == which_orca:
+   continue
+  if os.path.isfile(cand) and os.access(cand, os.X_OK):
+   verdict = _is_ide(cand)
+   if verdict is True:
+    return {'cli': cand, 'which_orca': which_orca, 'path_ok': not shadowed, 'shadowed': shadowed, 'saw_non_ide': saw_non_ide}
+   if verdict is False:
+    saw_non_ide = True
+ return {'cli': None, 'which_orca': which_orca, 'path_ok': False, 'shadowed': shadowed, 'saw_non_ide': saw_non_ide}
 
-    h = Path(os.path.expanduser("~"))
-    which_orca = shutil.which("orca")
-    saw_non_ide = False
-    shadowed = False
-
-    if which_orca:
-        verdict = _is_ide(which_orca)
-        if verdict is True:
-            return {"cli": which_orca, "which_orca": which_orca, "path_ok": True, "shadowed": False, "saw_non_ide": False}
-        if verdict is False:
-            saw_non_ide = True
-            shadowed = True
-
-    shim_cand = str(h / ".config" / "orca" / "linux-orca-cli-shim" / "orca")
-    for cand in (shutil.which("orca-ide"), shim_cand):
-        if not cand or cand == which_orca:
-            continue
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            verdict = _is_ide(cand)
-            if verdict is True:
-                return {"cli": cand, "which_orca": which_orca, "path_ok": not shadowed, "shadowed": shadowed, "saw_non_ide": saw_non_ide}
-            if verdict is False:
-                saw_non_ide = True
-
-    return {"cli": None, "which_orca": which_orca, "path_ok": False, "shadowed": shadowed, "saw_non_ide": saw_non_ide}
-
-
-def _cached_ver(
-    probes: Dict[str, Any],
-    dirty_flag: List[bool],
-    tag: str,
-    exe: str,
-    args: List[str],
-    dl: _Deadline,
-) -> str:
-    now_s = time.time()
-    fp = _exe_fingerprint(exe)
-    key = f"ver:{tag}:{fp}"
-    cached = probes.get(key)
-    if not dl.deep:
-        if isinstance(cached, str) and cached:
-            return cached
-        if isinstance(cached, dict) and (now_s - float(cached.get("deferred_ts") or 0)) < 60.0:
-            return "[deferred: use --deep]"
-        if exe.startswith("/snap/bin/"):
-            snap_yaml = os.path.join("/snap", os.path.basename(exe), "current", "meta", "snap.yaml")
-            if os.path.isfile(snap_yaml):
-                try:
-                    with open(snap_yaml, encoding="utf-8", errors="replace") as sf:
-                        for sln in sf:
-                            if sln.startswith("version:"):
-                                sver = sln.split(":", 1)[1].strip()
-                                if sver:
-                                    out_s = f"{tag.capitalize()} {sver}"
-                                    probes[key] = out_s
-                                    dirty_flag[0] = True
-                                    return out_s
-                except OSError:
-                    pass
-    if dl.expired():
-        return "[deferred: use --deep]"
-    rc, first, timed_out = _run_line_checked([exe] + args, timeout=dl.remaining(dl.tool_cap(2.5)))
-    if timed_out:
-        probes[key] = {"deferred_ts": now_s}
-        dirty_flag[0] = True
-        return "[deferred: use --deep]"
-    out = first if (rc == 0 and first) else "installed"
-    probes[key] = out
-    dirty_flag[0] = True
-    return out
-
+def _cached_ver(probes: Dict[str, Any], dirty_flag: List[bool], tag: str, exe: str, args: List[str], dl: _Deadline) -> str:
+ now_s = time.time();fp = _exe_fingerprint(exe);key = f'ver:{tag}:{fp}';cached = probes.get(key)
+ if not dl.deep:
+  if isinstance(cached, str) and cached:
+   return cached
+  if isinstance(cached, dict) and now_s - float(cached.get('deferred_ts') or 0) < 60.0:
+   return '[deferred: use --deep]'
+  if exe.startswith('/snap/bin/'):
+   snap_yaml = os.path.join('/snap', os.path.basename(exe), 'current', 'meta', 'snap.yaml')
+   if os.path.isfile(snap_yaml):
+    try:
+     with open(snap_yaml, encoding='utf-8', errors='replace') as sf:
+      for sln in sf:
+       if sln.startswith('version:'):
+        sver = sln.split(':', 1)[1].strip()
+        if sver:
+         out_s = f'{tag.capitalize()} {sver}';probes[key] = out_s;dirty_flag[0] = True;return out_s
+    except OSError:
+     pass
+ if dl.expired():
+  return '[deferred: use --deep]'
+ rc, first, timed_out = _run_line_checked([exe] + args, timeout=dl.remaining(dl.tool_cap(2.5)))
+ if timed_out:
+  probes[key] = {'deferred_ts': now_s};dirty_flag[0] = True;return '[deferred: use --deep]'
+ out = first if rc == 0 and first else 'installed';probes[key] = out;dirty_flag[0] = True;return out
 
 def _cached_gpu(probes: Dict[str, Any], dirty_flag: List[bool], nv_exe: str, dl: _Deadline) -> str:
-    now_s = time.time()
-    gpu_cached = probes.get("gpu_info")
-    if not dl.deep and isinstance(gpu_cached, dict):
-        if gpu_cached.get("line") and (now_s - float(gpu_cached.get("ts") or 0)) < 3600.0:
-            return str(gpu_cached["line"])
-        if gpu_cached.get("deferred_ts") and (now_s - float(gpu_cached.get("deferred_ts") or 0)) < 60.0:
-            return "[deferred: use --deep]"
-    if dl.expired():
-        return "[deferred: use --deep]"
-    rc, first, timed_out = _run_line_checked(
-        [nv_exe, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
-        timeout=dl.remaining(dl.tool_cap(2.0)),
-    )
-    if timed_out:
-        probes["gpu_info"] = {"deferred_ts": now_s}
-        dirty_flag[0] = True
-        return "[deferred: use --deep]"
-    gpu = first if (rc == 0 and first) else "nvidia-smi error"
-    probes["gpu_info"] = {"ts": now_s, "line": gpu}
-    dirty_flag[0] = True
-    return gpu
-
+ now_s = time.time();gpu_cached = probes.get('gpu_info')
+ if not dl.deep and isinstance(gpu_cached, dict):
+  if gpu_cached.get('line') and now_s - float(gpu_cached.get('ts') or 0) < 3600.0:
+   return str(gpu_cached['line'])
+  if gpu_cached.get('deferred_ts') and now_s - float(gpu_cached.get('deferred_ts') or 0) < 60.0:
+   return '[deferred: use --deep]'
+ if dl.expired():
+  return '[deferred: use --deep]'
+ rc, first, timed_out = _run_line_checked([nv_exe, '--query-gpu=name,driver_version,memory.total', '--format=csv,noheader'], timeout=dl.remaining(dl.tool_cap(2.0)))
+ if timed_out:
+  probes['gpu_info'] = {'deferred_ts': now_s};dirty_flag[0] = True;return '[deferred: use --deep]'
+ gpu = first if rc == 0 and first else 'nvidia-smi error';probes['gpu_info'] = {'ts': now_s, 'line': gpu};dirty_flag[0] = True;return gpu
 
 def _cached_git_identity(probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline) -> Optional[Tuple[str, str]]:
-    xdg_root = os.path.expanduser(os.environ.get("XDG_CONFIG_HOME") or "~/.config")
-    fps = []
-    for cand in (os.path.expanduser("~/.gitconfig"), os.path.join(xdg_root, "git", "config")):
-        if os.path.isfile(cand):
-            fps.append(_exe_fingerprint(cand))
-    fp_key = "|".join(fps) if fps else "no-gitconfig"
-    key = f"git_id:{fp_key}"
-    if not dl.deep and isinstance(probes.get(key), list) and len(probes[key]) == 2:
-        return str(probes[key][0]), str(probes[key][1])
-    if dl.expired():
-        return None
-    name, email = wbconf.git_global_identity()
-    probes[key] = [name, email]
-    dirty_flag[0] = True
-    return name, email
-
+ xdg_root = os.path.expanduser(os.environ.get('XDG_CONFIG_HOME') or '~/.config');fps = []
+ for cand in (os.path.expanduser('~/.gitconfig'), os.path.join(xdg_root, 'git', 'config')):
+  if os.path.isfile(cand):
+   fps.append(_exe_fingerprint(cand))
+ fp_key = '|'.join(fps) if fps else 'no-gitconfig';key = f'git_id:{fp_key}'
+ if not dl.deep and isinstance(probes.get(key), list) and (len(probes[key]) == 2):
+  return (str(probes[key][0]), str(probes[key][1]))
+ if dl.expired():
+  return None
+ name, email = wbconf.git_global_identity();probes[key] = [name, email];dirty_flag[0] = True;return (name, email)
 
 def _systemd_timers_status(probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline) -> Dict[str, str]:
-    out = {"vault-backup.timer": "inactive", "wb-clean.timer": "inactive"}
-    if platform.system() != "Linux" or not shutil.which("systemctl"):
-        return out
-    now_s = time.time()
-    cached = probes.get("systemd_timers")
-    if (
-        not dl.deep
-        and isinstance(cached, dict)
-        and (now_s - float(cached.get("ts") or 0)) < 30.0
-        and isinstance(cached.get("states"), dict)
-    ):
-        return dict(cached["states"])
-    if dl.expired():
-        return {"vault-backup.timer": "[deferred: use --deep]", "wb-clean.timer": "[deferred: use --deep]"}
-    try:
-        _rc_sy, out_sy, _err_sy = _run_tracked_probe(
-            ["systemctl", "--user", "is-active", "vault-backup.timer", "wb-clean.timer"],
-            timeout=dl.remaining(0.045 if not dl.deep else 1.5),
-        )
-        lines = [ln.strip() for ln in out_sy.splitlines() if ln.strip()]
-        if len(lines) >= 1:
-            out["vault-backup.timer"] = lines[0]
-        if len(lines) >= 2:
-            out["wb-clean.timer"] = lines[1]
-        probes["systemd_timers"] = {"ts": now_s, "states": dict(out)}
-        dirty_flag[0] = True
-    except subprocess.TimeoutExpired:
-        def_st = {"vault-backup.timer": "[deferred: use --deep]", "wb-clean.timer": "[deferred: use --deep]"}
-        probes["systemd_timers"] = {"ts": now_s, "states": def_st}
-        dirty_flag[0] = True
-        return def_st
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return out
+ out = {'vault-backup.timer': 'inactive', 'wb-clean.timer': 'inactive'}
+ if platform.system() != 'Linux' or not shutil.which('systemctl'):
+  return out
+ now_s = time.time();cached = probes.get('systemd_timers')
+ if not dl.deep and isinstance(cached, dict) and (now_s - float(cached.get('ts') or 0) < 30.0) and isinstance(cached.get('states'), dict):
+  return dict(cached['states'])
+ if dl.expired():
+  return {'vault-backup.timer': '[deferred: use --deep]', 'wb-clean.timer': '[deferred: use --deep]'}
+ try:
+  _rc_sy, out_sy, _err_sy = _run_tracked_probe(['systemctl', '--user', 'is-active', 'vault-backup.timer', 'wb-clean.timer'], timeout=dl.remaining(0.045 if not dl.deep else 1.5));lines = [ln.strip() for ln in out_sy.splitlines() if ln.strip()]
+  if len(lines) >= 1:
+   out['vault-backup.timer'] = lines[0]
+  if len(lines) >= 2:
+   out['wb-clean.timer'] = lines[1]
+  probes['systemd_timers'] = {'ts': now_s, 'states': dict(out)};dirty_flag[0] = True
+ except subprocess.TimeoutExpired:
+  def_st = {'vault-backup.timer': '[deferred: use --deep]', 'wb-clean.timer': '[deferred: use --deep]'};probes['systemd_timers'] = {'ts': now_s, 'states': def_st};dirty_flag[0] = True;return def_st
+ except (OSError, subprocess.SubprocessError):
+  pass
+ return out
 
+def section_tools(cfg: dict, probes: Dict[str, Any], dirty_flag: List[bool], orca_st: Dict[str, Any], dl: _Deadline, prefetched: Optional[Dict[str, Any]]=None) -> List[str]:
+ pf = prefetched or {};lines = ['## Tools & GPU'];fbin = pf.get('fbin') if 'fbin' in pf else _find_factorio_fast(cfg)
+ if fbin:
+  fver = pf['fver'] if 'fver' in pf else _cached_ver(probes, dirty_flag, 'factorio', fbin, ['--version'], dl);lines.append(f'  factorio : {fbin}  ({fver[:60]})')
+ else:
+  lines.append('  factorio : NOT FOUND (run `factorio-fetch-headless` or set FACTORIO_BIN)')
+ blender_exe = pf.get('blender_exe') if 'blender_exe' in pf else shutil.which('blender')
+ if blender_exe:
+  bver = pf['bver'] if 'bver' in pf else _cached_ver(probes, dirty_flag, 'blender', blender_exe, ['--version'], dl);lines.append(f'  blender  : {bver}')
+ else:
+  lines.append('  blender  : not installed')
+ nv_exe = pf.get('nv_exe') if 'nv_exe' in pf else shutil.which('nvidia-smi')
+ if nv_exe:
+  gpu = pf['gpu'] if 'gpu' in pf else _cached_gpu(probes, dirty_flag, nv_exe, dl);lines.append(f'  gpu      : {gpu}')
+ elif platform.system() == 'Darwin':
+  lines.append('  gpu      : macOS Metal')
 
-def section_tools(
-    cfg: dict,
-    probes: Dict[str, Any],
-    dirty_flag: List[bool],
-    orca_st: Dict[str, Any],
-    dl: _Deadline,
-    prefetched: Optional[Dict[str, Any]] = None,
-) -> List[str]:
-    pf = prefetched or {}
-    lines = ["## Tools & GPU"]
-    fbin = pf.get("fbin") if "fbin" in pf else _find_factorio_fast(cfg)
-    if fbin:
-        fver = pf["fver"] if "fver" in pf else _cached_ver(probes, dirty_flag, "factorio", fbin, ["--version"], dl)
-        lines.append(f"  factorio : {fbin}  ({fver[:60]})")
-    else:
-        lines.append("  factorio : NOT FOUND (run `factorio-fetch-headless` or set FACTORIO_BIN)")
-
-    blender_exe = pf.get("blender_exe") if "blender_exe" in pf else shutil.which("blender")
-    if blender_exe:
-        bver = pf["bver"] if "bver" in pf else _cached_ver(probes, dirty_flag, "blender", blender_exe, ["--version"], dl)
-        lines.append(f"  blender  : {bver}")
-    else:
-        lines.append("  blender  : not installed")
-
-    nv_exe = pf.get("nv_exe") if "nv_exe" in pf else shutil.which("nvidia-smi")
-    if nv_exe:
-        gpu = pf["gpu"] if "gpu" in pf else _cached_gpu(probes, dirty_flag, nv_exe, dl)
-        lines.append(f"  gpu      : {gpu}")
-    elif platform.system() == "Darwin":
-        lines.append("  gpu      : macOS Metal")
-
-    def _tool_badge(name: str) -> str:
-        if name == "orca":
-            if orca_st["shadowed"] and orca_st["cli"]:
-                return "WARN"
-            return "ok" if orca_st["cli"] else "-"
-        return "ok" if shutil.which(name) else "-"
-
-    harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
-    cli = orca_st["cli"]
-    if cli:
-        over = pf["over"] if "over" in pf else _cached_ver(probes, dirty_flag, "orca", cli, ["--version"], dl)
-        missing_orca = wbconf.missing_orca_skills(os.path.expanduser("~"), harnesses)
-        if missing_orca:
-            orca_skills = f"skills missing: {', '.join(missing_orca)} (run ./install.sh)"
-        else:
-            orca_skills = f"skills: {', '.join(wbconf.ORCA_SKILLS)}"
-        lines.append(f"  orca     : {over}  ({orca_skills})")
-    if orca_st["shadowed"]:
-        lines.append(
-            f"  orca-path: WARN - PATH 'orca' resolves to non-IDE {orca_st['which_orca']} (GNOME screen reader collision)"
-        )
-
-    tools = ["agy", "codex"]
-    for extra in ("claude", "gemini"):
-        if extra in harnesses or shutil.which(extra):
-            tools.append(extra)
-    tools += ["gh", "lua5.2", "luac5.2", "luacheck", "rg", "orca", "tmux"]
-    cli_parts = [f"{tool}:{_tool_badge(tool)}" for tool in tools]
-    lines.append("  clis     : " + "  ".join(cli_parts))
-
-    cfg_bits: List[str] = []
-    git_id_pair = pf["git_id"] if "git_id" in pf else _cached_git_identity(probes, dirty_flag, dl)
-    if git_id_pair is None:
-        cfg_bits.append("git-identity:[deferred: use --deep]")
-    else:
-        g_name, g_email = git_id_pair
-        cfg_bits.append("git-identity:ok" if (g_name and g_email) else "git-identity:MISSING")
-    if "codex" in harnesses:
-        codex_home = os.path.expanduser(str(cfg.get("codex_home") or os.environ.get("CODEX_HOME") or "~/.codex"))
-        hooks_dir = os.path.expanduser(wbconf.HOOKS_DIR)
-        trusted_n, total_n = wbconf.codex_hooks_trust_status(
-            os.path.join(codex_home, "config.toml"),
-            os.path.join(codex_home, "hooks.json"),
-            wbconf.codex_expected_hooks(hooks_dir),
-        )
-        if total_n > 0 and trusted_n == total_n:
-            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trust entries")
-        else:
-            cfg_bits.append(f"codex-hooks:{trusted_n}/{total_n} trust entries (run /hooks in codex)")
-    lines.append("  config   : " + "  ".join(cfg_bits))
-    return lines
-
+ def _tool_badge(name: str) -> str:
+  if name == 'orca':
+   if orca_st['shadowed'] and orca_st['cli']:
+    return 'WARN'
+   return 'ok' if orca_st['cli'] else '-'
+  return 'ok' if shutil.which(name) else '-'
+ harnesses = cfg.get('harnesses') or ['antigravity', 'codex'];cli = orca_st['cli']
+ if cli:
+  over = pf['over'] if 'over' in pf else _cached_ver(probes, dirty_flag, 'orca', cli, ['--version'], dl);missing_orca = wbconf.missing_orca_skills(os.path.expanduser('~'), harnesses)
+  if missing_orca:
+   orca_skills = f"skills missing: {', '.join(missing_orca)} (run ./install.sh)"
+  else:
+   orca_skills = f"skills: {', '.join(wbconf.ORCA_SKILLS)}"
+  lines.append(f'  orca     : {over}  ({orca_skills})')
+ if orca_st['shadowed']:
+  lines.append(f"  orca-path: WARN - PATH 'orca' resolves to non-IDE {orca_st['which_orca']} (GNOME screen reader collision)")
+ tools = ['agy', 'codex']
+ for extra in ('claude', 'gemini'):
+  if extra in harnesses or shutil.which(extra):
+   tools.append(extra)
+ tools += ['gh', 'lua5.2', 'luac5.2', 'luacheck', 'rg', 'orca', 'tmux'];cli_parts = [f'{tool}:{_tool_badge(tool)}' for tool in tools];lines.append('  clis     : ' + '  '.join(cli_parts));cfg_bits: List[str] = [];git_id_pair = pf['git_id'] if 'git_id' in pf else _cached_git_identity(probes, dirty_flag, dl)
+ if git_id_pair is None:
+  cfg_bits.append('git-identity:[deferred: use --deep]')
+ else:
+  g_name, g_email = git_id_pair;cfg_bits.append('git-identity:ok' if g_name and g_email else 'git-identity:MISSING')
+ if 'codex' in harnesses:
+  codex_home = os.path.expanduser(str(cfg.get('codex_home') or os.environ.get('CODEX_HOME') or '~/.codex'));hooks_dir = os.path.expanduser(wbconf.HOOKS_DIR);trusted_n, total_n = wbconf.codex_hooks_trust_status(os.path.join(codex_home, 'config.toml'), os.path.join(codex_home, 'hooks.json'), wbconf.codex_expected_hooks(hooks_dir))
+  if total_n > 0 and trusted_n == total_n:
+   cfg_bits.append(f'codex-hooks:{trusted_n}/{total_n} trust entries')
+  else:
+   cfg_bits.append(f'codex-hooks:{trusted_n}/{total_n} trust entries (run /hooks in codex)')
+ lines.append('  config   : ' + '  '.join(cfg_bits));return lines
 
 def section_disk(cfg: dict, timers: Dict[str, str]) -> List[str]:
-    code_dir = cfg.get("code_dir") or os.path.expanduser("~/code")
-    du = wbclean.disk_usage_info(code_dir)
-    badge = ""
-    if du["used_pct"] >= 92.0:
-        badge = "  [CRITICAL]"
-    elif du["used_pct"] >= 85.0:
-        badge = "  [WARN]"
-    lines = [
-        "## Disk & Cleanup",
-        f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}",
-    ]
-    if shutil.which("cargo") or os.path.isdir(os.path.expanduser("~/.cargo")):
-        ok, detail = wbclean.cargo_config_status()
-        lines.append(f"  cargo    : {'ok - ' if ok else 'WARN - '}{detail}")
-    cleanup_bits: List[str] = []
-    if platform.system() == "Linux" and shutil.which("systemctl"):
-        cleanup_bits.append(f"wb-clean.timer={timers['wb-clean.timer']}")
-    last = wbclean.load_last_run()
-    if last and last.get("ts"):
-        age_h = max(0.0, (time.time() - float(last["ts"])) / 3600.0)
-        age_s = f"{age_h * 60:.0f}m ago" if age_h < 1.0 else f"{age_h:.1f}h ago"
-        cleanup_bits.append(
-            f"last {last.get('mode', '?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes') or 0))})"
-        )
-    else:
-        cleanup_bits.append("no wb-clean run yet")
-    lines.append("  cleanup  : " + ", ".join(cleanup_bits))
-    return lines
-
+ code_dir = cfg.get('code_dir') or os.path.expanduser('~/code');du = wbclean.disk_usage_info(code_dir);badge = ''
+ if du['used_pct'] >= 92.0:
+  badge = '  [CRITICAL]'
+ elif du['used_pct'] >= 85.0:
+  badge = '  [WARN]'
+ lines = ['## Disk & Cleanup', f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}"]
+ if shutil.which('cargo') or os.path.isdir(os.path.expanduser('~/.cargo')):
+  ok, detail = wbclean.cargo_config_status();lines.append(f"  cargo    : {('ok - ' if ok else 'WARN - ')}{detail}")
+ cleanup_bits: List[str] = []
+ if platform.system() == 'Linux' and shutil.which('systemctl'):
+  cleanup_bits.append(f"wb-clean.timer={timers['wb-clean.timer']}")
+ last = wbclean.load_last_run()
+ if last and last.get('ts'):
+  age_h = max(0.0, (time.time() - float(last['ts'])) / 3600.0);age_s = f'{age_h * 60:.0f}m ago' if age_h < 1.0 else f'{age_h:.1f}h ago';cleanup_bits.append(f"last {last.get('mode', '?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes') or 0))})")
+ else:
+  cleanup_bits.append('no wb-clean run yet')
+ lines.append('  cleanup  : ' + ', '.join(cleanup_bits));return lines
 
 def section_vault(cfg: dict, timers: Dict[str, str], dl: _Deadline) -> List[str]:
-    vault = cfg["vault_dir"]
-    lines = [f"## Vault ({vault})"]
-    if not os.path.isdir(vault):
-        lines.append("  MISSING (run install.sh)")
-        return lines
-
-    logs = sorted(glob.glob(os.path.join(vault, "Log", "20*.md")))
-    latest_log = os.path.basename(logs[-1])[:-3] if logs else "none"
-    skip = {p.lower() for p in (cfg.get("recall_skip_pages") or [])}
-    projects = [
-        p for p in sorted(glob.glob(os.path.join(vault, "Projects", "*.md")))
-        if not p.endswith(" - History.md") and os.path.basename(p)[:-3].lower() not in skip
-    ]
-
-    open_count = 0
-    ot = os.path.join(vault, "Open Threads.md")
-    if os.path.isfile(ot):
-        try:
-            with open(ot, encoding="utf-8", errors="replace") as f:
-                open_count = sum(1 for ln in f if ln.startswith("- [ ]"))
-        except OSError:
-            pass
-    lines.append(f"  notes    : {len(projects)} projects, latest log {latest_log}, {open_count} open threads")
-
-    bloated = []
-    if not dl.expired():
-        for p in projects:
-            if dl.expired():
-                break
-            max_parse = None if dl.deep else (0 if dl.remaining(1.0) < 0.025 else 262144)
-            b = wbvault.project_bloat_info(p, max_sync_parse_bytes=max_parse)
-            if b is not None:
-                bloated.append(b)
-    if bloated:
-        b_desc = ", ".join(
-            (
-                f'{b["topic"]} ({b["size_human"]}, start-here lines [deferred: use --deep])'
-                if b.get("lines_deferred")
-                else f'{b["topic"]} ({b["size_human"]}, {b["start_here_lines"]} start-here lines)'
-            )
-            for b in bloated
-        )
-        lines.append(f'  compact  : WARN - {b_desc} -> run `vault-compact "<Topic>"`')
-
-    vp = cfg["voice_profile"]
-    if os.path.isfile(vp):
-        refreshed = "unknown"
-        try:
-            with open(vp, encoding="utf-8", errors="replace") as f:
-                for ln in f:
-                    if ln.startswith("Last refreshed:"):
-                        refreshed = ln.split(":", 1)[1].strip()[:70]
-                        break
-        except OSError:
-            pass
-        lines.append(f"  voice    : present ({refreshed})")
+ vault = cfg['vault_dir'];lines = [f'## Vault ({vault})']
+ if not os.path.isdir(vault):
+  lines.append('  MISSING (run install.sh)');return lines
+ logs = sorted(glob.glob(os.path.join(vault, 'Log', '20*.md')));latest_log = os.path.basename(logs[-1])[:-3] if logs else 'none';skip = {p.lower() for p in cfg.get('recall_skip_pages') or []};projects = [p for p in sorted(glob.glob(os.path.join(vault, 'Projects', '*.md'))) if not p.endswith(' - History.md') and os.path.basename(p)[:-3].lower() not in skip];open_count = 0;ot = os.path.join(vault, 'Open Threads.md')
+ if os.path.isfile(ot):
+  try:
+   with open(ot, encoding='utf-8', errors='replace') as f:
+    open_count = sum((1 for ln in f if ln.startswith('- [ ]')))
+  except OSError:
+   pass
+ lines.append(f'  notes    : {len(projects)} projects, latest log {latest_log}, {open_count} open threads');bloated = []
+ if not dl.expired():
+  for p in projects:
+   if dl.expired():
+    break
+   max_parse = None if dl.deep else 0 if dl.remaining(1.0) < 0.025 else 262144;b = wbvault.project_bloat_info(p, max_sync_parse_bytes=max_parse)
+   if b is not None:
+    bloated.append(b)
+ if bloated:
+  b_desc = ', '.join((f"{b['topic']} ({b['size_human']}, start-here lines [deferred: use --deep])" if b.get('lines_deferred') else f"{b['topic']} ({b['size_human']}, {b['start_here_lines']} start-here lines)" for b in bloated));lines.append(f'  compact  : WARN - {b_desc} -> run `vault-compact "<Topic>"`')
+ vp = cfg['voice_profile']
+ if os.path.isfile(vp):
+  refreshed = 'unknown'
+  try:
+   with open(vp, encoding='utf-8', errors='replace') as f:
+    for ln in f:
+     if ln.startswith('Last refreshed:'):
+      refreshed = ln.split(':', 1)[1].strip()[:70];break
+  except OSError:
+   pass
+  lines.append(f'  voice    : present ({refreshed})')
+ else:
+  lines.append('  voice    : missing (run install.sh to seed Projects/Voice Profile.md)')
+ vgit = os.path.join(vault, '.git')
+ if os.path.isdir(vgit):
+  if dl.expired():
+   lines.append('  git      : [deferred: use --deep]')
+  else:
+   st_rc, st_first, st_to = _run_line_checked(['git', '-C', vault, 'status', '--porcelain'], timeout=dl.remaining(0.05 if not dl.deep else 2.0));refs = _collect_common_refs(vgit, timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   if st_to or refs is None:
+    lines.append('  git      : [deferred: use --deep]')
+   elif st_rc != 0:
+    lines.append('  git      : error')
+   else:
+    head_branch, head_oid, _det = _read_checkout_head(vault, vgit, refs);up_ref = '';up_to = False;up_deferred = False
+    if head_branch:
+     if dl.expired():
+      up_deferred = True
+     else:
+      urc, ufirst, up_to = _run_line_checked(['git', '-C', vault, 'rev-parse', '--symbolic-full-name', '@{upstream}'], timeout=dl.remaining(0.04 if not dl.deep else 2.0))
+      if urc == 0 and ufirst:
+       up_ref = ufirst
+      elif not up_to and f'refs/remotes/origin/{head_branch}' in refs:
+       up_ref = f'refs/remotes/origin/{head_branch}'
+    up_oid = refs.get(up_ref, ('', ''))[0] if up_ref else ''
+    if up_ref and (not up_oid) and (not up_to) and (not up_deferred):
+     if dl.expired():
+      up_deferred = True
+     else:
+      orc, ofirst, up_to = _run_line_checked(['git', '--git-dir', vgit, 'rev-parse', '--verify', '--quiet', up_ref], timeout=dl.remaining(0.04 if not dl.deep else 2.0))
+      if orc == 0 and ofirst:
+       up_oid = ofirst
+    bits = ['dirty' if st_first else 'clean']
+    if up_to or up_deferred:
+     bits.append('[deferred: use --deep]')
+    elif up_oid and head_oid:
+     if up_oid == head_oid:
+      bits.append('synced')
+     elif dl.expired():
+      bits.append('[deferred: use --deep]')
+     else:
+      lr_rc, lr_line, lr_to = _run_line_checked(['git', '--git-dir', vgit, 'rev-list', '--left-right', '--count', f'{up_oid}...{head_oid}'], timeout=dl.remaining(0.05 if not dl.deep else 2.0));parts_lr = lr_line.split() if lr_rc == 0 and (not lr_to) and lr_line else []
+      if len(parts_lr) == 2 and parts_lr[0].isdigit() and parts_lr[1].isdigit():
+       behind_n, ahead_n = (int(parts_lr[0]), int(parts_lr[1]))
+       if behind_n == 0 and ahead_n == 0:
+        bits.append('synced')
+       elif behind_n == 0 and ahead_n > 0:
+        bits.append(f'{ahead_n} unpushed')
+       elif behind_n > 0 and ahead_n == 0:
+        bits.append(f'{behind_n} behind')
+       else:
+        bits.append(f'diverged (+{ahead_n}/-{behind_n})')
+      else:
+       bits.append('[deferred: use --deep]' if lr_to else 'sync-unknown')
+    elif not head_oid:
+     bits.append('unborn/unknown')
+    elif os.path.isfile(os.path.join(vgit, 'config')) and '[remote "' in open(os.path.join(vgit, 'config'), errors='replace').read():
+     bits.append('no upstream')
     else:
-        lines.append("  voice    : missing (run install.sh to seed Projects/Voice Profile.md)")
-
-    vgit = os.path.join(vault, ".git")
-    if os.path.isdir(vgit):
-        if dl.expired():
-            lines.append("  git      : [deferred: use --deep]")
-        else:
-            st_rc, st_first, st_to = _run_line_checked(
-                ["git", "-C", vault, "status", "--porcelain"], timeout=dl.remaining(0.05 if not dl.deep else 2.0)
-            )
-            refs = _collect_common_refs(vgit, timeout=dl.remaining(0.05 if not dl.deep else 2.0))
-            if st_to or refs is None:
-                lines.append("  git      : [deferred: use --deep]")
-            elif st_rc != 0:
-                lines.append("  git      : error")
-            else:
-                head_branch, head_oid, _det = _read_checkout_head(vault, vgit, refs)
-                up_ref = ""
-                up_to = False
-                up_deferred = False
-                if head_branch:
-                    if dl.expired():
-                        up_deferred = True
-                    else:
-                        urc, ufirst, up_to = _run_line_checked(
-                            ["git", "-C", vault, "rev-parse", "--symbolic-full-name", "@{upstream}"],
-                            timeout=dl.remaining(0.04 if not dl.deep else 2.0),
-                        )
-                        if urc == 0 and ufirst:
-                            up_ref = ufirst
-                        elif not up_to and f"refs/remotes/origin/{head_branch}" in refs:
-                            up_ref = f"refs/remotes/origin/{head_branch}"
-                up_oid = refs.get(up_ref, ("", ""))[0] if up_ref else ""
-                if up_ref and not up_oid and not up_to and not up_deferred:
-                    if dl.expired():
-                        up_deferred = True
-                    else:
-                        orc, ofirst, up_to = _run_line_checked(
-                            ["git", "--git-dir", vgit, "rev-parse", "--verify", "--quiet", up_ref],
-                            timeout=dl.remaining(0.04 if not dl.deep else 2.0),
-                        )
-                        if orc == 0 and ofirst:
-                            up_oid = ofirst
-                bits = ["dirty" if st_first else "clean"]
-                if up_to or up_deferred:
-                    bits.append("[deferred: use --deep]")
-                elif up_oid and head_oid:
-                    if up_oid == head_oid:
-                        bits.append("synced")
-                    elif dl.expired():
-                        bits.append("[deferred: use --deep]")
-                    else:
-                        lr_rc, lr_line, lr_to = _run_line_checked(
-                            ["git", "--git-dir", vgit, "rev-list", "--left-right", "--count", f"{up_oid}...{head_oid}"],
-                            timeout=dl.remaining(0.05 if not dl.deep else 2.0),
-                        )
-                        parts_lr = lr_line.split() if (lr_rc == 0 and not lr_to and lr_line) else []
-                        if len(parts_lr) == 2 and parts_lr[0].isdigit() and parts_lr[1].isdigit():
-                            behind_n, ahead_n = int(parts_lr[0]), int(parts_lr[1])
-                            if behind_n == 0 and ahead_n == 0:
-                                bits.append("synced")
-                            elif behind_n == 0 and ahead_n > 0:
-                                bits.append(f"{ahead_n} unpushed")
-                            elif behind_n > 0 and ahead_n == 0:
-                                bits.append(f"{behind_n} behind")
-                            else:
-                                bits.append(f"diverged (+{ahead_n}/-{behind_n})")
-                        else:
-                            bits.append("[deferred: use --deep]" if lr_to else "sync-unknown")
-                elif not head_oid:
-                    bits.append("unborn/unknown")
-                elif os.path.isfile(os.path.join(vgit, "config")) and '[remote "' in open(os.path.join(vgit, "config"), errors="replace").read():
-                    bits.append("no upstream")
-                else:
-                    bits.append("no remote")
-                lines.append(f"  git      : {', '.join(bits)}")
-    else:
-        lines.append("  git      : not a git repo")
-
-    if platform.system() == "Linux" and shutil.which("systemctl"):
-        lines.append(f"  backup   : vault-backup.timer={timers['vault-backup.timer']}")
-    return lines
-
+     bits.append('no remote')
+    lines.append(f"  git      : {', '.join(bits)}")
+ else:
+  lines.append('  git      : not a git repo')
+ if platform.system() == 'Linux' and shutil.which('systemctl'):
+  lines.append(f"  backup   : vault-backup.timer={timers['vault-backup.timer']}")
+ return lines
 
 def _resolve_gitdir(checkout_path: str) -> Optional[str]:
-    dot_git = os.path.join(checkout_path, ".git")
-    if os.path.isdir(dot_git) and not os.path.islink(dot_git):
-        return os.path.realpath(dot_git)
-    if os.path.isfile(dot_git):
-        try:
-            with open(dot_git, encoding="utf-8", errors="replace") as f:
-                first = f.readline().strip()
-            if first.startswith("gitdir:"):
-                raw = first[len("gitdir:"):].strip()
-                joined = raw if os.path.isabs(raw) else os.path.join(checkout_path, raw)
-                return os.path.realpath(joined)
-        except OSError:
-            pass
+ dot_git = os.path.join(checkout_path, '.git')
+ if os.path.isdir(dot_git) and (not os.path.islink(dot_git)):
+  return os.path.realpath(dot_git)
+ if os.path.isfile(dot_git):
+  try:
+   with open(dot_git, encoding='utf-8', errors='replace') as f:
+    first = f.readline().strip()
+   if first.startswith('gitdir:'):
+    raw = first[len('gitdir:'):].strip();joined = raw if os.path.isabs(raw) else os.path.join(checkout_path, raw);return os.path.realpath(joined)
+  except OSError:
+   pass
+ return None
+
+def _read_refs_pure_python(common_dir: str, commit_trees: Dict[str, str], dl: Optional[_Deadline]=None) -> Optional[Dict[str, Tuple[str, str]]]:
+ if not os.path.isdir(common_dir) or (dl is not None and dl.expired()):
+  return None
+ if os.path.isdir(os.path.join(common_dir, 'reftable')):
+  return None
+ raw_refs: Dict[str, str] = {};packed = os.path.join(common_dir, 'packed-refs')
+ if os.path.isfile(packed):
+  try:
+   with open(packed, encoding='utf-8', errors='replace') as f:
+    for ln in f:
+     if dl is not None and dl.expired():
+      return None
+     s = ln.strip()
+     if not s or s.startswith('#') or s.startswith('^'):
+      continue
+     parts = s.split(' ', 1)
+     if len(parts) == 2:
+      oid, rname = (parts[0].strip(), parts[1].strip())
+      if (rname.startswith('refs/heads/') or rname.startswith('refs/remotes/origin/')) and len(oid) >= 40:
+       raw_refs[rname] = oid
+  except OSError:
+   return None
+ walk_failed = [False]
+
+ def _on_walk_err(_exc: OSError) -> None:
+  walk_failed[0] = True
+ for prefix_rel in (('refs', 'heads'), ('refs', 'remotes', 'origin')):
+  root = os.path.join(common_dir, *prefix_rel)
+  if not os.path.exists(root):
+   continue
+  if not os.path.isdir(root):
+   return None
+  prefix_str = '/'.join(prefix_rel)
+  for dirpath, _dirnames, filenames in os.walk(root, onerror=_on_walk_err):
+   if walk_failed[0] or (dl is not None and dl.expired()):
     return None
-
-
-def _read_refs_pure_python(
-    common_dir: str,
-    commit_trees: Dict[str, str],
-    dl: Optional[_Deadline] = None,
-) -> Optional[Dict[str, Tuple[str, str]]]:
-    """Read `refs/heads/*` and `refs/remotes/origin/*` directly from disk with zero subprocesses when commit trees are cached."""
-    if not os.path.isdir(common_dir) or (dl is not None and dl.expired()):
-        return None
-    if os.path.isdir(os.path.join(common_dir, "reftable")):
-        return None
-    raw_refs: Dict[str, str] = {}
-    packed = os.path.join(common_dir, "packed-refs")
-    if os.path.isfile(packed):
-        try:
-            with open(packed, encoding="utf-8", errors="replace") as f:
-                for ln in f:
-                    if dl is not None and dl.expired():
-                        return None
-                    s = ln.strip()
-                    if not s or s.startswith("#") or s.startswith("^"):
-                        continue
-                    parts = s.split(" ", 1)
-                    if len(parts) == 2:
-                        oid, rname = parts[0].strip(), parts[1].strip()
-                        if (rname.startswith("refs/heads/") or rname.startswith("refs/remotes/origin/")) and len(oid) >= 40:
-                            raw_refs[rname] = oid
-        except OSError:
-            return None
-
-    walk_failed = [False]
-
-    def _on_walk_err(_exc: OSError) -> None:
-        walk_failed[0] = True
-
-    for prefix_rel in (("refs", "heads"), ("refs", "remotes", "origin")):
-        root = os.path.join(common_dir, *prefix_rel)
-        if not os.path.exists(root):
-            continue
-        if not os.path.isdir(root):
-            return None
-        prefix_str = "/".join(prefix_rel)
-        for dirpath, _dirnames, filenames in os.walk(root, onerror=_on_walk_err):
-            if walk_failed[0] or (dl is not None and dl.expired()):
-                return None
-            rel_dir = os.path.relpath(dirpath, root)
-            for fn in filenames:
-                if dl is not None and dl.expired():
-                    return None
-                if fn.endswith(".lock"):
-                    continue
-                fp = os.path.join(dirpath, fn)
-                if os.path.islink(fp) or not os.path.isfile(fp):
-                    return None
-                try:
-                    val = open(fp, encoding="utf-8", errors="replace").readline().strip()
-                except OSError:
-                    return None
-                rname = f"{prefix_str}/{fn}" if rel_dir == "." else f"{prefix_str}/{rel_dir.replace(os.sep, '/')}/{fn}"
-                if val.startswith("ref:"):
-                    sym_target = val[4:].strip()
-                    if not sym_target.startswith("refs/"):
-                        return None
-                    raw_refs[rname] = f"@{sym_target}"
-                elif re.fullmatch(r"[0-9a-fA-F]{40,64}", val):
-                    raw_refs[rname] = val.lower()
-                else:
-                    return None
-        if walk_failed[0]:
-            return None
-
-    resolved: Dict[str, Tuple[str, str]] = {}
-    for rname, val in raw_refs.items():
-        if val.startswith("@"):
-            val = raw_refs.get(val[1:], "")
-        if not val or val.startswith("@"):
-            if rname.startswith("refs/heads/"):
-                return None
-            continue
-        tree_oid = commit_trees.get(val, "")
-        resolved[rname] = (val, tree_oid)
-    return resolved if resolved else None
-
-
-def _collect_common_refs(
-    common_dir: str,
-    timeout: float,
-    commit_trees: Optional[Dict[str, str]] = None,
-    cache_dirty_flag: Optional[List[bool]] = None,
-    dl: Optional[_Deadline] = None,
-    skip_pure_python: bool = False,
-) -> Optional[Dict[str, Tuple[str, str]]]:
-    """Return `{refname: (commit_oid, tree_oid)}` using pure-Python ref scan when all commit_oids are cached."""
+   rel_dir = os.path.relpath(dirpath, root)
+   for fn in filenames:
     if dl is not None and dl.expired():
-        return None
-    if not skip_pure_python and commit_trees is not None:
-        fast_refs = _read_refs_pure_python(common_dir, commit_trees, dl=dl)
-        if fast_refs is not None and all(tree_oid for (_coid, tree_oid) in fast_refs.values()):
-            return fast_refs
-    if dl is not None and dl.expired():
-        return None
-    eff_timeout = dl.remaining(timeout) if dl is not None else timeout
+     return None
+    if fn.endswith('.lock'):
+     continue
+    fp = os.path.join(dirpath, fn)
+    if os.path.islink(fp) or not os.path.isfile(fp):
+     return None
     try:
-        rc_fer, out_fer, _err_fer = _run_tracked_probe(
-            [
-                "git", "--no-replace-objects", "--git-dir", common_dir, "for-each-ref",
-                "--format=%(refname)\t%(objectname)\t%(tree)",
-                "refs/heads", "refs/remotes/origin",
-            ],
-            timeout=eff_timeout,
-            env=_no_replace_git_env(),
-        )
-        if rc_fer != 0:
-            return None
-        refs: Dict[str, Tuple[str, str]] = {}
-        for ln in out_fer.splitlines():
-            parts = ln.split("\t")
-            if len(parts) >= 3:
-                coid, toid = parts[1].strip(), parts[2].strip()
-                refs[parts[0]] = (coid, toid)
-                if commit_trees is not None and coid and toid and commit_trees.get(coid) != toid:
-                    commit_trees[coid] = toid
-                    if cache_dirty_flag is not None:
-                        cache_dirty_flag[0] = True
-        return refs
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _read_checkout_head(
-    checkout_path: str,
-    common_dir: str,
-    refs: Dict[str, Tuple[str, str]],
-) -> Tuple[str, str, bool]:
-    """Return `(branch_short_or_empty, commit_oid, is_detached)` with zero subprocesses."""
-    gitdir = _resolve_gitdir(checkout_path) or common_dir
-    head_file = os.path.join(gitdir, "HEAD")
-    try:
-        raw = open(head_file, encoding="utf-8", errors="replace").readline().strip()
+     val = open(fp, encoding='utf-8', errors='replace').readline().strip()
     except OSError:
-        return "", "", False
-    if raw.startswith("ref:"):
-        full_ref = raw[4:].strip()
-        short = full_ref[len("refs/heads/"):] if full_ref.startswith("refs/heads/") else full_ref
-        oid = refs.get(full_ref, ("", ""))[0]
-        return short, oid, False
-    if re.fullmatch(r"[0-9a-fA-F]{40,64}", raw):
-        return "", raw, True
-    return "", "", False
+     return None
+    rname = f'{prefix_str}/{fn}' if rel_dir == '.' else f"{prefix_str}/{rel_dir.replace(os.sep, '/')}/{fn}"
+    if val.startswith('ref:'):
+     sym_target = val[4:].strip()
+     if not sym_target.startswith('refs/'):
+      return None
+     raw_refs[rname] = f'@{sym_target}'
+    elif re.fullmatch('[0-9a-fA-F]{40,64}', val):
+     raw_refs[rname] = val.lower()
+    else:
+     return None
+  if walk_failed[0]:
+   return None
+ resolved: Dict[str, Tuple[str, str]] = {}
+ for rname, val in raw_refs.items():
+  if val.startswith('@'):
+   val = raw_refs.get(val[1:], '')
+  if not val or val.startswith('@'):
+   if rname.startswith('refs/heads/'):
+    return None
+   continue
+  tree_oid = commit_trees.get(val, '');resolved[rname] = (val, tree_oid)
+ return resolved if resolved else None
 
+def _collect_common_refs(common_dir: str, timeout: float, commit_trees: Optional[Dict[str, str]]=None, cache_dirty_flag: Optional[List[bool]]=None, dl: Optional[_Deadline]=None, skip_pure_python: bool=False) -> Optional[Dict[str, Tuple[str, str]]]:
+ if dl is not None and dl.expired():
+  return None
+ if not skip_pure_python and commit_trees is not None:
+  fast_refs = _read_refs_pure_python(common_dir, commit_trees, dl=dl)
+  if fast_refs is not None and all((tree_oid for _coid, tree_oid in fast_refs.values())):
+   return fast_refs
+ if dl is not None and dl.expired():
+  return None
+ eff_timeout = dl.remaining(timeout) if dl is not None else timeout
+ try:
+  rc_fer, out_fer, _err_fer = _run_tracked_probe(['git', '--no-replace-objects', '--git-dir', common_dir, 'for-each-ref', '--format=%(refname)\t%(objectname)\t%(tree)', 'refs/heads', 'refs/remotes/origin'], timeout=eff_timeout, env=_no_replace_git_env())
+  if rc_fer != 0:
+   return None
+  refs: Dict[str, Tuple[str, str]] = {}
+  for ln in out_fer.splitlines():
+   parts = ln.split('\t')
+   if len(parts) >= 3:
+    coid, toid = (parts[1].strip(), parts[2].strip());refs[parts[0]] = (coid, toid)
+    if commit_trees is not None and coid and toid and (commit_trees.get(coid) != toid):
+     commit_trees[coid] = toid
+     if cache_dirty_flag is not None:
+      cache_dirty_flag[0] = True
+  return refs
+ except (OSError, subprocess.SubprocessError):
+  return None
+
+def _read_checkout_head(checkout_path: str, common_dir: str, refs: Dict[str, Tuple[str, str]]) -> Tuple[str, str, bool]:
+ gitdir = _resolve_gitdir(checkout_path) or common_dir;head_file = os.path.join(gitdir, 'HEAD')
+ try:
+  raw = open(head_file, encoding='utf-8', errors='replace').readline().strip()
+ except OSError:
+  return ('', '', False)
+ if raw.startswith('ref:'):
+  full_ref = raw[4:].strip();short = full_ref[len('refs/heads/'):] if full_ref.startswith('refs/heads/') else full_ref;oid = refs.get(full_ref, ('', ''))[0];return (short, oid, False)
+ if re.fullmatch('[0-9a-fA-F]{40,64}', raw):
+  return ('', raw, True)
+ return ('', '', False)
 
 def _fetch_age_label(common_dir: str, now_s: float) -> str:
-    fh = os.path.join(common_dir, "FETCH_HEAD")
-    try:
-        st = os.stat(fh)
-        if not os.path.islink(fh) and st.st_mtime > 0:
-            return f"fetched {wbconf.format_duration_short(max(0.0, now_s - st.st_mtime))} ago"
-    except OSError:
-        pass
-    return "fetch age unknown"
+ fh = os.path.join(common_dir, 'FETCH_HEAD')
+ try:
+  st = os.stat(fh)
+  if not os.path.islink(fh) and st.st_mtime > 0:
+   return f'fetched {wbconf.format_duration_short(max(0.0, now_s - st.st_mtime))} ago'
+ except OSError:
+  pass
+ return 'fetch age unknown'
 
+def _resolve_merge_base(common_dir: str, base_oid: str, target_oid: str, timeout: float, mb_cache: Optional[Dict[str, str]]=None, cache_dirty_flag: Optional[List[bool]]=None) -> str:
+ if not base_oid or not target_oid:
+  return ''
+ if base_oid == target_oid:
+  return base_oid
+ ckey = f'{base_oid}:{target_oid}'
+ if mb_cache is not None and isinstance(mb_cache.get(ckey), str) and mb_cache[ckey]:
+  return mb_cache[ckey]
+ try:
+  rc_mb, out_mb, _err_mb = _run_tracked_probe(['git', '--no-replace-objects', '--git-dir', common_dir, 'merge-base', base_oid, target_oid], timeout=timeout, env=_no_replace_git_env())
+  if rc_mb == 0 and out_mb.strip():
+   val = out_mb.strip()
+   if mb_cache is not None:
+    mb_cache[ckey] = val
+    if cache_dirty_flag is not None:
+     cache_dirty_flag[0] = True
+   return val
+ except (OSError, subprocess.SubprocessError):
+  pass
+ return ''
 
-def _resolve_merge_base(
-    common_dir: str,
-    base_oid: str,
-    target_oid: str,
-    timeout: float,
-    mb_cache: Optional[Dict[str, str]] = None,
-    cache_dirty_flag: Optional[List[bool]] = None,
-) -> str:
-    if not base_oid or not target_oid:
-        return ""
-    if base_oid == target_oid:
-        return base_oid
-    ckey = f"{base_oid}:{target_oid}"
-    if mb_cache is not None and isinstance(mb_cache.get(ckey), str) and mb_cache[ckey]:
-        return mb_cache[ckey]
-    try:
-        rc_mb, out_mb, _err_mb = _run_tracked_probe(
-            ["git", "--no-replace-objects", "--git-dir", common_dir, "merge-base", base_oid, target_oid],
-            timeout=timeout,
-            env=_no_replace_git_env(),
-        )
-        if rc_mb == 0 and out_mb.strip():
-            val = out_mb.strip()
-            if mb_cache is not None:
-                mb_cache[ckey] = val
-                if cache_dirty_flag is not None:
-                    cache_dirty_flag[0] = True
-            return val
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return ""
-def _count_ahead(
-    common_dir: str,
-    base_oid: str,
-    target_oid: str,
-    timeout: float,
-    ahead_cache: Optional[Dict[str, int]] = None,
-    cache_dirty_flag: Optional[List[bool]] = None,
-) -> Optional[int]:
-    if not base_oid or not target_oid:
-        return None
-    if base_oid == target_oid:
-        return 0
-    ckey = f"{base_oid}..{target_oid}"
-    if ahead_cache is not None and isinstance(ahead_cache.get(ckey), int):
-        return int(ahead_cache[ckey])
-    try:
-        rc_ah, out_ah, _err_ah = _run_tracked_probe(
-            ["git", "--no-replace-objects", "--git-dir", common_dir, "rev-list", "--count", ckey],
-            timeout=timeout,
-            env=_no_replace_git_env(),
-        )
-        if rc_ah == 0 and out_ah.strip().isdigit():
-            val = int(out_ah.strip())
-            if ahead_cache is not None:
-                ahead_cache[ckey] = val
-                if cache_dirty_flag is not None:
-                    cache_dirty_flag[0] = True
-            return val
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+def _count_ahead(common_dir: str, base_oid: str, target_oid: str, timeout: float, ahead_cache: Optional[Dict[str, int]]=None, cache_dirty_flag: Optional[List[bool]]=None) -> Optional[int]:
+ if not base_oid or not target_oid:
+  return None
+ if base_oid == target_oid:
+  return 0
+ ckey = f'{base_oid}..{target_oid}'
+ if ahead_cache is not None and isinstance(ahead_cache.get(ckey), int):
+  return int(ahead_cache[ckey])
+ try:
+  rc_ah, out_ah, _err_ah = _run_tracked_probe(['git', '--no-replace-objects', '--git-dir', common_dir, 'rev-list', '--count', ckey], timeout=timeout, env=_no_replace_git_env())
+  if rc_ah == 0 and out_ah.strip().isdigit():
+   val = int(out_ah.strip())
+   if ahead_cache is not None:
+    ahead_cache[ckey] = val
+    if cache_dirty_flag is not None:
+     cache_dirty_flag[0] = True
+   return val
+ except (OSError, subprocess.SubprocessError):
+  pass
+ return None
 
+def _checkout_status_counts(checkout_path: str, include_untracked: bool, check_ignored: bool, timeout: float) -> Optional[Tuple[int, bool]]:
+ cmd = ['git', '--no-replace-objects', '-C', checkout_path, 'status', '--porcelain']
+ if include_untracked:
+  cmd.append('--untracked-files=normal')
+ else:
+  cmd.append('-uno')
+ if check_ignored:
+  cmd.append('--ignored=matching')
+ try:
+  rc_st, out_st, _err_st = _run_tracked_probe(cmd, timeout=timeout, env=_no_replace_git_env())
+  if rc_st != 0:
+   return None
+  dirty = 0;has_nondisp_ignored = False;wp = Path(checkout_path)
+  for ln in out_st.splitlines():
+   if not ln.strip():
+    continue
+   if ln.startswith('!! '):
+    if check_ignored and (not wbclean._is_disposable_ignored(wp, ln[3:])):
+     has_nondisp_ignored = True
+   else:
+    dirty += 1
+  return (dirty, has_nondisp_ignored)
+ except (OSError, subprocess.SubprocessError):
+  return None
 
-def _checkout_status_counts(
-    checkout_path: str,
-    include_untracked: bool,
-    check_ignored: bool,
-    timeout: float,
-) -> Optional[Tuple[int, bool]]:
-    """Return `(dirty_tracked_or_untracked_count, has_nondisposable_ignored)` or `None` on failure/timeout."""
-    cmd = ["git", "--no-replace-objects", "-C", checkout_path, "status", "--porcelain"]
-    if include_untracked:
-        cmd.append("--untracked-files=normal")
+def _orca_worktree_items(cli: Optional[str], probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline) -> Tuple[List[Dict[str, Any]], bool]:
+ if not cli:
+  return ([], False)
+ now_s = time.time();fp = _exe_fingerprint(cli);ow_root = os.path.expanduser('~/orca/workspaces');ow_sig = ''
+ if os.path.isdir(ow_root):
+  try:
+   parts = []
+   for d in sorted(os.listdir(ow_root)):
+    sub = os.path.join(ow_root, d)
+    if os.path.isdir(sub) and (not os.path.islink(sub)):
+     st = os.stat(sub);parts.append(f'{d}:{st.st_mtime_ns}')
+   ow_sig = ','.join(parts)
+  except OSError:
+   pass
+ cache_entry = probes.get('orca_wt_list')
+ if not dl.deep and isinstance(cache_entry, dict) and (cache_entry.get('fp') == fp) and (cache_entry.get('ow_sig') == ow_sig):
+  last_ok = float(cache_entry.get('ts') or 0.0);def_ts = float(cache_entry.get('deferred_ts') or 0.0)
+  if def_ts > 0 and def_ts >= last_ok and (now_s - def_ts < 60.0):
+   return (cache_entry.get('items') if isinstance(cache_entry.get('items'), list) else [], True)
+  if last_ok > 0 and last_ok > def_ts and (now_s - last_ok < 90.0) and isinstance(cache_entry.get('items'), list):
+   return (cache_entry['items'], False)
+ if dl.expired():
+  return (cache_entry.get('items', []) if isinstance(cache_entry, dict) else [], True)
+ timeout_s = dl.remaining(dl.tool_cap(4.0));prev_ts = float(cache_entry.get('ts') or 0.0) if isinstance(cache_entry, dict) else 0.0;existing_items = cache_entry.get('items') if isinstance(cache_entry, dict) and isinstance(cache_entry.get('items'), list) else []
+ try:
+  rc_ow, out_ow, _err_ow = _run_tracked_probe([cli, 'worktree', 'list', '--json'], timeout=timeout_s)
+  if rc_ow == 0:
+   parsed = json.loads(out_ow);res_obj = parsed.get('result') if isinstance(parsed, dict) else None;items = res_obj.get('worktrees') if isinstance(res_obj, dict) else None
+   if isinstance(items, list):
+    probes['orca_wt_list'] = {'fp': fp, 'ow_sig': ow_sig, 'ts': now_s, 'deferred_ts': 0.0, 'items': items};dirty_flag[0] = True;return (items, False)
+ except subprocess.TimeoutExpired:
+  probes['orca_wt_list'] = {'fp': fp, 'ow_sig': ow_sig, 'ts': prev_ts, 'deferred_ts': now_s, 'items': existing_items};dirty_flag[0] = True;return (existing_items, True)
+ except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+  pass
+ probes['orca_wt_list'] = {'fp': fp, 'ow_sig': ow_sig, 'ts': prev_ts, 'deferred_ts': now_s, 'items': existing_items};dirty_flag[0] = True;return (existing_items, True)
+
+def section_triage_and_worktrees(cfg: dict, orca_cli_bin: Optional[str], probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline, prefetched_orca_items: Optional[List[Dict[str, Any]]]=None, orca_deferred: bool=False) -> List[str]:
+ now_s = time.time();ttl_min = float(cfg.get('review_ttl_minutes') or 45.0);repo_timeout_cap = DEEP_REPO_TIMEOUT_S if dl.deep else float(os.environ.get('WB_STATUS_REPO_TIMEOUT_S') or DEFAULT_REPO_TIMEOUT_S);code_dir = Path(os.path.expanduser(str(cfg.get('code_dir') or '~/code')));primary_repos: List[Path] = [];discovery_deferred = False
+ if dl.expired():
+  discovery_deferred = True
+ elif code_dir.is_dir() and (not code_dir.is_symlink()):
+  try:
+   with os.scandir(code_dir) as it_cd:
+    for e_cd in it_cd:
+     if dl.expired():
+      discovery_deferred = True;break
+     if e_cd.name.startswith('.') or e_cd.is_symlink():
+      continue
+     try:
+      if e_cd.is_dir(follow_symlinks=False) and os.path.isdir(os.path.join(e_cd.path, '.git')):
+       primary_repos.append(Path(e_cd.path))
+     except OSError:
+      continue
+  except OSError:
+   pass
+  primary_repos.sort(key=lambda p: p.name)
+ cards_file = os.path.join(wbconf.state_dir('wt'), 'cards.json');cards = _load_json_dict(cards_file);card_key_by_real: Dict[str, str] = {}
+ for ck, cv in cards.items():
+  if dl.expired():
+   discovery_deferred = True;break
+  if isinstance(cv, dict) and isinstance(cv.get('path'), str) and cv['path']:
+   card_key_by_real.setdefault(os.path.realpath(cv['path']), ck)
+ ow_root = Path(os.path.expanduser('~/orca/workspaces'))
+ if not dl.expired() and ow_root.is_dir() and (not ow_root.is_symlink()):
+  try:
+   with os.scandir(ow_root) as it_ow:
+    for e_ow in it_ow:
+     if dl.expired():
+      discovery_deferred = True;break
+     if e_ow.is_symlink() or not e_ow.is_dir(follow_symlinks=False):
+      continue
+     try:
+      with os.scandir(e_ow.path) as it_wt:
+       for e_wt in it_wt:
+        if dl.expired():
+         discovery_deferred = True;break
+        if e_wt.is_symlink() or not e_wt.is_dir(follow_symlinks=False):
+         continue
+        if not os.path.isfile(os.path.join(e_wt.path, '.git')):
+         continue
+        real_wt = os.path.realpath(e_wt.path);key = card_key_by_real.get(real_wt, real_wt);card_key_by_real[real_wt] = key;c = cards.setdefault(key, {});c.setdefault('path', real_wt);c['orca'] = True
+     except OSError:
+      continue
+  except OSError:
+   pass
+ if prefetched_orca_items is not None:
+  orca_items = prefetched_orca_items
+ elif dl.expired():
+  orca_items, orca_deferred = ([], bool(orca_cli_bin))
+ else:
+  orca_items, orca_deferred = _orca_worktree_items(orca_cli_bin, probes, dirty_flag, dl)
+ for item in orca_items:
+  if dl.expired():
+   discovery_deferred = True;break
+  if not isinstance(item, dict) or not isinstance(item.get('path'), str) or (not item['path']):
+   continue
+  if item.get('isMainWorktree') or item.get('hostId') not in (None, 'local'):
+   continue
+  path = os.path.realpath(item['path'])
+  if not os.path.isfile(os.path.join(path, '.git')):
+   continue
+  key = card_key_by_real.get(path, path);card_key_by_real[path] = key;card = cards.setdefault(key, {});card.update(path=path, orca=True);card['branch'] = (item.get('branch') or card.get('branch') or '').removeprefix('refs/heads/');card['comment'] = item.get('comment') or card.get('comment') or ''
+ common_dirs: Set[str] = set();repo_common: Dict[str, str] = {}
+ for rp in primary_repos:
+  if dl.expired():
+   discovery_deferred = True;break
+  cd = _fast_git_common_dir(rp)
+  if cd:
+   common_dirs.add(cd);repo_common[str(rp)] = cd
+ wt_common: Dict[str, str] = {};wt_is_orca: Dict[str, bool] = {}
+ for _name, c in cards.items():
+  if dl.expired():
+   discovery_deferred = True;break
+  if not isinstance(c, dict):
+   continue
+  p = str(c.get('path') or '')
+  if p and os.path.isdir(p):
+   wt_is_orca[p] = bool(c.get('orca'));cd = _fast_git_common_dir(p)
+   if cd:
+    common_dirs.add(cd);wt_common[p] = cd
+ tree_cache_file = os.path.join(wbconf.state_dir('tree-manifests'), 'cache.json');raw_tree_doc = {} if dl.deep else _load_json_dict(tree_cache_file)
+ if raw_tree_doc.get('schema') != 2:
+  raw_tree_doc = {}
+ tree_cache: Dict[str, Any] = raw_tree_doc.get('trees') if isinstance(raw_tree_doc.get('trees'), dict) else {};commit_trees: Dict[str, str] = raw_tree_doc.get('commit_trees') if isinstance(raw_tree_doc.get('commit_trees'), dict) else {};ahead_cache: Dict[str, int] = raw_tree_doc.get('ahead_counts') if isinstance(raw_tree_doc.get('ahead_counts'), dict) else {};mb_cache: Dict[str, str] = raw_tree_doc.get('merge_bases') if isinstance(raw_tree_doc.get('merge_bases'), dict) else {};tree_cache_dirty_flag = [False];refs_by_common: Dict[str, Optional[Dict[str, Tuple[str, str]]]] = {};status_by_path: Dict[str, Optional[Tuple[int, bool]]] = {}
+ if not dl.expired() and (common_dirs or primary_repos or wt_common):
+  pool_timeout = dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S);per_call_to = min(repo_timeout_cap, pool_timeout);tasks: Dict[Tuple[str, str], Callable[[], Any]] = {}
+  for cd in sorted(common_dirs):
+   fast_r = None if dl.deep else _read_refs_pure_python(cd, commit_trees, dl=dl)
+   if fast_r is not None and all((toid for _coid, toid in fast_r.values())):
+    refs_by_common[cd] = fast_r
+   else:
+    tasks['ref', cd] = lambda c=cd: _collect_common_refs(c, per_call_to, commit_trees, tree_cache_dirty_flag, dl=dl, skip_pure_python=True)
+  for rp in primary_repos:
+   rp_s = str(rp);tasks['st', rp_s] = lambda p=rp_s: _checkout_status_counts(p, True, False, per_call_to)
+  for wp in wt_is_orca:
+   if ('st', wp) not in tasks:
+    tasks['st', wp] = lambda p=wp: _checkout_status_counts(p, True, True, per_call_to)
+  res_map, done_keys = _run_daemon_tasks(tasks, timeout_s=dl.remaining(60.0 if dl.deep else 0.2 if dl.cold_bootstrap else 0.11), max_workers=6)
+  for cd in common_dirs:
+   if cd not in refs_by_common:
+    refs_by_common[cd] = res_map.get(('ref', cd)) if ('ref', cd) in done_keys else None
+  for rp in primary_repos:
+   rp_s = str(rp);status_by_path[rp_s] = res_map.get(('st', rp_s)) if ('st', rp_s) in done_keys else None
+  for wp in wt_is_orca:
+   if wp not in status_by_path:
+    status_by_path[wp] = res_map.get(('st', wp)) if ('st', wp) in done_keys else None
+
+ def _resolve_cached_tree_oid(checkout_path: str, commit_oid: str, hint_tree: str) -> str:
+  if hint_tree:
+   if commit_oid and commit_trees.get(commit_oid) != hint_tree:
+    commit_trees[commit_oid] = hint_tree;tree_cache_dirty_flag[0] = True
+   return hint_tree
+  if commit_oid and commit_trees.get(commit_oid):
+   return commit_trees[commit_oid]
+  if dl.expired():
+   return ''
+  resolved_t = wbverify.resolve_tree_oid(checkout_path, commit_oid or 'HEAD', timeout=dl.remaining(repo_timeout_cap)) or ''
+  if commit_oid and resolved_t:
+   commit_trees[commit_oid] = resolved_t;tree_cache_dirty_flag[0] = True
+  return resolved_t
+
+ def _check_manifest_for(checkout_path: str, commit_oid: str, tree_oid: str) -> Optional[Dict[str, Any]]:
+  if dl.expired():
+   return None
+  to_s = dl.remaining(repo_timeout_cap);dl_mono = None if dl.deep else dl.deadline
+  if dl.deep:
+   res_deep = wbverify.verify_committed_tree_manifests(checkout_path, rev='HEAD', verify_hashes=True, check_disk_hashes=True, timeout=to_s, deadline_mono=None);return None if res_deep.get('timed_out') else res_deep
+  tree_oid = _resolve_cached_tree_oid(checkout_path, commit_oid, tree_oid)
+  if not tree_oid:
+   return None
+  cached = tree_cache.get(tree_oid)
+  if isinstance(cached, dict) and 'ok' in cached and ('errors' in cached):
+   return cached
+  if dl.expired():
+   return None
+  res = wbverify.verify_committed_tree_manifests(checkout_path, rev=commit_oid or 'HEAD', verify_hashes=False, check_disk_hashes=False, timeout=dl.remaining(repo_timeout_cap), deadline_mono=dl_mono)
+  if res.get('timed_out') or res.get('transient_error'):
+   return None
+  entry = {'ok': res['ok'], 'tree_oid': tree_oid, 'manifests_checked': res['manifests_checked'], 'assets_checked': res['assets_checked'], 'errors': res['errors'][:10], 'ts': now_s};tree_cache[tree_oid] = entry;tree_cache_dirty_flag[0] = True;return entry
+ repo_alerts: List[str] = [];global_hook_issue = '' if dl.expired() else wbverify.inspect_global_pre_push_hook(timeout=dl.remaining(0.04))
+ if global_hook_issue:
+  repo_alerts.append(f"  - {'[global-hooks]':20} {global_hook_issue}")
+ for idx_rp, rp in enumerate(primary_repos):
+  if dl.expired():
+   rem_rp = len(primary_repos) - idx_rp;repo_alerts.append(f"  - {'[deferred]':20} {rem_rp} repo(s) deferred: use --deep");break
+  rp_s = str(rp);cd = repo_common.get(rp_s, '');refs = refs_by_common.get(cd);st_tuple = status_by_path.get(rp_s)
+  if refs is None or st_tuple is None:
+   repo_alerts.append(f'  - {rp.name:20} [deferred: use --deep]');continue
+  dirty_n, _ign = st_tuple;branch, head_oid, is_det = _read_checkout_head(rp_s, cd, refs);tree_oid = (refs.get(f'refs/heads/{branch}', ('', ''))[1] if branch else '') or commit_trees.get(head_oid, '');flags: List[str] = []
+  if is_det:
+   flags.append(f'DETACHED HEAD @ {head_oid[:8]}')
+  elif not head_oid:
+   flags.append('HEAD unknown/unborn')
+  if dirty_n > 0:
+   flags.append(f'{dirty_n} dirty')
+  up_ref = f'refs/remotes/origin/{branch}' if branch else ''
+  if up_ref and up_ref in refs and head_oid:
+   up_oid = refs[up_ref][0]
+   if head_oid != up_oid:
+    cached_ahead = ahead_cache.get(f'{up_oid}..{head_oid}') if not dl.deep else None;ahead_n = int(cached_ahead) if isinstance(cached_ahead, int) else None if dl.expired() else _count_ahead(cd, up_oid, head_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag)
+    if ahead_n is None:
+     flags.append('[deferred: use --deep]')
+    elif ahead_n > 0:
+     fetch_age = _fetch_age_label(cd, now_s);eff_tree = _resolve_cached_tree_oid(rp_s, head_oid, tree_oid);has_rev = bool(eff_tree and wbconf.has_authorizing_code_review(cd, eff_tree, ttl_minutes=ttl_min, base_oid=up_oid, target_commit_oid=head_oid));rev_tag = 'review:ok' if has_rev else 'needs cross-review';flags.append(f'{branch} +{ahead_n} ahead of origin/{branch} ({fetch_age}; {rev_tag})')
+  if branch != 'main' and 'refs/heads/main' in refs and ('refs/remotes/origin/main' in refs):
+   main_oid, main_tree = refs['refs/heads/main'];orig_main_oid = refs['refs/remotes/origin/main'][0]
+   if main_oid and orig_main_oid and (main_oid != orig_main_oid):
+    cached_ma = ahead_cache.get(f'{orig_main_oid}..{main_oid}') if not dl.deep else None;main_ahead_n = int(cached_ma) if isinstance(cached_ma, int) else None if dl.expired() else _count_ahead(cd, orig_main_oid, main_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag)
+    if main_ahead_n is None:
+     flags.append('[deferred: use --deep]')
+    elif main_ahead_n > 0:
+     fetch_age = _fetch_age_label(cd, now_s);eff_mtree = _resolve_cached_tree_oid(rp_s, main_oid, main_tree);has_mrev = bool(eff_mtree and wbconf.has_authorizing_code_review(cd, eff_mtree, ttl_minutes=ttl_min, base_oid=orig_main_oid, target_commit_oid=main_oid));mrev_tag = 'review:ok' if has_mrev else 'needs cross-review';flags.append(f'main +{main_ahead_n} ahead of origin/main ({fetch_age}; {mrev_tag})')
+  if head_oid:
+   cached_hit = not dl.deep and bool(tree_oid) and isinstance(tree_cache.get(tree_oid), dict)
+   if cached_hit or not dl.expired():
+    mres = _check_manifest_for(rp_s, head_oid, tree_oid)
+    if mres is None:
+     flags.append('[deferred: use --deep]')
+    elif not mres.get('ok'):
+     first_err = (mres.get('errors') or ['manifest integrity gap'])[0];flags.append(f'MANIFEST GAP: {first_err}')
+   else:
+    flags.append('[deferred: use --deep]')
+  h_diag = wbverify.inspect_repo_local_hooks_fast(rp_s, cd, timeout=0.0 if dl.expired() else dl.remaining(0.03))
+  if h_diag.get('indeterminate'):
+   flags.append('[deferred: use --deep]')
+  if h_diag.get('ungated_hooks_dir'):
+   flags.append(f"UNGATED HOOKS: local core.hooksPath ({h_diag['ungated_hooks_dir']}) lacks workbench pre-push (run `wb-git-pre-push install --repo {rp_s}`)")
+  shadowed_hooks = h_diag.get('shadowed_special_hooks') or []
+  if shadowed_hooks:
+   flags.append(f"SHADOWED HOOK: local {', '.join(shadowed_hooks)} shadowed by global core.hooksPath (run `wb-git-pre-push install --repo {rp_s} --preserve-local-hooks`)")
+  if flags:
+   repo_alerts.append(f'  - {rp.name:20} ' + ' | '.join(flags))
+ disc_def_note = ' [discovery deferred: use --deep]' if discovery_deferred else '';orca_def_note = (' [Orca query deferred: use --deep]' if orca_deferred else '') + disc_def_note;wt_lines = [f'## Worktrees ({len(cards)}){orca_def_note}']
+ if not cards:
+  wt_lines.append('  none tracked (use `wt create <repo> <task>` or `orca worktree create`)')
+ else:
+  merged_orca = 0;merged_wt = 0;sorted_cards = [(rn, c) for rn, c in sorted(cards.items()) if isinstance(c, dict)]
+  for idx_c, (raw_name, c) in enumerate(sorted_cards):
+   if dl.expired():
+    rem_wt = len(sorted_cards) - idx_c;wt_lines.append(f"  - {'...':20} [{'DEFERRED':8}] {rem_wt} worktree(s) deferred: use --deep");break
+   path = str(c.get('path') or '');is_orca = bool(c.get('orca'));disp_name = 'Orca ' + os.path.basename(path) if is_orca else str(raw_name)
+   if not path or not os.path.isdir(path):
+    wt_lines.append(f"  - {disp_name:20} [{'MISSING':8}] {str(c.get('branch') or ''):24} {c.get('comment', '')}");continue
+   cd = wt_common.get(path) or _fast_git_common_dir(path);refs = refs_by_common.get(cd) if cd else None;st_tuple = status_by_path.get(path)
+   if refs is None or st_tuple is None:
+    wt_lines.append(f"  - {disp_name:20} [{'DEFERRED':8}] [deferred: use --deep]");continue
+   dirty_n, has_nondisp_ignored = st_tuple;branch, head_oid, is_det = _read_checkout_head(path, cd, refs);tree_oid = (refs.get(f'refs/heads/{branch}', ('', ''))[1] if branch else '') or commit_trees.get(head_oid, '');base_oid = ''
+   for bref in ('refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master'):
+    if bref in refs:
+     base_oid = refs[bref][0];break
+   ahead_n: Optional[int] = None
+   if not is_det and base_oid and head_oid:
+    if head_oid == base_oid:
+     ahead_n = 0
     else:
-        cmd.append("-uno")
-    if check_ignored:
-        cmd.append("--ignored=matching")
-    try:
-        rc_st, out_st, _err_st = _run_tracked_probe(cmd, timeout=timeout, env=_no_replace_git_env())
-        if rc_st != 0:
-            return None
-        dirty = 0
-        has_nondisp_ignored = False
-        wp = Path(checkout_path)
-        for ln in out_st.splitlines():
-            if not ln.strip():
-                continue
-            if ln.startswith("!! "):
-                if check_ignored and not wbclean._is_disposable_ignored(wp, ln[3:]):
-                    has_nondisp_ignored = True
-            else:
-                dirty += 1
-        return dirty, has_nondisp_ignored
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _orca_worktree_items(
-    cli: Optional[str],
-    probes: Dict[str, Any],
-    dirty_flag: List[bool],
-    dl: _Deadline,
-) -> Tuple[List[Dict[str, Any]], bool]:
-    """Return `(items, is_deferred_or_stale)` without refreshing `ts` on timeout."""
-    if not cli:
-        return [], False
-    now_s = time.time()
-    fp = _exe_fingerprint(cli)
-    ow_root = os.path.expanduser("~/orca/workspaces")
-    ow_sig = ""
-    if os.path.isdir(ow_root):
-        try:
-            parts = []
-            for d in sorted(os.listdir(ow_root)):
-                sub = os.path.join(ow_root, d)
-                if os.path.isdir(sub) and not os.path.islink(sub):
-                    st = os.stat(sub)
-                    parts.append(f"{d}:{st.st_mtime_ns}")
-            ow_sig = ",".join(parts)
-        except OSError:
-            pass
-    cache_entry = probes.get("orca_wt_list")
-    if not dl.deep and isinstance(cache_entry, dict) and cache_entry.get("fp") == fp and cache_entry.get("ow_sig") == ow_sig:
-        last_ok = float(cache_entry.get("ts") or 0.0)
-        def_ts = float(cache_entry.get("deferred_ts") or 0.0)
-        if def_ts > 0 and def_ts >= last_ok and (now_s - def_ts) < 60.0:
-            return (cache_entry.get("items") if isinstance(cache_entry.get("items"), list) else []), True
-        if last_ok > 0 and last_ok > def_ts and (now_s - last_ok) < 90.0 and isinstance(cache_entry.get("items"), list):
-            return cache_entry["items"], False
-    if dl.expired():
-        return (cache_entry.get("items", []) if isinstance(cache_entry, dict) else []), True
-
-    timeout_s = dl.remaining(dl.tool_cap(4.0))
-    prev_ts = float(cache_entry.get("ts") or 0.0) if isinstance(cache_entry, dict) else 0.0
-    existing_items = cache_entry.get("items") if isinstance(cache_entry, dict) and isinstance(cache_entry.get("items"), list) else []
-    try:
-        rc_ow, out_ow, _err_ow = _run_tracked_probe([cli, "worktree", "list", "--json"], timeout=timeout_s)
-        if rc_ow == 0:
-            parsed = json.loads(out_ow)
-            res_obj = parsed.get("result") if isinstance(parsed, dict) else None
-            items = res_obj.get("worktrees") if isinstance(res_obj, dict) else None
-            if isinstance(items, list):
-                probes["orca_wt_list"] = {"fp": fp, "ow_sig": ow_sig, "ts": now_s, "deferred_ts": 0.0, "items": items}
-                dirty_flag[0] = True
-                return items, False
-    except subprocess.TimeoutExpired:
-        probes["orca_wt_list"] = {"fp": fp, "ow_sig": ow_sig, "ts": prev_ts, "deferred_ts": now_s, "items": existing_items}
-        dirty_flag[0] = True
-        return existing_items, True
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
-        pass
-    probes["orca_wt_list"] = {"fp": fp, "ow_sig": ow_sig, "ts": prev_ts, "deferred_ts": now_s, "items": existing_items}
-    dirty_flag[0] = True
-    return existing_items, True
-
-
-def section_triage_and_worktrees(
-    cfg: dict,
-    orca_cli_bin: Optional[str],
-    probes: Dict[str, Any],
-    dirty_flag: List[bool],
-    dl: _Deadline,
-    prefetched_orca_items: Optional[List[Dict[str, Any]]] = None,
-    orca_deferred: bool = False,
-) -> List[str]:
-    now_s = time.time()
-    ttl_min = float(cfg.get("review_ttl_minutes") or 45.0)
-    repo_timeout_cap = DEEP_REPO_TIMEOUT_S if dl.deep else float(os.environ.get("WB_STATUS_REPO_TIMEOUT_S") or DEFAULT_REPO_TIMEOUT_S)
-
-    code_dir = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
-    primary_repos: List[Path] = []
-    discovery_deferred = False
-    if dl.expired():
-        discovery_deferred = True
-    elif code_dir.is_dir() and not code_dir.is_symlink():
-        try:
-            with os.scandir(code_dir) as it_cd:
-                for e_cd in it_cd:
-                    if dl.expired():
-                        discovery_deferred = True
-                        break
-                    if e_cd.name.startswith(".") or e_cd.is_symlink():
-                        continue
-                    try:
-                        if e_cd.is_dir(follow_symlinks=False) and os.path.isdir(os.path.join(e_cd.path, ".git")):
-                            primary_repos.append(Path(e_cd.path))
-                    except OSError:
-                        continue
-        except OSError:
-            pass
-        primary_repos.sort(key=lambda p: p.name)
-
-    cards_file = os.path.join(wbconf.state_dir("wt"), "cards.json")
-    cards = _load_json_dict(cards_file)
-    card_key_by_real: Dict[str, str] = {}
-    for ck, cv in cards.items():
-        if dl.expired():
-            discovery_deferred = True
-            break
-        if isinstance(cv, dict) and isinstance(cv.get("path"), str) and cv["path"]:
-            card_key_by_real.setdefault(os.path.realpath(cv["path"]), ck)
-
-    ow_root = Path(os.path.expanduser("~/orca/workspaces"))
-    if not dl.expired() and ow_root.is_dir() and not ow_root.is_symlink():
-        try:
-            with os.scandir(ow_root) as it_ow:
-                for e_ow in it_ow:
-                    if dl.expired():
-                        discovery_deferred = True
-                        break
-                    if e_ow.is_symlink() or not e_ow.is_dir(follow_symlinks=False):
-                        continue
-                    try:
-                        with os.scandir(e_ow.path) as it_wt:
-                            for e_wt in it_wt:
-                                if dl.expired():
-                                    discovery_deferred = True
-                                    break
-                                if e_wt.is_symlink() or not e_wt.is_dir(follow_symlinks=False):
-                                    continue
-                                if not os.path.isfile(os.path.join(e_wt.path, ".git")):
-                                    continue
-                                real_wt = os.path.realpath(e_wt.path)
-                                key = card_key_by_real.get(real_wt, real_wt)
-                                card_key_by_real[real_wt] = key
-                                c = cards.setdefault(key, {})
-                                c.setdefault("path", real_wt)
-                                c["orca"] = True
-                    except OSError:
-                        continue
-        except OSError:
-            pass
-
-    if prefetched_orca_items is not None:
-        orca_items = prefetched_orca_items
-    elif dl.expired():
-        orca_items, orca_deferred = [], bool(orca_cli_bin)
+     cached_ahead = ahead_cache.get(f'{base_oid}..{head_oid}') if not dl.deep else None
+     if isinstance(cached_ahead, int):
+      ahead_n = int(cached_ahead)
+     elif not dl.expired():
+      ahead_n = _count_ahead(cd, base_oid, head_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag)
+   extra_badges: List[str] = []
+   if is_det:
+    state = 'detached'
+    if dirty_n > 0:
+     extra_badges.append(f'[{dirty_n} dirty]')
+    if has_nondisp_ignored:
+     extra_badges.append('[ignored]')
+   elif not head_oid:
+    state = 'unknown'
+   elif dirty_n > 0:
+    state = f'{dirty_n} dirty'
+    if has_nondisp_ignored:
+     extra_badges.append('[ignored]')
+   elif has_nondisp_ignored:
+    state = 'ignored'
+   elif not base_oid:
+    state = 'clean'
+   elif ahead_n is None:
+    state = 'deferred';extra_badges.append('[deferred: use --deep]')
+   elif ahead_n > 0:
+    state = 'unmerged';eff_tree = _resolve_cached_tree_oid(path, head_oid, tree_oid);mb_oid = '' if dl.expired() else _resolve_merge_base(cd, base_oid, head_oid, dl.remaining(repo_timeout_cap), mb_cache, tree_cache_dirty_flag)
+    if not mb_oid:
+     extra_badges.append(f'[+{ahead_n}, [deferred: use --deep]]')
     else:
-        orca_items, orca_deferred = _orca_worktree_items(orca_cli_bin, probes, dirty_flag, dl)
-    for item in orca_items:
-        if dl.expired():
-            discovery_deferred = True
-            break
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
-            continue
-        if item.get("isMainWorktree") or item.get("hostId") not in (None, "local"):
-            continue
-        path = os.path.realpath(item["path"])
-        if not os.path.isfile(os.path.join(path, ".git")):
-            continue
-        key = card_key_by_real.get(path, path)
-        card_key_by_real[path] = key
-        card = cards.setdefault(key, {})
-        card.update(path=path, orca=True)
-        card["branch"] = (item.get("branch") or card.get("branch") or "").removeprefix("refs/heads/")
-        card["comment"] = item.get("comment") or card.get("comment") or ""
-
-    common_dirs: Set[str] = set()
-    repo_common: Dict[str, str] = {}
-    for rp in primary_repos:
-        if dl.expired():
-            discovery_deferred = True
-            break
-        cd = _fast_git_common_dir(rp)
-        if cd:
-            common_dirs.add(cd)
-            repo_common[str(rp)] = cd
-
-    wt_common: Dict[str, str] = {}
-    wt_is_orca: Dict[str, bool] = {}
-    for _name, c in cards.items():
-        if dl.expired():
-            discovery_deferred = True
-            break
-        if not isinstance(c, dict):
-            continue
-        p = str(c.get("path") or "")
-        if p and os.path.isdir(p):
-            wt_is_orca[p] = bool(c.get("orca"))
-            cd = _fast_git_common_dir(p)
-            if cd:
-                common_dirs.add(cd)
-                wt_common[p] = cd
-
-    tree_cache_file = os.path.join(wbconf.state_dir("tree-manifests"), "cache.json")
-    raw_tree_doc = {} if dl.deep else _load_json_dict(tree_cache_file)
-    if raw_tree_doc.get("schema") != 2:
-        raw_tree_doc = {}
-    tree_cache: Dict[str, Any] = raw_tree_doc.get("trees") if isinstance(raw_tree_doc.get("trees"), dict) else {}
-    commit_trees: Dict[str, str] = raw_tree_doc.get("commit_trees") if isinstance(raw_tree_doc.get("commit_trees"), dict) else {}
-    ahead_cache: Dict[str, int] = raw_tree_doc.get("ahead_counts") if isinstance(raw_tree_doc.get("ahead_counts"), dict) else {}
-    mb_cache: Dict[str, str] = raw_tree_doc.get("merge_bases") if isinstance(raw_tree_doc.get("merge_bases"), dict) else {}
-    tree_cache_dirty_flag = [False]
-
-    refs_by_common: Dict[str, Optional[Dict[str, Tuple[str, str]]]] = {}
-    status_by_path: Dict[str, Optional[Tuple[int, bool]]] = {}
-
-    if not dl.expired() and (common_dirs or primary_repos or wt_common):
-        pool_timeout = dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S)
-        per_call_to = min(repo_timeout_cap, pool_timeout)
-        tasks: Dict[Tuple[str, str], Callable[[], Any]] = {}
-        for cd in sorted(common_dirs):
-            fast_r = None if dl.deep else _read_refs_pure_python(cd, commit_trees, dl=dl)
-            if fast_r is not None and all(toid for (_coid, toid) in fast_r.values()):
-                refs_by_common[cd] = fast_r
-            else:
-                tasks[("ref", cd)] = (
-                    lambda c=cd: _collect_common_refs(c, per_call_to, commit_trees, tree_cache_dirty_flag, dl=dl, skip_pure_python=True)
-                )
-        for rp in primary_repos:
-            rp_s = str(rp)
-            tasks[("st", rp_s)] = (lambda p=rp_s: _checkout_status_counts(p, True, False, per_call_to))
-        for wp in wt_is_orca:
-            if ("st", wp) not in tasks:
-                tasks[("st", wp)] = (lambda p=wp: _checkout_status_counts(p, True, True, per_call_to))
-
-        res_map, done_keys = _run_daemon_tasks(
-            tasks,
-            timeout_s=dl.remaining(60.0 if dl.deep else (0.20 if dl.cold_bootstrap else 0.11)),
-            max_workers=6,
-        )
-        for cd in common_dirs:
-            if cd not in refs_by_common:
-                refs_by_common[cd] = res_map.get(("ref", cd)) if ("ref", cd) in done_keys else None
-        for rp in primary_repos:
-            rp_s = str(rp)
-            status_by_path[rp_s] = res_map.get(("st", rp_s)) if ("st", rp_s) in done_keys else None
-        for wp in wt_is_orca:
-            if wp not in status_by_path:
-                status_by_path[wp] = res_map.get(("st", wp)) if ("st", wp) in done_keys else None
-
-    def _resolve_cached_tree_oid(checkout_path: str, commit_oid: str, hint_tree: str) -> str:
-        if hint_tree:
-            if commit_oid and commit_trees.get(commit_oid) != hint_tree:
-                commit_trees[commit_oid] = hint_tree
-                tree_cache_dirty_flag[0] = True
-            return hint_tree
-        if commit_oid and commit_trees.get(commit_oid):
-            return commit_trees[commit_oid]
-        if dl.expired():
-            return ""
-        resolved_t = wbverify.resolve_tree_oid(checkout_path, commit_oid or "HEAD", timeout=dl.remaining(repo_timeout_cap)) or ""
-        if commit_oid and resolved_t:
-            commit_trees[commit_oid] = resolved_t
-            tree_cache_dirty_flag[0] = True
-        return resolved_t
-
-    def _check_manifest_for(checkout_path: str, commit_oid: str, tree_oid: str) -> Optional[Dict[str, Any]]:
-        if dl.expired():
-            return None
-        to_s = dl.remaining(repo_timeout_cap)
-        dl_mono = None if dl.deep else dl.deadline
-        if dl.deep:
-            res_deep = wbverify.verify_committed_tree_manifests(
-                checkout_path, rev="HEAD", verify_hashes=True, check_disk_hashes=True, timeout=to_s, deadline_mono=None,
-            )
-            return None if res_deep.get("timed_out") else res_deep
-        tree_oid = _resolve_cached_tree_oid(checkout_path, commit_oid, tree_oid)
-        if not tree_oid:
-            return None
-        cached = tree_cache.get(tree_oid)
-        if isinstance(cached, dict) and "ok" in cached and "errors" in cached:
-            return cached
-        if dl.expired():
-            return None
-        res = wbverify.verify_committed_tree_manifests(
-            checkout_path, rev=commit_oid or "HEAD", verify_hashes=False, check_disk_hashes=False,
-            timeout=dl.remaining(repo_timeout_cap), deadline_mono=dl_mono,
-        )
-        if res.get("timed_out") or res.get("transient_error"):
-            return None
-        entry = {
-            "ok": res["ok"],
-            "tree_oid": tree_oid,
-            "manifests_checked": res["manifests_checked"],
-            "assets_checked": res["assets_checked"],
-            "errors": res["errors"][:10],
-            "ts": now_s,
-        }
-        tree_cache[tree_oid] = entry
-        tree_cache_dirty_flag[0] = True
-        return entry
-
-    repo_alerts: List[str] = []
-    global_hook_issue = "" if dl.expired() else wbverify.inspect_global_pre_push_hook(timeout=dl.remaining(0.04))
-    if global_hook_issue:
-        repo_alerts.append(f"  - {'[global-hooks]':20} {global_hook_issue}")
-    for idx_rp, rp in enumerate(primary_repos):
-        if dl.expired():
-            rem_rp = len(primary_repos) - idx_rp
-            repo_alerts.append(f"  - {'[deferred]':20} {rem_rp} repo(s) deferred: use --deep")
-            break
-        rp_s = str(rp)
-        cd = repo_common.get(rp_s, "")
-        refs = refs_by_common.get(cd)
-        st_tuple = status_by_path.get(rp_s)
-        if refs is None or st_tuple is None:
-            repo_alerts.append(f"  - {rp.name:20} [deferred: use --deep]")
-            continue
-
-        dirty_n, _ign = st_tuple
-        branch, head_oid, is_det = _read_checkout_head(rp_s, cd, refs)
-        tree_oid = (refs.get(f"refs/heads/{branch}", ("", ""))[1] if branch else "") or commit_trees.get(head_oid, "")
-
-        flags: List[str] = []
-        if is_det:
-            flags.append(f"DETACHED HEAD @ {head_oid[:8]}")
-        elif not head_oid:
-            flags.append("HEAD unknown/unborn")
-        if dirty_n > 0:
-            flags.append(f"{dirty_n} dirty")
-
-        up_ref = f"refs/remotes/origin/{branch}" if branch else ""
-        if up_ref and up_ref in refs and head_oid:
-            up_oid = refs[up_ref][0]
-            if head_oid != up_oid:
-                cached_ahead = ahead_cache.get(f"{up_oid}..{head_oid}") if not dl.deep else None
-                ahead_n = (
-                    int(cached_ahead)
-                    if isinstance(cached_ahead, int)
-                    else (None if dl.expired() else _count_ahead(cd, up_oid, head_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag))
-                )
-                if ahead_n is None:
-                    flags.append("[deferred: use --deep]")
-                elif ahead_n > 0:
-                    fetch_age = _fetch_age_label(cd, now_s)
-                    eff_tree = _resolve_cached_tree_oid(rp_s, head_oid, tree_oid)
-                    has_rev = bool(
-                        eff_tree
-                        and wbconf.has_authorizing_code_review(
-                            cd, eff_tree, ttl_minutes=ttl_min, base_oid=up_oid, target_commit_oid=head_oid,
-                        )
-                    )
-                    rev_tag = "review:ok" if has_rev else "needs cross-review"
-                    flags.append(f"{branch} +{ahead_n} ahead of origin/{branch} ({fetch_age}; {rev_tag})")
-
-        if branch != "main" and "refs/heads/main" in refs and "refs/remotes/origin/main" in refs:
-            main_oid, main_tree = refs["refs/heads/main"]
-            orig_main_oid = refs["refs/remotes/origin/main"][0]
-            if main_oid and orig_main_oid and main_oid != orig_main_oid:
-                cached_ma = ahead_cache.get(f"{orig_main_oid}..{main_oid}") if not dl.deep else None
-                main_ahead_n = (
-                    int(cached_ma)
-                    if isinstance(cached_ma, int)
-                    else (None if dl.expired() else _count_ahead(cd, orig_main_oid, main_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag))
-                )
-                if main_ahead_n is None:
-                    flags.append("[deferred: use --deep]")
-                elif main_ahead_n > 0:
-                    fetch_age = _fetch_age_label(cd, now_s)
-                    eff_mtree = _resolve_cached_tree_oid(rp_s, main_oid, main_tree)
-                    has_mrev = bool(
-                        eff_mtree
-                        and wbconf.has_authorizing_code_review(
-                            cd, eff_mtree, ttl_minutes=ttl_min, base_oid=orig_main_oid, target_commit_oid=main_oid,
-                        )
-                    )
-                    mrev_tag = "review:ok" if has_mrev else "needs cross-review"
-                    flags.append(f"main +{main_ahead_n} ahead of origin/main ({fetch_age}; {mrev_tag})")
-
-        if head_oid:
-            cached_hit = (not dl.deep) and bool(tree_oid) and isinstance(tree_cache.get(tree_oid), dict)
-            if cached_hit or not dl.expired():
-                mres = _check_manifest_for(rp_s, head_oid, tree_oid)
-                if mres is None:
-                    flags.append("[deferred: use --deep]")
-                elif not mres.get("ok"):
-                    first_err = (mres.get("errors") or ["manifest integrity gap"])[0]
-                    flags.append(f"MANIFEST GAP: {first_err}")
-            else:
-                flags.append("[deferred: use --deep]")
-
-        h_diag = wbverify.inspect_repo_local_hooks_fast(rp_s, cd, timeout=(0.0 if dl.expired() else dl.remaining(0.03)))
-        if h_diag.get("indeterminate"):
-            flags.append("[deferred: use --deep]")
-        if h_diag.get("ungated_hooks_dir"):
-            flags.append(
-                f"UNGATED HOOKS: local core.hooksPath ({h_diag['ungated_hooks_dir']}) lacks workbench pre-push "
-                f"(run `wb-git-pre-push install --repo {rp_s}`)"
-            )
-        shadowed_hooks = h_diag.get("shadowed_special_hooks") or []
-        if shadowed_hooks:
-            flags.append(
-                f"SHADOWED HOOK: local {', '.join(shadowed_hooks)} shadowed by global core.hooksPath "
-                f"(run `wb-git-pre-push install --repo {rp_s} --preserve-local-hooks`)"
-            )
-
-        if flags:
-            repo_alerts.append(f"  - {rp.name:20} " + " | ".join(flags))
-
-    disc_def_note = " [discovery deferred: use --deep]" if discovery_deferred else ""
-    orca_def_note = (" [Orca query deferred: use --deep]" if orca_deferred else "") + disc_def_note
-    wt_lines = [f"## Worktrees ({len(cards)}){orca_def_note}"]
-    if not cards:
-        wt_lines.append("  none tracked (use `wt create <repo> <task>` or `orca worktree create`)")
+     has_rev = bool(eff_tree and wbconf.has_authorizing_code_review(cd, eff_tree, ttl_minutes=ttl_min, base_oid=mb_oid, target_commit_oid=head_oid));extra_badges.append(f"[+{ahead_n}, {('review:ok' if has_rev else 'needs cross-review')}]")
+   else:
+    state = 'merged'
+    if is_orca:
+     merged_orca += 1
     else:
-        merged_orca = 0
-        merged_wt = 0
-        sorted_cards = [(rn, c) for rn, c in sorted(cards.items()) if isinstance(c, dict)]
-        for idx_c, (raw_name, c) in enumerate(sorted_cards):
-            if dl.expired():
-                rem_wt = len(sorted_cards) - idx_c
-                wt_lines.append(f"  - {'...':20} [{'DEFERRED':8}] {rem_wt} worktree(s) deferred: use --deep")
-                break
-            path = str(c.get("path") or "")
-            is_orca = bool(c.get("orca"))
-            disp_name = ("Orca " + os.path.basename(path)) if is_orca else str(raw_name)
-            if not path or not os.path.isdir(path):
-                wt_lines.append(f"  - {disp_name:20} [{'MISSING':8}] {str(c.get('branch') or ''):24} {c.get('comment', '')}")
-                continue
-
-            cd = wt_common.get(path) or _fast_git_common_dir(path)
-            refs = refs_by_common.get(cd) if cd else None
-            st_tuple = status_by_path.get(path)
-            if refs is None or st_tuple is None:
-                wt_lines.append(f"  - {disp_name:20} [{'DEFERRED':8}] [deferred: use --deep]")
-                continue
-
-            dirty_n, has_nondisp_ignored = st_tuple
-            branch, head_oid, is_det = _read_checkout_head(path, cd, refs)
-            tree_oid = (refs.get(f"refs/heads/{branch}", ("", ""))[1] if branch else "") or commit_trees.get(head_oid, "")
-
-            base_oid = ""
-            for bref in ("refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master"):
-                if bref in refs:
-                    base_oid = refs[bref][0]
-                    break
-
-            ahead_n: Optional[int] = None
-            if not is_det and base_oid and head_oid:
-                if head_oid == base_oid:
-                    ahead_n = 0
-                else:
-                    cached_ahead = ahead_cache.get(f"{base_oid}..{head_oid}") if not dl.deep else None
-                    if isinstance(cached_ahead, int):
-                        ahead_n = int(cached_ahead)
-                    elif not dl.expired():
-                        ahead_n = _count_ahead(cd, base_oid, head_oid, dl.remaining(repo_timeout_cap), ahead_cache, tree_cache_dirty_flag)
-
-            extra_badges: List[str] = []
-            if is_det:
-                state = "detached"
-                if dirty_n > 0:
-                    extra_badges.append(f"[{dirty_n} dirty]")
-                if has_nondisp_ignored:
-                    extra_badges.append("[ignored]")
-            elif not head_oid:
-                state = "unknown"
-            elif dirty_n > 0:
-                state = f"{dirty_n} dirty"
-                if has_nondisp_ignored:
-                    extra_badges.append("[ignored]")
-            elif has_nondisp_ignored:
-                state = "ignored"
-            elif not base_oid:
-                state = "clean"
-            elif ahead_n is None:
-                state = "deferred"
-                extra_badges.append("[deferred: use --deep]")
-            elif ahead_n > 0:
-                state = "unmerged"
-                eff_tree = _resolve_cached_tree_oid(path, head_oid, tree_oid)
-                mb_oid = (
-                    ""
-                    if dl.expired()
-                    else _resolve_merge_base(cd, base_oid, head_oid, dl.remaining(repo_timeout_cap), mb_cache, tree_cache_dirty_flag)
-                )
-                if not mb_oid:
-                    extra_badges.append(f"[+{ahead_n}, [deferred: use --deep]]")
-                else:
-                    has_rev = bool(
-                        eff_tree
-                        and wbconf.has_authorizing_code_review(
-                            cd, eff_tree, ttl_minutes=ttl_min, base_oid=mb_oid, target_commit_oid=head_oid,
-                        )
-                    )
-                    extra_badges.append(f"[+{ahead_n}, {'review:ok' if has_rev else 'needs cross-review'}]")
-            else:
-                state = "merged"
-                if is_orca:
-                    merged_orca += 1
-                else:
-                    merged_wt += 1
-
-            if head_oid:
-                cached_hit = (not dl.deep) and bool(tree_oid) and isinstance(tree_cache.get(tree_oid), dict)
-                if cached_hit or not dl.expired():
-                    mres = _check_manifest_for(path, head_oid, tree_oid)
-                    if mres is None:
-                        extra_badges.append("[deferred: use --deep]")
-                    elif not mres.get("ok"):
-                        first_err = (mres.get("errors") or ["manifest gap"])[0]
-                        extra_badges.append(f"[MANIFEST GAP: {first_err}]")
-                else:
-                    extra_badges.append("[deferred: use --deep]")
-
-            shown_branch = branch or str(c.get("branch") or "") or (head_oid[:8] if is_det else "")
-            pr = f"  PR:{c['pr']}" if c.get("pr") else ""
-            tail_badges = (" " + " ".join(extra_badges)) if extra_badges else ""
-            wt_lines.append(
-                f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment', '')}{pr}{tail_badges}".rstrip()
-            )
-
-        merged_n = merged_orca + merged_wt
-        if merged_n:
-            cmds = []
-            if merged_orca:
-                cmds.append("`wb-clean --prune-worktrees`")
-            if merged_wt:
-                cmds.append("`wb-rm-worktree <task>`")
-            wt_lines[0] = f"## Worktrees ({len(cards)}, {merged_n} merged - run {' / '.join(cmds)}){orca_def_note}"
-
-    if tree_cache_dirty_flag[0] and not dl.deep:
-        if len(tree_cache) > 512:
-            ordered = sorted(
-                tree_cache.items(),
-                key=lambda kv: float(kv[1].get("ts") or 0.0) if isinstance(kv[1], dict) else 0.0,
-                reverse=True,
-            )[:384]
-            tree_cache = dict(ordered)
-        if len(commit_trees) > 1024:
-            commit_trees = dict(list(commit_trees.items())[-768:])
-        if len(ahead_cache) > 1024:
-            ahead_cache = dict(list(ahead_cache.items())[-768:])
-        if len(mb_cache) > 1024:
-            mb_cache = dict(list(mb_cache.items())[-768:])
-        _save_json_dict(
-            tree_cache_file,
-            {"schema": 2, "trees": tree_cache, "commit_trees": commit_trees, "ahead_counts": ahead_cache, "merge_bases": mb_cache},
-        )
-
-    out_lines: List[str] = []
-    if repo_alerts:
-        out_lines.append(f"## Repo Triage ({len(repo_alerts)} attention item(s))")
-        out_lines.extend(repo_alerts)
-        out_lines.append("")
-    out_lines.extend(wt_lines)
-    return out_lines
-
+     merged_wt += 1
+   if head_oid:
+    cached_hit = not dl.deep and bool(tree_oid) and isinstance(tree_cache.get(tree_oid), dict)
+    if cached_hit or not dl.expired():
+     mres = _check_manifest_for(path, head_oid, tree_oid)
+     if mres is None:
+      extra_badges.append('[deferred: use --deep]')
+     elif not mres.get('ok'):
+      first_err = (mres.get('errors') or ['manifest gap'])[0];extra_badges.append(f'[MANIFEST GAP: {first_err}]')
+    else:
+     extra_badges.append('[deferred: use --deep]')
+   shown_branch = branch or str(c.get('branch') or '') or (head_oid[:8] if is_det else '');pr = f"  PR:{c['pr']}" if c.get('pr') else '';tail_badges = ' ' + ' '.join(extra_badges) if extra_badges else '';wt_lines.append(f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment', '')}{pr}{tail_badges}".rstrip())
+  merged_n = merged_orca + merged_wt
+  if merged_n:
+   cmds = []
+   if merged_orca:
+    cmds.append('`wb-clean --prune-worktrees`')
+   if merged_wt:
+    cmds.append('`wb-rm-worktree <task>`')
+   wt_lines[0] = f"## Worktrees ({len(cards)}, {merged_n} merged - run {' / '.join(cmds)}){orca_def_note}"
+ if tree_cache_dirty_flag[0] and (not dl.deep):
+  if len(tree_cache) > 512:
+   ordered = sorted(tree_cache.items(), key=lambda kv: float(kv[1].get('ts') or 0.0) if isinstance(kv[1], dict) else 0.0, reverse=True)[:384];tree_cache = dict(ordered)
+  if len(commit_trees) > 1024:
+   commit_trees = dict(list(commit_trees.items())[-768:])
+  if len(ahead_cache) > 1024:
+   ahead_cache = dict(list(ahead_cache.items())[-768:])
+  if len(mb_cache) > 1024:
+   mb_cache = dict(list(mb_cache.items())[-768:])
+  _save_json_dict(tree_cache_file, {'schema': 2, 'trees': tree_cache, 'commit_trees': commit_trees, 'ahead_counts': ahead_cache, 'merge_bases': mb_cache})
+ out_lines: List[str] = []
+ if repo_alerts:
+  out_lines.append(f'## Repo Triage ({len(repo_alerts)} attention item(s))');out_lines.extend(repo_alerts);out_lines.append('')
+ out_lines.extend(wt_lines);return out_lines
 
 def _lab_eligible_inventory(lab_root: Path) -> Optional[Dict[str, Tuple[int, str, bool]]]:
-    """Return `{rel_path: (size, sha256, is_executable)}` for eligible regular files in a `/tmp/*lab*` directory."""
-    excluded_dirs = {"target", "node_modules", "__pycache__", ".venv"}
-    excluded_suffixes = (".exr", ".npy", ".blend1", ".tmp")
-    inv: Dict[str, Tuple[int, str, bool]] = {}
-    walk_failed = [False]
+ excluded_dirs = {'target', 'node_modules', '__pycache__', '.venv'};excluded_suffixes = ('.exr', '.npy', '.blend1', '.tmp');inv: Dict[str, Tuple[int, str, bool]] = {};walk_failed = [False]
 
-    def _on_err(_exc: OSError) -> None:
-        walk_failed[0] = True
-
-    try:
-        for root, dirs, files in os.walk(lab_root, followlinks=False, onerror=_on_err):
-            if walk_failed[0]:
-                return None
-            root_p = Path(root)
-            next_dirs: List[str] = []
-            for d in sorted(dirs):
-                dp = root_p / d
-                if dp.is_symlink():
-                    return None
-                if d in excluded_dirs:
-                    continue
-                if d.startswith("."):
-                    return None
-                next_dirs.append(d)
-            dirs[:] = next_dirs
-            for fn in sorted(files):
-                rel_p = (root_p / fn).relative_to(lab_root).as_posix()
-                if fn.lower().endswith(excluded_suffixes) or rel_p == "ARCHIVE_MANIFEST.json":
-                    continue
-                if fn.startswith("."):
-                    return None
-                fp = root_p / fn
-                if fp.is_symlink() or not fp.is_file():
-                    return None
-                st = fp.lstat()
-                sha = wbclean._sha256_regular_file(fp)
-                if not sha:
-                    return None
-                inv[fp.relative_to(lab_root).as_posix()] = (st.st_size, sha, bool(st.st_mode & 0o111))
-        return None if walk_failed[0] else inv
-    except OSError:
-        return None
-
+ def _on_err(_exc: OSError) -> None:
+  walk_failed[0] = True
+ try:
+  for root, dirs, files in os.walk(lab_root, followlinks=False, onerror=_on_err):
+   if walk_failed[0]:
+    return None
+   root_p = Path(root);next_dirs: List[str] = []
+   for d in sorted(dirs):
+    dp = root_p / d
+    if dp.is_symlink():
+     return None
+    if d in excluded_dirs:
+     continue
+    if d.startswith('.'):
+     return None
+    next_dirs.append(d)
+   dirs[:] = next_dirs
+   for fn in sorted(files):
+    rel_p = (root_p / fn).relative_to(lab_root).as_posix()
+    if fn.lower().endswith(excluded_suffixes) or rel_p == 'ARCHIVE_MANIFEST.json':
+     continue
+    if fn.startswith('.'):
+     return None
+    fp = root_p / fn
+    if fp.is_symlink() or not fp.is_file():
+     return None
+    st = fp.lstat();sha = wbclean._sha256_regular_file(fp)
+    if not sha:
+     return None
+    inv[fp.relative_to(lab_root).as_posix()] = (st.st_size, sha, bool(st.st_mode & 73))
+  return None if walk_failed[0] else inv
+ except OSError:
+  return None
 
 def section_deep_tmp_labs(cfg: dict) -> List[str]:
-    import errno as _errno
-
-    tmp_root = Path(os.path.expanduser(os.environ.get("WB_TMP_DIR") or "/tmp"))
-    min_bytes = int(os.environ.get("WB_DEEP_LAB_MIN_BYTES") or str(DEEP_LAB_MIN_BYTES))
-    vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or str(cfg.get("vault_dir") or "~/vault"))
-    vault_plans = Path(vault_dir) / "Plans"
-    audit_errors: List[str] = []
-    valid_archives: List[Tuple[str, str, Dict[str, Tuple[int, str, bool]]]] = []
-    if vault_plans.is_symlink():
-        audit_errors.append(f"symlinked vault Plans dir: {vault_plans}")
-    elif vault_plans.is_dir():
-        try:
-            for dirpath, dirnames, filenames in os.walk(
-                vault_plans,
-                followlinks=False,
-                onerror=lambda e: audit_errors.append(f"cannot scan {vault_plans}: {e.strerror or type(e).__name__}"),
-            ):
-                dp_root = Path(dirpath)
-                dirnames[:] = [d for d in sorted(dirnames) if not (dp_root / d).is_symlink()]
-                if "ARCHIVE_MANIFEST.json" not in filenames:
-                    continue
-                e = dp_root
-                mf = e / "ARCHIVE_MANIFEST.json"
-                if not mf.is_file() or mf.is_symlink():
-                    continue
-                try:
-                    mdoc = json.loads(mf.read_text(encoding="utf-8"))
-                    assets = mdoc.get("assets") if isinstance(mdoc, dict) else None
-                    if not isinstance(assets, list) or not assets:
-                        continue
-                    amap: Dict[str, Tuple[int, str, bool]] = {}
-                    valid = True
-                    for item in assets:
-                        if not isinstance(item, dict):
-                            valid = False
-                            break
-                        rel = wbverify.normalize_manifest_relpath(str(item.get("path") or ""))
-                        sha = str(item.get("sha256") or "").lower()
-                        if not rel or not re.fullmatch(r"[0-9a-f]{64}", sha):
-                            valid = False
-                            break
-                        cur_a = e
-                        has_sym_a = False
-                        for seg_a in rel.split("/"):
-                            cur_a = cur_a / seg_a
-                            if cur_a.is_symlink():
-                                has_sym_a = True
-                                break
-                        af = e / rel
-                        if has_sym_a or not af.is_file() or wbclean._sha256_regular_file(af) != sha:
-                            valid = False
-                            break
-                        af_st = af.lstat()
-                        af_exec = bool(af_st.st_mode & 0o111)
-                        if "executable" in item and bool(item["executable"]) != af_exec:
-                            valid = False
-                            break
-                        amap[rel] = (af_st.st_size, sha, af_exec)
-                    if valid and amap:
-                        sb = str(mdoc.get("source_basename") or "").strip().lower()
-                        valid_archives.append((e.name.lower(), sb, amap))
-                except (OSError, ValueError) as exc:
-                    audit_errors.append(f"cannot inspect archive manifest {mf}: {type(exc).__name__}")
-                    continue
-        except OSError as exc:
-            audit_errors.append(f"cannot scan {vault_plans}: {exc.strerror or type(exc).__name__}")
-    elif os.path.lexists(vault_plans):
-        audit_errors.append(f"non-directory vault Plans path: {vault_plans}")
-
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    unarchived: List[Tuple[str, int]] = []
-    if tmp_root.is_symlink():
-        audit_errors.append(f"symlinked tmp dir: {tmp_root}")
-    elif not tmp_root.exists() or not tmp_root.is_dir():
-        audit_errors.append(f"unavailable tmp dir: {tmp_root}")
-    else:
-        try:
-            with os.scandir(tmp_root) as it:
-                for entry in it:
-                    low = entry.name.lower()
-                    is_lab_name = "lab" in low and not low.startswith(("factorio-sandbox-", "wb-logs"))
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        if not entry.is_dir(follow_symlinks=False):
-                            continue
-                        if not is_lab_name:
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                        if st.st_uid != uid:
-                            continue
-                        sz = wbclean._dir_size(Path(entry.path))
-                        if sz < min_bytes:
-                            continue
-                        candidate_archives = [
-                            amap for (aname, sb, amap) in valid_archives
-                            if low in (aname, sb) or aname.endswith("-" + low)
-                        ]
-                        if candidate_archives:
-                            src_inv = _lab_eligible_inventory(Path(entry.path))
-                            if src_inv is not None and any(src_inv == amap for amap in candidate_archives):
-                                continue
-                        unarchived.append((entry.path, sz))
-                    except OSError as exc:
-                        if exc.errno != _errno.ENOENT and is_lab_name:
-                            audit_errors.append(f"cannot inspect {entry.path}: {exc.strerror or type(exc).__name__}")
-                        continue
-        except OSError as exc:
-            audit_errors.append(f"cannot scan {tmp_root}: {exc.strerror or type(exc).__name__}")
-
-    lines = ["## Deep Audit (`/tmp/*lab*` & Disk SHA-256)"]
-    if unarchived:
-        vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or str(cfg.get("vault_dir") or "~/vault"))
-        for lpath, sz in sorted(unarchived):
-            slug = os.path.basename(lpath)
-            dest_cand = os.path.join(vault_dir, "Plans", f"{time.strftime('%Y-%m-%d')}-{slug}")
-            quoted_cmd = shlex.join(["wb-archive-lab", lpath, dest_cand])
-            lines.append(
-                f"  tmp-lab  : WARN - {lpath} ({wbclean.format_bytes(sz)}, unarchived -> "
-                f"`{quoted_cmd}`)"
-            )
-    if audit_errors:
-        lines.append(f"  tmp-labs : WARN - INCOMPLETE AUDIT ({audit_errors[0]})")
-    elif not unarchived:
-        lines.append(f"  tmp-labs : none unarchived > {wbclean.format_bytes(min_bytes)} in {tmp_root}")
-    return lines
-
+ import errno as _errno;tmp_root = Path(os.path.expanduser(os.environ.get('WB_TMP_DIR') or '/tmp'));min_bytes = int(os.environ.get('WB_DEEP_LAB_MIN_BYTES') or str(DEEP_LAB_MIN_BYTES));vault_dir = os.path.expanduser(os.environ.get('VAULT_DIR') or str(cfg.get('vault_dir') or '~/vault'));vault_plans = Path(vault_dir) / 'Plans';audit_errors: List[str] = [];valid_archives: List[Tuple[str, str, Dict[str, Tuple[int, str, bool]]]] = []
+ if vault_plans.is_symlink():
+  audit_errors.append(f'symlinked vault Plans dir: {vault_plans}')
+ elif vault_plans.is_dir():
+  try:
+   for dirpath, dirnames, filenames in os.walk(vault_plans, followlinks=False, onerror=lambda e: audit_errors.append(f'cannot scan {vault_plans}: {e.strerror or type(e).__name__}')):
+    dp_root = Path(dirpath);dirnames[:] = [d for d in sorted(dirnames) if not (dp_root / d).is_symlink()]
+    if 'ARCHIVE_MANIFEST.json' not in filenames:
+     continue
+    e = dp_root;mf = e / 'ARCHIVE_MANIFEST.json'
+    if not mf.is_file() or mf.is_symlink():
+     continue
+    try:
+     mdoc, parsed_assets, arch_errs = wbverify.parse_archive_manifest_strict(mf.read_text(encoding='utf-8'), str(mf))
+     if mdoc is None or arch_errs or (not parsed_assets):
+      continue
+     amap: Dict[str, Tuple[int, str, bool]] = {};valid = True
+     for _slot, rel, sha, exp_exec in parsed_assets:
+      cur_a = e;has_sym_a = False
+      for seg_a in rel.split('/'):
+       cur_a = cur_a / seg_a
+       if cur_a.is_symlink():
+        has_sym_a = True;break
+      af = e / rel
+      if has_sym_a or not af.is_file() or wbclean._sha256_regular_file(af) != sha:
+       valid = False;break
+      af_st = af.lstat();af_exec = bool(af_st.st_mode & 73)
+      if exp_exec is not None and exp_exec != af_exec:
+       valid = False;break
+      amap[rel] = (af_st.st_size, sha, af_exec)
+     if valid and amap:
+      sb = str(mdoc.get('source_basename') or '').strip().lower();valid_archives.append((e.name.lower(), sb, amap))
+    except (OSError, ValueError) as exc:
+     audit_errors.append(f'cannot inspect archive manifest {mf}: {type(exc).__name__}');continue
+  except OSError as exc:
+   audit_errors.append(f'cannot scan {vault_plans}: {exc.strerror or type(exc).__name__}')
+ elif os.path.lexists(vault_plans):
+  audit_errors.append(f'non-directory vault Plans path: {vault_plans}')
+ uid = os.getuid() if hasattr(os, 'getuid') else 0;unarchived: List[Tuple[str, int]] = []
+ if tmp_root.is_symlink():
+  audit_errors.append(f'symlinked tmp dir: {tmp_root}')
+ elif not tmp_root.exists() or not tmp_root.is_dir():
+  audit_errors.append(f'unavailable tmp dir: {tmp_root}')
+ else:
+  try:
+   with os.scandir(tmp_root) as it:
+    for entry in it:
+     low = entry.name.lower();is_lab_name = 'lab' in low and (not low.startswith(('factorio-sandbox-', 'wb-logs')))
+     try:
+      if entry.is_symlink():
+       continue
+      if not entry.is_dir(follow_symlinks=False):
+       continue
+      if not is_lab_name:
+       continue
+      st = entry.stat(follow_symlinks=False)
+      if st.st_uid != uid:
+       continue
+      sz = wbclean._dir_size(Path(entry.path))
+      if sz < min_bytes:
+       continue
+      candidate_archives = [amap for aname, sb, amap in valid_archives if low in (aname, sb) or aname.endswith('-' + low)]
+      if candidate_archives:
+       src_inv = _lab_eligible_inventory(Path(entry.path))
+       if src_inv is not None and any((src_inv == amap for amap in candidate_archives)):
+        continue
+      unarchived.append((entry.path, sz))
+     except OSError as exc:
+      if exc.errno != _errno.ENOENT and is_lab_name:
+       audit_errors.append(f'cannot inspect {entry.path}: {exc.strerror or type(exc).__name__}')
+      continue
+  except OSError as exc:
+   audit_errors.append(f'cannot scan {tmp_root}: {exc.strerror or type(exc).__name__}')
+ lines = ['## Deep Audit (`/tmp/*lab*` & Disk SHA-256)']
+ if unarchived:
+  vault_dir = os.path.expanduser(os.environ.get('VAULT_DIR') or str(cfg.get('vault_dir') or '~/vault'))
+  for lpath, sz in sorted(unarchived):
+   slug = os.path.basename(lpath);dest_cand = os.path.join(vault_dir, 'Plans', f"{time.strftime('%Y-%m-%d')}-{slug}");quoted_cmd = shlex.join(['wb-archive-lab', lpath, dest_cand]);lines.append(f'  tmp-lab  : WARN - {lpath} ({wbclean.format_bytes(sz)}, unarchived -> `{quoted_cmd}`)')
+ if audit_errors:
+  lines.append(f'  tmp-labs : WARN - INCOMPLETE AUDIT ({audit_errors[0]})')
+ elif not unarchived:
+  lines.append(f'  tmp-labs : none unarchived > {wbclean.format_bytes(min_bytes)} in {tmp_root}')
+ return lines
 
 def section_runtime(cfg: dict) -> List[str]:
-    lines = ["## Reviews, Memory & Hooks"]
-    cr_latest = os.path.join(wbconf.state_dir("cross-review"), "latest.json")
-    if os.path.isfile(cr_latest):
-        try:
-            with open(cr_latest, encoding="utf-8") as f:
-                d = json.load(f)
-            age_min = max(0.0, (time.time() - float(d.get("ts") or 0)) / 60.0)
-            lines.append(
-                f"  review   : last via {d.get('reviewer', '?')} ({d.get('kind', '?')}) {age_min:.0f}m ago"
-            )
-        except (OSError, ValueError, TypeError):
-            lines.append("  review   : marker unreadable")
-    else:
-        lines.append("  review   : no cross-review recorded yet")
+ lines = ['## Reviews, Memory & Hooks'];cr_latest = os.path.join(wbconf.state_dir('cross-review'), 'latest.json')
+ if os.path.isfile(cr_latest):
+  try:
+   with open(cr_latest, encoding='utf-8') as f:
+    d = json.load(f)
+   age_min = max(0.0, (time.time() - float(d.get('ts') or 0)) / 60.0);lines.append(f"  review   : last via {d.get('reviewer', '?')} ({d.get('kind', '?')}) {age_min:.0f}m ago")
+  except (OSError, ValueError, TypeError):
+   lines.append('  review   : marker unreadable')
+ else:
+  lines.append('  review   : no cross-review recorded yet')
+ cooldowns = wbconf.load_active_quota_cooldowns()
+ if cooldowns:
+  now_s = time.time();cd_parts = [f"{k} ({wbconf.format_duration_short(float(v.get('expires_at', 0)) - now_s)} left)" for k, v in sorted(cooldowns.items())];lines.append('  quota    : cooldowns active - ' + ', '.join(cd_parts))
+ else:
+  lines.append('  quota    : no active cached cooldowns')
+ mem_dir = wbconf.memory_dir(cfg)
+ if os.path.isdir(mem_dir):
+  files = [f for f in os.listdir(mem_dir) if f.endswith('.md') and f != 'MEMORY.md'];idx = os.path.join(mem_dir, 'MEMORY.md');idx_lines = len(open(idx, encoding='utf-8', errors='replace').read().splitlines()) if os.path.isfile(idx) else 0;lines.append(f'  memory   : {len(files)} files, MEMORY.md={idx_lines}/200 lines ({mem_dir})')
+ else:
+  lines.append(f'  memory   : none yet ({mem_dir})')
+ rows = wbhook.timing_summary(hours=24)
+ if rows:
+  worst = max(rows.items(), key=lambda kv: kv[1]['wall_p95']);total = sum((v['n'] for v in rows.values()));lines.append(f"  hooks24h : {total} runs, slowest p95={worst[1]['wall_p95']:.1f}ms ({worst[0][0]})")
+ else:
+  lines.append('  hooks24h : 0 recorded runs')
+ return lines
 
-    cooldowns = wbconf.load_active_quota_cooldowns()
-    if cooldowns:
-        now_s = time.time()
-        cd_parts = [
-            f"{k} ({wbconf.format_duration_short(float(v.get('expires_at', 0)) - now_s)} left)"
-            for k, v in sorted(cooldowns.items())
-        ]
-        lines.append("  quota    : cooldowns active - " + ", ".join(cd_parts))
-    else:
-        lines.append("  quota    : no active cached cooldowns")
+def _prefetch_probes_parallel(cfg: dict, probes: Dict[str, Any], dirty_flag: List[bool], dl: _Deadline) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, Any], List[Dict[str, Any]], bool]:
+ fbin = _find_factorio_fast(cfg);blender_exe = shutil.which('blender');nv_exe = shutil.which('nvidia-smi');pf: Dict[str, Any] = {'fbin': fbin, 'blender_exe': blender_exe, 'nv_exe': nv_exe}
 
-    mem_dir = wbconf.memory_dir(cfg)
-    if os.path.isdir(mem_dir):
-        files = [f for f in os.listdir(mem_dir) if f.endswith(".md") and f != "MEMORY.md"]
-        idx = os.path.join(mem_dir, "MEMORY.md")
-        idx_lines = len(open(idx, encoding="utf-8", errors="replace").read().splitlines()) if os.path.isfile(idx) else 0
-        lines.append(f"  memory   : {len(files)} files, MEMORY.md={idx_lines}/200 lines ({mem_dir})")
-    else:
-        lines.append(f"  memory   : none yet ({mem_dir})")
+ def _orca_bundle() -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], bool]:
+  ost = _cached_orca_status(probes, dirty_flag, dl);cli = ost['cli']
+  if not cli:
+   return (ost, '', [], False)
+  sub_res, sub_done = _run_daemon_tasks({'over': lambda: _cached_ver(probes, dirty_flag, 'orca', cli, ['--version'], dl), 'items': lambda: _orca_worktree_items(cli, probes, dirty_flag, dl)}, timeout_s=dl.remaining(5.0 if dl.deep else 0.26 if dl.cold_bootstrap else 0.085));over = sub_res['over'] if 'over' in sub_done else '[deferred: use --deep]'
+  if 'items' in sub_done:
+   items, o_def = sub_res['items']
+  else:
+   items, o_def = ([], True)
+  return (ost, over, items, o_def)
+ if dl.expired():
+  orca_st = {'cli': None, 'which_orca': shutil.which('orca'), 'path_ok': False, 'shadowed': False, 'saw_non_ide': False};timers = {'vault-backup.timer': '[deferred: use --deep]', 'wb-clean.timer': '[deferred: use --deep]'}
+  if fbin:
+   pf['fver'] = '[deferred: use --deep]'
+  if blender_exe:
+   pf['bver'] = '[deferred: use --deep]'
+  if nv_exe:
+   pf['gpu'] = '[deferred: use --deep]'
+  pf['git_id'] = None;return (orca_st, timers, pf, [], False)
+ tasks: Dict[str, Callable[[], Any]] = {'orca': _orca_bundle, 'timers': lambda: _systemd_timers_status(probes, dirty_flag, dl), 'git_id': lambda: _cached_git_identity(probes, dirty_flag, dl)}
+ if fbin:
+  tasks['fver'] = lambda: _cached_ver(probes, dirty_flag, 'factorio', fbin, ['--version'], dl)
+ if blender_exe:
+  tasks['bver'] = lambda: _cached_ver(probes, dirty_flag, 'blender', blender_exe, ['--version'], dl)
+ if nv_exe:
+  tasks['gpu'] = lambda: _cached_gpu(probes, dirty_flag, nv_exe, dl)
+ res, done = _run_daemon_tasks(tasks, timeout_s=dl.remaining(10.0 if dl.deep else 0.4 if dl.cold_bootstrap else 0.085));orca_def = False
+ if 'orca' in done:
+  orca_st, over, orca_items, orca_def = res['orca']
+  if orca_st['cli']:
+   pf['over'] = over
+ else:
+  orca_st = {'cli': None, 'which_orca': shutil.which('orca'), 'path_ok': False, 'shadowed': False, 'saw_non_ide': False};orca_items = [];orca_def = True
+ timers = res['timers'] if 'timers' in done else {'vault-backup.timer': '[deferred: use --deep]', 'wb-clean.timer': '[deferred: use --deep]'};pf['git_id'] = res['git_id'] if 'git_id' in done else None
+ if fbin:
+  pf['fver'] = res['fver'] if 'fver' in done else '[deferred: use --deep]'
+ if blender_exe:
+  pf['bver'] = res['bver'] if 'bver' in done else '[deferred: use --deep]'
+ if nv_exe:
+  pf['gpu'] = res['gpu'] if 'gpu' in done else '[deferred: use --deep]'
+ return (orca_st, timers, pf, orca_items, orca_def)
 
-    rows = wbhook.timing_summary(hours=24)
-    if rows:
-        worst = max(rows.items(), key=lambda kv: kv[1]["wall_p95"])
-        total = sum(v["n"] for v in rows.values())
-        lines.append(
-            f"  hooks24h : {total} runs, slowest p95={worst[1]['wall_p95']:.1f}ms ({worst[0][0]})"
-        )
-    else:
-        lines.append("  hooks24h : 0 recorded runs")
-    return lines
-
-
-def _prefetch_probes_parallel(
-    cfg: dict,
-    probes: Dict[str, Any],
-    dirty_flag: List[bool],
-    dl: _Deadline,
-) -> Tuple[Dict[str, Any], Dict[str, str], Dict[str, Any], List[Dict[str, Any]], bool]:
-    """Run cold tool/system probes concurrently on daemon threads so slow binaries never starve Orca or block exit."""
-    fbin = _find_factorio_fast(cfg)
-    blender_exe = shutil.which("blender")
-    nv_exe = shutil.which("nvidia-smi")
-    pf: Dict[str, Any] = {"fbin": fbin, "blender_exe": blender_exe, "nv_exe": nv_exe}
-
-    def _orca_bundle() -> Tuple[Dict[str, Any], str, List[Dict[str, Any]], bool]:
-        ost = _cached_orca_status(probes, dirty_flag, dl)
-        cli = ost["cli"]
-        if not cli:
-            return ost, "", [], False
-        sub_res, sub_done = _run_daemon_tasks(
-            {
-                "over": lambda: _cached_ver(probes, dirty_flag, "orca", cli, ["--version"], dl),
-                "items": lambda: _orca_worktree_items(cli, probes, dirty_flag, dl),
-            },
-            timeout_s=dl.remaining(5.0 if dl.deep else (0.26 if dl.cold_bootstrap else 0.085)),
-        )
-        over = sub_res["over"] if "over" in sub_done else "[deferred: use --deep]"
-        if "items" in sub_done:
-            items, o_def = sub_res["items"]
-        else:
-            items, o_def = [], True
-        return ost, over, items, o_def
-
-    if dl.expired():
-        orca_st = {"cli": None, "which_orca": shutil.which("orca"), "path_ok": False, "shadowed": False, "saw_non_ide": False}
-        timers = {"vault-backup.timer": "[deferred: use --deep]", "wb-clean.timer": "[deferred: use --deep]"}
-        if fbin:
-            pf["fver"] = "[deferred: use --deep]"
-        if blender_exe:
-            pf["bver"] = "[deferred: use --deep]"
-        if nv_exe:
-            pf["gpu"] = "[deferred: use --deep]"
-        pf["git_id"] = None
-        return orca_st, timers, pf, [], False
-
-    tasks: Dict[str, Callable[[], Any]] = {
-        "orca": _orca_bundle,
-        "timers": lambda: _systemd_timers_status(probes, dirty_flag, dl),
-        "git_id": lambda: _cached_git_identity(probes, dirty_flag, dl),
-    }
-    if fbin:
-        tasks["fver"] = lambda: _cached_ver(probes, dirty_flag, "factorio", fbin, ["--version"], dl)
-    if blender_exe:
-        tasks["bver"] = lambda: _cached_ver(probes, dirty_flag, "blender", blender_exe, ["--version"], dl)
-    if nv_exe:
-        tasks["gpu"] = lambda: _cached_gpu(probes, dirty_flag, nv_exe, dl)
-
-    res, done = _run_daemon_tasks(
-        tasks,
-        timeout_s=dl.remaining(10.0 if dl.deep else (0.40 if dl.cold_bootstrap else 0.085)),
-    )
-
-    orca_def = False
-    if "orca" in done:
-        orca_st, over, orca_items, orca_def = res["orca"]
-        if orca_st["cli"]:
-            pf["over"] = over
-    else:
-        orca_st = {"cli": None, "which_orca": shutil.which("orca"), "path_ok": False, "shadowed": False, "saw_non_ide": False}
-        orca_items = []
-        orca_def = True
-
-    timers = res["timers"] if "timers" in done else {"vault-backup.timer": "[deferred: use --deep]", "wb-clean.timer": "[deferred: use --deep]"}
-    pf["git_id"] = res["git_id"] if "git_id" in done else None
-    if fbin:
-        pf["fver"] = res["fver"] if "fver" in done else "[deferred: use --deep]"
-    if blender_exe:
-        pf["bver"] = res["bver"] if "bver" in done else "[deferred: use --deep]"
-    if nv_exe:
-        pf["gpu"] = res["gpu"] if "gpu" in done else "[deferred: use --deep]"
-    return orca_st, timers, pf, orca_items, orca_def
-
-
-def main(argv: Optional[List[str]] = None) -> int:
-    cmd_t0 = time.perf_counter()
-    raw_args = list(argv if argv is not None else sys.argv[1:])
-    deep = False
-    for a in raw_args:
-        if a == "--deep":
-            deep = True
-        elif a in ("-h", "--help"):
-            print("Usage: wb-status [--deep]\nFast workbench session-triage cockpit.")
-            return 0
-        else:
-            print(f"wb-status: unrecognized argument: {a}", file=sys.stderr)
-            return 2
-
-    cfg = wbconf.load()
-    probe_file = _probe_cache_path()
-    probes = _load_json_dict(probe_file)
-    dirty_flag = [False]
-
-    env_budget = os.environ.get("WB_STATUS_BUDGET_MS")
-    cold_bootstrap = (not deep) and (env_budget is None) and (not probes)
-    budget_ms = float(env_budget) if env_budget is not None else (COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS)
-    dl = _Deadline(cmd_t0, budget_ms, deep=deep, cold_bootstrap=cold_bootstrap)
-
-    orca_st, timers, pf, orca_items, orca_def = _prefetch_probes_parallel(cfg, probes, dirty_flag, dl)
-
-    mode_tag = " [DEEP]" if deep else ""
-    print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})")
-    blocks = [
-        section_tools(cfg, probes, dirty_flag, orca_st, dl, prefetched=pf),
-        section_disk(cfg, timers),
-        section_vault(cfg, timers, dl),
-        section_triage_and_worktrees(
-            cfg, orca_st["cli"], probes, dirty_flag, dl,
-            prefetched_orca_items=orca_items, orca_deferred=orca_def,
-        ),
-    ]
-    if deep:
-        blocks.append(section_deep_tmp_labs(cfg))
-    blocks.append(section_runtime(cfg))
-
-    if dirty_flag[0]:
-        _save_json_dict(probe_file, probes)
-
-    for block in blocks:
-        print("")
-        print(NL.join(block))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+def main(argv: Optional[List[str]]=None) -> int:
+ cmd_t0 = time.perf_counter();raw_args = list(argv if argv is not None else sys.argv[1:]);deep = False
+ for a in raw_args:
+  if a == '--deep':
+   deep = True
+  elif a in ('-h', '--help'):
+   print('Usage: wb-status [--deep]\nFast workbench session-triage cockpit.');return 0
+  else:
+   print(f'wb-status: unrecognized argument: {a}', file=sys.stderr);return 2
+ cfg = wbconf.load();probe_file = _probe_cache_path();probes = _load_json_dict(probe_file);dirty_flag = [False];env_budget = os.environ.get('WB_STATUS_BUDGET_MS');cold_bootstrap = not deep and env_budget is None and (not probes);budget_ms = float(env_budget) if env_budget is not None else COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS;dl = _Deadline(cmd_t0, budget_ms, deep=deep, cold_bootstrap=cold_bootstrap);orca_st, timers, pf, orca_items, orca_def = _prefetch_probes_parallel(cfg, probes, dirty_flag, dl);mode_tag = ' [DEEP]' if deep else '';print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})");blocks = [section_tools(cfg, probes, dirty_flag, orca_st, dl, prefetched=pf), section_disk(cfg, timers), section_vault(cfg, timers, dl), section_triage_and_worktrees(cfg, orca_st['cli'], probes, dirty_flag, dl, prefetched_orca_items=orca_items, orca_deferred=orca_def)]
+ if deep:
+  blocks.append(section_deep_tmp_labs(cfg))
+ blocks.append(section_runtime(cfg))
+ if dirty_flag[0]:
+  _save_json_dict(probe_file, probes)
+ for block in blocks:
+  print('');print(NL.join(block))
+ return 0
+if __name__ == '__main__':
+ sys.exit(main())
