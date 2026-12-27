@@ -40,7 +40,7 @@ class _ProbeGroup:
    out.append(cur);cur = cur.parent
   return out
 
-def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int]=None) -> None:
+def _kill_probe_proc_now(proc: subprocess.Popen, pgid: Optional[int]=None) -> None:
  eff_pgid = pgid if pgid is not None else proc.pid
  try:
   if hasattr(os, 'killpg') and eff_pgid > 0:
@@ -53,10 +53,30 @@ def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int]=None) -> N
     proc.kill()
    except OSError:
     pass
+
+def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int]=None) -> None:
+ _kill_probe_proc_now(proc, pgid)
  try:
-  proc.wait(timeout=0.1)
+  proc.wait(timeout=0.03)
  except subprocess.SubprocessError:
   pass
+
+def _terminate_probe_procs_batch(entries: List[Tuple[subprocess.Popen, int]], reap_budget_s: float=0.03) -> None:
+ if not entries:
+  return
+ for proc, pgid in entries:
+  _kill_probe_proc_now(proc, pgid)
+ deadline = time.perf_counter() + max(0.005, reap_budget_s)
+ for proc, _pgid in entries:
+  if proc.poll() is not None:
+   continue
+  rem = deadline - time.perf_counter()
+  if rem <= 0:
+   proc.poll();continue
+  try:
+   proc.wait(timeout=rem)
+  except subprocess.SubprocessError:
+   pass
 
 def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, str]]=None) -> Tuple[int, str, str]:
  cur_group: Optional[_ProbeGroup] = getattr(_PROBE_TASK_GROUP_LOCAL, 'group', None);groups = cur_group.chain() if cur_group is not None else []
@@ -125,8 +145,7 @@ def _run_daemon_tasks(tasks: Dict[Any, Callable[[], Any]], timeout_s: float, max
    if parent_group is not None:
     for anc_g in parent_group.chain():
      anc_g.entries.difference_update(group.entries)
- for lproc, lpgid in lingering:
-  _terminate_probe_proc(lproc, lpgid)
+ _terminate_probe_procs_batch(lingering)
  return (snap_res, snap_done)
 
 def _fast_git_common_dir(path: str | Path) -> Optional[str]:
@@ -1067,7 +1086,9 @@ def section_deep_tmp_labs(cfg: dict) -> List[str]:
  elif vault_plans.is_dir():
   try:
    for dirpath, dirnames, filenames in os.walk(vault_plans, followlinks=False, onerror=lambda e: audit_errors.append(f'cannot scan {vault_plans}: {e.strerror or type(e).__name__}')):
-    dp_root = Path(dirpath);dirnames[:] = [d for d in sorted(dirnames) if not (dp_root / d).is_symlink()]
+    dp_root = Path(dirpath);dirnames[:] = [d for d in sorted(dirnames) if not d.startswith('.') and '.wb-stage-' not in d and (not (dp_root / d).is_symlink())]
+    if dp_root != vault_plans and (dp_root.name.startswith('.') or '.wb-stage-' in dp_root.name):
+     continue
     if 'ARCHIVE_MANIFEST.json' not in filenames:
      continue
     e = dp_root;mf = e / 'ARCHIVE_MANIFEST.json'

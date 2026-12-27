@@ -348,11 +348,15 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
     finally:os.close(leaf_fd)
    except FileNotFoundError:
     if initial_dest_existed:raise _ConcurrentMutationError(f"destination directory removed concurrently before staging: {dest_p}")
-   dp_stat=os.fstat(dest_parent_fd);stage_base=dest_parent
-   for ext_base in(Path(wbconf.state_dir("archive-stage")),Path(tempfile.gettempdir())):
+   dp_stat=os.fstat(dest_parent_fd);stage_base=dest_parent;vault_stage_cand=Path(vault_dir)/".wb-archive-stage"
+   for ext_base in(Path(wbconf.state_dir("archive-stage")),Path(os.path.expanduser("~"))/".cache"/"factorio-workbench"/"archive-stage",vault_stage_cand,Path(tempfile.gettempdir())):
     try:
      ext_base.mkdir(parents=True,mode=0o700,exist_ok=True)
-     if(not ext_base.is_symlink()and not _has_symlink_ancestor(ext_base)and ext_base.stat().st_dev==dp_stat.st_dev and ext_base.lstat().st_uid==os.getuid()):stage_base=ext_base;break
+     if(not ext_base.is_symlink()and not _has_symlink_ancestor(ext_base)and ext_base.stat().st_dev==dp_stat.st_dev and ext_base.lstat().st_uid==os.getuid()):
+      if ext_base==vault_stage_cand and not(ext_base/".gitignore").exists():
+       try:(ext_base/".gitignore").write_text("*\n",encoding="utf-8")
+       except OSError:pass
+      stage_base=ext_base;break
     except OSError:continue
    stage_parent_fd=_open_dir_nofollow(str(stage_base))
    if not os.path.samestat(os.fstat(stage_parent_fd),os.lstat(stage_base)):raise _ConcurrentMutationError(f"staging parent replaced concurrently: {stage_base}")

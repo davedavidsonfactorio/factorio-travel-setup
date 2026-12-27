@@ -509,13 +509,19 @@ def seed_vault(
                 for ln in raw_gi.splitlines()
                 if ln.strip() and not ln.lstrip().startswith(b"#")
             }
+            missing_gi: List[bytes] = []
             if b"Projects/.vault-compact.lock" not in gi_entries and b".vault-compact.lock" not in gi_entries:
+                missing_gi.append(b"Projects/.vault-compact.lock")
+            for req_gi in (b".wb-archive-stage/", b".*.wb-stage-*/"):
+                if req_gi not in gi_entries:
+                    missing_gi.append(req_gi)
+            if missing_gi:
                 if dry:
-                    print(f"  [dry] add Projects/.vault-compact.lock to {dst}")
+                    print(f"  [dry] update workbench ignore rules in {dst}")
                 else:
                     _assert_shared_config_unchanged(dst)
                     sep_b = b"" if (not raw_gi or raw_gi.endswith(b"\n")) else b"\n"
-                    updated_gi = raw_gi + sep_b + b"Projects/.vault-compact.lock\n"
+                    updated_gi = raw_gi + sep_b + b"\n".join(missing_gi) + b"\n"
                     orig_gi_mode = dst.lstat().st_mode & 0o7777
                     gfd, gtmp_s = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=str(dst.parent))
                     gtmp = Path(gtmp_s)
@@ -953,6 +959,17 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
 
     def _on_before_global_hp(gc_p: Path, gd_p: Path) -> None:
+        if gc_p.is_file() and not gc_p.is_symlink():
+            try:
+                r_pre_hp = subprocess.run(
+                    ["git", "config", "--file", str(gc_p), "--get", "core.hooksPath"],
+                    capture_output=True, text=True, env=dict(os.environ, HOME=str(home())), timeout=3,
+                )
+                cur_pre = os.path.expanduser(r_pre_hp.stdout.strip()) if (r_pre_hp.returncode == 0 and r_pre_hp.stdout.strip()) else ""
+                if cur_pre and os.path.realpath(cur_pre) == os.path.realpath(gd_p):
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
         pair = [os.path.abspath(str(gc_p)), os.path.abspath(str(gd_p))]
         if isinstance(journal, dict):
             journal["global_hookspath"] = pair
@@ -1599,8 +1616,8 @@ def restore_managed_inventory(snapshot, journal: dict | None=None, post_snapshot
   abs_po = os.path.abspath(str(p_obj));ps = _lookup_recorded_post_snap(p_obj, post_map) if has_journal else None;_restore_single_path(p_obj, snap, post_snap=ps, has_post_journal=has_journal, allow_absent_override=abs_po in displaced_map)
   if abs_po in displaced_map and os.path.lexists(displaced_map[abs_po]) and (_snapshot_single_path(p_obj) == snap):
    _remove_existing_path(Path(displaced_map[abs_po]))
- h_dir = home();gcfg = h_dir / '.gitconfig';managed_gh = wbverify.managed_git_hooks_dir(ip['share']);has_gh_intent = bool(isinstance(journal, dict) and journal.get('global_hookspath'))
- if gcfg.is_file() and (not gcfg.is_symlink()) and (not managed_gh.exists() or has_gh_intent):
+ h_dir = home();gcfg = h_dir / '.gitconfig';managed_gh = wbverify.managed_git_hooks_dir(ip['share']);has_gh_intent = bool(isinstance(journal, dict) and journal.get('global_hookspath'));gcfg_pre = pre_snap_by_abs.get(os.path.abspath(str(gcfg)));gcfg_matches_pre = bool(gcfg_pre is not None and _snapshot_single_path(gcfg) == gcfg_pre)
+ if gcfg.is_file() and (not gcfg.is_symlink()) and (not gcfg_matches_pre or not managed_gh.exists()) and (not managed_gh.exists() or has_gh_intent):
   try:
    git_env = dict(os.environ, HOME=str(h_dir));r_hp = subprocess.run(['git', 'config', '--file', str(gcfg), '--get', 'core.hooksPath'], capture_output=True, text=True, env=git_env, timeout=3);cur_hp = os.path.expanduser(r_hp.stdout.strip()) if r_hp.returncode == 0 and r_hp.stdout.strip() else ''
    if cur_hp and os.path.realpath(cur_hp) == os.path.realpath(managed_gh):
@@ -1689,11 +1706,34 @@ def _hold_tx_lock():
   except OSError:
    pass
 
-def _clear_pending_rollback_unlocked(tx_dir: Path) -> None:
- for fn in ('pending.json', 'journal.jsonl'):
-  bp = tx_dir / fn
-  if bp.is_file() or bp.is_symlink():
-   bp.unlink(missing_ok=True)
+def _clear_pending_rollback_unlocked(tx_dir: Path, _step_hook=None) -> None:
+ bp = tx_dir / 'pending.json';wal_p = tx_dir / 'journal.jsonl'
+ if os.path.lexists(wal_p) and bp.is_file() and (not bp.is_symlink()):
+  rec_home = os.path.realpath(str(home()))
+  try:
+   prev_d = json.loads(bp.read_text(encoding='utf-8'))
+   if isinstance(prev_d, dict) and isinstance(prev_d.get('home'), str) and prev_d['home']:
+    rec_home = prev_d['home']
+  except (OSError, UnicodeDecodeError, ValueError):
+   pass
+  done_b = (json.dumps({'tx_completed': True, 'ts': time.time(), 'home': rec_home, 'tx_id': 'completed'}) + NL).encode('utf-8');cfd, ctmp_s = tempfile.mkstemp(prefix='.pending-done-', suffix='.tmp', dir=str(tx_dir));ctmp = Path(ctmp_s)
+  try:
+   try:
+    os.fchmod(cfd, 384);wbconf.write_all_bytes(cfd, done_b);os.fsync(cfd)
+   finally:
+    os.close(cfd)
+   os.replace(ctmp, bp);wbconf.fsync_dir(tx_dir)
+  finally:
+   if os.path.lexists(ctmp):
+    ctmp.unlink(missing_ok=True)
+  if _step_hook is not None:
+   _step_hook('after_mark_completed')
+ if wal_p.is_file() or wal_p.is_symlink():
+  wal_p.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
+ if _step_hook is not None:
+  _step_hook('after_wal_unlink')
+ if bp.is_file() or bp.is_symlink():
+  bp.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
 
 def _save_pending_rollback_bundle(tx_dir: Path, snapshot: dict, post_snapshot: Optional[dict], journal: dict, tx_id: str='', rollback_incomplete: bool=False, install_in_progress: bool=False) -> None:
  bp = tx_dir / 'pending.json';enc_post_states = {os.path.abspath(str(k)): _encode_snap_json(v) for k, v in (journal.get('post_states') or {}).items()};doc = {'ts': time.time(), 'home': os.path.realpath(str(home())), 'repo_real': os.path.realpath(str(REPO)), 'ppid': os.getppid(), 'tx_id': tx_id or 'rollback-recovery', 'rollback_incomplete': bool(rollback_incomplete), 'install_in_progress': bool(install_in_progress), 'snapshot': _serialize_inventory_json(snapshot), 'post_snapshot': _serialize_inventory_json(post_snapshot) if isinstance(post_snapshot, dict) else None, 'journal': {'seeded_files': {os.path.abspath(str(k)): v for k, v in (journal.get('seeded_files') or {}).items()}, 'post_states': enc_post_states, 'preserved_repos': list(journal.get('preserved_repos') or []), 'displaced_backups': {os.path.abspath(str(k)): os.path.abspath(str(v)) for k, v in (journal.get('displaced_backups') or {}).items()}, 'global_hookspath': list(journal.get('global_hookspath') or [])}};payload = (json.dumps(doc) + NL).encode('utf-8');tf = tempfile.NamedTemporaryFile(mode='wb', dir=str(tx_dir), prefix='.pending-', suffix='.tmp', delete=False);tmp_p = Path(tf.name)
@@ -1733,6 +1773,12 @@ def _peek_pending_rollback_unlocked(tx_dir: Path, req_tx_id: str='', read_only: 
   raise _CorruptRecoveryBundleError(f'unreadable or malformed recovery bundle {bp}: {exc}') from exc
  if not isinstance(doc, dict):
   raise _CorruptRecoveryBundleError(f'invalid recovery bundle root in {bp}')
+ if doc.get('tx_completed') is True:
+  if doc.get('home') == os.path.realpath(str(home())):
+   if wal_p.is_file() or wal_p.is_symlink():
+    wal_p.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
+   bp.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
+  return None
  saved_tx = str(doc.get('tx_id') or '').strip()
  if not saved_tx or not isinstance(doc.get('snapshot'), dict):
   raise _CorruptRecoveryBundleError(f'incomplete recovery bundle metadata in {bp}')

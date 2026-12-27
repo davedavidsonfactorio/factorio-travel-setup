@@ -1082,27 +1082,6 @@ def _uninstall_repo_pre_push_hook_locked(repo:str|Path,hooks_dir:Path,dry:bool=F
   if isinstance(verified_doc.get("chained_backup"),str):eff_recorded_chained=verified_doc["chained_backup"]
   if isinstance(verified_doc.get("worktree_git_dir"),str)and verified_doc["worktree_git_dir"]:eff_wt_gd=verified_doc["worktree_git_dir"]
   is_external_dispatcher=bool(verified_doc.get("external_source_hooks_dir"))
-  if dry:restored_cfg=True
-  else:
-   _rp_real,gd_real=_canonical_repo_and_git_dir(repo);clean_env={k:v for k,v in _no_replace_env().items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};cfg_scope=str(verified_doc.get("config_scope")or "--local")
-   if cfg_scope not in("--local","--worktree"):cfg_scope="--local"
-   if cfg_scope=="--worktree":
-    if eff_wt_gd and os.path.isdir(eff_wt_gd):git_base=["git","--git-dir",eff_wt_gd]
-    else:git_base=["git","-C",str(repo)]
-   else:git_base=["git","--git-dir",gd_real]if gd_real else["git","-C",str(repo)]
-   inst_hp=str(verified_doc.get("installed_hooks_path")or "");prev_hp=verified_doc.get("previous_local_hooks_path");cur_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
-   if cur_hp and inst_hp and os.path.realpath(os.path.expanduser(cur_hp))==os.path.realpath(inst_hp):
-    if isinstance(prev_hp,str)and prev_hp:
-     r_set=subprocess.run(git_base+["config",cfg_scope,"core.hooksPath",prev_hp],capture_output=True,text=True,env=clean_env,timeout=5,)
-     if r_set.returncode!=0:raise RuntimeError(f"failed restoring {cfg_scope} core.hooksPath: {(r_set.stderr or r_set.stdout).strip()}")
-     ver_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
-     if ver_hp!=prev_hp:raise RuntimeError(f"verification failed after restoring {cfg_scope} core.hooksPath")
-    else:
-     r_un=subprocess.run(git_base+["config",cfg_scope,"--unset","core.hooksPath"],capture_output=True,text=True,env=clean_env,timeout=5,)
-     if r_un.returncode not in(0,5):raise RuntimeError(f"failed unsetting {cfg_scope} core.hooksPath: {(r_un.stderr or r_un.stdout).strip()}")
-     ver_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
-     if ver_hp:raise RuntimeError(f"{cfg_scope} core.hooksPath remained set after --unset")
-    restored_cfg=True
  rp_chk,gd_chk=_canonical_repo_and_git_dir(repo);is_registered=_is_hooks_dir_registered_for_repo(gd_chk,rp_chk,hooks_dir,wt_git_dir=eff_wt_gd,_locked=_registry_locked,);is_admin_dir=bool(gd_chk and _is_git_admin_managed_hooks_dir(gd_chk,hooks_dir,wt_git_dir=eff_wt_gd))
  if verified_doc is None and not is_registered and not is_admin_dir:return False
  shared_other_consumer=False
@@ -1114,17 +1093,45 @@ def _uninstall_repo_pre_push_hook_locked(repo:str|Path,hooks_dir:Path,dry:bool=F
     if e_sh.get("hooks_dir")!=hd_real_sh:continue
     other_eff_key=e_sh.get("worktree_git_dir")or e_sh.get("git_dir")or e_sh.get("repo")or ""
     if other_eff_key and other_eff_key!=self_eff_key:shared_other_consumer=True;break
- removed=False if shared_other_consumer else uninstall_pre_push_hook_at(hooks_dir,dry=dry,recorded_chained=eff_recorded_chained,)
- if not dry:
-  if verified_doc is not None and meta_file.is_file()and not meta_file.is_symlink():meta_file.unlink(missing_ok=True)
-  if is_external_dispatcher and not shared_other_consumer and hooks_dir.is_dir()and not hooks_dir.is_symlink():
-   for child in list(hooks_dir.iterdir()):
-    if _is_our_managed_hook(child):
-     try:child.unlink()
-     except OSError:pass
-   try:hooks_dir.rmdir()
-   except OSError:pass
-  _unrecord_repo_hook_install(repo,hooks_dir,_locked=_registry_locked,worktree_git_dir=eff_wt_gd)
+ dir_lock_ctx=contextlib.nullcontext()if(dry or shared_other_consumer)else _hold_hooks_dir_lock(hooks_dir)
+ with dir_lock_ctx:
+  if not shared_other_consumer:uninstall_pre_push_hook_at(hooks_dir,dry=True,recorded_chained=eff_recorded_chained,)
+  git_base:List[str]=[];cfg_scope="--local";clean_env:Dict[str,str]={};cur_hp=""
+  if verified_doc is not None:
+   if dry:restored_cfg=True
+   else:
+    clean_env={k:v for k,v in _no_replace_env().items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};cfg_scope=str(verified_doc.get("config_scope")or "--local")
+    if cfg_scope not in("--local","--worktree"):cfg_scope="--local"
+    if cfg_scope=="--worktree":git_base=["git","--git-dir",eff_wt_gd]if(eff_wt_gd and os.path.isdir(eff_wt_gd))else["git","-C",str(repo)]
+    else:git_base=["git","--git-dir",gd_chk]if gd_chk else["git","-C",str(repo)]
+    inst_hp=str(verified_doc.get("installed_hooks_path")or "");prev_hp=verified_doc.get("previous_local_hooks_path");cur_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
+    if cur_hp and inst_hp and os.path.realpath(os.path.expanduser(cur_hp))==os.path.realpath(inst_hp):
+     if isinstance(prev_hp,str)and prev_hp:
+      r_set=subprocess.run(git_base+["config",cfg_scope,"core.hooksPath",prev_hp],capture_output=True,text=True,env=clean_env,timeout=5,)
+      if r_set.returncode!=0:raise RuntimeError(f"failed restoring {cfg_scope} core.hooksPath: {(r_set.stderr or r_set.stdout).strip()}")
+      ver_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
+      if ver_hp!=prev_hp:raise RuntimeError(f"verification failed after restoring {cfg_scope} core.hooksPath")
+     else:
+      r_un=subprocess.run(git_base+["config",cfg_scope,"--unset","core.hooksPath"],capture_output=True,text=True,env=clean_env,timeout=5,)
+      if r_un.returncode not in(0,5):raise RuntimeError(f"failed unsetting {cfg_scope} core.hooksPath: {(r_un.stderr or r_un.stdout).strip()}")
+      ver_hp=_git_config_get_strict(git_base+["config",cfg_scope,"--get","core.hooksPath"],clean_env)
+      if ver_hp:raise RuntimeError(f"{cfg_scope} core.hooksPath remained set after --unset")
+     restored_cfg=True
+  try:removed=True if(dry and not shared_other_consumer)else(False if shared_other_consumer else uninstall_pre_push_hook_at(hooks_dir,dry=False,recorded_chained=eff_recorded_chained,))
+  except BaseException:
+   if restored_cfg and not dry and cur_hp and git_base:
+    subprocess.run(git_base+["config",cfg_scope,"core.hooksPath",cur_hp],check=False,capture_output=True,text=True,env=clean_env,timeout=5,)
+   raise
+  if not dry:
+   if verified_doc is not None and meta_file.is_file()and not meta_file.is_symlink():meta_file.unlink(missing_ok=True)
+   if is_external_dispatcher and not shared_other_consumer and hooks_dir.is_dir()and not hooks_dir.is_symlink():
+    for child in list(hooks_dir.iterdir()):
+     if _is_our_managed_hook(child):
+      try:child.unlink()
+      except OSError:pass
+    try:hooks_dir.rmdir()
+    except OSError:pass
+   _unrecord_repo_hook_install(repo,hooks_dir,_locked=_registry_locked,worktree_git_dir=eff_wt_gd)
  return bool(removed or restored_cfg or shared_other_consumer)
 def managed_git_hooks_dir(share_dir:Optional[Path]=None)->Path:
  if share_dir is not None:return share_dir/"git-hooks"
@@ -1321,6 +1328,29 @@ def install_pre_push_hook_at(hooks_dir:Path,pre_push_bin:str,dry:bool=False,on_m
   finally:
    if os.path.lexists(tmp):tmp.unlink(missing_ok=True)
   return{"hook":str(target),"chained":chained_full,"preserved":dest_bak is not None}
+def _validate_recorded_chained_backup_err(wrapper_p:Optional[Path],rec_p:Path)->Optional[str]:
+ try:st_b=rec_p.lstat()
+ except OSError:return f"recorded chained pre-push backup is missing ({rec_p})"
+ rec_kind,rec_target=_read_recorded_chained_kind_and_target(wrapper_p)if(wrapper_p is not None and wrapper_p.is_file())else(None,"");rec_exec=_read_recorded_chained_exec(wrapper_p)if(wrapper_p is not None and wrapper_p.is_file())else None
+ if rec_kind=="symlink":
+  if not stat.S_ISLNK(st_b.st_mode):return f"recorded symlink chained pre-push backup changed entry type ({rec_p})"
+  try:cur_t=os.readlink(rec_p)
+  except OSError:cur_t=""
+  if rec_target and cur_t!=rec_target:return f"recorded symlink chained pre-push backup target changed ({rec_p})"
+  try:dst_st:Optional[os.stat_result]=rec_p.stat()
+  except OSError:
+   if rec_exec is True or not rec_target:return f"recorded symlink chained pre-push backup is dangling ({rec_p})"
+   dst_st=None
+  if dst_st is not None and not stat.S_ISREG(dst_st.st_mode):return f"recorded symlink chained pre-push backup points to non-regular file ({rec_p})"
+ elif wrapper_p is None and stat.S_ISLNK(st_b.st_mode):
+  try:dst_st=rec_p.stat()
+  except OSError:return f"recorded symlink chained pre-push backup is dangling ({rec_p})"
+  if not stat.S_ISREG(dst_st.st_mode):return f"recorded symlink chained pre-push backup points to non-regular file ({rec_p})"
+ else:
+  if stat.S_ISLNK(st_b.st_mode):return f"recorded regular-file chained pre-push backup was replaced by a symlink ({rec_p})"
+  if not stat.S_ISREG(st_b.st_mode):return f"recorded chained pre-push backup is not a regular file ({rec_p})"
+ if rec_exec is True and not os.access(rec_p,os.X_OK):return f"recorded executable chained pre-push backup lost execute permission ({rec_p})"
+ return None
 def uninstall_pre_push_hook_at(hooks_dir:Path,dry:bool=False,recorded_chained:Optional[str]=None,)->bool:
  lock_ctx=contextlib.nullcontext()if dry else _hold_hooks_dir_lock(hooks_dir)
  with lock_ctx:
@@ -1333,18 +1363,25 @@ def uninstall_pre_push_hook_at(hooks_dir:Path,dry:bool=False,recorded_chained:Op
   if has_managed:
    has_rec,rec_p=_read_recorded_chained_backup(target)
    if not has_rec and has_explicit_rec:has_rec=True;rec_p=explicit_rec
-   if has_rec and rec_p is not None and not os.path.lexists(rec_p):raise RuntimeError(f"recorded chained pre-push backup is missing ({rec_p}); retaining wrapper at {target} and registry entry for recovery")
-   if dry:return True
    restore_src:Optional[Path]=None
    if has_rec:
-    if rec_p is not None and os.path.lexists(rec_p):restore_src=rec_p
-   elif backups:restore_src=backups[-1]
+    if rec_p is not None:
+     berr_u=_validate_recorded_chained_backup_err(target,rec_p)
+     if berr_u:raise RuntimeError(f"{berr_u}; retaining wrapper at {target} and registry entry for recovery")
+     restore_src=rec_p
+   elif backups:
+    berr_b=_validate_recorded_chained_backup_err(target,backups[-1])
+    if berr_b:raise RuntimeError(f"{berr_b}; retaining wrapper at {target} and registry entry for recovery")
+    restore_src=backups[-1]
+   if dry:return True
    if restore_src is not None:os.replace(restore_src,target)
    else:target.unlink()
    wbconf.fsync_dir(hooks_dir);return True
-  if explicit_rec is not None and not os.path.lexists(explicit_rec)and not os.path.lexists(target):raise RuntimeError(f"recorded chained pre-push backup is missing ({explicit_rec}); retaining registry entry for recovery")
-  if dry:return bool(explicit_rec is not None and os.path.lexists(explicit_rec))
-  if explicit_rec is not None and os.path.lexists(explicit_rec)and not os.path.lexists(target):os.replace(explicit_rec,target);wbconf.fsync_dir(hooks_dir);return True
+  if explicit_rec is not None and not os.path.lexists(target):
+   berr_e=_validate_recorded_chained_backup_err(None,explicit_rec)
+   if berr_e:raise RuntimeError(f"{berr_e}; retaining registry entry for recovery")
+   if dry:return True
+   os.replace(explicit_rec,target);wbconf.fsync_dir(hooks_dir);return True
   return False
 def _git_env_for_home(home_dir:Path)->Dict[str,str]:
  env=dict(os.environ);env["HOME"]=str(home_dir)
@@ -1587,7 +1624,7 @@ def _invoke_chained_hook_preserving_basename(ch:Path,hook_cli_args:List[str],std
   if etoks:prog_base=os.path.basename(etoks[0]);prefix_argv=[interp,"-S",*etoks]if len(etoks)>1 else[interp,etoks[0]]
  if prog_base in("sh","dash","bash","zsh","ksh","ash"):return subprocess.run([*prefix_argv,"-c",sh_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  if prog_base=="python" or prog_base.startswith("python3"):
-  py_boot='import os,sys;p=os.environ.pop("WB_CHAINED_HOOK_PATH");sys.argv=sys.argv[1:];sys.path.insert(0,os.path.dirname(sys.argv[0]));g={"__name__":"__main__","__file__":sys.argv[0],"__package__":None};exec(compile(open(p,"rb").read(),sys.argv[0],"exec"),g)';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
+  py_boot='import os,sys;p=os.environ.pop("WB_CHAINED_HOOK_PATH");sys.argv=sys.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;sys.path[:]=[x for x in sys.path if x not in cw];getattr(sys.flags,"safe_path",0)or sys.path.insert(0,os.path.dirname(os.path.realpath(p)));g={"__name__":"__main__","__file__":sys.argv[0],"__package__":None};exec(compile(open(p,"rb").read(),sys.argv[0],"exec"),g)';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  if prog_base=="perl":
   pl_boot='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*prefix_argv,"-e",pl_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode

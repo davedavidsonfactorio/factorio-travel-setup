@@ -398,17 +398,37 @@ def pick_reviewers(
 
 
 def build_prompt_checked(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> Tuple[str, bool]:
+ g_err = check_secrets('--goal', str(args.goal or ''))
+ if g_err:
+  raise ValueError(g_err)
  chunks = [SYSTEM_PROMPT, NL + '---' + NL + f'Review kind: {args.kind} (round {args.round})', f'Goal: {args.goal}']
  if args.notes:
-  with open(os.path.expanduser(args.notes), encoding='utf-8', errors='replace') as f:
+  np_err = check_secrets('--notes path', str(args.notes))
+  if np_err:
+   raise ValueError(np_err)
+  notes_real = os.path.expanduser(args.notes);carry_n = b''
+  with open(notes_real, 'rb') as nfb:
+   while True:
+    nb = nfb.read(262144)
+    if not nb:
+     break
+    ns_err, carry_n = wbconf.scan_stream_window_secrets(args.notes, carry_n + nb)
+    if ns_err:
+     raise ValueError(ns_err)
+  with open(notes_real, encoding='utf-8', errors='replace') as f:
    notes = f.read()
   err = check_secrets(args.notes, notes)
   if err:
    raise ValueError(err)
   chunks.append(NL + f'## Notes from previous round ({args.notes})' + NL + notes)
  for label, text in parts:
+  l_err = check_secrets('prompt section header', str(label))
+  if l_err:
+   raise ValueError(l_err)
   chunks.append(NL + f'## {label}' + NL + text)
- full = NL.join(chunks)
+ full = NL.join(chunks);full_err = check_secrets('assembled review prompt', full)
+ if full_err:
+  raise ValueError(full_err)
  if len(full) > MAX_CHARS:
   return (full[:MAX_CHARS] + NL + NL + f'... [truncated at {MAX_CHARS // 1000}k chars]', True)
  return (full, False)
@@ -877,14 +897,40 @@ def scan_commit_range_secrets(repo: str, base_oid: str, target_commit_oid: str, 
  msg_err = check_secrets(f'reachable commit messages ({rev_spec})', msg_r.stdout)
  if msg_err:
   return msg_err
- binary_doids: List[str] = [];seen_bin_doids: Set[str] = set();index_doid_rx = re.compile(b'^index ([0-9a-f]{40,64})\\.\\.([0-9a-f]{40,64})\\b');log_proc: Optional[subprocess.Popen] = None;log_sel: Optional[selectors.BaseSelector] = None;log_err_tf = tempfile.TemporaryFile(mode='w+b')
+ raw_changed_doids: List[str] = [];seen_raw_doids: Set[str] = set()
  try:
-  log_proc = subprocess.Popen(['git', '--no-replace-objects', '-C', scan_root, '--no-pager', 'log', '--no-color', '--root', '-m', '-p', '-U0', '--no-relative', '--full-index', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--format=', '--end-of-options', rev_spec], stdout=subprocess.PIPE, stderr=log_err_tf, bufsize=0, env=nr_env);assert log_proc.stdout is not None;l_fd = log_proc.stdout.fileno();log_sel = selectors.DefaultSelector();log_sel.register(l_fd, selectors.EVENT_READ);line_buf = bytearray();added_batch: List[bytes] = [];added_batch_bytes = 0;cur_soid = '';cur_doid = '';in_hunk = False;saw_hunk_for_file = False;eof_log = False
+  raw_r = subprocess.run(['git', '--no-replace-objects', '-C', scan_root, '--no-pager', 'log', '--no-color', '--root', '-m', '--raw', '-z', '--no-abbrev', '--no-renames', '--ignore-submodules=none', '--format=', '--end-of-options', rev_spec], capture_output=True, env=nr_env, timeout=max(1.0, min(15.0, deadline_mono - time.monotonic())))
+ except (OSError, subprocess.SubprocessError) as exc:
+  raise RuntimeError(f'commit history raw scan failed ({rev_spec}): {type(exc).__name__}') from exc
+ if raw_r.returncode != 0:
+  raise RuntimeError(f"commit history raw scan failed ({rev_spec}): {(raw_r.stderr or b'').decode('utf-8', errors='replace').strip() or f'exit {raw_r.returncode}'}")
+ r_toks = raw_r.stdout.split(b'\x00');ri = 0;raw_paths_batch: List[str] = []
+ while ri + 1 < len(r_toks):
+  rmeta = r_toks[ri]
+  if not rmeta.startswith(b':'):
+   ri += 1;continue
+  rpath_b = r_toks[ri + 1];ri += 2
+  if rpath_b:
+   raw_paths_batch.append(rpath_b.decode('latin-1'))
+  rmparts = rmeta[1:].decode('ascii', errors='replace').split()
+  if len(rmparts) >= 5 and rmparts[1] in ('100644', '100755', '120000'):
+   rs_oid, rd_oid = (rmparts[2], rmparts[3])
+   if rd_oid and (not re.fullmatch('0+', rd_oid)) and (rd_oid != rs_oid) and (rd_oid not in seen_raw_doids):
+    seen_raw_doids.add(rd_oid);raw_changed_doids.append(rd_oid)
+ if raw_paths_batch:
+  rp_err = check_secrets(f'reachable commit paths ({rev_spec})', '\n'.join(raw_paths_batch))
+  if rp_err:
+   return rp_err
+ binary_doids: List[str] = [];seen_bin_doids: Set[str] = set();hunk_scanned_doids: Set[str] = set();index_doid_rx = re.compile(b'^index ([0-9a-f]{40,64})\\.\\.([0-9a-f]{40,64})\\b');log_proc: Optional[subprocess.Popen] = None;log_sel: Optional[selectors.BaseSelector] = None;log_err_tf = tempfile.TemporaryFile(mode='w+b')
+ try:
+  log_proc = subprocess.Popen(['git', '--no-replace-objects', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'color.ui=false', '-C', scan_root, '--no-pager', 'log', '--no-color', '--root', '-m', '-p', '-U0', '--no-relative', '--full-index', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', '--output-indicator-new=+', '--output-indicator-old=-', '--output-indicator-context= ', '--format=', '--end-of-options', rev_spec], stdout=subprocess.PIPE, stderr=log_err_tf, bufsize=0, env=nr_env);assert log_proc.stdout is not None;l_fd = log_proc.stdout.fileno();log_sel = selectors.DefaultSelector();log_sel.register(l_fd, selectors.EVENT_READ);line_buf = bytearray();added_batch: List[bytes] = [];added_batch_bytes = 0;cur_soid = '';cur_doid = '';in_hunk = False;saw_hunk_for_file = False;eof_log = False
 
   def _finalize_file_diff() -> None:
    nonlocal cur_soid, cur_doid, saw_hunk_for_file
-   if cur_doid and cur_doid != cur_soid and (not saw_hunk_for_file):
-    if cur_doid not in seen_bin_doids:
+   if cur_doid and cur_doid != cur_soid:
+    if saw_hunk_for_file:
+     hunk_scanned_doids.add(cur_doid)
+    elif cur_doid not in seen_bin_doids:
      seen_bin_doids.add(cur_doid);binary_doids.append(cur_doid)
    cur_soid = '';cur_doid = '';saw_hunk_for_file = False
 
@@ -968,6 +1014,9 @@ def scan_commit_range_secrets(repo: str, base_oid: str, target_commit_oid: str, 
    log_err_tf.close()
   except OSError:
    pass
+ for rd_cand in raw_changed_doids:
+  if rd_cand not in hunk_scanned_doids and rd_cand not in seen_bin_doids:
+   seen_bin_doids.add(rd_cand);binary_doids.append(rd_cand)
  if not binary_doids:
   return None
  proc: Optional[subprocess.Popen] = None;sel: Optional[selectors.BaseSelector] = None;sel_w: Optional[selectors.BaseSelector] = None;cf_err_tf = tempfile.TemporaryFile(mode='w+b')
@@ -1821,8 +1870,42 @@ def _changed_paths_for_range(repo: str, base_oid: str, target_oid: str) -> Optio
   return None
 
 
+_TEST_ONLY_ALLOWED_EXTS = ('.py', '.rs', '.lua', '.ts', '.tsx', '.js', '.jsx')
+
 def _is_test_only_relpath(rel_path: str) -> bool:
- norm = rel_path.replace('\\', '/').lstrip('./');bname = os.path.basename(norm).lower();return norm.startswith(('tests/', 'test/')) or '/tests/' in norm or bname.startswith('test_') or bname.endswith(('_test.py', '_test.rs', '_test.lua', '.spec.ts', '.test.ts'))
+ norm = rel_path.replace('\\', '/')
+ while norm.startswith('./'):
+  norm = norm[2:]
+ if not (norm.startswith('tests/') or '/tests/' in norm):
+  return False
+ bname = os.path.basename(norm).lower();stem, ext = os.path.splitext(bname)
+ if ext not in _TEST_ONLY_ALLOWED_EXTS or not stem:
+  return False
+ return stem.startswith('test_') or stem.endswith(('_test', '.test', '.spec'))
+
+def _are_new_test_paths_regular_nonexec(repo: str, target_oid: str, rel_paths: List[str]) -> bool:
+ if not rel_paths:
+  return True
+ nr_env = _git_no_replace_env()
+ try:
+  tr = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse', '--show-toplevel'], capture_output=True, text=True, env=nr_env, timeout=5);diff_root = tr.stdout.strip() if tr.returncode == 0 and tr.stdout.strip() else repo
+  r = subprocess.run(['git', '--literal-pathspecs', '--no-replace-objects', '-C', diff_root, 'ls-tree', '-z', '--end-of-options', target_oid, '--'] + list(rel_paths), capture_output=True, env=nr_env, timeout=10)
+  if r.returncode != 0:
+   return False
+  seen_p: Set[str] = set()
+  for rec in r.stdout.split(b'\x00'):
+   if not rec:
+    continue
+   tab_i = rec.find(b'\t')
+   if tab_i <= 0:
+    return False
+   hdr = rec[:tab_i].decode('ascii', errors='replace').split();pth = os.fsdecode(rec[tab_i + 1:])
+   if len(hdr) < 3 or hdr[0] != '100644' or hdr[1] != 'blob':
+    return False
+   seen_p.add(pth)
+  return seen_p == set(rel_paths)
+ except Exception:
+  return False
 
 
 def _prior_round_receipt_key(kind: str, common_dir: str, files: List[str], checkout_root: str='', branch_name: str='') -> str:
@@ -1926,7 +2009,10 @@ def _has_prior_round1_evidence(kind: str, common_dir: str, base_oid: str, files:
    r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid);delta_paths = _changed_paths_for_range(repo, r1_target_oid, target_commit_oid)
    if r1_paths is None or delta_paths is None:
     return False
-   if any((dp not in r1_paths and (not _is_test_only_relpath(dp)) for dp in delta_paths)):
+   new_delta_paths = [dp for dp in delta_paths if dp not in r1_paths]
+   if any((not _is_test_only_relpath(dp) for dp in new_delta_paths)):
+    return False
+   if new_delta_paths and (not _are_new_test_paths_regular_nonexec(repo, target_commit_oid, new_delta_paths)):
     return False
  elif files:
   want_f = {os.path.realpath(os.path.expanduser(f)) for f in files};got_f = {os.path.realpath(str(x)) for x in doc.get('files') or [] if isinstance(x, str)}
@@ -2142,6 +2228,10 @@ def main(argv: List[str]) -> int:
 
     file_stream_truncated = False
     for fpath in args.file:
+        pf_err = check_secrets("--file path", str(fpath))
+        if pf_err:
+            print(f"cross-review: {pf_err}", file=sys.stderr)
+            return 3
         real = os.path.expanduser(fpath)
         carry_f = b""
         with open(real, "rb") as fb:
@@ -2173,6 +2263,10 @@ def main(argv: List[str]) -> int:
     target_tree_oid = ""
 
     if args.diff:
+        df_arg_err = check_secrets("--diff", str(args.diff)) or check_secrets("--repo", str(args.repo))
+        if df_arg_err:
+            print(f"cross-review: {df_arg_err}", file=sys.stderr)
+            return 3
         allow_tree_bind = bool(args.kind == "code" and not args.file)
         try:
             resolved, diff_text, common_dir, base_oid, target_commit_oid, target_tree_oid = read_diff_detailed(

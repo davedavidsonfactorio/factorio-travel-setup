@@ -8,3 +8,5 @@
 *.swp
 .DS_Store
 Projects/.vault-compact.lock
+.wb-archive-stage/
+.*.wb-stage-*/

@@ -260,6 +260,12 @@ def _parse_adapter_struct_fields(body:str)->Dict[str,str]:
  def _ident_field(key:str)->str:m=re.search(rf'\b{key}\s*:\s*"?([A-Za-z0-9_]+)"?',body);return m.group(1).strip()if m else ""
  return{"name":_str_field("name"),"device_type":_ident_field("device_type"),"driver":_str_field("driver"),"driver_info":_str_field("driver_info"),"backend":_ident_field("backend"),}
 def _adapter_identity_key(rec:Dict[str,str])->Tuple[str,str,str,str,str]:return(rec.get("name","").strip().lower(),rec.get("device_type","").strip().lower(),rec.get("backend","").strip().lower(),rec.get("driver","").strip().lower(),rec.get("driver_info","").strip().lower(),)
+def _no_dup_json_pairs(pairs:List[Tuple[str,Any]])->Dict[str,Any]:
+ obj:Dict[str,Any]={}
+ for k_p,v_p in pairs:
+  if k_p in obj:raise ValueError(f"duplicate JSON key {k_p!r}")
+  obj[k_p]=v_p
+ return obj
 def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[str,str]]:
  records:List[Dict[str,str]]=[];seen_keys=set()
  def _remember(rec:Dict[str,str])->bool:
@@ -275,15 +281,23 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    continue
   if clean.startswith("{")and clean.endswith("}"):
    try:
-    obj=json.loads(clean)
+    obj=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
     if isinstance(obj,dict):
      rec_obj=None
      if obj.get("event")in("selected_adapter","adapter_selected"):rec_obj=obj
-     elif isinstance(obj.get("selected_adapter"),dict):rec_obj=obj["selected_adapter"]
+     elif "selected_adapter" in obj:
+      if not isinstance(obj["selected_adapter"],dict):raise ValueError("non-object selected_adapter")
+      rec_obj=obj["selected_adapter"]
      if isinstance(rec_obj,dict):
+      for fld in("name","device_type","driver","driver_info","backend"):
+       fv=rec_obj.get(fld)
+       if fv is not None and not isinstance(fv,str):raise ValueError(f"non-string {fld}")
       if _remember({"name":str(rec_obj.get("name")or "").strip(),"device_type":str(rec_obj.get("device_type")or "").strip(),"driver":str(rec_obj.get("driver")or "").strip(),"driver_info":str(rec_obj.get("driver_info")or "").strip(),"backend":str(rec_obj.get("backend")or "").strip(),}):break
       continue
-   except ValueError:pass
+   except ValueError:
+    if any(tok in clean for tok in("selected_adapter","adapter_selected")):
+     if _remember({"name":f"<malformed-json-adapter-{len(records)}>","device_type":"Malformed","backend":"Unknown","driver":"","driver_info":"",}):break
+     continue
   all_ai=list(_ADAPTER_INFO_RX.finditer(clean))
   if all_ai:
    first_prefix=clean[:all_ai[0].start()];capture_all_on_line=bool(_POSITIVE_SELECTION_PREFIX_RX.search(first_prefix)and not _ENUMERATION_PREFIX_RX.search(first_prefix));capturing=capture_all_on_line;hit_any=False;stop_now=False
