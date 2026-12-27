@@ -55,88 +55,88 @@ CACHE_VERSION = "3"
 CACHE_TABLES = 32
 
 
-def fast_git_common_dir(cwd: str | os.PathLike) -> str:
+def fast_git_common_dir(cwd:str|os.PathLike) ->str:
  """Resolve `realpath(git_common_dir)` in ~20 microseconds without spawning `git`."""
  if not cwd:
   return ""
  try:
-  cur = os.path.realpath(os.path.expanduser(os.fspath(cwd)))
+  cur=os.path.realpath(os.path.expanduser(os.fspath(cwd)))
  except OSError:
   return ""
  if os.path.isfile(cur):
-  cur = os.path.dirname(cur)
+  cur=os.path.dirname(cur)
  while True:
-  dot_git = os.path.join(cur, ".git")
+  dot_git=os.path.join(cur,".git")
   try:
    if os.path.lexists(dot_git):
     if os.path.islink(dot_git):
      return ""
     if os.path.isdir(dot_git):
-     head_p = os.path.join(dot_git, "HEAD")
-     obj_p = os.path.join(dot_git, "objects")
-     refs_p = os.path.join(dot_git, "refs")
-     if (
-      os.path.isfile(head_p) and not os.path.islink(head_p)
-      and os.path.isdir(obj_p) and not os.path.islink(obj_p)
-      and (not os.path.exists(refs_p) or (os.path.isdir(refs_p) and not os.path.islink(refs_p)))
+     head_p=os.path.join(dot_git,"HEAD")
+     obj_p=os.path.join(dot_git,"objects")
+     refs_p=os.path.join(dot_git,"refs")
+     if(
+      os.path.isfile(head_p)and not os.path.islink(head_p)
+      and os.path.isdir(obj_p)and not os.path.islink(obj_p)
+      and(not os.path.exists(refs_p)or(os.path.isdir(refs_p)and not os.path.islink(refs_p)))
      ):
       return os.path.realpath(dot_git)
      return ""
     if os.path.isfile(dot_git):
-     with open(dot_git, encoding="utf-8", errors="replace") as f:
-      first = f.readline().strip()
+     with open(dot_git,encoding="utf-8",errors="replace")as f:
+      first=f.readline().strip()
      if first.startswith("gitdir:"):
-      raw_gd = first[len("gitdir:"):].strip()
-      gd = raw_gd if os.path.isabs(raw_gd) else os.path.join(cur, raw_gd)
+      raw_gd=first[len("gitdir:"):].strip()
+      gd=raw_gd if os.path.isabs(raw_gd)else os.path.join(cur,raw_gd)
       if os.path.islink(gd):
        return ""
-      gd_real = os.path.realpath(gd)
-      head_f = os.path.join(gd_real, "HEAD")
-      backlink_f = os.path.join(gd_real, "gitdir")
-      cdir_file = os.path.join(gd_real, "commondir")
-      if (
-       os.path.isfile(head_f) and not os.path.islink(head_f)
-       and os.path.isfile(backlink_f) and not os.path.islink(backlink_f)
-       and os.path.isfile(cdir_file) and not os.path.islink(cdir_file)
+      gd_real=os.path.realpath(gd)
+      head_f=os.path.join(gd_real,"HEAD")
+      backlink_f=os.path.join(gd_real,"gitdir")
+      cdir_file=os.path.join(gd_real,"commondir")
+      if(
+       os.path.isfile(head_f)and not os.path.islink(head_f)
+       and os.path.isfile(backlink_f)and not os.path.islink(backlink_f)
+       and os.path.isfile(cdir_file)and not os.path.islink(cdir_file)
       ):
-       with open(backlink_f, encoding="utf-8", errors="replace") as bf:
-        back_raw = bf.readline().strip()
-       back_joined = back_raw if os.path.isabs(back_raw) else os.path.join(gd_real, back_raw)
-       if os.path.realpath(back_joined) == os.path.realpath(dot_git):
-        with open(cdir_file, encoding="utf-8", errors="replace") as cf:
-         rel_common = cf.readline().strip()
+       with open(backlink_f,encoding="utf-8",errors="replace")as bf:
+        back_raw=bf.readline().strip()
+       back_joined=back_raw if os.path.isabs(back_raw)else os.path.join(gd_real,back_raw)
+       if os.path.realpath(back_joined) ==os.path.realpath(dot_git):
+        with open(cdir_file,encoding="utf-8",errors="replace")as cf:
+         rel_common=cf.readline().strip()
         if rel_common:
-         joined = rel_common if os.path.isabs(rel_common) else os.path.join(gd_real, rel_common)
+         joined=rel_common if os.path.isabs(rel_common)else os.path.join(gd_real,rel_common)
          if not os.path.islink(joined):
-          cand_common = os.path.realpath(joined)
-          worktrees_parent = os.path.join(cand_common, "worktrees")
-          cand_refs = os.path.join(cand_common, "refs")
-          if (
-           (gd_real == cand_common or (os.path.dirname(gd_real) == worktrees_parent and not os.path.islink(worktrees_parent)))
-           and os.path.isfile(os.path.join(cand_common, "HEAD"))
-           and not os.path.islink(os.path.join(cand_common, "HEAD"))
-           and os.path.isdir(os.path.join(cand_common, "objects"))
-           and not os.path.islink(os.path.join(cand_common, "objects"))
-           and (not os.path.exists(cand_refs) or (os.path.isdir(cand_refs) and not os.path.islink(cand_refs)))
+          cand_common=os.path.realpath(joined)
+          worktrees_parent=os.path.join(cand_common,"worktrees")
+          cand_refs=os.path.join(cand_common,"refs")
+          if(
+           (gd_real==cand_common or(os.path.dirname(gd_real) ==worktrees_parent and not os.path.islink(worktrees_parent)))
+           and os.path.isfile(os.path.join(cand_common,"HEAD"))
+           and not os.path.islink(os.path.join(cand_common,"HEAD"))
+           and os.path.isdir(os.path.join(cand_common,"objects"))
+           and not os.path.islink(os.path.join(cand_common,"objects"))
+           and(not os.path.exists(cand_refs)or(os.path.isdir(cand_refs)and not os.path.islink(cand_refs)))
           ):
            return cand_common
     # Stop discovery at any invalid/malformed nested `.git` boundary!
     return ""
-   bare_head = os.path.join(cur, "HEAD")
-   bare_obj = os.path.join(cur, "objects")
-   bare_refs = os.path.join(cur, "refs")
-   if (
-    os.path.isfile(bare_head) and not os.path.islink(bare_head)
-    and os.path.isdir(bare_obj) and not os.path.islink(bare_obj)
-    and os.path.isdir(bare_refs) and not os.path.islink(bare_refs)
+   bare_head=os.path.join(cur,"HEAD")
+   bare_obj=os.path.join(cur,"objects")
+   bare_refs=os.path.join(cur,"refs")
+   if(
+    os.path.isfile(bare_head)and not os.path.islink(bare_head)
+    and os.path.isdir(bare_obj)and not os.path.islink(bare_obj)
+    and os.path.isdir(bare_refs)and not os.path.islink(bare_refs)
    ):
     return os.path.realpath(cur)
   except OSError:
    return ""
-  parent = os.path.dirname(cur)
-  if parent == cur:
+  parent=os.path.dirname(cur)
+  if parent==cur:
    return ""
-  cur = parent
+  cur=parent
 
 
 def project_id_from_common_dir(real_common_dir: str) -> str:
@@ -731,36 +731,36 @@ def hold_memory_lock(memory_dir: str | os.PathLike) -> Iterator[None]:
    pass
 
 
-def sync_memory_index_unlocked(memory_dir: str, today: Optional[datetime.date] = None) -> str:
+def sync_memory_index_unlocked(memory_dir:str,today:Optional[datetime.date] =None) ->str:
  """Rebuild `MEMORY.md` assuming caller already holds `hold_memory_lock(memory_dir)`."""
  import wbconf as _wbc
 
  _wbc.ensure_private_dir_0700(memory_dir)
- mems = load_memories(memory_dir, today=today)
- lines = ["# Workbench Local Memory Index", ""]
+ mems=load_memories(memory_dir,today=today)
+ lines= ["# Workbench Local Memory Index",""]
  for m in mems:
-  fname = os.path.basename(m.path)
-  scope_tag = "global" if m.scope == "global" else (m.project or "legacy")
-  desc = f" - {m.description}" if m.description else ""
+  fname=os.path.basename(m.path)
+  scope_tag="global" if m.scope=="global" else(m.project or "legacy")
+  desc=f" - {m.description}" if m.description else ""
   lines.append(f"- [{m.name}]({fname}) (`{scope_tag}`, {m.type or 'feedback'}){desc}")
- idx_path = os.path.join(memory_dir, "MEMORY.md")
+ idx_path=os.path.join(memory_dir,"MEMORY.md")
  import tempfile as _tf
- fd, tmp = _tf.mkstemp(prefix=".MEMORY.md.", suffix=".tmp", dir=memory_dir)
- payload = (NL.join(lines) + NL).encode("utf-8")
+ fd,tmp=_tf.mkstemp(prefix=".MEMORY.md.",suffix=".tmp",dir=memory_dir)
+ payload= (NL.join(lines) +NL).encode("utf-8")
  try:
   try:
-   os.fchmod(fd, 0o600)
-   total = len(payload)
-   off = 0
-   while off < total:
-    n = os.write(fd, payload[off:])
-    if n <= 0:
+   os.fchmod(fd,0o600)
+   total=len(payload)
+   off=0
+   while off<total:
+    n=os.write(fd,payload[off:])
+    if n<=0:
      raise OSError("short write in sync_memory_index")
-    off += n
+    off+=n
    os.fsync(fd)
   finally:
    os.close(fd)
-  os.replace(tmp, idx_path)
+  os.replace(tmp,idx_path)
  finally:
   if os.path.lexists(tmp):
    os.unlink(tmp)

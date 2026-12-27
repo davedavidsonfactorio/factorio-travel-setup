@@ -1332,64 +1332,64 @@ def _sha256_regular_file(path: Path) -> Optional[str]:
   return None
 
 
-def resolve_primary_repo_root(wt_path: str | Path) -> Optional[Path]:
+def resolve_primary_repo_root(wt_path:str|Path) ->Optional[Path]:
  """Resolve independent non-bare primary checkout root for a linked worktree (returns None for bare repos)."""
- wp = Path(wt_path)
+ wp=Path(wt_path)
  try:
-  r = subprocess.run(
-   ["git", "-C", str(wp), "worktree", "list", "--porcelain"],
-   capture_output=True, text=True, timeout=10,
+  r=subprocess.run(
+   ["git","-C",str(wp),"worktree","list","--porcelain"],
+   capture_output=True,text=True,timeout=10,
   )
-  if r.returncode == 0:
-   seen_first_entry = False
-   cur_wt: Optional[Path] = None
-   cur_bare = False
+  if r.returncode==0:
+   seen_first_entry=False
+   cur_wt:Optional[Path] =None
+   cur_bare=False
    for ln in r.stdout.splitlines() + [""]:
     if not ln.strip():
      if cur_wt is not None:
       if not seen_first_entry:
-       seen_first_entry = True
+       seen_first_entry=True
        if cur_bare:
         return None
-       if (cur_wt / ".git").is_dir():
+       if(cur_wt/".git").is_dir():
         return Path(os.path.realpath(cur_wt))
-      elif not cur_bare and (cur_wt / ".git").is_dir():
+      elif not cur_bare and(cur_wt/".git").is_dir():
        return Path(os.path.realpath(cur_wt))
-     cur_wt = None
-     cur_bare = False
+     cur_wt=None
+     cur_bare=False
      continue
     if ln.startswith("worktree "):
-     cur_wt = Path(ln[len("worktree "):].strip())
-    elif ln.strip() == "bare":
-     cur_bare = True
+     cur_wt=Path(ln[len("worktree "):].strip())
+    elif ln.strip() =="bare":
+     cur_bare=True
    return None
- except (OSError, subprocess.SubprocessError):
+ except(OSError,subprocess.SubprocessError):
   pass
- common = wbconf.git_common_dir(wp)
- if common and os.path.basename(common) == ".git":
-  cand = Path(os.path.realpath(os.path.dirname(common)))
-  if (cand / ".git").is_dir():
+ common=wbconf.git_common_dir(wp)
+ if common and os.path.basename(common) ==".git":
+  cand=Path(os.path.realpath(os.path.dirname(common)))
+  if(cand/".git").is_dir():
    return cand
  return None
 
 
 def inspect_unique_dist_artifacts(
- wt_path: str | Path,
- primary_repo: Optional[str | Path] = None,
-) -> Dict[str, Any]:
+ wt_path:str|Path,
+ primary_repo:Optional[str|Path] =None,
+) ->Dict[str,Any]:
  """Compare any files under `dist/` or `release/` in `wt_path` by relative path + SHA-256 against primary repo."""
- wp = Path(os.path.realpath(os.path.expanduser(str(wt_path))))
- primary = Path(os.path.realpath(os.path.expanduser(str(primary_repo)))) if primary_repo else resolve_primary_repo_root(wp)
- if primary is not None and os.path.realpath(primary) == os.path.realpath(wp):
-  primary = None
+ wp=Path(os.path.realpath(os.path.expanduser(str(wt_path))))
+ primary=Path(os.path.realpath(os.path.expanduser(str(primary_repo))))if primary_repo else resolve_primary_repo_root(wp)
+ if primary is not None and os.path.realpath(primary) ==os.path.realpath(wp):
+  primary=None
 
- unique: List[Dict[str, Any]] = []
- unsafe: List[str] = []
+ unique:List[Dict[str,Any]] = []
+ unsafe:List[str] = []
 
- for sub_name in ("dist", "release"):
-  sub = wp / sub_name
+ for sub_name in("dist","release"):
+  sub=wp/sub_name
   try:
-   st_sub = sub.lstat()
+   st_sub=sub.lstat()
   except FileNotFoundError:
    continue
   except OSError as exc:
@@ -1405,19 +1405,19 @@ def inspect_unique_dist_artifacts(
    unsafe.append(f"{sub_name} is a special file ({sub})")
    continue
 
-  def _on_walk_err(exc: OSError) -> None:
+  def _on_walk_err(exc:OSError) ->None:
    unsafe.append(f"unreadable directory inside {sub_name}/: {exc}")
 
-  primary_real = os.path.realpath(primary) if primary is not None else ""
-  wt_real = os.path.realpath(wp)
+  primary_real=os.path.realpath(primary)if primary is not None else ""
+  wt_real=os.path.realpath(wp)
 
-  for root, dirs, files in os.walk(sub, followlinks=False, onerror=_on_walk_err):
-   root_p = Path(root)
-   kept_dirs: List[str] = []
+  for root,dirs,files in os.walk(sub,followlinks=False,onerror=_on_walk_err):
+   root_p=Path(root)
+   kept_dirs:List[str] = []
    for d in sorted(dirs):
-    dp = root_p / d
+    dp=root_p/d
     try:
-     dst = dp.lstat()
+     dst=dp.lstat()
     except OSError as exc:
      unsafe.append(f"cannot stat {dp}: {exc}")
      continue
@@ -1428,13 +1428,13 @@ def inspect_unique_dist_artifacts(
      unsafe.append(f"special entry inside {sub_name}/: {dp.relative_to(wp).as_posix()}")
      continue
     kept_dirs.append(d)
-   dirs[:] = kept_dirs
+   dirs[:] =kept_dirs
 
    for fn in sorted(files):
-    fp = root_p / fn
-    rel = fp.relative_to(wp).as_posix()
+    fp=root_p/fn
+    rel=fp.relative_to(wp).as_posix()
     try:
-     fst = fp.lstat()
+     fst=fp.lstat()
     except OSError as exc:
      unsafe.append(f"cannot stat {rel}: {exc}")
      continue
@@ -1444,48 +1444,48 @@ def inspect_unique_dist_artifacts(
     if not stat.S_ISREG(fst.st_mode):
      unsafe.append(f"non-regular file inside {sub_name}/: {rel}")
      continue
-    wt_sha = _sha256_regular_file(fp)
+    wt_sha=_sha256_regular_file(fp)
     if not wt_sha:
      unsafe.append(f"unreadable file inside {sub_name}/: {rel}")
      continue
-    wt_exec = bool(fst.st_mode & 0o111)
+    wt_exec=bool(fst.st_mode&0o111)
 
-    p_sha = None
-    p_exec = False
-    p_exists = False
+    p_sha=None
+    p_exec=False
+    p_exists=False
     if primary is not None:
-     cur_p = primary
-     has_sym_comp = False
+     cur_p=primary
+     has_sym_comp=False
      for comp in rel.split("/"):
-      cur_p = cur_p / comp
+      cur_p=cur_p/comp
       if cur_p.is_symlink():
-       has_sym_comp = True
+       has_sym_comp=True
        break
-     pf = primary / rel
+     pf=primary/rel
      if not has_sym_comp and pf.exists():
-      pf_real = os.path.realpath(pf)
-      inside_primary = pf_real == primary_real or pf_real.startswith(primary_real + os.sep)
-      inside_removed_wt = pf_real == wt_real or pf_real.startswith(wt_real + os.sep)
-      if inside_primary and not inside_removed_wt and pf.is_file() and not pf.is_symlink():
-       p_exists = True
-       p_sha = _sha256_regular_file(pf)
-       p_exec = bool(pf.lstat().st_mode & 0o111)
-    if p_sha != wt_sha or (p_exists and p_exec != wt_exec):
-     reason = "missing-in-primary" if not p_exists else ("sha256-differs" if p_sha != wt_sha else "exec-mode-differs")
+      pf_real=os.path.realpath(pf)
+      inside_primary=pf_real==primary_real or pf_real.startswith(primary_real+os.sep)
+      inside_removed_wt=pf_real==wt_real or pf_real.startswith(wt_real+os.sep)
+      if inside_primary and not inside_removed_wt and pf.is_file()and not pf.is_symlink():
+       p_exists=True
+       p_sha=_sha256_regular_file(pf)
+       p_exec=bool(pf.lstat().st_mode&0o111)
+    if p_sha!=wt_sha or(p_exists and p_exec!=wt_exec):
+     reason="missing-in-primary" if not p_exists else("sha256-differs" if p_sha!=wt_sha else "exec-mode-differs")
      unique.append({
-      "rel_path": rel,
-      "src_path": str(fp),
-      "sha256": wt_sha,
-      "is_exec": wt_exec,
-      "bytes": fst.st_size,
-      "reason": reason,
+      "rel_path":rel,
+      "src_path":str(fp),
+      "sha256":wt_sha,
+      "is_exec":wt_exec,
+      "bytes":fst.st_size,
+      "reason":reason,
      })
 
- return {
-  "ok": len(unique) == 0 and len(unsafe) == 0,
-  "unique": unique,
-  "unsafe": unsafe,
-  "primary_repo": str(primary) if primary else "",
+ return{
+  "ok":len(unique) ==0 and len(unsafe) ==0,
+  "unique":unique,
+  "unsafe":unsafe,
+  "primary_repo":str(primary)if primary else "",
  }
 
 
@@ -1532,97 +1532,97 @@ def _resolve_worktree_gitdir_real(wt_path: str | Path) -> str:
 
 
 def preserve_dist_artifacts(
- wt_path: str | Path,
- inspection: Dict[str, Any],
- preserve_dir: str | Path,
- dry_run: bool = False,
-) -> Tuple[bool, List[str], List[str]]:
+ wt_path:str|Path,
+ inspection:Dict[str,Any],
+ preserve_dir:str|Path,
+ dry_run:bool=False,
+) ->Tuple[bool,List[str],List[str]]:
  """Copy unique `dist/`/`release/` artifacts to `preserve_dir`, rejecting targets inside `wt_path`, its admin `gitdir`, or conflicts."""
- wt_real = os.path.realpath(os.path.expanduser(str(wt_path)))
- wt_gitdir_real = _resolve_worktree_gitdir_real(wt_real)
- raw_dest = Path(os.path.expanduser(str(preserve_dir)))
- dest_real, has_sym = _resolve_projected_realpath(raw_dest)
+ wt_real=os.path.realpath(os.path.expanduser(str(wt_path)))
+ wt_gitdir_real=_resolve_worktree_gitdir_real(wt_real)
+ raw_dest=Path(os.path.expanduser(str(preserve_dir)))
+ dest_real,has_sym=_resolve_projected_realpath(raw_dest)
 
  if has_sym or raw_dest.is_symlink():
   return False, [], [f"--preserve-dist target or ancestor traverses a symlink: {preserve_dir}"]
- if dest_real == wt_real or dest_real.startswith(wt_real + os.sep):
+ if dest_real==wt_real or dest_real.startswith(wt_real+os.sep):
   return False, [], [f"--preserve-dist target resolves inside removed worktree ({dest_real} inside {wt_real})"]
- if wt_gitdir_real and (dest_real == wt_gitdir_real or dest_real.startswith(wt_gitdir_real + os.sep)):
+ if wt_gitdir_real and(dest_real==wt_gitdir_real or dest_real.startswith(wt_gitdir_real+os.sep)):
   return False, [], [
    f"--preserve-dist target resolves inside worktree administrative gitdir removed with worktree ({dest_real} inside {wt_gitdir_real})"
   ]
  if inspection.get("unsafe"):
   return False, [], [f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"]
 
- unique_items: List[Dict[str, Any]] = list(inspection.get("unique") or [])
+ unique_items:List[Dict[str,Any]] =list(inspection.get("unique")or[])
  if not unique_items:
   return True, [], []
 
- copied: List[str] = []
- errors: List[str] = []
+ copied:List[str] = []
+ errors:List[str] = []
 
  if not dry_run:
   try:
-   Path(dest_real).mkdir(parents=True, exist_ok=True)
+   Path(dest_real).mkdir(parents=True,exist_ok=True)
   except OSError as exc:
    return False, [], [f"cannot create --preserve-dist directory {dest_real}: {exc}"]
-  recheck_real = os.path.realpath(dest_real)
-  if (
-   recheck_real != dest_real
-   or recheck_real == wt_real
-   or recheck_real.startswith(wt_real + os.sep)
-   or (wt_gitdir_real and (recheck_real == wt_gitdir_real or recheck_real.startswith(wt_gitdir_real + os.sep)))
+  recheck_real=os.path.realpath(dest_real)
+  if(
+   recheck_real!=dest_real
+   or recheck_real==wt_real
+   or recheck_real.startswith(wt_real+os.sep)
+   or(wt_gitdir_real and(recheck_real==wt_gitdir_real or recheck_real.startswith(wt_gitdir_real+os.sep)))
   ):
    return False, [], [f"--preserve-dist directory escaped expected realpath: {recheck_real}"]
 
  for item in unique_items:
-  rel = str(item["rel_path"])
-  src_p = Path(item["src_path"])
-  expected_sha = str(item["sha256"])
-  dst_p = Path(dest_real) / rel
-  dst_proj, dst_has_sym = _resolve_projected_realpath(dst_p)
+  rel=str(item["rel_path"])
+  src_p=Path(item["src_path"])
+  expected_sha=str(item["sha256"])
+  dst_p=Path(dest_real) /rel
+  dst_proj,dst_has_sym=_resolve_projected_realpath(dst_p)
   if dst_has_sym:
    errors.append(f"--preserve-dist destination traverses a symlink: {dst_p}")
    continue
-  if dst_proj == wt_real or dst_proj.startswith(wt_real + os.sep):
+  if dst_proj==wt_real or dst_proj.startswith(wt_real+os.sep):
    errors.append(f"--preserve-dist artifact destination resolves inside removed worktree ({dst_proj} inside {wt_real})")
    continue
-  if wt_gitdir_real and (dst_proj == wt_gitdir_real or dst_proj.startswith(wt_gitdir_real + os.sep)):
+  if wt_gitdir_real and(dst_proj==wt_gitdir_real or dst_proj.startswith(wt_gitdir_real+os.sep)):
    errors.append(
     f"--preserve-dist artifact destination resolves inside removed worktree gitdir ({dst_proj} inside {wt_gitdir_real})"
    )
    continue
 
-  cur_sub = Path(dest_real)
-  bad_sub = False
+  cur_sub=Path(dest_real)
+  bad_sub=False
   for part in rel.split("/")[:-1]:
-   cur_sub = cur_sub / part
+   cur_sub=cur_sub/part
    if cur_sub.is_symlink():
     errors.append(f"refusing symlinked subdirectory inside --preserve-dist: {cur_sub}")
-    bad_sub = True
+    bad_sub=True
     break
   if bad_sub:
    continue
 
   try:
-   src_st = src_p.lstat()
-   if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+   src_st=src_p.lstat()
+   if stat.S_ISLNK(src_st.st_mode)or not stat.S_ISREG(src_st.st_mode):
     errors.append(f"refusing non-regular source artifact during copy: {src_p}")
     continue
-   src_mode = (src_st.st_mode & 0o777) or 0o644
+   src_mode= (src_st.st_mode&0o777)or 0o644
   except OSError as exc:
    errors.append(f"cannot stat source artifact {src_p}: {exc}")
    continue
 
-  if dst_p.exists() or dst_p.is_symlink():
-   if dst_p.is_symlink() or not dst_p.is_file():
+  if dst_p.exists()or dst_p.is_symlink():
+   if dst_p.is_symlink()or not dst_p.is_file():
     errors.append(f"refusing conflicting non-regular target in --preserve-dist: {dst_p}")
     continue
-   existing_sha = _sha256_regular_file(dst_p)
-   if existing_sha != expected_sha:
+   existing_sha=_sha256_regular_file(dst_p)
+   if existing_sha!=expected_sha:
     errors.append(f"refusing conflicting overwrite in --preserve-dist (SHA-256 differs): {dst_p}")
     continue
-   if (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111):
+   if(dst_p.lstat().st_mode&0o111) != (src_mode&0o111):
     errors.append(f"refusing conflicting target with mismatched executable permissions in --preserve-dist: {dst_p}")
     continue
    copied.append(str(dst_p))
@@ -1633,43 +1633,43 @@ def preserve_dist_artifacts(
    continue
 
   try:
-   dst_p.parent.mkdir(parents=True, exist_ok=True)
-   parent_real = os.path.realpath(dst_p.parent)
-   if not (parent_real == dest_real or parent_real.startswith(dest_real + os.sep)):
+   dst_p.parent.mkdir(parents=True,exist_ok=True)
+   parent_real=os.path.realpath(dst_p.parent)
+   if not(parent_real==dest_real or parent_real.startswith(dest_real+os.sep)):
     errors.append(f"destination parent escaped --preserve-dist boundary: {dst_p.parent}")
     continue
-   fd, tmp_s = tempfile.mkstemp(
+   fd,tmp_s=tempfile.mkstemp(
     dir=str(dst_p.parent),
     prefix=f".{dst_p.name}.",
     suffix=".tmp",
    )
-   tmp_p = Path(tmp_s)
-   h = hashlib.sha256()
+   tmp_p=Path(tmp_s)
+   h=hashlib.sha256()
    try:
     try:
-     os.fchmod(fd, 0o600)
-     with open(src_p, "rb") as rf:
+     os.fchmod(fd,0o600)
+     with open(src_p,"rb")as rf:
       while True:
-       chunk = rf.read(1024 * 1024)
+       chunk=rf.read(1024*1024)
        if not chunk:
         break
        h.update(chunk)
-       wbconf.write_all_bytes(fd, chunk)
-     os.fchmod(fd, src_mode)
+       wbconf.write_all_bytes(fd,chunk)
+     os.fchmod(fd,src_mode)
      os.fsync(fd)
     finally:
      os.close(fd)
-    if h.hexdigest() != expected_sha:
+    if h.hexdigest() !=expected_sha:
      errors.append(f"source file changed during copy: {src_p}")
      continue
     try:
-     os.link(tmp_p, dst_p)
+     os.link(tmp_p,dst_p)
     except FileExistsError:
-     if (
+     if(
       dst_p.is_symlink()
       or not dst_p.is_file()
-      or _sha256_regular_file(dst_p) != expected_sha
-      or (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111)
+      or _sha256_regular_file(dst_p) !=expected_sha
+      or(dst_p.lstat().st_mode&0o111) != (src_mode&0o111)
      ):
       errors.append(f"refusing conflicting concurrent overwrite in --preserve-dist: {dst_p}")
       continue
@@ -1679,15 +1679,15 @@ def preserve_dist_artifacts(
     if os.path.lexists(tmp_p):
      tmp_p.unlink(missing_ok=True)
    wbconf.fsync_dir(dst_p.parent)
-   verified_sha = _sha256_regular_file(dst_p)
-   if verified_sha != expected_sha or (dst_p.lstat().st_mode & 0o111) != (src_mode & 0o111):
+   verified_sha=_sha256_regular_file(dst_p)
+   if verified_sha!=expected_sha or(dst_p.lstat().st_mode&0o111) != (src_mode&0o111):
     errors.append(f"copied SHA-256 or executable permission verification failed for {dst_p}")
     continue
    copied.append(str(dst_p))
   except OSError as exc:
    errors.append(f"failed preserving {rel} -> {dst_p}: {exc}")
 
- return len(errors) == 0, copied, errors
+ return len(errors) ==0,copied,errors
 
 
 _SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;&|\n])+")
