@@ -694,10 +694,10 @@ def handle(event):
     ttl = float(cfg.get("review_ttl_minutes") or 45)
     raw_cwd = event.get("cwd")
     cwd = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
-    if is_pr and event.get("cwd_present") and not cwd:
+    if is_pr and not cwd:
         return {
             "decision": "deny",
-            "reason": "Hook event provided an empty or untrusted working directory (`cwd`); cannot verify PR review coverage.",
+            "reason": "Hook event did not provide a trusted working directory (`cwd`); cannot verify PR review coverage.",
         }
     if cwd and is_pr:
         if not os.path.isdir(cwd):

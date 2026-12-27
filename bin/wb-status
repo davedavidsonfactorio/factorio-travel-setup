@@ -176,7 +176,7 @@ def _save_json_dict(path: str, data: Dict[str, Any]) -> None:
         pass
 
 
-def _exe_fingerprint(path: str) -> str:
+def _exe_fingerprint(path: str, snap_root: str = "/snap") -> str:
     try:
         real = os.path.realpath(path)
         st = os.stat(real)
@@ -184,6 +184,13 @@ def _exe_fingerprint(path: str) -> str:
         if st.st_size <= 65536:
             with open(real, "rb") as f:
                 extra = ":" + hashlib.sha256(f.read()).hexdigest()[:16]
+        snap_bin_prefix = snap_root.rstrip(os.sep) + os.sep + "bin" + os.sep
+        if path.startswith(snap_bin_prefix) or real.endswith("/usr/bin/snap"):
+            snap_yaml = os.path.join(snap_root, os.path.basename(path), "current", "meta", "snap.yaml")
+            if os.path.isfile(snap_yaml):
+                sy_real = os.path.realpath(snap_yaml)
+                sy_st = os.stat(sy_real)
+                extra += f":snap={sy_real}:{sy_st.st_mtime_ns}:{sy_st.st_size}"
         return f"{real}:{st.st_mtime_ns}:{st.st_size}{extra}"
     except OSError:
         return path

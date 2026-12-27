@@ -103,13 +103,14 @@ def _record_post_state(path: Path) -> None:
 
 
 def _assert_shared_config_unchanged(path: Path) -> None:
-    """Verify a shared user configuration file has not been modified concurrently since the pre-install snapshot."""
+    """Verify a shared user configuration file has not been modified concurrently since the latest recorded installer state."""
     if _ACTIVE_PRE_SNAPSHOT is None:
         return
     ap = os.path.abspath(str(path))
     if _ACTIVE_POST_STATES is not None and ap in _ACTIVE_POST_STATES:
-        return
-    expected = _ACTIVE_PRE_SNAPSHOT.get(ap)
+        expected = _ACTIVE_POST_STATES.get(ap)
+    else:
+        expected = _ACTIVE_PRE_SNAPSHOT.get(ap)
     if expected is not None and _snapshot_single_path(Path(ap)) != expected:
         raise RuntimeError(
             f"concurrent user modification detected on shared configuration file {path} during installation; "
@@ -812,26 +813,54 @@ def cmd_install(args, journal: dict | None = None) -> int:
         xdg_root = Path(os.path.expanduser(os.environ.get("XDG_CONFIG_HOME") or str(home() / ".config")))
         for shared_cfg in (home() / ".gitconfig", xdg_root / "git" / "config", home() / ".cargo" / "config.toml"):
             _assert_shared_config_unchanged(shared_cfg)
+    code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
+    discovered_repos: List[Path] = []
+    seen_common: Set[str] = set()
+    cand_roots: List[Path] = []
+    if code_root.is_dir() and not code_root.is_symlink():
+        cand_roots.extend(sorted(code_root.iterdir()))
+    orca_ws_root = home() / "orca" / "workspaces"
+    if orca_ws_root.is_dir() and not orca_ws_root.is_symlink():
+        for op in sorted(orca_ws_root.iterdir()):
+            if op.is_dir() and not op.is_symlink():
+                cand_roots.extend(sorted(op.iterdir()))
+    for crepo in cand_roots:
+        if crepo.is_dir() and not crepo.is_symlink() and os.path.exists(crepo / ".git"):
+            c_gd = wbconf.git_common_dir(str(crepo))
+            if c_gd:
+                rc_gd = os.path.realpath(c_gd)
+                if rc_gd not in seen_common:
+                    seen_common.add(rc_gd)
+                    discovered_repos.append(crepo)
+    # Preserve repositories with active local special hooks (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`)
+    # BEFORE activating global `core.hooksPath` so their existing behavior is never disabled!
+    for crepo in discovered_repos:
+        c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
+        h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
+        if h_pre_diag["shadowed_special_hooks"] and not h_pre_diag["ungated_hooks_dir"]:
+            try:
+                wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+            except RuntimeError as exc:
+                print(f"WARN: could not auto-preserve local special hooks in {crepo}: {exc}", file=sys.stderr)
+
     git_hooks_state = wbverify.install_global_git_hooks(
         home(), p["share"], str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, on_mutated=_record_post_state,
     )
-    code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
-    if code_root.is_dir() and not code_root.is_symlink():
-        for crepo in sorted(code_root.iterdir()):
-            if crepo.is_dir() and not crepo.is_symlink() and (crepo / ".git").is_dir():
-                h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, os.path.realpath(crepo / ".git"))
-                if h_diag["ungated_hooks_dir"]:
-                    print(
-                        f"WARN: {crepo} sets local core.hooksPath ({h_diag['ungated_hooks_dir']}) without workbench pre-push; "
-                        f"run `wb-git-pre-push install --repo {crepo}` to gate protected pushes.",
-                        file=sys.stderr,
-                    )
-                if h_diag["shadowed_special_hooks"]:
-                    print(
-                        f"WARN: {crepo} has local {', '.join(h_diag['shadowed_special_hooks'])} hook(s) shadowed by global core.hooksPath; "
-                        f"run `wb-git-pre-push install --repo {crepo} --preserve-local-hooks` to keep them active.",
-                        file=sys.stderr,
-                    )
+    for crepo in discovered_repos:
+        c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
+        h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
+        if h_diag["ungated_hooks_dir"]:
+            print(
+                f"WARN: {crepo} sets local core.hooksPath ({h_diag['ungated_hooks_dir']}) without workbench pre-push; "
+                f"run `wb-git-pre-push install --repo {crepo}` to gate protected pushes.",
+                file=sys.stderr,
+            )
+        if h_diag["shadowed_special_hooks"]:
+            print(
+                f"WARN: {crepo} has local {', '.join(h_diag['shadowed_special_hooks'])} hook(s) shadowed by global core.hooksPath; "
+                f"run `wb-git-pre-push install --repo {crepo} --preserve-local-hooks` to keep them active.",
+                file=sys.stderr,
+            )
 
     cargo_managed = False
     if shutil.which("cargo") or (home() / ".cargo").is_dir():

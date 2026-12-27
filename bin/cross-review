@@ -2045,7 +2045,11 @@ _FINDING_ITEM_RX = re.compile(r"^\s*(?:[-*+]\s+\S|\d+[.)]\s+\S)", re.MULTILINE)
 
 
 def _is_consistent_ok(review_text: str) -> bool:
-    return _is_verdict_ok(review_text) and not _has_unresolved_blocker(review_text)
+    return (
+        _is_verdict_ok(review_text)
+        and not _has_unresolved_blocker(review_text)
+        and not _has_substantive_issues_body(review_text)
+    )
 
 
 def _has_substantive_issues_body(review_text: str) -> bool:
@@ -2121,6 +2125,17 @@ def _changed_paths_for_range(repo: str, base_oid: str, target_oid: str) -> Set[s
         return {os.fsdecode(b) for b in r.stdout.split(b"\0") if b}
     except (OSError, subprocess.SubprocessError):
         return set()
+
+
+def _is_test_only_relpath(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    bname = os.path.basename(norm).lower()
+    return (
+        norm.startswith(("tests/", "test/"))
+        or "/tests/" in norm
+        or bname.startswith("test_")
+        or bname.endswith(("_test.py", "_test.rs", "_test.lua", ".spec.ts", ".test.ts"))
+    )
 
 
 def _prior_round_receipt_key(
@@ -2221,6 +2236,11 @@ def _has_prior_round1_evidence(
             return False
         if not repo or not _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
             return False
+        if r1_target_oid != target_commit_oid:
+            r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid)
+            delta_paths = _changed_paths_for_range(repo, r1_target_oid, target_commit_oid)
+            if any((dp not in r1_paths and not _is_test_only_relpath(dp)) for dp in delta_paths):
+                return False
     elif files:
         want_f = {os.path.realpath(os.path.expanduser(f)) for f in files}
         got_f = {os.path.realpath(str(x)) for x in (doc.get("files") or []) if isinstance(x, str)}
@@ -2249,8 +2269,12 @@ def evaluate_review_verdict(
     if all_ok:
         return "ok", False, opposite_ok
     any_invalid_header = any(_first_verdict_kind(o.text) not in ("ok", "issues") for o in ok_outcomes)
+    any_contradictory_ok = any(
+        _first_verdict_kind(o.text) == "ok" and (_has_unresolved_blocker(o.text) or _has_substantive_issues_body(o.text))
+        for o in ok_outcomes
+    )
     any_empty_issues = any(_first_verdict_kind(o.text) == "issues" and not _has_substantive_issues_body(o.text) for o in ok_outcomes)
-    has_blockers = any_invalid_header or any_empty_issues or any(_has_unresolved_blocker(o.text) for o in ok_outcomes)
+    has_blockers = any_invalid_header or any_contradictory_ok or any_empty_issues or any(_has_unresolved_blocker(o.text) for o in ok_outcomes)
     if round_num >= 2 and round2_eligible and not has_blockers:
         return "adjudicated_ok", False, opposite_ok
     return "issues", has_blockers, opposite_ok

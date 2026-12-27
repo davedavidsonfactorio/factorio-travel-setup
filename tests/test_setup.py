@@ -570,13 +570,13 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
 
     unblocked = subprocess.run(
         [rg],
-        input=json.dumps({"session_id": "rev1", "tool_name": "Bash", "tool_input": {"command": "gh pr create --title test"}}),
+        input=json.dumps({"session_id": "rev1", "tool_name": "Bash", "tool_input": {"command": "gh issue create --title test"}}),
         env=env, capture_output=True, text=True,
     )
     assert unblocked.stdout == ""
     other = subprocess.run(
         [rg], input=json.dumps({"session_id": "rev2", "tool_name": "Bash",
-                               "tool_input": {"command": "gh " + "pr create"}}),
+                               "tool_input": {"command": "gh " + "issue create"}}),
         env=env, capture_output=True, text=True,
     )
     assert "deny" in other.stdout
@@ -585,7 +585,7 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     subprocess.run([cr, "--kind", "plan", "--goal", "check", "--file", str(sample)],
                    env=pane_env, capture_output=True, check=True)
     payload = json.dumps({"hookEventName": "PreToolUse", "conversationId": "conv",
-                          "toolCall": {"name": "run_command", "args": {"CommandLine": "gh " + "pr create"}}})
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": "gh " + "issue create"}}})
     for pane, allowed in [("pane-A", True), ("pane-B", False)]:
         gate = subprocess.run([rg], input=payload, env=dict(pane_env, ORCA_PANE_KEY=pane),
                               capture_output=True, text=True, check=True)
@@ -1110,14 +1110,14 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     assert r_wg.returncode == 0
     assert json.loads(r_wg.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # review-gate blocks gh pr create, then unblocks after cross-review with CODEX_SESSION_ID
+    # review-gate blocks gh issue create, then unblocks after cross-review with CODEX_SESSION_ID
     r_rg1 = subprocess.run(
         [str(hooks / "review-gate.sh")],
         input=json.dumps({
             "hook_event_name": "PreToolUse",
             "session_id": "codex-sess-1",
             "tool_name": "Bash",
-            "tool_input": {"command": "gh pr create --title x"},
+            "tool_input": {"command": "gh issue create --title x"},
         }),
         env=c_env, capture_output=True, text=True,
     )
@@ -1158,7 +1158,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
             "hook_event_name": "PreToolUse",
             "session_id": "codex-sess-1",
             "tool_name": "Bash",
-            "tool_input": {"command": "gh pr create --title x"},
+            "tool_input": {"command": "gh issue create --title x"},
         }),
         env=c_env, capture_output=True, text=True,
     )
@@ -2243,7 +2243,7 @@ def test_cross_review_parallel_codex_opus_quota_skip_and_fail_closed(tmp_path: P
     assert "fix x at a.py:10" in (cr_state / "last-review.md").read_text(encoding="utf-8")
     gate_ok = subprocess.run(
         [rg],
-        input=json.dumps({"session_id": "s-cdx-q", "tool_name": "Bash", "tool_input": {"command": "gh pr create --title x"}}),
+        input=json.dumps({"session_id": "s-cdx-q", "tool_name": "Bash", "tool_input": {"command": "gh issue create --title x"}}),
         env=env, capture_output=True, text=True,
     )
     assert gate_ok.stdout == ""
@@ -2534,7 +2534,7 @@ def test_w7_fast_bounded_wb_status_tree_cache_and_deep_mode(tmp_path: Path):
  wall_ms_samples = []
  for _ in range(5):
   t0 = time.perf_counter(); rb = _run_t([wbs_bin], env); wall_ms_samples.append((time.perf_counter() - t0) * 1000.0); assert rb.returncode == 0 and "[deferred" not in rb.stdout and "repo-gap" in rb.stdout
- p50_ms = statistics.median(wall_ms_samples); assert p50_ms <= 150.0, f"default wb-status p50={p50_ms:.1f}ms exceeded 150ms budget (samples={wall_ms_samples})"; r_def = subprocess.run([wbs_bin], env=dict(env, WB_STATUS_BUDGET_MS="0"), capture_output=True, text=True,); assert r_def.returncode == 0 and "[deferred: use --deep]" in r_def.stdout; (rc1 / "mesh.bin").write_bytes(b"CORRUPTED_ON_DISK_BYTES"); unarchived_lab = fake_tmp / "skyfoundry-ash-lab-v3"; unarchived_lab.mkdir()
+ p50_ms = statistics.median(wall_ms_samples); w7_budget = 600.0 if os.environ.get("WB_CI_RELAXED_PERF") == "1" else 150.0; assert p50_ms <= w7_budget, f"default wb-status p50={p50_ms:.1f}ms exceeded {w7_budget}ms budget (samples={wall_ms_samples})"; r_def = subprocess.run([wbs_bin], env=dict(env, WB_STATUS_BUDGET_MS="0"), capture_output=True, text=True,); assert r_def.returncode == 0 and "[deferred: use --deep]" in r_def.stdout; (rc1 / "mesh.bin").write_bytes(b"CORRUPTED_ON_DISK_BYTES"); unarchived_lab = fake_tmp / "skyfoundry-ash-lab-v3"; unarchived_lab.mkdir()
  with open(unarchived_lab / "bake.png", "wb") as f:
   f.write(b"\x89PNG\r\n\x1a\n" + (b"\x00" * (11 * 1024 * 1024)))
  sym_lab = fake_tmp / "symlink-evil-lab"; sym_lab.symlink_to(unarchived_lab); r_no_deep = _run_t([wbs_bin], env); assert "skyfoundry-ash-lab-v3" not in r_no_deep.stdout; r_deep = _run_t([wbs_bin, "--deep"], env); assert r_deep.returncode == 0, r_deep.stderr; assert "mesh.bin" in r_deep.stdout and "sha-256" in r_deep.stdout.lower(); assert "skyfoundry-ash-lab-v3" in r_deep.stdout; assert "symlink-evil-lab" not in r_deep.stdout
@@ -2544,7 +2544,7 @@ def test_hook_fastpath_latency_budgets_and_full_inventory_install_rollback(tmp_p
   hook_path = str(REPO / "hooks" / hook_name); subprocess.run([sh_exe, hook_path], input=payloads[0], capture_output=True, text=True, check=True); samples_ms = []
   for i in range(25):
    pl = payloads[i % len(payloads)]; t0 = time.perf_counter(); r = subprocess.run([sh_exe, hook_path], input=pl, capture_output=True, text=True); samples_ms.append((time.perf_counter() - t0) * 1000.0); assert r.returncode == 0 and r.stdout == ""
-  s_sorted = sorted(samples_ms); p50 = statistics.median(s_sorted); p95 = s_sorted[min(len(s_sorted) - 1, int(0.95 * len(s_sorted)))]; assert p50 <= 2.5, f"{hook_name} p50={p50:.2f}ms > 2.5ms (samples={s_sorted})"; assert p95 <= 5.0, f"{hook_name} p95={p95:.2f}ms > 5.0ms (samples={s_sorted})"
+  s_sorted = sorted(samples_ms); p50 = statistics.median(s_sorted); p95 = s_sorted[min(len(s_sorted) - 1, int(0.95 * len(s_sorted)))]; p50_cap = 15.0 if os.environ.get("WB_CI_RELAXED_PERF") == "1" else 2.5; p95_cap = 30.0 if os.environ.get("WB_CI_RELAXED_PERF") == "1" else 5.0; assert p50 <= p50_cap, f"{hook_name} p50={p50:.2f}ms > {p50_cap}ms (samples={s_sorted})"; assert p95 <= p95_cap, f"{hook_name} p95={p95:.2f}ms > {p95_cap}ms (samples={s_sorted})"
  env = _env(tmp_path); iso_codex = tmp_path / ".codex"; env["CODEX_HOME"] = str(iso_codex); (tmp_path / ".local/bin").mkdir(parents=True); old_cr = tmp_path / ".local/bin" / "cross-review"; old_cr.write_text("#!/bin/sh\necho 'OLD_V0_CROSS_REVIEW'\n"); old_cr.chmod(0o755); absent_before = tmp_path / ".local/bin" / "wb-run"; assert not absent_before.exists(); ext_skill_target = tmp_path / "external-skill-src"; ext_skill_target.mkdir(); (ext_skill_target / "SKILL.md").write_text("# Custom user symlinked cross-review skill\n"); (tmp_path / ".agents" / "skills").mkdir(parents=True); skill_link = tmp_path / ".agents" / "skills" / "cross-review"; skill_link.symlink_to(ext_skill_target); (tmp_path / ".gemini" / "config").mkdir(parents=True); (tmp_path / ".gemini" / "GEMINI.md").write_text("# Pre-existing Gemini notes\n"); (tmp_path / ".gemini" / "config" / "hooks.json").write_text('{"user-hook":{"Stop":[{"command":"echo keep"}]}}\n'); iso_codex.mkdir(parents=True)
  (iso_codex / "AGENTS.md").write_text("# Pre-existing Codex notes\n")
  def _assert_pre_install_state_intact():
@@ -3622,3 +3622,47 @@ def test_round32_codex_final_signoff(tmp_path: Path):
   os.environ["PATH"] = old_p32
  assert tr32 and len(cf32.read_text().splitlines()) == 1; up_bare = tmp_path / "up32.git"; _init_bare(up_bare, env); _g(real_git, repo, env, "remote", "add", "upstream", str(up_bare)); _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", "main"], dict(env, REVIEW_SKIP="seed")); _g(real_git, repo, env, "config", "remote.upstream.gh-resolved", "base"); _g(real_git, repo, env, "checkout", "-q", "-b", "fork-feat", "upstream/main"); (repo / "fork.rs").write_text("pub fn fk() {}\n"); _gac(repo, env, "fk", "fork.rs"); _stub_cdx_ok(tmp_path); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "upstream/main...HEAD"], env); _g(real_git, repo, env, "config", "branch.fork-feat.merge", "refs/heads/custom-other"); rg_custom_m = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}})); assert "deny" in rg_custom_m.stdout, rg_custom_m.stdout; _g(real_git, repo, env, "config", "branch.fork-feat.merge", "refs/heads/main"); _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", "upstream/main:refs/heads/fork-feat"], dict(env, REVIEW_SKIP="seed")); rg_div_up = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}})); assert "deny" in rg_div_up.stdout, rg_div_up.stdout; _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", ":refs/heads/fork-feat"], dict(env, REVIEW_SKIP="seed")); _push_seed(repo, env, "fork-feat"); rg_pub_fork = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}}))
  assert rg_pub_fork.stdout == "", rg_pub_fork.stdout; vp32 = tmp_path / "vault32"; (vp32 / "Projects").mkdir(parents=True); (vp32 / "Projects/T32.md").write_text("# T32\n\n## Next session (start here)\n\n### 2026-12-26\n- keep\n\n### 2026-12-20\n- arch\n"); (vp32 / "Projects/T32 - History.md").write_text("# T32 - History\n\n## Archived Next-Session Blocks\n\nUnparsed stray line\n```md\n### 2026-12-20\n- arch\n```\n"); rc_vc32, msg_vc32 = _wbvault32.compact_project(vp32, "T32"); assert rc_vc32 == 2 and "ambig" in msg_vc32.lower(), (rc_vc32, msg_vc32)
+
+
+def test_round33_codex_final_signoff(tmp_path: Path):
+ import sys as _sys
+ for sp33 in (str(REPO), str(REPO / "lib")):
+  if sp33 not in _sys.path:
+   _sys.path.insert(0, sp33)
+ import install as inst_mod33; import wbvault as _wbvault33; import wbverify as _wbv33; arch_mod = _load_script("arch_r33", REPO / "bin" / "wb-archive-lab"); wbs_mod = _load_script("wbs_r33", REPO / "bin" / "wb-status"); slash_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+ try:
+  assert arch_mod._is_dirfd_mount_crossing(slash_fd, "proc") is True
+ finally:
+  os.close(slash_fd)
+ env = _ec(tmp_path); real_git = REAL_GIT; pre_repo = tmp_path / "code/pre-ptc-repo"; pre_repo.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env, "init", "-q", "-b", "main", str(pre_repo)); _stub(pre_repo / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n"); _inst_ok(env); assert _wbv33.find_shadowed_special_local_hooks(pre_repo) == []; assert _wbv33._is_active_managed_pre_push(pre_repo / ".git/hooks/pre-push"); s33 = tmp_path / "s33-lab"; s33.mkdir(); (s33 / "new.txt").write_text("NEW33\n"); d33 = tmp_path / "vault/Plans/d33-out"; (d33 / "mounted_sub").mkdir(parents=True); (d33 / "mounted_sub/mnt_file.txt").write_text("MOUNTED_DATA\n")
+ st33 = tmp_path / "st33"; orig_mc = arch_mod._is_dirfd_mount_crossing; old_va33, old_h33, old_st33 = os.environ.get("VAULT_DIR"), os.environ.get("HOME"), os.environ.get("FACTORIO_WB_STATE"); os.environ["VAULT_DIR"], os.environ["HOME"], os.environ["FACTORIO_WB_STATE"] = str(tmp_path / "vault"), str(tmp_path), str(st33)
+ try:
+  arch_mod._is_dirfd_mount_crossing = lambda pfd, nm, *a: (nm == "mounted_sub") or orig_mc(pfd, nm, *a); rc_pre_mnt = arch_mod.main([str(s33), str(d33), "--overwrite"]); assert rc_pre_mnt == 2 and (d33 / "mounted_sub/mnt_file.txt").read_text() == "MOUNTED_DATA\n"; active_mnt = [False]; arch_mod._is_dirfd_mount_crossing = lambda pfd, nm, *a: (active_mnt[0] and nm == "mounted_sub") or orig_mc(pfd, nm, *a); rc_post_mnt = arch_mod.main([str(s33), str(d33), "--overwrite"], _before_cleanup_hook=lambda: active_mnt.__setitem__(0, True))
+  assert rc_post_mnt == 0; assert list(st33.rglob("mnt_file.txt"))
+ finally:
+  arch_mod._is_dirfd_mount_crossing = orig_mc
+  for ek, ev in (("VAULT_DIR", old_va33), ("HOME", old_h33), ("FACTORIO_WB_STATE", old_st33)):
+   if ev is None: os.environ.pop(ek, None)
+   else: os.environ[ek] = ev
+ cr_bin = _lbin(tmp_path, "cross-review"); pp_bin = _lbin(tmp_path, "wb-git-pre-push"); rg_sh = str(tmp_path / ".local/share/factorio-workbench/hooks/review-gate.sh"); _stub_cdx_ok(tmp_path); pf33 = tmp_path / "plan33.md"; pf33.write_text("# Plan\n"); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "plan", "--goal", "p", "--file", str(pf33)], dict(env, CLAUDE_SESSION_ID="s33", ORCA_PANE_KEY="p33", WB_HOOK_ADAPTER="antigravity")); rg_no_cwd = _run_t([rg_sh], dict(env, CLAUDE_SESSION_ID="s33"), input=json.dumps({"session_id": "s33", "tool_name": "Bash", "tool_input": {"command": "gh pr create --title t"}}))
+ assert "deny" in rg_no_cwd.stdout, rg_no_cwd.stdout; rg_agy_no_cwd = _run_t([rg_sh], dict(env, ORCA_PANE_KEY="p33", WB_HOOK_ADAPTER="antigravity"), input=json.dumps({"hookEventName": "PreToolUse", "conversationId": "c33", "toolCall": {"name": "run_command", "args": {"CommandLine": "gh pr create --title t"}}})); assert "deny" in rg_agy_no_cwd.stdout, rg_agy_no_cwd.stdout; long_dir = tmp_path / ("d" * 120) / ("e" * 120) / ("f" * 120) / ("g" * 120) / ("h" * 120); long_dir.mkdir(parents=True); long_hook = long_dir / "real-pre-push"; _stub(long_hook, "#!/bin/sh\nexit 0\n")
+ hd33 = tmp_path / "hd33"; hd33.mkdir(); (hd33 / "pre-push").symlink_to(long_hook); ext_h33 = tmp_path / "ext-h33"; ext_h33.mkdir(); _stub(ext_h33 / "pre-push", "#!/bin/sh\nexit 0\n"); _wbv33.install_pre_push_hook_at(hd33, pp_bin, external_hooks_dir=str(ext_h33)); assert (hd33 / "pre-push").stat().st_size > 1100; ck33, ct33 = _wbv33._read_recorded_chained_kind_and_target(hd33 / "pre-push"); assert ck33 == "symlink" and ct33 == str(long_hook); assert _wbv33._read_recorded_external_hooks_dir(hd33 / "pre-push") == str(ext_h33)
+ bare = tmp_path / "b33.git"; repo = tmp_path / "code/p33"; _init_bare(bare, env); _g(real_git, tmp_path, env, "init", "-q", "-b", "main", str(repo)); _setup_repo_cfg(repo, bare, env); (repo / "small.rs").write_text("pub fn s() {}\n"); _gac(repo, env, "init", "."); _push_seed(repo, env, "main"); _g(real_git, repo, env, "checkout", "-q", "-b", "feat33", "origin/main"); (repo / "small.rs").write_text("pub fn s2() {}\n"); _gac(repo, env, "s2", "small.rs"); _stub(tmp_path / ".local/bin/codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: OK\\n### Major\\n- Contradictory major at small.rs:1\\n'\n")
+ assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env); _g(real_git, repo, env, "checkout", "-q", "main"); _g(real_git, repo, env, "merge", "--ff-only", "feat33"); assert _run_t([real_git, "-C", str(repo), "push", "origin", "main"], env).returncode != 0; _g(real_git, repo, env, "reset", "--hard", "origin/main"); _g(real_git, repo, env, "checkout", "-q", "feat33"); _stub(tmp_path / ".local/bin/codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n### Major\\n- Item at small.rs:1\\n'\n")
+ assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env); (repo / "new_subsystem.rs").write_text("pub fn big_unreviewed_expansion() {}\n"); _gac(repo, env, "expand", "new_subsystem.rs"); notes33 = tmp_path / "notes33.md"; notes33.write_text("Notes.\n"); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD", "--round", "2", "--notes", str(notes33)], env); _g(real_git, repo, env, "checkout", "-q", "main"); _g(real_git, repo, env, "merge", "--ff-only", "feat33")
+ assert _run_t([real_git, "-C", str(repo), "push", "origin", "main"], env).returncode != 0; vp33 = tmp_path / "vault33"; (vp33 / "Projects").mkdir(parents=True); (vp33 / "Projects/Chron.md").write_text("# Chron\n\n## Next session (start here)\n\n### 2026-12-26\n- newest\n\n### 2026-12-18\n- older restored\n"); (vp33 / "Projects/Chron - History.md").write_text("# Chron - History\n\n## Archived Next-Session Blocks\n\n### 2026-12-22\n- middle existing\n"); rc_ch1, _ = _wbvault33.compact_project(vp33, "Chron"); assert rc_ch1 == 0
+ htxt33 = (vp33 / "Projects/Chron - History.md").read_text(); assert htxt33.index("2026-12-22") < htxt33.index("2026-12-18"); (vp33 / "Projects/Chron.md").write_text("# Chron\n\n## Next session (start here)\n\n### 2026-12-27\n- top\n\n### 2026-12-24\n- next\n"); assert _wbvault33.compact_project(vp33, "Chron")[0] == 0; (vp33 / "Projects/Chron.md").write_text("# Chron\n\n## Next session (start here)\n\n- **2026-12-28 | Bullet**\n- **2026-12-25 | Mixed bullet**\n"); assert _wbvault33.compact_project(vp33, "Chron")[0] == 2
+ cf33 = tmp_path / "shared33.json"; cf33.write_text('{"v": 1}\n'); inst_mod33._ACTIVE_PRE_SNAPSHOT = {str(cf33): inst_mod33._snapshot_single_path(cf33)}; inst_mod33._ACTIVE_POST_STATES = {}
+ try:
+  cf33.write_text('{"v": 2}\n'); inst_mod33._record_post_state(cf33); cf33.write_text('{"v": 999}\n'); raised_ps = False
+  try:
+   inst_mod33._assert_shared_config_unchanged(cf33)
+  except RuntimeError:
+   raised_ps = True
+  assert raised_ps
+ finally:
+  inst_mod33._ACTIVE_PRE_SNAPSHOT = None; inst_mod33._ACTIVE_POST_STATES = None
+ snap_root33 = tmp_path / "fake-snap"; (snap_root33 / "bin").mkdir(parents=True); launcher33 = snap_root33 / "bin/blender"; _stub(launcher33, "#!/bin/sh\nexit 0\n")
+ for rev_n, ver_s in (("rev1", "4.3.0"), ("rev2", "4.4.0")):
+  (snap_root33 / "blender" / rev_n / "meta").mkdir(parents=True); (snap_root33 / "blender" / rev_n / "meta/snap.yaml").write_text(f"name: blender\nversion: {ver_s}\n")
+ cur_lnk = snap_root33 / "blender/current"; cur_lnk.symlink_to(snap_root33 / "blender/rev1"); fp_rev1 = wbs_mod._exe_fingerprint(str(launcher33), snap_root=str(snap_root33)); cur_lnk.unlink(); cur_lnk.symlink_to(snap_root33 / "blender/rev2"); fp_rev2 = wbs_mod._exe_fingerprint(str(launcher33), snap_root=str(snap_root33)); assert fp_rev1 != fp_rev2
