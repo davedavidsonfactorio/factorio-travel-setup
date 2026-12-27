@@ -625,9 +625,14 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
 _KNOWN_LEGACY_SKILL_SHAS = {("cross-review", "SKILL.md"): "9969d14768743db20dd68d30ede44af132937fb383672f6fd5ec87a6efbb7bc3"}
 
 def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)->Optional[str]:
+ if dst.is_symlink():
+  cur_lnk=os.readlink(dst);rec_l=prev_manifest.get('skill_links')if isinstance(prev_manifest.get('skill_links'),dict)else None
+  if os.path.realpath(dst)==os.path.realpath(src):return None
+  if rec_l is not None and rec_l.get(str(dst))==cur_lnk:return None
+  return f'pre-existing unmanaged symlink -> {cur_lnk!r}'
  unmgd=_check_unmanaged_dir_entries(src,dst)
  if unmgd is not None:return f'unmanaged entry {unmgd!r}'
- if not dst.is_dir()or dst.is_symlink():return None
+ if not dst.is_dir():return None
  b=prev_manifest.get('skill_files')if isinstance(prev_manifest.get('skill_files'),dict)else None
  e=b.get(str(dst))if isinstance(b,dict)and isinstance(b.get(str(dst)),dict)else None
  f=set(prev_manifest.get('skills')or[])if isinstance(prev_manifest.get('skills'),list)else set()
@@ -756,6 +761,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
     skill_names = sorted(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
     installed_skills: List[str] = []
     installed_skill_files: Dict[str, Dict[str, str]] = {}
+    installed_skill_links: Dict[str, str] = {}
     for name in skill_names:
         src = REPO / "skills" / name
         rel_hashes = {
@@ -769,6 +775,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
             installed_skills.append(str(dst))
             if not args.symlink:
                 installed_skill_files[str(dst)] = dict(rel_hashes)
+            elif not args.dry_run and dst.is_symlink():
+                installed_skill_links[str(dst)] = os.readlink(dst)
 
     lab_skills = lab_dir(cfg) / "skills"
     if lab_skills.is_dir():
@@ -779,6 +787,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 dst = root / src.name
                 _place(src, dst, symlink=True, executable=False, dry=args.dry_run)
                 installed_skills.append(str(dst))
+                if not args.dry_run and dst.is_symlink():
+                    installed_skill_links[str(dst)] = os.readlink(dst)
     else:
         print(f"Note: {lab_dir(cfg)} not found; lab skills skipped (bootstrap-ubuntu.sh clones it).")
 
@@ -987,7 +997,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 dry_info = wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=True)
             else:
                 dry_info = wbverify.install_repo_pre_push_hook(
-                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=True, ignore_global_dir=managed_gh_dir,
+                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=True,
+                    ignore_global_dir=managed_gh_dir, force_admin_dispatcher=True,
                 )
             target_hdir = Path(dry_info["hook"]).parent
             was_already_managed = wbverify._is_our_managed_hook(target_hdir / "pre-push")
@@ -1010,12 +1021,22 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
             else:
                 wbverify.install_repo_pre_push_hook(
-                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, ignore_global_dir=managed_gh_dir,
+                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run,
+                    ignore_global_dir=managed_gh_dir, force_admin_dispatcher=True,
                 )
             repo_installed.append(str(crepo))
         if not args.dry_run:
             prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
             tracked_gh_paths = [home() / ".gitconfig", p["share"] / "git-hooks", p["share"] / "git-hooks-wrapped.json"]
+            wrap_cands: List[str] = list(wbverify.load_tracked_global_wrapped_dirs(p["share"]))
+            if isinstance(prev_gh_st, dict):
+                for wd_s in (prev_gh_st.get("wrapped_dirs") or []):
+                    if isinstance(wd_s, str) and wd_s and wd_s not in wrap_cands:
+                        wrap_cands.append(wd_s)
+                if prev_gh_st.get("mode") == "wrapped-existing" and isinstance(prev_gh_st.get("hooks_dir"), str) and prev_gh_st["hooks_dir"] not in wrap_cands:
+                    wrap_cands.append(prev_gh_st["hooks_dir"])
+            for wd_s in wrap_cands:
+                tracked_gh_paths.extend(wbverify.hook_inventory_paths_for_dir(Path(wd_s)))
             for tp_gh in tracked_gh_paths:
                 _record_mutation_intent(tp_gh, _snapshot_single_path(tp_gh), force_fsync=True)
             wbverify.uninstall_global_git_hooks(home(), p["share"], prev_gh_st)
@@ -1157,6 +1178,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 "files": installed_files,
                 "skills": installed_skills,
                 "skill_files": installed_skill_files,
+                "skill_links": installed_skill_links,
                 "harnesses": harnesses,
                 "codex_dir": str(cd),
                 "gemini_dir": str(gd),
@@ -1196,11 +1218,23 @@ def cmd_uninstall(_args) -> int:
             fp.unlink()
 
     skill_files_map = manifest.get("skill_files") if isinstance(manifest.get("skill_files"), dict) else {}
+    skill_links_map = manifest.get("skill_links") if isinstance(manifest.get("skill_links"), dict) else None
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for sdir in manifest.get("skills", []):
         sp = Path(sdir)
         if sp.is_symlink():
-            sp.unlink()
+            cur_lnk = os.readlink(sp)
+            if skill_links_map is not None:
+                if skill_links_map.get(str(sp)) == cur_lnk:
+                    sp.unlink()
+                else:
+                    print(f"WARN: retaining modified/unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
+            else:
+                rp_lnk = os.path.realpath(sp)
+                if rp_lnk.startswith(os.path.realpath(REPO) + os.sep) or rp_lnk.startswith(os.path.realpath(lab_dir(cfg)) + os.sep):
+                    sp.unlink()
+                else:
+                    print(f"WARN: retaining unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
         elif sp.is_dir():
             rec_map = skill_files_map.get(str(sp))
             if not isinstance(rec_map, dict):

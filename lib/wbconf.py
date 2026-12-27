@@ -704,3 +704,62 @@ def discover_git_repos(roots: Iterable[Path | str], include_bare: bool=False, de
     continue
    dirs[:] = [d for d in sorted(dirs) if d not in REPO_SCAN_SKIP_NAMES and (not d.startswith('.')) and (not (cp / d).is_symlink())]
  return (out, deferred)
+
+
+def scan_png_compressed_chunks_secrets(data: bytes, label: str, max_decomp: int=4 * 1024 * 1024) -> Optional[str]:
+ import struct as _st, zlib as _zl
+ if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+  return None
+ if len(data) < 33:
+  return f'refused malformed PNG file (< 33 bytes) in {label}'
+ pos = 8
+ while pos < len(data):
+  if pos + 12 > len(data):
+   return f'refused truncated PNG chunk in {label}'
+  clen = _st.unpack('>I', data[pos:pos + 4])[0]
+  ctype = data[pos + 4:pos + 8]
+  if pos + 12 + clen > len(data):
+   return f'refused truncated PNG {ctype!r} payload in {label}'
+  cb = data[pos + 8:pos + 8 + clen]
+  if ctype in (b'zTXt', b'iCCP'):
+   nul = cb.find(b'\x00')
+   if nul < 0 or nul + 2 > len(cb) or cb[nul + 1] != 0:
+    return f'refused malformed PNG {ctype!r} metadata in {label}'
+   try:
+    dc = _zl.decompressobj()
+    out = dc.decompress(cb[nul + 2:], max_decomp + 1)
+    if dc.unconsumed_tail or len(out) > max_decomp:
+     return f'refused oversized compressed PNG {ctype!r} metadata in {label}'
+   except _zl.error:
+    return f'refused corrupt compressed PNG {ctype!r} metadata in {label}'
+   hit = scan_text_secrets(f"{label} ({ctype.decode('ascii', 'replace')})", out.decode('latin-1'))
+   if hit:
+    return hit
+  elif ctype == b'iTXt':
+   nul = cb.find(b'\x00')
+   if nul < 0 or nul + 3 > len(cb):
+    return f'refused malformed PNG iTXt metadata in {label}'
+   cflag, cmeth = (cb[nul + 1], cb[nul + 2])
+   rest = cb[nul + 3:]
+   if cflag not in (0, 1) or (cflag == 1 and cmeth != 0):
+    return f'refused unsupported PNG iTXt compression in {label}'
+   for _ in range(2):
+    n2 = rest.find(b'\x00')
+    if n2 < 0:
+     return f'refused malformed PNG iTXt fields in {label}'
+    rest = rest[n2 + 1:]
+   if cflag == 1:
+    try:
+     dc = _zl.decompressobj()
+     rest = dc.decompress(rest, max_decomp + 1)
+     if dc.unconsumed_tail or len(rest) > max_decomp:
+      return f'refused oversized compressed PNG iTXt metadata in {label}'
+    except _zl.error:
+     return f'refused corrupt compressed PNG iTXt metadata in {label}'
+   hit = scan_text_secrets(f'{label} (iTXt)', rest.decode('latin-1'))
+   if hit:
+    return hit
+  pos += 12 + clen
+  if ctype == b'IEND':
+   break
+ return None

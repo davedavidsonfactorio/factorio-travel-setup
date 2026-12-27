@@ -69,6 +69,7 @@ def _parse_start_here_blocks(body_lines,base_lineno):
    if style=='bullet':return(None,[],f"line {lineno}: mixed '###' subheading with dated list items in '## Next session (start here)'")
    _e=[d for d in _ISO_DATE_RX.findall(m_sub.group(1))if _is_valid_iso_date(d)]
    if not _e:return(None,[],f"line {lineno}: undated '###' subheading in '## Next session (start here)': {stripped[:80]!r}")
+   if len(set(_e))>1:return(None,[],f"line {lineno}: ambiguous multiple dates {_e} in '###' subheading: {stripped[:80]!r}")
    style='subheading'
    if cur_date is not None:blocks.append((cur_date,cur_lines))
    cur_date=_e[0];cur_lines=[ln];continue
@@ -76,6 +77,8 @@ def _parse_start_here_blocks(body_lines,base_lineno):
    d_str=_d.group(1)
    if not _is_valid_iso_date(d_str):return(None,[],f'line {lineno}: invalid ISO date {d_str!r}')
    if style=='subheading':assert cur_date is not None;cur_lines.append(ln);continue
+   _eb=[d for d in _ISO_DATE_RX.findall(stripped)if _is_valid_iso_date(d)]
+   if len(set(_eb))>1:return(None,[],f"line {lineno}: ambiguous multiple dates {_eb} in dated list item: {stripped[:80]!r}")
    style='bullet'
    if cur_date is not None:blocks.append((cur_date,cur_lines))
    cur_date=d_str;cur_lines=[ln];continue

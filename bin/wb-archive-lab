@@ -54,7 +54,7 @@ def _open_rel_regular_from_root_fd(root_fd,rel_path,expected_id):
    try:os.close(dfd)
    except OSError:pass
 def _stream_scan_and_optional_copy(root_fd,rel_path,expected_id,stage_root_fd=None):
- h=hashlib.sha256();_g=0;_k=b'';rfd=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(rfd).st_mode&73);_b=493 if _a else 420;wfd=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
+ h=hashlib.sha256();_g=0;_k=b'';_png_buf=None;rfd=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(rfd).st_mode&73);_b=493 if _a else 420;wfd=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
  try:
   if stage_root_fd is not None:
    _q=stage_root_fd
@@ -66,10 +66,17 @@ def _stream_scan_and_optional_copy(root_fd,rel_path,expected_id,stage_root_fd=No
   while True:
    _d=os.read(rfd,CHUNK_BYTES)
    if not _d:break
+   if _g==0 and _d.startswith(b'\x89PNG\r\n\x1a\n'):_png_buf=bytearray()
+   if _png_buf is not None:
+    if len(_png_buf)+len(_d)>32*1024*1024:return(f'refused oversized PNG metadata scan (> 32 MiB) in {rel_path}','',_g,_a)
+    _png_buf.extend(_d)
    _n=_k+_d;_f,_k=wbconf.scan_stream_window_secrets(rel_path,_n,default_overlap=SECRET_OVERLAP_BYTES,max_token_bytes=MAX_STREAM_TOKEN_BYTES)
    if _f:return(_f,'',_g,_a)
    h.update(_d);_g+=len(_d)
    if wfd is not None:wbconf.write_all_bytes(wfd,_d)
+  if _png_buf is not None:
+   _pf=wbconf.scan_png_compressed_chunks_secrets(bytes(_png_buf),rel_path)
+   if _pf:return(_pf,'',_g,_a)
   if wfd is not None:os.fchmod(wfd,_b);os.fsync(wfd);os.close(wfd);wfd=None
   _h=h.hexdigest()
   if _q is not None:

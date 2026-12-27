@@ -95,12 +95,15 @@ def _rem_timeout(default_cap,deadline_mono):
  if deadline_mono is None:return default_cap
  a=deadline_mono-time.perf_counter()
  if a<=0.0:return None
- return max(0.005,min(default_cap,a))
+ return min(default_cap,a)
 MAX_MANIFEST_BLOB_BYTES=8*1024*1024;MAX_TOTAL_MANIFEST_BYTES=32*1024*1024
-def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob_bytes:int=MAX_MANIFEST_BLOB_BYTES,max_total_bytes:int=MAX_TOTAL_MANIFEST_BYTES,)->Optional[Dict[str,bytes]]:
+def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob_bytes:int=MAX_MANIFEST_BLOB_BYTES,max_total_bytes:int=MAX_TOTAL_MANIFEST_BYTES,deadline_mono:Optional[float]=None)->Optional[Dict[str,bytes]]:
  unique_oids=list(dict.fromkeys(oid for oid in blob_oids if oid))
  if not unique_oids:return{}
- eff_deadline=time.perf_counter()+max(0.05,timeout);proc:Optional[subprocess.Popen]=None;timed_out_flag=[False];watchdog:Optional[threading.Timer]=None
+ eff_deadline=time.perf_counter()+max(0.001,timeout)
+ if deadline_mono is not None:eff_deadline=min(eff_deadline,deadline_mono)
+ if time.perf_counter()>=eff_deadline:return None
+ proc:Optional[subprocess.Popen]=None;timed_out_flag=[False];watchdog:Optional[threading.Timer]=None
  try:
   proc=subprocess.Popen(["git","--no-replace-objects","-C",repo,"cat-file","--batch"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=_no_replace_env(),);assert proc.stdin is not None and proc.stdout is not None
   def _kill_on_deadline()->None:
@@ -108,7 +111,9 @@ def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob
    if proc is not None and proc.poll()is None:
     try:proc.kill()
     except OSError:pass
-  watchdog=threading.Timer(max(0.05,eff_deadline-time.perf_counter()),_kill_on_deadline);watchdog.daemon=True;watchdog.start();out:Dict[str,bytes]={};total_read=0
+  rem_w=eff_deadline-time.perf_counter()
+  if rem_w<=0.0:proc.kill();return None
+  watchdog=threading.Timer(rem_w,_kill_on_deadline);watchdog.daemon=True;watchdog.start();out:Dict[str,bytes]={};total_read=0
   for req_oid in unique_oids:
    if timed_out_flag[0]or time.perf_counter()>=eff_deadline:proc.kill();return None
    proc.stdin.write((req_oid+NL).encode("ascii"));proc.stdin.flush();hdr=proc.stdout.readline()
@@ -176,7 +181,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
  if b:
   ag=_rem_timeout(min(15.0,timeout),deadline_mono)
   if ag is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before reading manifest blobs']}
-  _y=_read_blobs_batched(repo,b,timeout=ag)
+  _y=_read_blobs_batched(repo,b,timeout=ag,deadline_mono=deadline_mono)
   if _y is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git cat-file --batch failed reading manifest blobs in {repo}']}
   f=_y
  pending_hash_checks=[]
@@ -188,6 +193,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
   except UnicodeDecodeError as exc:a.append(f"manifest '{tree_path}' is not valid UTF-8: {exc}");continue
   if v=='sha256sums':
    for lineno,ad in enumerate(z.splitlines(),1):
+    if deadline_mono is not None and(lineno&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing SHA256SUMS']}
     line=ad.rstrip('\r')
     if not line.strip()or line.lstrip().startswith('#'):continue
     m=SHA256_LINE_RX.match(line)
@@ -230,7 +236,8 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
      for idx,item in enumerate(x):g.append((f'{key_name}[{idx}]',item))
    if not _l:a.append(f"{tree_path}: JSON manifest must contain 'files' or 'assets' list");continue
    _h=False
-   for slot_label,item in g:
+   for idx_g,(slot_label,item)in enumerate(g):
+    if deadline_mono is not None and(idx_g&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing JSON manifest']}
     c=None;_m=False;expected_exec=None
     if isinstance(item,str):
      if _h:a.append(f'{tree_path} ({slot_label}): ARCHIVE_MANIFEST.json entry must be an object with sha256');continue
@@ -778,9 +785,9 @@ def _load_verified_admin_preserved_meta(repo,hooks_dir,wt_git_dir='',_registry_l
  c=str(a.get('installed_hooks_path')or '')
  if not c or os.path.realpath(c)!=os.path.realpath(hooks_dir):return None
  return a
-def install_repo_pre_push_hook(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None)->Dict[str,Any]:
+def install_repo_pre_push_hook(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None,force_admin_dispatcher:bool=False)->Dict[str,Any]:
  a=contextlib.nullcontext()if dry else _hold_repo_hooks_lock()
- with a:return _install_repo_pre_push_hook_locked(repo,pre_push_bin,dry=dry,ignore_global_dir=ignore_global_dir)
+ with a:return _install_repo_pre_push_hook_locked(repo,pre_push_bin,dry=dry,ignore_global_dir=ignore_global_dir,force_admin_dispatcher=force_admin_dispatcher)
 def _list_all_worktree_roots(rp,clean_env,fallback_top=''):
  a=[]
  if fallback_top:a.append(os.path.realpath(fallback_top))
@@ -796,7 +803,7 @@ def _list_all_worktree_roots(rp,clean_env,fallback_top=''):
       if e not in a:a.append(e)
   return(a,True)
  except(OSError,subprocess.SubprocessError):return(a,False)
-def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None)->Dict[str,Any]:
+def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None,force_admin_dispatcher:bool=False)->Dict[str,Any]:
  if any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError("refused pre-push binary path containing CR/LF/NUL control characters")
  rp=os.path.abspath(os.path.expanduser(str(repo)));common=wbconf.git_common_dir(rp)
  if not common:raise RuntimeError(f"not a Git repository: {repo}")
@@ -834,7 +841,8 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
   mdoc=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=wt_git_dir)
   if(isinstance(mdoc,dict)and isinstance(mdoc.get("external_source_hooks_dir"),str)and mdoc["external_source_hooks_dir"]and mdoc.get("config_scope")in(None,cfg_scope)):existing_ext_src=mdoc["external_source_hooks_dir"]
  inherited_global=bool(not existing_ext_src and is_inherited_global_hooks_dir(rp,hooks_dir))
- use_native_ext=bool(inherited_global or(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS))))
+ force_ext=bool(force_admin_dispatcher and not existing_ext_src and real_hd!=os.path.realpath(expected_ext_hooks_dir))
+ use_native_ext=bool(inherited_global or force_ext or(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS))))
  if not in_worktree and not existing_ext_src and not use_native_ext:
   was_managed=_is_our_managed_hook(hooks_dir/"pre-push");info=install_pre_push_hook_at(hooks_dir,pre_push_bin,dry=dry)
   if not dry and not inherited_global:

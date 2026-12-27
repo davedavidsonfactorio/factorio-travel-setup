@@ -1988,15 +1988,31 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='',
   except OSError:pass
 
 
-def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None):
+_DISPOSITION_RX = re.compile(r'\b(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\b', re.IGNORECASE)
+
+def _extract_r1_major_blocker_count(review_text: str) -> int:
+ in_sev = False; cnt = 0
+ for raw_ln in (review_text or '').splitlines():
+  s = raw_ln.strip()
+  if not s: continue
+  if re.match(r'^#{1,4}\s*(?:blocker|major)s?\b', s, re.IGNORECASE): in_sev = True; continue
+  if re.match(r'^#{1,4}\s*(?:minor|nit|note|reviewer|verdict)\b', s, re.IGNORECASE): in_sev = False; continue
+  if re.match(r'^(?:[-*]|\d+\.)\s+\*{0,2}(?:blocker|major)\b', s, re.IGNORECASE): cnt += 1; continue
+  if in_sev and re.match(r'^(?:[-*]|\d+\.)\s+\S', s) and not re.match(r'^(?:[-*]|\d+\.)\s*none\b', s, re.IGNORECASE): cnt += 1
+ return cnt
+
+def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None,goal='',series_id=''):
  if was_truncated or not notes_path:return False
  if kind=='code' and(not common_dir or not base_oid or(not target_commit_oid)or(base_oid==target_commit_oid)or(not target_tree_oid)):return False
  b=os.path.expanduser(notes_path)
  if os.path.islink(b)or not os.path.isfile(b):return False
  try:
   with open(b,encoding='utf-8',errors='replace')as l:
-   if not l.read(8192).strip():return False
+   notes_txt=l.read(65536)
+   if not notes_txt.strip():return False
  except OSError:return False
+ disp_hits=len(_DISPOSITION_RX.findall(notes_txt))
+ if disp_hits<1:return False
  m=now if now is not None else time.time()
  try:n=wbconf.state_dir('cross-review')
  except OSError:return False
@@ -2007,6 +2023,10 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
  except(OSError,ValueError):return False
  if not isinstance(doc,dict):return False
  if doc.get('round')!=1 or doc.get('opposite_family_ok')is not True or doc.get('valid_review')is not True or(doc.get('kind')!=kind)or(doc.get('was_truncated')is True):return False
+ rec_ser=str(doc.get('series_id')or '');req_ser=str(series_id or '')
+ if(rec_ser or req_ser)and rec_ser!=req_ser:return False
+ req_disp=int(doc.get('finding_count')or 0)
+ if req_disp>1 and disp_hits<req_disp:return False
  try:q=float(doc.get('ts')or 0.0)
  except(TypeError,ValueError):return False
  if not 0.0<=m-q<=max(60.0,float(ttl_minutes)*60.0):return False
@@ -2025,6 +2045,8 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
   if s!=e:return False
   if not repo or not _is_commit_ancestor(repo,a,target_commit_oid):return False
   if a!=target_commit_oid:
+   rec_goal=str(doc.get('goal')or '').strip();req_goal=str(goal or '').strip()
+   if rec_goal and req_goal and rec_goal!=req_goal:return False
    r1_paths=_changed_paths_for_range(repo,base_oid,a);delta_paths=_changed_paths_for_range(repo,a,target_commit_oid)
    if r1_paths is None or delta_paths is None:return False
    new_delta_paths=[dp for dp in delta_paths if dp not in r1_paths]
@@ -2090,6 +2112,8 @@ def write_marker(
     valid_review: bool = True,
     preserve_existing_tree_auth: bool = False,
     visual_items=None,
+    goal: str = "",
+    series_id: str = "",
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2132,6 +2156,9 @@ def write_marker(
         "target_tree_oid": target_tree_oid if kind == "code" else "",
         "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
         "visual_attachments": _norm_visual_items(visual_items),
+        "goal": str(goal or "").strip(),
+        "series_id": str(series_id or "").strip(),
+        "finding_count": _extract_r1_major_blocker_count(review_text) if int(round_num) == 1 else 0,
     }
     try:
         state = wbconf.state_dir("cross-review")
@@ -2206,6 +2233,7 @@ def main(argv: List[str]) -> int:
     ap = argparse.ArgumentParser(description="Cross-family parallel second-opinion review via personal Antigravity/Codex (or Claude/Gemini) CLIs.")
     ap.add_argument("--kind", choices=("plan", "code", "doc", "visual"), default=None)
     ap.add_argument("--goal", default=None, help="What was asked and its constraints")
+    ap.add_argument("--series", default="", help="Optional review-series identifier binding Round 1 and Round 2")
     ap.add_argument("--file", action="append", default=[], help="File to review (repeatable)")
     ap.add_argument("--image", action="append", default=[], help="Candidate image for --kind visual (repeatable)")
     ap.add_argument("--ref", action="append", default=[], help="Reference image for --kind visual (repeatable)")
@@ -2412,6 +2440,8 @@ def main(argv: List[str]) -> int:
                 target_tree_oid=target_tree_oid,
                 was_truncated=was_truncated,
                 visual_items=visual_items_meta,
+                goal=args.goal or "",
+                series_id=args.series or "",
             )
         )
         verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
@@ -2451,6 +2481,8 @@ def main(argv: List[str]) -> int:
                 valid_review=all_valid_review,
                 preserve_existing_tree_auth=keep_tree_auth,
                 visual_items=visual_items_meta,
+                goal=args.goal or "",
+                series_id=args.series or "",
             )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
