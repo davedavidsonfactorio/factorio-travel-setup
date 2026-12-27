@@ -487,10 +487,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
      if not cd:
       if _stage_identity_intact():c=False
       raise RuntimeError(f"atomic RENAME_EXCHANGE failed for non-empty overwrite (errno={bb}: {os.strerror(bb)}); " "existing archive left completely untouched")
-     a8=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False);ay=os.stat(d,dir_fd=b,follow_symlinks=False)
-     x=not stat.S_ISLNK(a8.st_mode)and stat.S_ISDIR(a8.st_mode)and(a8.st_dev,a8.st_ino)==h
-     ai=not stat.S_ISLNK(ay.st_mode)and stat.S_ISDIR(ay.st_mode)and(ay.st_dev,ay.st_ino)==orig_stage_id
-     ac=False
+     a8=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False);ay=os.stat(d,dir_fd=b,follow_symlinks=False);x=not stat.S_ISLNK(a8.st_mode)and stat.S_ISDIR(a8.st_mode)and(a8.st_dev,a8.st_ino)==h;ai=not stat.S_ISLNK(ay.st_mode)and stat.S_ISDIR(ay.st_mode)and(ay.st_dev,ay.st_ino)==orig_stage_id;ac=False
      if ai:
       av=_open_dir_nofollow(d,parent_fd=b)
       try:ac=(_snapshot_existing_dir_inventory(av)==f)
@@ -502,8 +499,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
        c5,_=_linux_rename_exchange(stage_dir,d,dst_dir_fd=b,src_dir_fd=stage_parent_fd)
        if c5:
         try:
-         af=os.stat(d,dir_fd=b,follow_symlinks=False)
-         a2=not stat.S_ISLNK(af.st_mode)and stat.S_ISDIR(af.st_mode)and(af.st_dev,af.st_ino)==h
+         af=os.stat(d,dir_fd=b,follow_symlinks=False);a2=not stat.S_ISLNK(af.st_mode)and stat.S_ISDIR(af.st_mode)and(af.st_dev,af.st_ino)==h
         except OSError:a2=False
       if not a2:
        c6=f".{d}.wb-quarantine-{os.getpid()}-{int(time.time()*1000000)}"
@@ -534,8 +530,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
      bf=[0];az={}
      if(bc.st_dev,bc.st_ino)==h and _rmtree_dirfd_verified(stage_parent_fd,stage_leaf,h,pinned_dir_fd=j,expected_inv=n,removed_counter=bf,quarantine_info=az):c=False
      elif bf[0]>0 or az.get("moved",0)>0:
-      c3=az.get("quarantine_path");ce=(f" and quarantine {stage_base/c3}" if c3 else "")
-      print(f"wb-archive-lab: warning: published new archive to {e}, " f"but halted displaced-archive cleanup after partial/quarantined verification ({bf[0]} deleted, {az.get('moved',0)} moved to quarantine); remaining recovery contents retained at {stage_dir}{ce}",file=sys.stderr,)
+      c3=az.get("quarantine_path");ce=(f" and quarantine {stage_base/c3}" if c3 else "");print(f"wb-archive-lab: warning: published new archive to {e}, " f"but halted displaced-archive cleanup after partial/quarantined verification ({bf[0]} deleted, {az.get('moved',0)} moved to quarantine); remaining recovery contents retained at {stage_dir}{ce}",file=sys.stderr,)
      else:print(f"wb-archive-lab: warning: published new archive to {e}, " f"but retained displaced archive untouched at {stage_dir} (cleanup identity or inventory mismatch)",file=sys.stderr,)
    else:
     try:os.stat(d,dir_fd=b,follow_symlinks=False);raise _ConcurrentMutationError(f"destination appeared concurrently during staging: {e}")
