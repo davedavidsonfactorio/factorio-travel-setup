@@ -1260,27 +1260,15 @@ def cmd_uninstall(_args) -> int:
         fp = Path(f)
         if fp.is_symlink():
             cur_fl = os.readlink(fp)
-            if file_links_map is not None:
-                if file_links_map.get(str(fp)) == cur_fl:
-                    fp.unlink()
-                else:
-                    print(f"WARN: retaining modified/unmanaged file symlink {fp} -> {cur_fl}", file=sys.stderr)
-            elif os.path.realpath(fp).startswith(os.path.realpath(REPO) + os.sep):
-                fp.unlink()
-            else:
-                print(f"WARN: retaining unmanaged file symlink {fp} -> {cur_fl}", file=sys.stderr)
+            if (file_links_map.get(str(fp)) == cur_fl) if file_links_map is not None else os.path.realpath(fp).startswith(os.path.realpath(REPO) + os.sep): fp.unlink()
+            else: print(f"WARN: retaining modified/unmanaged file symlink {fp} -> {cur_fl}", file=sys.stderr)
         elif fp.is_file():
             got_fsha = hashlib.sha256(fp.read_bytes()).hexdigest()
             if file_digests_map is not None:
-                if file_digests_map.get(str(fp)) == got_fsha:
-                    fp.unlink()
-                else:
-                    print(f"WARN: retaining modified file {fp}", file=sys.stderr)
-            elif fp.parent == p["bin"] and got_fsha != _KNOWN_LEGACY_BIN_SHAS.get(fp.name):
-                print(f"WARN: retaining modified legacy executable {fp}", file=sys.stderr)
-            else:
-                fp.unlink()
-
+                if file_digests_map.get(str(fp)) == got_fsha: fp.unlink()
+                else: print(f"WARN: retaining modified file {fp}", file=sys.stderr)
+            elif fp.parent == p["bin"] and got_fsha != _KNOWN_LEGACY_BIN_SHAS.get(fp.name): print(f"WARN: retaining modified legacy executable {fp}", file=sys.stderr)
+            else: fp.unlink()
     skill_files_map = manifest.get("skill_files") if isinstance(manifest.get("skill_files"), dict) else {}
     skill_links_map = manifest.get("skill_links") if isinstance(manifest.get("skill_links"), dict) else None
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -1289,42 +1277,25 @@ def cmd_uninstall(_args) -> int:
         if sp.is_symlink():
             cur_lnk = os.readlink(sp)
             if skill_links_map is not None:
-                if skill_links_map.get(str(sp)) == cur_lnk:
-                    sp.unlink()
-                else:
-                    print(f"WARN: retaining modified/unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
-            else:
-                rp_lnk = os.path.realpath(sp)
-                if rp_lnk.startswith(os.path.realpath(REPO) + os.sep) or rp_lnk.startswith(os.path.realpath(lab_dir(cfg)) + os.sep):
-                    sp.unlink()
-                else:
-                    print(f"WARN: retaining unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
+                if skill_links_map.get(str(sp)) == cur_lnk: sp.unlink()
+                else: print(f"WARN: retaining modified/unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
+            elif os.path.realpath(sp).startswith(os.path.realpath(REPO) + os.sep) or os.path.realpath(sp).startswith(os.path.realpath(lab_dir(cfg)) + os.sep): sp.unlink()
+            else: print(f"WARN: retaining unmanaged skill symlink {sp} -> {cur_lnk}", file=sys.stderr)
         elif sp.is_dir():
             rec_map = skill_files_map.get(str(sp))
-            if not isinstance(rec_map, dict):
-                print(f"WARN: retaining skill directory {sp} without recorded file digests in install-state.json", file=sys.stderr)
-                continue
+            if not isinstance(rec_map, dict): print(f"WARN: retaining skill directory {sp} without recorded file digests in install-state.json", file=sys.stderr); continue
+            try: root_fd = os.open(str(sp), dir_flags)
+            except OSError: continue
             try:
-                root_fd = os.open(str(sp), dir_flags)
-            except OSError:
-                continue
-            try:
-                prune_rels: Set[str] = set()
+                prune_rels = set()
                 for rel_posix, exp_sha in sorted(rec_map.items()):
                     segs = [seg for seg in str(rel_posix).split("/") if seg and seg not in (".", "..")]
-                    if not segs or not isinstance(exp_sha, str) or len(exp_sha) != 64:
-                        continue
-                    opened_fds: List[int] = []
-                    cur_fd = root_fd
-                    ok_anc = True
+                    if not segs or not isinstance(exp_sha, str) or len(exp_sha) != 64: continue
+                    opened_fds = []; cur_fd = root_fd; ok_anc = True
                     try:
                         for idx_s, seg in enumerate(segs[:-1]):
-                            nfd = os.open(seg, dir_flags, dir_fd=cur_fd)
-                            opened_fds.append(nfd)
-                            cur_fd = nfd
-                            prune_rels.add("/".join(segs[: idx_s + 1]))
-                    except OSError:
-                        ok_anc = False
+                            nfd = os.open(seg, dir_flags, dir_fd=cur_fd); opened_fds.append(nfd); cur_fd = nfd; prune_rels.add("/".join(segs[: idx_s + 1]))
+                    except OSError: ok_anc = False
                     try:
                         if ok_anc:
                             leaf_n = segs[-1]
@@ -1336,33 +1307,21 @@ def cmd_uninstall(_args) -> int:
                                         h_lf = hashlib.sha256()
                                         while True:
                                             b_lf = os.read(lfd, 65536)
-                                            if not b_lf:
-                                                break
+                                            if not b_lf: break
                                             h_lf.update(b_lf)
                                         got_sha = h_lf.hexdigest()
-                                    finally:
-                                        os.close(lfd)
-                                    if got_sha == exp_sha:
-                                        os.unlink(leaf_n, dir_fd=cur_fd)
-                                    else:
-                                        print(f"WARN: retaining modified skill file {sp / rel_posix}", file=sys.stderr)
-                            except OSError:
-                                pass
+                                    finally: os.close(lfd)
+                                    if got_sha == exp_sha: os.unlink(leaf_n, dir_fd=cur_fd)
+                                    else: print(f"WARN: retaining modified skill file {sp / rel_posix}", file=sys.stderr)
+                            except OSError: pass
                     finally:
-                        for ofd in reversed(opened_fds):
-                            os.close(ofd)
+                        for ofd in reversed(opened_fds): os.close(ofd)
                 for prel in sorted(prune_rels, key=lambda x: x.count("/"), reverse=True):
-                    psegs = prel.split("/")
-                    opened_p: List[int] = []
-                    p_fd = root_fd
+                    psegs = prel.split("/"); opened_p = []; p_fd = root_fd
                     try:
-                        for pseg in psegs[:-1]:
-                            nfd = os.open(pseg, dir_flags, dir_fd=p_fd)
-                            opened_p.append(nfd)
-                            p_fd = nfd
+                        for pseg in psegs[:-1]: nfd = os.open(pseg, dir_flags, dir_fd=p_fd); opened_p.append(nfd); p_fd = nfd
                         os.rmdir(psegs[-1], dir_fd=p_fd)
-                    except OSError:
-                        pass
+                    except OSError: pass
                     finally:
                         for ofd in reversed(opened_p):
                             os.close(ofd)
