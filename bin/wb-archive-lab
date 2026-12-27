@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 from __future__ import annotations;import argparse;import ctypes;import hashlib;import json;import os;import platform;import re;import shutil;import stat;import sys;import tempfile;import time;from pathlib import Path;from typing import Any,Callable,Dict,List,Optional,Tuple
 for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),):
- if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)
+ if os.path.isdir(p):
+  if p in sys.path:sys.path.remove(p)
+  sys.path.insert(0,p)
 import wbclean;import wbconf;import wbverify;EXCLUDED_DIRS={"target","node_modules","__pycache__",".venv"};EXCLUDED_SUFFIXES=(".exr",".npy",".blend1",".tmp");SECRET_OVERLAP_BYTES=16384;MAX_STREAM_TOKEN_BYTES=262144;CHUNK_BYTES=1024*1024;_B64_DOT_BYTES=frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
 def _has_symlink_ancestor(path:Path)->bool:
  cur=Path(os.path.abspath(str(path)))
@@ -231,7 +233,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
  except OSError:return False
 class _SecretRefusedError(Exception):pass
 class _ConcurrentMutationError(Exception):pass
-def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_before_publish_hook:Optional[Callable[[],None]]=None,_during_final_recheck_hook:Optional[Callable[[],None]]=None,_before_cleanup_hook:Optional[Callable[[],None]]=None,)->int:
+def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_before_publish_hook:Optional[Callable[[],None]]=None,_during_final_recheck_hook:Optional[Callable[[],None]]=None,_before_exchange_hook:Optional[Callable[[],None]]=None,_before_cleanup_hook:Optional[Callable[[],None]]=None,)->int:
  ap=argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/.");ap.add_argument("src",help="Source lab directory");ap.add_argument("dest",help="Destination archive directory (inside VAULT_DIR/Plans unless --allow-dest)");ap.add_argument("--dry-run",action="store_true",help="Validate, scrub secrets, and preview without writing");ap.add_argument("--overwrite",action="store_true",help="Allow replacing an existing non-empty destination");ap.add_argument("--allow-dest",action="store_true",help="Allow destination outside VAULT_DIR/Plans");args=ap.parse_args(argv);cfg=wbconf.load();vault_dir=os.path.expanduser(os.environ.get("VAULT_DIR")or cfg["vault_dir"]);plans_real=os.path.realpath(os.path.join(vault_dir,"Plans"));src_raw=Path(os.path.expanduser(args.src))
  if src_raw.is_symlink()or _has_symlink_ancestor(src_raw):print(f"wb-archive-lab: refused symlinked source path: {args.src}",file=sys.stderr);return 2
  if not src_raw.is_dir():print(f"wb-archive-lab: source directory not found: {args.src}",file=sys.stderr);return 2
@@ -434,15 +436,16 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
     else:
      assert orig_stage_id is not None and orig_leaf_id is not None;displaced_dir_fd=_open_dir_nofollow(leaf_name,parent_fd=dest_parent_fd);disp_init_st=os.fstat(displaced_dir_fd)
      if(disp_init_st.st_dev,disp_init_st.st_ino)!=orig_leaf_id:raise _ConcurrentMutationError(f"destination directory replaced concurrently right before exchange: {dest_p}")
+     if _before_exchange_hook is not None:_before_exchange_hook()
      preserve_stage_on_err=True;ex_ok,ex_errno=_linux_rename_exchange(stage_dir,leaf_name,dst_dir_fd=dest_parent_fd,src_dir_fd=stage_parent_fd,)
      if not ex_ok:
       if _stage_identity_intact():preserve_stage_on_err=False
       raise RuntimeError(f"atomic RENAME_EXCHANGE failed for non-empty overwrite (errno={ex_errno}: {os.strerror(ex_errno)}); " "existing archive left completely untouched")
-     swapped_st=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False)
-     if(swapped_st.st_dev,swapped_st.st_ino)!=orig_leaf_id:
+     swapped_st=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False);pub_st=os.stat(leaf_name,dir_fd=dest_parent_fd,follow_symlinks=False)
+     if stat.S_ISLNK(swapped_st.st_mode)or not stat.S_ISDIR(swapped_st.st_mode)or(swapped_st.st_dev,swapped_st.st_ino)!=orig_leaf_id or stat.S_ISLNK(pub_st.st_mode)or not stat.S_ISDIR(pub_st.st_mode)or(pub_st.st_dev,pub_st.st_ino)!=orig_stage_id:
       try:os.fsync(dest_parent_fd);os.fsync(stage_parent_fd)
       except OSError:pass
-      raise _ConcurrentMutationError(f"destination directory replaced concurrently at exchange boundary; " f"preserved displaced directory for recovery at {stage_dir} and current destination at {dest_p}")
+      raise _ConcurrentMutationError(f"directory replaced concurrently at RENAME_EXCHANGE boundary; preserved both directories for recovery ({stage_dir} and {dest_p})")
      if pre_overwrite_inv is not None:
       post_exch_inv=_snapshot_existing_dir_inventory(displaced_dir_fd)
       if post_exch_inv!=pre_overwrite_inv:os.fsync(dest_parent_fd);os.fsync(stage_parent_fd);raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during staging; " f"displaced archive preserved for recovery at {stage_dir}")

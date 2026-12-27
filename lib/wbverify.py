@@ -765,20 +765,21 @@ def _load_verified_admin_preserved_meta(repo:str|Path,hooks_dir:Path,wt_git_dir:
 def install_repo_pre_push_hook(repo:str|Path,pre_push_bin:str,dry:bool=False)->Dict[str,Any]:
  outer_lock=contextlib.nullcontext()if dry else _hold_repo_hooks_lock()
  with outer_lock:return _install_repo_pre_push_hook_locked(repo,pre_push_bin,dry=dry)
-def _list_all_worktree_roots(rp:str,clean_env:Dict[str,str],fallback_top:str="")->List[str]:
+def _list_all_worktree_roots(rp:str,clean_env:Dict[str,str],fallback_top:str="")->Tuple[List[str],bool]:
  roots:List[str]=[]
  if fallback_top:roots.append(os.path.realpath(fallback_top))
  try:
   r_wt=subprocess.run(["git","-C",rp,"worktree","list","--porcelain","-z"],capture_output=True,text=False,env=clean_env,timeout=5,)
-  if r_wt.returncode==0 and r_wt.stdout:
+  if r_wt.returncode!=0:return roots,False
+  if r_wt.stdout:
    for tok in r_wt.stdout.split(b"\x00"):
     if tok.startswith(b"worktree "):
      wt_p=tok[len(b"worktree "):].decode("utf-8",errors="surrogateescape")
      if wt_p:
       real_w=os.path.realpath(wt_p)
       if real_w not in roots:roots.append(real_w)
- except(OSError,subprocess.SubprocessError):pass
- return roots
+  return roots,True
+ except(OSError,subprocess.SubprocessError):return roots,False
 def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False)->Dict[str,Any]:
  if any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError("refused pre-push binary path containing CR/LF/NUL control characters")
  rp=os.path.abspath(os.path.expanduser(str(repo)));common=wbconf.git_common_dir(rp)
@@ -806,7 +807,9 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
  wt_git_dir=_resolve_repo_worktree_gitdir(rp,clean_env)if cfg_scope=="--worktree" else "";admin_dir=Path(wt_git_dir)if wt_git_dir else Path(real_cd);expected_ext_hooks_dir=admin_dir/"wb-hooks"
  if admin_dir.is_symlink()or expected_ext_hooks_dir.is_symlink():raise RuntimeError(f"refused symlinked Git hooks dispatcher path: {expected_ext_hooks_dir}")
  if os.path.lexists(expected_ext_hooks_dir)and not expected_ext_hooks_dir.is_dir():raise RuntimeError(f"refused non-directory Git hooks dispatcher path: {expected_ext_hooks_dir}")
- all_wt_roots=_list_all_worktree_roots(rp,clean_env,fallback_top=real_top);in_git_admin=(real_hd==real_cd or real_hd.startswith(real_cd+os.sep)or bool(wt_git_dir and(real_hd==os.path.realpath(wt_git_dir)or real_hd.startswith(os.path.realpath(wt_git_dir)+os.sep))));in_worktree=bool(not in_git_admin and any(real_hd==wtr or real_hd.startswith(wtr+os.sep)for wtr in all_wt_roots));existing_ext_src=""
+ all_wt_roots,wt_enum_ok=_list_all_worktree_roots(rp,clean_env,fallback_top=real_top);in_git_admin=(real_hd==real_cd or real_hd.startswith(real_cd+os.sep)or bool(wt_git_dir and(real_hd==os.path.realpath(wt_git_dir)or real_hd.startswith(os.path.realpath(wt_git_dir)+os.sep))))
+ if not in_git_admin and not wt_enum_ok:raise RuntimeError(f"cannot enumerate linked Git worktrees in {rp} to classify core.hooksPath ({hooks_dir}); refusing non-admin hook modification")
+ in_worktree=bool(not in_git_admin and any(real_hd==wtr or real_hd.startswith(wtr+os.sep)for wtr in all_wt_roots));existing_ext_src=""
  if not in_worktree and real_hd==os.path.realpath(expected_ext_hooks_dir)and not hooks_dir.is_symlink():
   mdoc=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=wt_git_dir)
   if(isinstance(mdoc,dict)and isinstance(mdoc.get("external_source_hooks_dir"),str)and mdoc["external_source_hooks_dir"]and mdoc.get("config_scope")in(None,cfg_scope)):existing_ext_src=mdoc["external_source_hooks_dir"]
@@ -1653,7 +1656,7 @@ def _invoke_chained_hook_preserving_basename(ch:Path,hook_cli_args:List[str],std
   if etoks:prog_base=os.path.basename(etoks[0]);prefix_argv=[interp,"-S",*etoks]if len(etoks)>1 else[interp,etoks[0]]
  if prog_base in("sh","dash","bash","zsh","ksh","ash"):return subprocess.run([*prefix_argv,"-c",sh_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  if prog_base=="python" or prog_base.startswith("python3"):
-  py_boot='import os,sys;p=os.environ.pop("WB_CHAINED_HOOK_PATH");sys.argv=sys.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;sys.path[:]=[x for x in sys.path if x not in cw];getattr(sys.flags,"safe_path",0)or sys.path.insert(0,os.path.dirname(os.path.realpath(p)));g={"__name__":"__main__","__file__":sys.argv[0],"__package__":None};exec(compile(open(p,"rb").read(),sys.argv[0],"exec"),g)';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
+  py_boot='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(os.path.realpath(p)));_f=_s.argv[0];_c=compile(open(p,"rb").read(),_f,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_d.clear();_d.update({"__name__":"__main__","__file__":_f,"__package__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  if prog_base=="perl":
   pl_boot='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*prefix_argv,"-e",pl_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode

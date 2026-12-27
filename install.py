@@ -1024,6 +1024,9 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
                 systemd_installed.append(str(dst))
             if not args.dry_run and shutil.which("systemctl"):
+                if isinstance(journal, dict):
+                    journal["systemd_activated"] = True
+                _append_journal_wal({"op": "systemd_activate"}, fsync_disk=True)
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
                 subprocess.run(
                     ["systemctl", "--user", "enable", "--now", "vault-backup.timer", "wb-clean.timer"],
@@ -1413,7 +1416,8 @@ def _snapshot_systemd_timers(enable_systemd:bool) ->Dict[str,Tuple[Any, ...]]:
   r_en=subprocess.run(['systemctl','--user','is-enabled',unit],capture_output=True,text=True)
   r_ac=subprocess.run(['systemctl','--user','is-active',unit],capture_output=True,text=True)
   err_l= ((r_en.stderr or '') +' '+ (r_ac.stderr or '')).lower()
-  if r_en.returncode<0 or r_ac.returncode<0 or 'connect to bus' in err_l or 'not been booted with systemd' in err_l:knd='indeterminate'
+  if r_en.returncode<0 or r_ac.returncode<0 or 'connect to bus' in err_l or 'not been booted with systemd' in err_l:
+   raise RuntimeError(f'systemd --user bus unavailable while snapshotting {unit}; aborting before --systemd installation')
   elif(not pre_ex)and r_en.returncode!=0 and(r_ac.returncode!=0):knd='absent'
   else:knd='present'
   states[unit] = (r_en.returncode==0,r_ac.returncode==0,knd)
@@ -1544,10 +1548,37 @@ def _restore_single_path(path:Path,snap:dict,post_snap:Optional[dict]=None,has_p
    os.chmod(path,snap['mode'])
   except OSError:pass
 
+def _validate_decoded_snap_tree(snap:dict) ->None:
+ if not isinstance(snap,dict):raise ValueError('snapshot node must be a dict')
+ k=snap.get('kind')
+ if k=='absent':return
+ if k=='symlink':
+  if not isinstance(snap.get('link'),str)or not snap['link']:raise ValueError('invalid symlink snapshot')
+  return
+ if k=='file':
+  m=snap.get('mode')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(snap.get('bytes'),(bytes,bytearray)):raise ValueError('invalid file snapshot')
+  return
+ if k=='dir':
+  m=snap.get('mode');ents=snap.get('entries')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(ents,list):raise ValueError('invalid dir snapshot')
+  for item in ents:
+   if not isinstance(item,(list,tuple))or len(item)!=2 or not isinstance(item[0],str)or not item[0]or '/' in item[0]or item[0]in('.','..'):raise ValueError('invalid dir entry in snapshot')
+   _validate_decoded_snap_tree(item[1])
+  return
+ raise ValueError(f'unknown snapshot kind: {k!r}')
+
 def restore_managed_inventory(snapshot,journal:dict|None=None,post_snapshot:dict|None=None) ->bool:
  if isinstance(snapshot,list):
+  for _p,sn in snapshot:_validate_decoded_snap_tree(sn)
   for path,snap in snapshot:_restore_single_path(Path(path),snap)
   return True
+ if not isinstance(snapshot,dict)or not isinstance(snapshot.get('managed'),list):raise ValueError('invalid managed inventory snapshot')
+ for _p,sn in snapshot.get('managed')or[]:_validate_decoded_snap_tree(sn)
+ if isinstance(post_snapshot,dict):
+  for _p,sn in post_snapshot.get('managed')or[]:_validate_decoded_snap_tree(sn)
+ if isinstance(journal,dict)and isinstance(journal.get('post_states'),dict):
+  for sn in journal['post_states'].values():_validate_decoded_snap_tree(sn)
  failed_preserved:List[list] = []
  for p_entry in reversed((journal or{}).get('preserved_repos')or[]if isinstance(journal,dict)else[]):
   if isinstance(p_entry, (list,tuple))and len(p_entry) >=3:
@@ -1575,7 +1606,7 @@ def restore_managed_inventory(snapshot,journal:dict|None=None,post_snapshot:dict
     if r_un.returncode not in(0,5)or r_ver.returncode not in(0,1)or(rem_hp and os.path.realpath(rem_hp)==os.path.realpath(managed_gh)):gh_cleanup_failed=True
   except(OSError,subprocess.SubprocessError):gh_cleanup_failed=True
   if gh_cleanup_failed:print(f'ERROR: rollback failed unsetting global core.hooksPath in {gcfg}; retaining managed git-hooks and recovery bundle for retry.',file=sys.stderr)
- sys_timers=snapshot.get('systemd_timers')or{};pre_timers_ok=_pre_stop_systemd_timers(sys_timers);ret_list:List[str]=[]
+ sys_activated=bool(isinstance(journal,dict)and journal.get('systemd_activated'));sys_timers=(snapshot.get('systemd_timers')or{})if sys_activated else{};pre_timers_ok=_pre_stop_systemd_timers(sys_timers)if sys_activated else True;ret_list:List[str]=[]
  if failed_preserved or gh_cleanup_failed:ret_list.extend([os.path.abspath(str(ip['bin']/'wb-git-pre-push')),os.path.abspath(str(ip['bin']/'wb-verify')),os.path.abspath(str(ip['lib'])),os.path.abspath(str(Path(wbconf.state_dir('git-hooks'))))])
  if gh_cleanup_failed:ret_list.append(os.path.abspath(str(managed_gh)))
  if not pre_timers_ok:ret_list.append(os.path.abspath(str(ip['systemd_user'])))
@@ -1617,11 +1648,12 @@ def restore_managed_inventory(snapshot,journal:dict|None=None,post_snapshot:dict
    try:
     dp_obj.rmdir()
    except OSError:pass
- timers_ok=_restore_systemd_timers(sys_timers,pre_ok=pre_timers_ok)
+ timers_ok=_restore_systemd_timers(sys_timers,pre_ok=pre_timers_ok)if sys_activated else True
  if not timers_ok:print('ERROR: rollback failed restoring systemd user timer states; retaining recovery bundle for retry.',file=sys.stderr)
  return len(failed_preserved)==0 and(not gh_cleanup_failed)and timers_ok
 
 def _encode_snap_json(snap:dict) ->dict:
+ _validate_decoded_snap_tree(snap)
  out= {'kind':snap['kind']}
  if snap['kind'] =='symlink':out['link'] =snap['link']
  elif snap['kind'] =='file':out['mode'] =snap['mode'];out['b64'] =base64.b64encode(snap['bytes']).decode('ascii')
@@ -1629,17 +1661,50 @@ def _encode_snap_json(snap:dict) ->dict:
  return out
 
 def _decode_snap_json(doc:dict) ->dict:
- kind=doc['kind']
- if kind=='symlink':return{'kind':'symlink','link':doc['link']}
- if kind=='file':return{'kind':'file','mode':int(doc['mode']),'bytes':base64.b64decode(doc['b64'].encode('ascii'))}
- if kind=='dir':return{'kind':'dir','mode':int(doc['mode']),'entries': [(n,_decode_snap_json(s))for n,s in doc['entries']]}
- return{'kind':'absent'}
+ import binascii as _ba
+ if not isinstance(doc,dict):raise ValueError('snapshot JSON entry must be an object')
+ kind=doc.get('kind')
+ if kind=='absent':return{'kind':'absent'}
+ if kind=='symlink':
+  lnk=doc.get('link')
+  if not isinstance(lnk,str)or not lnk:raise ValueError('symlink snapshot requires non-empty link')
+  return{'kind':'symlink','link':lnk}
+ if kind=='file':
+  m=doc.get('mode');b64=doc.get('b64')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(b64,str):raise ValueError('invalid file snapshot fields')
+  try:raw_b=base64.b64decode(b64.encode('ascii'),validate=True)
+  except(_ba.Error,UnicodeEncodeError)as exc:raise ValueError(f'invalid base64 in file snapshot: {exc}')from exc
+  return{'kind':'file','mode':int(m),'bytes':raw_b}
+ if kind=='dir':
+  m=doc.get('mode');ents=doc.get('entries')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(ents,list):raise ValueError('invalid dir snapshot fields')
+  out_e=[]
+  for pair in ents:
+   if not isinstance(pair,(list,tuple))or len(pair)!=2 or not isinstance(pair[0],str)or not pair[0]or '/' in pair[0]or pair[0]in('.','..'):raise ValueError('invalid dir snapshot child')
+   out_e.append((pair[0],_decode_snap_json(pair[1])))
+  return{'kind':'dir','mode':int(m),'entries':out_e}
+ raise ValueError(f'unknown snapshot kind: {kind!r}')
 
 def _serialize_inventory_json(inv:dict) ->dict:
  return{'managed': [[str(p),_encode_snap_json(s)]for p,s in inv.get('managed')or[]],'absent_seed_files': [str(p)for p in inv.get('absent_seed_files')or[]],'absent_dirs': [str(p)for p in inv.get('absent_dirs')or[]],'systemd_timers': {k:list(v)for k,v in(inv.get('systemd_timers')or{}).items()}}
 
 def _deserialize_inventory_json(doc:dict) ->dict:
- return{'managed': [(Path(p),_decode_snap_json(s))for p,s in doc.get('managed')or[]],'absent_seed_files': [Path(p)for p in doc.get('absent_seed_files')or[]],'absent_dirs': [Path(p)for p in doc.get('absent_dirs')or[]],'systemd_timers': {k: (bool(v[0]),bool(v[1]),str(v[2])if len(v) >=3 else 'present')for k,v in(doc.get('systemd_timers')or{}).items()}}
+ if not isinstance(doc,dict)or not isinstance(doc.get('managed'),list):raise ValueError('inventory JSON requires managed list')
+ mgd_out=[]
+ for item in doc['managed']:
+  if not isinstance(item,(list,tuple))or len(item)!=2 or not isinstance(item[0],str)or not item[0]:raise ValueError('invalid managed entry')
+  mgd_out.append((Path(item[0]),_decode_snap_json(item[1])))
+ asf=doc.get('absent_seed_files')if 'absent_seed_files' in doc else[];adirs=doc.get('absent_dirs')if 'absent_dirs' in doc else[];st_raw=doc.get('systemd_timers')if 'systemd_timers' in doc else{}
+ if not isinstance(asf,list)or any(not isinstance(x,str)or not x for x in asf):raise ValueError('invalid absent_seed_files')
+ if not isinstance(adirs,list)or any(not isinstance(x,str)or not x for x in adirs):raise ValueError('invalid absent_dirs')
+ if not isinstance(st_raw,dict):raise ValueError('invalid systemd_timers')
+ st_out={}
+ for k,v in st_raw.items():
+  if not isinstance(k,str)or not isinstance(v,(list,tuple))or len(v)not in(2,3)or not isinstance(v[0],bool)or not isinstance(v[1],bool):raise ValueError('invalid systemd_timers entry')
+  knd_v=str(v[2])if len(v)==3 else 'present'
+  if knd_v not in('present','absent'):raise ValueError(f'invalid systemd timer state kind: {knd_v!r}')
+  st_out[k]=(v[0],v[1],knd_v)
+ return{'managed':mgd_out,'absent_seed_files':[Path(p)for p in asf],'absent_dirs':[Path(p)for p in adirs],'systemd_timers':st_out}
 
 def _private_tx_dir() ->Path:
  d=home() /'.cache'/'factorio-workbench'/'install-tx'
@@ -1685,7 +1750,7 @@ def _clear_pending_rollback_unlocked(tx_dir:Path,_step_hook=None) ->None:
  if bp.is_file()or bp.is_symlink():bp.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
 
 def _save_pending_rollback_bundle(tx_dir:Path,snapshot:dict,post_snapshot:Optional[dict],journal:dict,tx_id:str='',rollback_incomplete:bool=False,install_in_progress:bool=False) ->None:
- bp=tx_dir/'pending.json';enc_post_states= {os.path.abspath(str(k)):_encode_snap_json(v)for k,v in(journal.get('post_states')or{}).items()};doc= {'ts':time.time(),'home':os.path.realpath(str(home())),'repo_real':os.path.realpath(str(REPO)),'ppid':os.getppid(),'tx_id':tx_id or 'rollback-recovery','rollback_incomplete':bool(rollback_incomplete),'install_in_progress':bool(install_in_progress),'snapshot':_serialize_inventory_json(snapshot),'post_snapshot':_serialize_inventory_json(post_snapshot)if isinstance(post_snapshot,dict)else None,'journal': {'seeded_files': {os.path.abspath(str(k)):v for k,v in(journal.get('seeded_files')or{}).items()},'post_states':enc_post_states,'preserved_repos':list(journal.get('preserved_repos')or[]),'displaced_backups': {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(journal.get('displaced_backups')or{}).items()},'global_hookspath':list(journal.get('global_hookspath')or[])}};payload= (json.dumps(doc) +NL).encode('utf-8');tf=tempfile.NamedTemporaryFile(mode='wb',dir=str(tx_dir),prefix='.pending-',suffix='.tmp',delete=False);tmp_p=Path(tf.name)
+ bp=tx_dir/'pending.json';enc_post_states= {os.path.abspath(str(k)):_encode_snap_json(v)for k,v in(journal.get('post_states')or{}).items()};doc= {'ts':time.time(),'home':os.path.realpath(str(home())),'repo_real':os.path.realpath(str(REPO)),'ppid':os.getppid(),'tx_id':tx_id or 'rollback-recovery','rollback_incomplete':bool(rollback_incomplete),'install_in_progress':bool(install_in_progress),'snapshot':_serialize_inventory_json(snapshot),'post_snapshot':_serialize_inventory_json(post_snapshot)if isinstance(post_snapshot,dict)else None,'journal': {'seeded_files': {os.path.abspath(str(k)):v for k,v in(journal.get('seeded_files')or{}).items()},'post_states':enc_post_states,'preserved_repos':list(journal.get('preserved_repos')or[]),'displaced_backups': {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(journal.get('displaced_backups')or{}).items()},'global_hookspath':list(journal.get('global_hookspath')or[]),'systemd_activated':bool(journal.get('systemd_activated'))}};payload= (json.dumps(doc) +NL).encode('utf-8');tf=tempfile.NamedTemporaryFile(mode='wb',dir=str(tx_dir),prefix='.pending-',suffix='.tmp',delete=False);tmp_p=Path(tf.name)
  try:
   tf.close();os.chmod(tmp_p,384);fd=os.open(str(tmp_p),os.O_WRONLY|os.O_TRUNC)
   try:
@@ -1734,7 +1799,7 @@ def _peek_pending_rollback_unlocked(tx_dir:Path,req_tx_id:str='',read_only:bool=
  try:
   raw_j=doc.get('journal')or{}
   if not isinstance(raw_j,dict):raise ValueError('journal must be a dict')
-  dec_post_states= {k:_decode_snap_json(v)for k,v in(raw_j.get('post_states')or{}).items()};seeded_map=dict(raw_j.get('seeded_files')or{});pres_repos=list(raw_j.get('preserved_repos')or[]);displaced_map= {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(raw_j.get('displaced_backups')or{}).items()};gh_intent=list(raw_j.get('global_hookspath')or[]);deser_snap=_deserialize_inventory_json(doc['snapshot']);raw_ps=doc.get('post_snapshot');deser_ps=_deserialize_inventory_json(raw_ps)if isinstance(raw_ps,dict)else None
+  dec_post_states= {k:_decode_snap_json(v)for k,v in(raw_j.get('post_states')or{}).items()};seeded_map=dict(raw_j.get('seeded_files')or{});pres_repos=list(raw_j.get('preserved_repos')or[]);displaced_map= {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(raw_j.get('displaced_backups')or{}).items()};gh_intent=list(raw_j.get('global_hookspath')or[]);sys_act=bool(raw_j.get('systemd_activated'));deser_snap=_deserialize_inventory_json(doc['snapshot']);raw_ps=doc.get('post_snapshot');deser_ps=_deserialize_inventory_json(raw_ps)if isinstance(raw_ps,dict)else None
  except(KeyError,TypeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'damaged recovery snapshot in {bp}: {exc}')from exc
  if os.path.lexists(wal_p):
   if not wal_p.is_file():raise _CorruptRecoveryBundleError(f'non-regular recovery journal: {wal_p}')
@@ -1759,9 +1824,10 @@ def _peek_pending_rollback_unlocked(tx_dir:Path,req_tx_id:str='',read_only:bool=
     elif wop=='repo' and isinstance(wrec.get('entry'),list)and(len(wrec['entry']) >=3):
      if wrec['entry']not in pres_repos:pres_repos.append(wrec['entry'])
     elif wop=='global_hookspath' and isinstance(wrec.get('gitconfig'),str)and isinstance(wrec.get('hooks_dir'),str):gh_intent= [os.path.abspath(wrec['gitconfig']),os.path.abspath(wrec['hooks_dir'])]
+    elif wop=='systemd_activate':sys_act=True
     else:raise ValueError(f'unrecognized or malformed op {wop!r}')
    except(KeyError,TypeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'invalid journal entry at {wal_p}:{idx_w+1}: {exc}')from exc
- return{'tx_id':saved_tx,'repo_real':str(doc.get('repo_real')or ''),'rollback_incomplete':is_rb_inc,'install_in_progress':is_in_prog,'snapshot':deser_snap,'post_snapshot':deser_ps,'journal': {'seeded_files':seeded_map,'post_states':dec_post_states,'preserved_repos':pres_repos,'displaced_backups':displaced_map,'global_hookspath':gh_intent}}
+ return{'tx_id':saved_tx,'repo_real':str(doc.get('repo_real')or ''),'rollback_incomplete':is_rb_inc,'install_in_progress':is_in_prog,'snapshot':deser_snap,'post_snapshot':deser_ps,'journal': {'seeded_files':seeded_map,'post_states':dec_post_states,'preserved_repos':pres_repos,'displaced_backups':displaced_map,'global_hookspath':gh_intent,'systemd_activated':sys_act}}
 
 def _has_foreign_incomplete_recovery_unlocked(tx_dir:Path) ->Optional[str]:
  bp=tx_dir/'pending.json'
@@ -1791,7 +1857,10 @@ def run_install_with_rollback(args,_before_replace_hook=None) ->int:
    existing_tx=_peek_pending_rollback_unlocked(tx_dir,allow_any_tx=True,allow_foreign_repo=True)
   except _CorruptRecoveryBundleError as exc:print(f'ERROR: refusing install while recovery transaction is damaged/unreadable ({exc}).',file=sys.stderr);return 1
   if existing_tx is not None:msg_kind='incomplete rollback recovery' if existing_tx.get('rollback_incomplete')else 'paired install transaction';print(f"ERROR: {msg_kind} {existing_tx['tx_id']!r} is still awaiting './install.sh check'; complete recovery/check before starting another installation.",file=sys.stderr);return 1
-  enable_sys=bool(getattr(args,'systemd',False));snapshot=snapshot_managed_inventory(enable_systemd=enable_sys);post_states:Dict[str,dict] = {};displaced_backups:Dict[str,str] = {};journal:dict= {'seeded_files': {},'post_states':post_states,'displaced_backups':displaced_backups};post_snapshot:Optional[dict] =None;tx_id=str(getattr(args,'tx_id',None)or os.environ.get('WB_INSTALL_TX_ID')or '').strip();_save_pending_rollback_bundle(tx_dir,snapshot,None,journal,tx_id=tx_id or 'in-progress-install',rollback_incomplete=True,install_in_progress=True);_ACTIVE_POST_STATES=post_states;_ACTIVE_DISPLACED_BACKUPS=displaced_backups;_ACTIVE_PRE_SNAPSHOT= {os.path.abspath(str(p)):s for p,s in snapshot.get('managed')or[]};_ACTIVE_BEFORE_REPLACE_HOOK=_before_replace_hook;_ACTIVE_JOURNAL_WAL_PATH=tx_dir/'journal.jsonl'
+  enable_sys=bool(getattr(args,'systemd',False))
+  try:snapshot=snapshot_managed_inventory(enable_systemd=enable_sys)
+  except RuntimeError as exc:print(f'ERROR: {exc}',file=sys.stderr);return 1
+  post_states:Dict[str,dict] = {};displaced_backups:Dict[str,str] = {};journal:dict= {'seeded_files': {},'post_states':post_states,'displaced_backups':displaced_backups};post_snapshot:Optional[dict] =None;tx_id=str(getattr(args,'tx_id',None)or os.environ.get('WB_INSTALL_TX_ID')or '').strip();_save_pending_rollback_bundle(tx_dir,snapshot,None,journal,tx_id=tx_id or 'in-progress-install',rollback_incomplete=True,install_in_progress=True);_ACTIVE_POST_STATES=post_states;_ACTIVE_DISPLACED_BACKUPS=displaced_backups;_ACTIVE_PRE_SNAPSHOT= {os.path.abspath(str(p)):s for p,s in snapshot.get('managed')or[]};_ACTIVE_BEFORE_REPLACE_HOOK=_before_replace_hook;_ACTIVE_JOURNAL_WAL_PATH=tx_dir/'journal.jsonl'
   try:
    rc=cmd_install(args,journal=journal);_ACTIVE_POST_STATES=None;_ACTIVE_DISPLACED_BACKUPS=None;_ACTIVE_PRE_SNAPSHOT=None;_ACTIVE_BEFORE_REPLACE_HOOK=None;_ACTIVE_JOURNAL_WAL_PATH=None
    if rc!=0:

@@ -31,7 +31,7 @@ for p in (
 
 import wbconf
 
-MAX_CHARS = 1_045_000
+MAX_CHARS = 1_046_500
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"

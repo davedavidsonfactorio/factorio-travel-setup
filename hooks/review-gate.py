@@ -316,7 +316,7 @@ def handle(event):
   try:
    rem_r=subprocess.run(['git','--no-replace-objects','-C',cwd,'remote'],capture_output=True,text=True,env=git_env,timeout=2.0);remotes= [ln.strip()for ln in rem_r.stdout.splitlines()if ln.strip()]if rem_r.returncode==0 else[]
   except(OSError,subprocess.SubprocessError):remotes= []
-  base_remote='origin'
+  base_remote='origin';gh_resolved_remotes:List[str]=[]
   if len(remotes) >1:
    base_remotes:List[str] = []
    try:
@@ -324,9 +324,11 @@ def handle(event):
     if ghr.returncode==0:
      for ln in ghr.stdout.splitlines():
       parts_r=ln.strip().split(None,1)
-      if len(parts_r) ==2 and parts_r[1].strip() =='base':
+      if len(parts_r) ==2:
        m_rn=re.match('^remote\\.(.+)\\.gh-resolved$',parts_r[0])
-       if m_rn and m_rn.group(1)in remotes:base_remotes.append(m_rn.group(1))
+       if m_rn and m_rn.group(1)in remotes:
+        if m_rn.group(1)not in gh_resolved_remotes:gh_resolved_remotes.append(m_rn.group(1))
+        if parts_r[1].strip() =='base':base_remotes.append(m_rn.group(1))
    except(OSError,subprocess.SubprocessError):pass
    if len(base_remotes) ==1:base_remote=base_remotes[0]
    else:return{'decision':'deny','reason':f"Multiple Git remotes detected ({', '.join(remotes)}) without a single `remote.<name>.gh-resolved=base`; cannot unambiguously verify which upstream repository `gh pr create` targets."}
@@ -360,15 +362,23 @@ def handle(event):
   if track_merge.startswith('refs/heads/'):
    tm_short=track_merge[len('refs/heads/'):]
    if push_default in('upstream','tracking')and tm_short not in cand_head_branches:cand_head_branches.append(tm_short)
+  head_remotes:List[str]=[]
+  for r_cand in[push_rem_override,track_remote if track_remote!='.' else '',base_remote]+gh_resolved_remotes:
+   if r_cand and r_cand in remotes and r_cand not in head_remotes:head_remotes.append(r_cand)
+  rem_deadline=time.monotonic()+5.0
+  def _rem_to(cap:float=2.5)->float:
+   rem_s=rem_deadline-time.monotonic()
+   if rem_s<=0:raise subprocess.TimeoutExpired('git',0)
+   return min(cap,rem_s)
   published_matches:List[Tuple[str,str]] = []
-  for rem_chk in remotes:
+  for rem_chk in head_remotes:
    r_urls,r_uerr=_query_remote_urls(rem_chk)
    if r_urls is None:return{'decision':'deny','reason':r_uerr}
    for cand_hb in cand_head_branches:
     seen_on_urls:List[bool] = []
     for rq_url in r_urls:
      try:
-      lsr=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--',rq_url,f'refs/heads/{cand_hb}'],capture_output=True,text=True,env=git_env,timeout=3.0)
+      lsr=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--',rq_url,f'refs/heads/{cand_hb}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(3.0))
      except(OSError,subprocess.SubprocessError)as exc:err_kind='timed out' if isinstance(exc,subprocess.TimeoutExpired)else type(exc).__name__;return{'decision':'deny','reason':f"Cannot verify remote PR head `{rem_chk}/{cand_hb}` ({err_kind}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`."}
      if lsr.returncode!=0:return{'decision':'deny','reason':f"Cannot verify remote PR head `{rem_chk}/{cand_hb}` (git ls-remote exit {lsr.returncode}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`."}
      found_u=False
@@ -397,7 +407,7 @@ def handle(event):
    else:
     live_def_br=''
     try:
-     lsr_sym=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--symref','--',base_remote,'HEAD'],capture_output=True,text=True,env=git_env,timeout=3.0)
+     lsr_sym=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--symref','--',base_remote,'HEAD'],capture_output=True,text=True,env=git_env,timeout=_rem_to(3.0))
      if lsr_sym.returncode==0:
       for sym_ln in lsr_sym.stdout.splitlines():
        clean_sym=sym_ln.rstrip('\r\n')
@@ -429,7 +439,7 @@ def handle(event):
     tm_short=track_merge[len('refs/heads/'):]
     if tm_short not in(cur_br,base_br_short):return{'decision':'deny','reason':f'Branch `{cur_br}` tracks custom non-base remote ref `{track_merge}`; align branch tracking (`git push -u <remote> {cur_br}`) before running `gh pr create`.'}
    try:
-    lsr_b=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--',base_remote,f'refs/heads/{base_br_short}'],capture_output=True,text=True,env=git_env,timeout=3.0)
+    lsr_b=subprocess.run(['git','--no-replace-objects','-C',cwd,'ls-remote','--',base_remote,f'refs/heads/{base_br_short}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(3.0))
    except(OSError,subprocess.SubprocessError)as exc:err_kind='timed out' if isinstance(exc,subprocess.TimeoutExpired)else type(exc).__name__;return{'decision':'deny','reason':f"Cannot verify remote PR base `{base_remote}/{base_br_short}` ({err_kind}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`."}
    if lsr_b.returncode!=0:return{'decision':'deny','reason':f"Cannot verify remote PR base `{base_remote}/{base_br_short}` (git ls-remote exit {lsr_b.returncode}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`."}
    live_base_oid=''

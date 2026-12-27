@@ -82,13 +82,13 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
-- `wb-status [--deep]` — fast `<= 150 ms` warm median session-triage cockpit (`145 ms` warm / `580 ms` cold-bootstrap internal probe scheduling deadlines; unpushed `main`, unmerged/dirty/detached worktrees, review markers, `tree_oid`-cached manifest checks, quota pools; `--deep` verifies full disk SHA-256 hashes & unarchived `/tmp/*lab*` dirs)
-- `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan ...` — quiet Cargo test/clippy runner + single-record runtime-verified CPU Lavapipe (`LP_NUM_THREADS=$(nproc)`) vs discrete hardware Vulkan GPU runner (`/tmp/wb-logs/`)
-- `cross-review --kind plan|code|doc|visual ...` — parallel opposite-family review (`--kind visual --ref <ref.png> --image <cand.png>` via `codex exec -i`; pool-keyed `quota-cooldowns.json` cache with `--probe-quota`)
-- `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware global Git `pre-push` gate enforcing fresh `--kind code` review markers (`git_common_dir` + `tree_oid`) and committed-tree regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json` (auto-preserves active local `push-to-checkout`/`proc-receive`/`fsmonitor-watchman` hooks in `~/code` and `~/orca/workspaces`; for repositories stored elsewhere with those special server/watchman hooks, run `wb-git-pre-push install --repo <dir> --preserve-local-hooks`)
-- `wb-rm-worktree <selector> [--preserve-dist <dir>] [--delete-branch]` — safe worktree removal guarding unique `dist/` & `release/` artifacts by SHA-256 before `orca worktree rm` / `wt rm`
-- `wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite]` — hardened `/tmp` lab archiver (secret-scrubbed, no symlinks/dotfiles, staged SHA-256 `ARCHIVE_MANIFEST.json`)
-- `wb-memory add "<title>" --tags "..." [--global]` / `wb-memory import --preview|--apply` — private local project-scoped FTS5 memory store (`~/.local/share/factorio-workbench/memory/`)
+- `wb-status [--deep]` — fast `<= 150 ms` warm session-triage cockpit (`145 ms` warm / `580 ms` cold-bootstrap deadlines; unpushed `main`, worktrees, review markers, cached manifest checks, quota pools; `--deep` hashes disk assets & scans `/tmp/*lab*`)
+- `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan ...` — quiet Cargo runner + single-record verified CPU Lavapipe (`LP_NUM_THREADS=$(nproc)`) vs discrete Vulkan GPU runner (`/tmp/wb-logs/`)
+- `cross-review --kind plan|code|doc|visual ...` — parallel opposite-family review (`--kind visual --ref <ref.png> --image <cand.png>` via `codex exec -i`; pool-keyed `quota-cooldowns.json` with `--probe-quota`)
+- `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware Git `pre-push` gate enforcing fresh `--kind code` markers and committed regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json` (auto-preserves local `push-to-checkout`/`proc-receive`/`fsmonitor-watchman` hooks; or run `wb-git-pre-push install --repo <dir> --preserve-local-hooks`)
+- `wb-rm-worktree <selector> [--preserve-dist <dir>] [--delete-branch]` — safe worktree removal guarding unique `dist/` & `release/` files by SHA-256 before `orca worktree rm` / `wt rm`
+- `wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite]` — `/tmp` lab archiver (secret-scrubbed, no symlinks/dotfiles, staged SHA-256 `ARCHIVE_MANIFEST.json`)
+- `wb-memory add "<title>" --tags "..." [--global]` / `wb-memory import --preview|--apply` — private project-scoped FTS5 memory store (`~/.local/share/factorio-workbench/memory/`)
 - `vault-compact <Topic> [--dry-run]` — lockfile-serialized, fence-aware `Projects/<Topic>.md` compactor archiving older dated blocks to `Projects/<Topic> - History.md`
 - `wb-clean [--dry-run] [--prune-worktrees]` — sweep stale Cargo build artifacts, caches, and merged clean idle Orca worktrees
 - `orca-install-ubuntu` — install or update Orca desktop + CLI `.deb` on Ubuntu

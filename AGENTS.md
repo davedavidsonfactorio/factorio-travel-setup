@@ -5,7 +5,7 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 ## Working style
 
 - Answer conversational questions in the first sentence.
-- Keep scope tied to what was asked; confirm before widening scope or changing architecture.
+- Keep scope tied to what was asked; confirm before widening scope or architecture.
 - Report outcomes faithfully: cite actual test/adapter output, name skipped checks, never claim "fixed" without verification.
 - Never commit secrets, API keys, or private host paths.
 
@@ -13,7 +13,7 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 
 - **Role split:** **Codex** leads procedural Blender/3D assets, Cycles look-dev, and visual critique; **Carbon** (`agy`) leads multi-crate Rust/Bevy/WGSL/Lua integration and orchestration, with mutual `cross-review`.
 - **Subagent slicing:** Default subagents to lighter models (`flash`/`flash_lite` in `agy`, `inherit` when needed; lighter default in Codex); never use `pro`/`xhigh` unless asked. Split tracks touching `> 5` files or `> 1` subsystem into single-responsibility slices (`< 30` calls, `~15m` max).
-- **Test cadence & quiet runners:** Inner loop: run `< 10s` targeted checks (`lua-check`, `cargo check`, or one test); run full suites/captures **once** pre-commit via `factorio-run lua-check|test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (verifies Lavapipe vs Vulkan; logs in `/tmp`).
+- **Test cadence & quiet runners:** Inner loop: run `< 10s` checks (`factorio-run lua-check` before Factorio, `cargo check`, or 1 test); coordinator runs full suites/captures **once** after slices land via `factorio-run test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (verifies Lavapipe vs Vulkan; `/tmp` logs).
 - **Surgical context:** Use targeted `grep`/line reads. After milestones, run `vault-log`, update `Next session (start here)` (`vault-compact <Topic>` when `> 25 KB`), and `/clear` before 150k tokens.
 
 ## Cross-family review rounds (personal subscriptions, $0 API)
@@ -23,12 +23,11 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
   - From Codex -> runs headless **Antigravity Gemini** (`agy`, `agy:gemini`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) in parallel with zero tools (run outside Codex's no-network sandbox).
   - Visual parity (`--kind visual --ref <ref.png> --image <cand.png>`) uses `codex exec -i` and fails closed on text-only routes.
 - Code pushes require a fresh committed-range `--kind code --repo . --diff auto` (`origin/main...HEAD`) marker (`Verdict: OK` or Round-2 `0`-Blocker pass) AND committed regular-blob manifest integrity (`pre-push` hook).
-- Evaluate findings on evidence (Accept / Reject / Question), max 2 rounds (`--round 2 --notes notes.md`). `REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or one-line fixes (never bypasses manifest checks).
+- Evaluate findings on evidence (Accept / Reject / Question), max 2 rounds (`--round 2 --notes notes.md`). `REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or 1-line fixes (never skips manifest checks).
 
 ## Waiting
 
-- Never run foreground `sleep >= 20s`, unbounded `while`/`until` loops, or `watch`.
-- Use `wait-for --timeout <min> -- <read-only check>` in the background and trust notifications.
+- Never run foreground `sleep >= 20s`, unbounded `while`/`until` loops, or `watch`; use `wait-for --timeout <min> -- <read-only check>` in background and trust notifications.
 
 ## Workspaces (Orca or `wt`)
 
@@ -38,7 +37,7 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 
 ## Vault, memory & voice (`~/vault`)
 
-- Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/tmp labs).
+- Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/labs).
 - Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
 - Save project-scoped local memories via `wb-memory add` (`memory-stale` checks drift).
-- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits in `## Corrections log`.
+- Before drafting external text, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits in `## Corrections log`.

@@ -6,7 +6,9 @@ Usage:
 """
 from __future__ import annotations;import glob;import hashlib;import json;import os;import platform;import re;import shlex;import shutil;import subprocess;import sys;import threading;import time;from pathlib import Path;from typing import Any,Callable,Dict,List,Optional,Set,Tuple;NL=chr(10)
 for p in(os.path.expanduser('~/.local/share/factorio-workbench/lib'),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'lib')):
- if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)
+ if os.path.isdir(p):
+  if p in sys.path:sys.path.remove(p)
+  sys.path.insert(0,p)
 import wbclean;import wbconf;import wbhook;import wbvault;import wbverify;DEFAULT_BUDGET_MS=145.0;COLD_BOOTSTRAP_BUDGET_MS=580.0;DEFAULT_REPO_TIMEOUT_S=0.085;DEFAULT_TOOL_TIMEOUT_S=0.055;COLD_TOOL_TIMEOUT_S=0.22;DEEP_REPO_TIMEOUT_S=20.0;DEEP_LAB_MIN_BYTES=10*1024*1024
 
 class _Deadline:
@@ -173,7 +175,7 @@ def _exe_fingerprint(path:str,snap_root:str='/snap') ->str:
  except OSError:return path
 
 def _no_replace_git_env() ->Dict[str,str]:
- env=dict(os.environ);env['GIT_NO_REPLACE_OBJECTS'] ='1';return env
+ env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env['GIT_NO_REPLACE_OBJECTS']='1';return env
 
 def _run_line_checked(cmd:List[str],timeout:float=2.0) ->Tuple[Optional[int],str,bool]:
  run_cmd=list(cmd)
