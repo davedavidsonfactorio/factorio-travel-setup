@@ -266,20 +266,20 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
    try:s=json.loads(z,object_pairs_hook=_no_dup_json_pairs)
    except ValueError as exc:a.append(f'{a0}: invalid JSON: {exc}');continue
    if not isinstance(s,dict):a.append(f'{a0}: expected top-level JSON object');continue
-   _l=False;g=[]
-   for ai in('files','assets','showcase_assets'):
+   _l=False;g=[];is_glb_m=y.endswith('glb_manifest.json')
+   for ai in('files','assets',*(('showcase_assets',)if is_glb_m else())):
     if ai in s:
      x=s[ai]
      if isinstance(x,list):
       _l=True
       for b3,a9 in enumerate(x):g.append((f'{ai}[{b3}]',a9))
-     elif isinstance(x,dict):
+     elif is_glb_m and ai in('assets','showcase_assets')and isinstance(x,dict):
       _l=True
       for b3_k,a9 in x.items():
        if not isinstance(b3_k,str)or not b3_k.strip():a.append(f'{a0}: {ai} map contains empty/non-string key {b3_k!r}');continue
        g.append((f'{ai}[{b3_k!r}]',a9))
-     else:a.append(f"{a0}: '{ai}' must be a JSON array or object map");_l=True;continue
-   if not _l:a.append(f"{a0}: JSON manifest must contain 'files', 'assets', or 'showcase_assets' list/map");continue
+     else:a.append(f"{a0}: '{ai}' must be a JSON array"+(' or object map'if is_glb_m and ai in('assets','showcase_assets')else ''));_l=True;continue
+   if not _l:a.append(f"{a0}: JSON manifest must contain 'files' or 'assets' list");continue
    _h=False
    for b2,(a7,a9)in enumerate(g):
     if deadline_mono is not None and(b2&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing JSON manifest']}
@@ -288,8 +288,15 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
      if _h:a.append(f'{a0} ({a7}): ARCHIVE_MANIFEST.json entry must be an object with sha256');continue
      al=a9
     elif isinstance(a9,dict):
-     al=next((a9[fk]for fk in('path','file','rel_path','glb_file','glb')if fk in a9),None)
-     for bfk in('bytes','glb_bytes'):
+     al=None;p_conflict=False
+     for pfk in('path','file','rel_path',*(('glb_file',)if is_glb_m else())):
+      if pfk in a9:
+       pv=a9[pfk];npv=normalize_manifest_relpath(pv)if isinstance(pv,str)else None
+       if not npv:al=pv;p_conflict=False;break
+       if al is not None and al!=npv:a.append(f'{a0} ({a7}): conflicting asset path fields ({al!r} vs {npv!r})');p_conflict=True;break
+       al=npv
+     if p_conflict:continue
+     for bfk in('bytes',*(('glb_bytes',)if is_glb_m else())):
       if bfk in a9:
        bv=a9[bfk]
        if isinstance(bv,bool)or not isinstance(bv,int)or bv<0:a.append(f'{a0} ({a7}): malformed {bfk} value {bv!r} (expected non-negative integer)');b_exp=-1;break

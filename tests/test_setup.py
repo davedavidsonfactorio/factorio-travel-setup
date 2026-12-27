@@ -3923,10 +3923,22 @@ def test_fast_w2_w6_dict_glb_manifest_and_markdown_link_dates(tmp_path):
  (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc_bad));_gac(r,e,'gap','assets/glb/biogenesis_glb_manifest.json')
  res_gap=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)
  assert res_gap['ok']is False and any('assets/glb/uncommitted.glb' in err for err in res_gap['errors'])
+ mdoc_conf={'assets':{'deck':{'path':'glb/deck.glb','glb_file':'glb/other.glb'}}}
+ (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc_conf));_gac(r,e,'conf','assets/glb/biogenesis_glb_manifest.json')
+ assert _wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)['ok']is False
+ mdoc_sz={'assets':{'deck':{'glb_file':'glb/deck.glb','glb_bytes':len(b1)+99}}}
+ (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc_sz));_gac(r,e,'bad_sz','assets/glb/biogenesis_glb_manifest.json')
+ res_sz=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=True,check_disk_hashes=False)
+ assert res_sz['ok']is False and any('byte count' in err for err in res_sz['errors'])
+ mdoc_fdict={'files':{'deck':{'glb_file':'glb/deck.glb'}}}
+ (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc_fdict));_gac(r,e,'fdict','assets/glb/biogenesis_glb_manifest.json')
+ assert _wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)['ok']is False
+ assert _wbvault._parse_start_here_blocks(['### [Audit](../Plans/2026-12-26.md)\n','- item\n'],1)[0]is None
+ assert _wbvault._parse_start_here_blocks(['### [[2026-12-26]]\n','- item\n'],1)[0]=='subheading'
  v=c/'vault';(v/'Projects').mkdir(parents=True)
  (v/'Projects/Skyblock.md').write_text(
   '# Skyblock\n\n## Next session (start here)\n'
-  '- **2026-12-27 | Round 33 Gate B** · [Visual audit](../Plans/2026-12-26-gate-b.md)\n'
+  '- **2026-12-27 | Round 33 Gate B** · [Visual audit](../Plans/Gate_(B)/2026-12-26-gate-b.md)\n'
   '- **2026-12-25 | Round 28** · [[2026-12-24-plan|Round 28 Plan]]\n\n'
   '## Concept Summary\nKeep me.\n'
  )

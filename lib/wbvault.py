@@ -1,7 +1,21 @@
 from __future__ import annotations;from contextlib import contextmanager,nullcontext;import datetime;import hashlib;import os;import re;import tempfile;from pathlib import Path;from typing import Any,Callable,Dict,Iterator,List,Optional,Tuple
 try:import fcntl
 except ImportError:fcntl=None
-import wbconf;import wbclean;NL=chr(10);BLOAT_MAX_BYTES=25*1024;BLOAT_MAX_START_HERE_LINES=45;_OPEN_FENCE_RX=re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$");_H2_RX=re.compile(r"^## (?!#)(.+)$");_START_HERE_H2_RX=re.compile(r"^##\s+Next session \(start here\)(?:\s|\(|$)",re.IGNORECASE);_SUBHEAD_BLOCK_RX=re.compile(r"^### (?!#)(.*)$");_TOP_BULLET_DATED_RX=re.compile(r"^-\s+(?:\*\*|__|`)*\s*(20\d\d-\d\d-\d\d)\b");_ISO_DATE_RX=re.compile(r"\b(20\d\d-\d\d-\d\d)\b");_MD_LINK_TARGET_RX=re.compile(r"\]\([^)\r\n]*\)|\[\[[^\]|\r\n]+(?:\|([^\]\r\n]*))?\]\]")
+import wbconf;import wbclean;NL=chr(10);BLOAT_MAX_BYTES=25*1024;BLOAT_MAX_START_HERE_LINES=45;_OPEN_FENCE_RX=re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$");_H2_RX=re.compile(r"^## (?!#)(.+)$");_START_HERE_H2_RX=re.compile(r"^##\s+Next session \(start here\)(?:\s|\(|$)",re.IGNORECASE);_SUBHEAD_BLOCK_RX=re.compile(r"^### (?!#)(.*)$");_TOP_BULLET_DATED_RX=re.compile(r"^-\s+(?:\*\*|__|`)*\s*(20\d\d-\d\d-\d\d)\b");_ISO_DATE_RX=re.compile(r"\b(20\d\d-\d\d-\d\d)\b");_WIKILINK_ALIAS_RX=re.compile(r"\[\[([^\]|\r\n]+)\|([^\]\r\n]*)\]\]")
+def _strip_link_destinations(s:str)->str:
+ s=_WIKILINK_ALIAS_RX.sub(lambda m:m.group(2),s);out=[];i=0;n=len(s)
+ while i<n:
+  if s[i]==']' and i+1<n and s[i+1]=='(':
+   out.append(']');j=i+2;d=1
+   while j<n and d>0:
+    if s[j]=='\\' and j+1<n:j+=2;continue
+    if s[j]=='(':d+=1
+    elif s[j]==')':d-=1
+    j+=1
+   if d==0:i=j;continue
+   i+=1;continue
+  out.append(s[i]);i+=1
+ return ''.join(out)
 def _is_valid_iso_date(s):
  try:datetime.date.fromisoformat(s);return True
  except ValueError:return False
@@ -67,7 +81,7 @@ def _parse_start_here_blocks(body_lines,base_lineno):
   j=_SUBHEAD_BLOCK_RX.match(e);_d=_TOP_BULLET_DATED_RX.match(e)
   if j:
    if h=='bullet':return(None,[],f"line {g}: mixed '###' subheading with dated list items in '## Next session (start here)'")
-   _jh=_MD_LINK_TARGET_RX.sub(lambda m:m.group(1)or '',j.group(1));_e=[d for d in _ISO_DATE_RX.findall(_jh)if _is_valid_iso_date(d)]or[d for d in _ISO_DATE_RX.findall(j.group(1))if _is_valid_iso_date(d)]
+   _e=[d for d in _ISO_DATE_RX.findall(_strip_link_destinations(j.group(1)))if _is_valid_iso_date(d)]
    if not _e:return(None,[],f"line {g}: undated '###' subheading in '## Next session (start here)': {e[:80]!r}")
    if len(set(_e))>1:return(None,[],f"line {g}: ambiguous multiple dates {_e} in '###' subheading: {e[:80]!r}")
    h='subheading'
@@ -77,7 +91,7 @@ def _parse_start_here_blocks(body_lines,base_lineno):
    k=_d.group(1)
    if not _is_valid_iso_date(k):return(None,[],f'line {g}: invalid ISO date {k!r}')
    if h=='subheading':assert c is not None;b.append(ln);continue
-   _eb=_MD_LINK_TARGET_RX.sub(lambda m:m.group(1)or '',e);m=[d for d in _ISO_DATE_RX.findall(_eb)if _is_valid_iso_date(d)]
+   m=[d for d in _ISO_DATE_RX.findall(_strip_link_destinations(e))if _is_valid_iso_date(d)]
    if len(set(m))>1:return(None,[],f"line {g}: ambiguous multiple dates {m} in dated list item: {e[:80]!r}")
    h='bullet'
    if c is not None:f.append((c,b))
