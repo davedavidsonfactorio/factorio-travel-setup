@@ -9,8 +9,8 @@ def is_manifest_filename(basename:str)->Optional[str]:
  if basename.endswith("glb_manifest.json")or basename=="ARCHIVE_MANIFEST.json":return "json_manifest"
  return None
 def normalize_manifest_relpath(raw_rel:str)->Optional[str]:
- if not isinstance(raw_rel,str):return None
- s=raw_rel.strip("\r\n")
+ if not isinstance(raw_rel,str)or "\r" in raw_rel or "\n" in raw_rel:return None
+ s=raw_rel
  if not s or "\x00" in s or "\\" in s or s.startswith("/"):return None
  if re.match(r"^[A-Za-z]:",s):return None
  while s.startswith("./"):s=s[2:]
@@ -267,22 +267,35 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
    except ValueError as exc:a.append(f'{a0}: invalid JSON: {exc}');continue
    if not isinstance(s,dict):a.append(f'{a0}: expected top-level JSON object');continue
    _l=False;g=[]
-   for ai in('files','assets'):
+   for ai in('files','assets','showcase_assets'):
     if ai in s:
      x=s[ai]
-     if not isinstance(x,list):a.append(f"{a0}: '{ai}' must be a JSON array");_l=True;continue
-     _l=True
-     for b3,a9 in enumerate(x):g.append((f'{ai}[{b3}]',a9))
-   if not _l:a.append(f"{a0}: JSON manifest must contain 'files' or 'assets' list");continue
+     if isinstance(x,list):
+      _l=True
+      for b3,a9 in enumerate(x):g.append((f'{ai}[{b3}]',a9))
+     elif isinstance(x,dict):
+      _l=True
+      for b3_k,a9 in x.items():
+       if not isinstance(b3_k,str)or not b3_k.strip():a.append(f'{a0}: {ai} map contains empty/non-string key {b3_k!r}');continue
+       g.append((f'{ai}[{b3_k!r}]',a9))
+     else:a.append(f"{a0}: '{ai}' must be a JSON array or object map");_l=True;continue
+   if not _l:a.append(f"{a0}: JSON manifest must contain 'files', 'assets', or 'showcase_assets' list/map");continue
    _h=False
    for b2,(a7,a9)in enumerate(g):
     if deadline_mono is not None and(b2&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing JSON manifest']}
-    c=None;_m=False;a1=None
+    c=None;_m=False;a1=None;b_exp=None
     if isinstance(a9,str):
      if _h:a.append(f'{a0} ({a7}): ARCHIVE_MANIFEST.json entry must be an object with sha256');continue
      al=a9
     elif isinstance(a9,dict):
-     al=a9.get('path')if 'path' in a9 else a9.get('file')if 'file' in a9 else a9.get('rel_path')
+     al=next((a9[fk]for fk in('path','file','rel_path','glb_file','glb')if fk in a9),None)
+     for bfk in('bytes','glb_bytes'):
+      if bfk in a9:
+       bv=a9[bfk]
+       if isinstance(bv,bool)or not isinstance(bv,int)or bv<0:a.append(f'{a0} ({a7}): malformed {bfk} value {bv!r} (expected non-negative integer)');b_exp=-1;break
+       if b_exp is not None and b_exp!=bv:a.append(f'{a0} ({a7}): conflicting byte fields ({b_exp} vs {bv})');b_exp=-1;break
+       b_exp=bv
+     if b_exp==-1:continue
      if 'executable' in a9:
       aw=a9['executable']
       if not isinstance(aw,bool):a.append(f'{a0} ({a7}): malformed executable value {aw!r} (expected JSON boolean)');continue
@@ -296,7 +309,11 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
     a4=normalize_manifest_relpath(al)if isinstance(al,str)else None
     if not a4:a.append(f'{a0} ({a7}): invalid or traversal asset path {al!r}');continue
     r=f'{a5}/{a4}'if a5 else a4
-    if not _h and a5 and(r not in j)and a4.startswith(a5+'/')and(a4 in j):r=a4
+    if not _h and a5 and(r not in j):
+     if a4.startswith(a5+'/')and(a4 in j):r=a4
+     else:
+      lf_a5=posixpath.basename(a5);pr_a5=posixpath.dirname(a5)
+      if lf_a5 and a4.startswith(lf_a5+'/'):r=f'{pr_a5}/{a4}'if pr_a5 else a4
     n+=1;a3=f'{a0} ({a7})';h=_check_regular_blob_entry(j,r,a3,a)
     if h:
      if a1 is not None:
@@ -309,7 +326,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
         if os.path.islink(p):w=True;break
        i=os.path.join(o,*r.split('/'))
        if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=a1):a.append(f"{a3}: working-tree executable bit for '{r}' does not match manifest executable={a1}");continue
-     if c and(verify_hashes or check_disk_hashes):pending_hash_checks.append((a3,r,h,c))
+     if(c or b_exp is not None)and(verify_hashes or check_disk_hashes):pending_hash_checks.append((a3,r,h,c or '',b_exp))
      elif check_disk_hashes:pending_hash_checks.append((a3,r,h,''))
      else:k+=1
  e={};ar={};_q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
@@ -323,11 +340,12 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
   a3,r,h,a6=at[:4];ap=at[4]if len(at)>4 else None
   if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while hashing asset files']}
   u=True
-  if a6 and verify_hashes:
-   ae=e.get(h)
-   if ae is None:a.append(f"{a3}: failed reading committed blob '{r}'");u=False
-   elif ae!=a6:a.append(f"{a3}: committed blob SHA-256 mismatch for '{r}' (expected {a6[:12]}..., got {ae[:12]}...)");u=False
-   elif ap is not None and ar.get(h)!=ap:a.append(f"{a3}: committed blob byte count {ar.get(h)} for '{r}' does not match manifest bytes={ap}");u=False
+  if verify_hashes:
+   if a6:
+    ae=e.get(h)
+    if ae is None:a.append(f"{a3}: failed reading committed blob '{r}'");u=False
+    elif ae!=a6:a.append(f"{a3}: committed blob SHA-256 mismatch for '{r}' (expected {a6[:12]}..., got {ae[:12]}...)");u=False
+   if u and ap is not None and ar.get(h)!=ap:a.append(f"{a3}: committed blob byte count {ar.get(h)} for '{r}' does not match manifest bytes={ap}");u=False
   if check_disk_hashes:
    au=a6 if a6 else e.get(h)or '';_s=o;_o=False
    for ao in r.split('/'):

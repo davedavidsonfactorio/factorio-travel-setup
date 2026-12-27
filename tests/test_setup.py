@@ -3900,3 +3900,35 @@ def test_fast_w4_w7_r55_bin_ownership_and_streaming_manifest_budget(tmp_path):
  ub.write_text('#!/bin/sh\necho MODIFIED_POST_INSTALL_55\n')
  with _inproc_env(e):assert _inst.main([_S20])==0
  assert ub.is_file()and 'MODIFIED_POST_INSTALL_55' in ub.read_text()and not(h/_S22/_R7).exists();r=c/'big55';b=c/'big55.git';_init_bare(b,e);_g(rg,c,e,'init','-q','-b','main',str(r));_setup_repo_cfg(r,b,e);(r/_A5).mkdir(parents=True);(r/'assets/a.glb').write_bytes(b'GLB');big_doc={_A5:[{'path':'a.glb','note':'x'*120}for _ in range(2200)]};(r/_H5).write_text(json.dumps(big_doc));_gac(r,e,'big','.');_push_seed(r,e,'main');t0=_tm.perf_counter();res_sh=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False,max_manifest_blob_bytes=65536);el_ms=(_tm.perf_counter()-t0)*1000.0;assert res_sh.get('deferred_oversized')is True and res_sh.get('transient_error')is True and el_ms<120.0;assert _wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)['ok']is True
+
+def test_fast_w2_w6_dict_glb_manifest_and_markdown_link_dates(tmp_path):
+ c=tmp_path;import sys as _sys
+ for p in(str(REPO),str(REPO/'lib')):
+  if p not in _sys.path:_sys.path.insert(0,p)
+ import wbvault as _wbvault,wbverify as _wbv;rg=REAL_GIT;e=_ec(c)
+ assert _wbv.normalize_manifest_relpath('mesh.glb\n')is None and _wbv.normalize_manifest_relpath('mesh.glb\r')is None
+ r=c/'litho';_g(rg,c,e,'init','-q','-b','main',str(r));_g(rg,r,e,_S31,_S50,_B3);_g(rg,r,e,_S31,_S52,'T')
+ gdir=r/'assets/glb';gdir.mkdir(parents=True)
+ b1=b'glTF_DECK_PLATE';b2=b'glTF_SHOWCASE_ARCH'
+ (gdir/'deck.glb').write_bytes(b1);(gdir/'arch.glb').write_bytes(b2)
+ mdoc={
+  'schema_version':'2.0',
+  'assets':{'deck':{'glb_file':'glb/deck.glb','glb_bytes':len(b1)}},
+  'showcase_assets':{'arch':{'glb_file':'glb/arch.glb','glb_bytes':len(b2)}},
+ }
+ (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc));_gac(r,e,'ok','.')
+ res_ok=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=True,check_disk_hashes=True)
+ assert res_ok['ok']is True and res_ok['assets_checked']==2
+ mdoc_bad=json.loads(json.dumps(mdoc));mdoc_bad['assets']['missing']={'glb_file':'glb/uncommitted.glb','glb_bytes':10}
+ (gdir/'biogenesis_glb_manifest.json').write_text(json.dumps(mdoc_bad));_gac(r,e,'gap','assets/glb/biogenesis_glb_manifest.json')
+ res_gap=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)
+ assert res_gap['ok']is False and any('assets/glb/uncommitted.glb' in err for err in res_gap['errors'])
+ v=c/'vault';(v/'Projects').mkdir(parents=True)
+ (v/'Projects/Skyblock.md').write_text(
+  '# Skyblock\n\n## Next session (start here)\n'
+  '- **2026-12-27 | Round 33 Gate B** · [Visual audit](../Plans/2026-12-26-gate-b.md)\n'
+  '- **2026-12-25 | Round 28** · [[2026-12-24-plan|Round 28 Plan]]\n\n'
+  '## Concept Summary\nKeep me.\n'
+ )
+ rc_c,msg_c=_wbvault.compact_project(str(v),'Skyblock')
+ assert rc_c==0 and '2026-12-27' in(v/'Projects/Skyblock.md').read_text()and '2026-12-25' in(v/'Projects/Skyblock - History.md').read_text()

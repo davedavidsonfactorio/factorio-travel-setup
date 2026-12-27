@@ -346,7 +346,7 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
  if os.path.isdir(vgit):
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
-   st_rc,st_first,st_to=_run_line_checked(['git','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0));refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0));refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
@@ -517,7 +517,7 @@ def _count_ahead(common_dir,base_oid,target_oid,timeout,ahead_cache=None,cache_d
  return None
 
 def _checkout_status_counts(checkout_path,include_untracked,check_ignored,timeout):
- a=['git','--no-replace-objects','-C',checkout_path,'status','--porcelain']
+ a=['git','--no-optional-locks','--no-replace-objects','-C',checkout_path,'status','--porcelain']
  if include_untracked:a.append('--untracked-files=normal')
  else:a.append('-uno')
  if check_ignored:a.append('--ignored=matching')
@@ -627,7 +627,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    wt_is_orca[p] =bool(c.get('orca'));cd=_fast_git_common_dir(p)
    if cd:common_dirs.add(cd);wt_common[p] =cd
  tree_cache_file=os.path.join(wbconf.state_dir('tree-manifests'),'cache.json');raw_tree_doc= {}if dl.deep else _load_json_dict(tree_cache_file)
- if raw_tree_doc.get('schema') !=2:raw_tree_doc= {}
+ if raw_tree_doc.get('schema') !=3:raw_tree_doc= {}
  tree_cache:Dict[str,Any] =raw_tree_doc.get('trees')if isinstance(raw_tree_doc.get('trees'),dict)else{};commit_trees:Dict[str,str] =raw_tree_doc.get('commit_trees')if isinstance(raw_tree_doc.get('commit_trees'),dict)else{};ahead_cache:Dict[str,int] =raw_tree_doc.get('ahead_counts')if isinstance(raw_tree_doc.get('ahead_counts'),dict)else{};mb_cache:Dict[str,str] =raw_tree_doc.get('merge_bases')if isinstance(raw_tree_doc.get('merge_bases'),dict)else{};tree_cache_dirty_flag= [False];refs_by_common:Dict[str,Optional[Dict[str,Tuple[str,str]]]] = {};status_by_path:Dict[str,Optional[Tuple[int,bool]]] = {}
  if not dl.expired()and(common_dirs or primary_repos or wt_common):
   pool_timeout=dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S);per_call_to=min(repo_timeout_cap,pool_timeout);tasks:Dict[Tuple[str,str],Callable[[],Any]] = {}
@@ -762,7 +762,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if len(commit_trees) >1024:commit_trees=dict(list(commit_trees.items())[-768:])
   if len(ahead_cache) >1024:ahead_cache=dict(list(ahead_cache.items())[-768:])
   if len(mb_cache) >1024:mb_cache=dict(list(mb_cache.items())[-768:])
-  _save_json_dict(tree_cache_file, {'schema':2,'trees':tree_cache,'commit_trees':commit_trees,'ahead_counts':ahead_cache,'merge_bases':mb_cache})
+  _save_json_dict(tree_cache_file, {'schema':3,'trees':tree_cache,'commit_trees':commit_trees,'ahead_counts':ahead_cache,'merge_bases':mb_cache})
  out_lines:List[str] = []
  if repo_alerts:out_lines.append(f'## Repo Triage ({len(repo_alerts)} attention item(s))');out_lines.extend(repo_alerts);out_lines.append('')
  out_lines.extend(wt_lines);return out_lines
