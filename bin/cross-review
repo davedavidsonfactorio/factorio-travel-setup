@@ -240,6 +240,22 @@ def _png_expected_raw_bytes(w,h,bd,ct,interlace):
   if k>0 and c>0:a=(k*d*bd+7)//8;b+=c*(1+a);e.append((c,1+a))
  return(b,e)
 
+def _check_exif_upright(tb,raw_path,require_tiff=True):
+ import struct as _st
+ if len(tb)<8 or tb[:4]not in(b'II*\x00',b'MM\x00*'):
+  if require_tiff:raise ValueError(f'malformed EXIF TIFF header ({raw_path}); convert to upright sRGB PNG first')
+  return
+ bo='<' if tb[:2]==b'II' else '>';ioff=_st.unpack(bo+'I',tb[4:8])[0]
+ if ioff+2>len(tb):raise ValueError(f'truncated EXIF IFD0 ({raw_path}); convert to upright sRGB PNG first')
+ cnt=_st.unpack(bo+'H',tb[ioff:ioff+2])[0]
+ for ei in range(cnt):
+  eo=ioff+2+12*ei
+  if eo+12>len(tb):raise ValueError(f'truncated EXIF IFD0 entry ({raw_path}); convert to upright sRGB PNG first')
+  tg,tp_e,ec=_st.unpack(bo+'HHI',tb[eo:eo+8])
+  if tg==274:
+   ov=_st.unpack(bo+'H',tb[eo+8:eo+10])[0]if tp_e==3 and ec==1 else 99
+   if ov not in(0,1):raise ValueError(f'refused image with non-upright EXIF Orientation={ov} ({raw_path}); bake orientation to upright sRGB PNG first')
+
 def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
  import struct as _st,zlib as _zl
  if ext=='.png':
@@ -276,6 +292,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
      k=k[l+1:]
     ad=_zlib_Bounded(k)if _r==1 else k;j=check_secrets(f'{raw_path} (iTXt)',ad.decode('latin-1'))
     if j:raise _SecretDetectedError(j)
+   elif ctype==b'eXIf':_check_exif_upright(b[6:]if b.startswith(b'Exif\x00\x00')else b,raw_path)
    elif ctype==b'IDAT':av.append(b)
    elif ctype==b'IEND':
     if e!=0:raise ValueError(f'non-empty PNG IEND: {raw_path}')
@@ -314,6 +331,11 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
     au=n[2];h,w,u=_st.unpack('>HHB',n[3:8]);_check_img_dims(w,h,raw_path)
     if au not in(8,12)or u not in(1,3,4)or g!=8+3*u:raise ValueError(f'invalid JPEG SOF components: {raw_path}')
     _i=True
+   if mk==225 and n[2:8]==b'Exif\x00\x00':_check_exif_upright(n[8:],raw_path)
+   if mk==226 and n[2:].startswith(b'ICC_PROFILE\x00'):raise ValueError(f'refused JPEG with embedded ICC color profile ({raw_path}); convert to sRGB PNG first so color management is preserved')
+   if mk==238 and n[2:].startswith(b'Adobe'):
+    if g!=14 or n[2:8]!=b'Adobe\x00':raise ValueError(f'malformed JPEG Adobe APP14 color-transform segment: {raw_path}')
+    m.append(bytes([255,mk])+n);continue
    if mk==254 or 225<=mk<=239:continue
    m.append(bytes([255,mk])+n)
    if mk==218:
@@ -398,6 +420,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
     if c!=10:raise ValueError(f'malformed WebP VP8X chunk size: {raw_path}')
     if b[0]&2:raise ValueError(f'refused animated WebP VP8X flag: {raw_path}')
     cw=int.from_bytes(b[4:7],'little')+1;ch=int.from_bytes(b[7:10],'little')+1;_check_img_dims(cw,ch,raw_path);x=(cw,ch);_z=bytes([b[0]&~12])+b[1:];_m.append(b'VP8X'+_st.pack('<I',10)+_z)
+   elif cid==b'EXIF':_check_exif_upright(b[6:]if b.startswith(b'Exif\x00\x00')else b,raw_path,require_tiff=False)
    elif cid not in(b'EXIF',b'XMP '):_m.append(cid+_st.pack('<I',c)+b+(b'\x00' if c&1 else b''))
    a+=8+a9
   if bs_n!=1 or(x is not None and(w!=x[0]or h!=x[1])):raise ValueError(f'WebP requires exactly one static bitstream matching VP8X canvas: {raw_path}')

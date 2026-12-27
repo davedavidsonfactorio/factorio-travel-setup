@@ -407,6 +407,14 @@ def inspect_repo_local_hooks_fast(repo:str|Path,common_dir:Optional[str]=None,ti
  e=os.path.abspath(os.path.expanduser(str(repo)));h=common_dir or wbconf.git_common_dir(e)
  if not h:return{'indeterminate':os.path.lexists(os.path.join(e,'.git')),'ungated_hooks_dir':'','shadowed_special_hooks':[]}
  i=os.path.realpath(h);g=Path(i)/'hooks';f,j=_parse_local_git_config_hooks_path(os.path.join(i,'config'))
+ dot_git=Path(e)/'.git'
+ if dot_git.is_file():
+  try:
+   gln=dot_git.read_text(encoding='utf-8',errors='replace').splitlines()[0].strip()
+   if gln.startswith('gitdir:'):
+    wgd_s=gln[7:].strip();wgd_p=Path(wgd_s)if os.path.isabs(wgd_s)else(Path(e)/wgd_s)
+    if(wgd_p/'config.worktree').is_file():j=True
+  except(OSError,IndexError):pass
  if j:
   if timeout<=0:return{'indeterminate':True,'ungated_hooks_dir':'','shadowed_special_hooks':[]}
   k=wbconf.scrub_git_context_env(_no_replace_env())
@@ -416,15 +424,20 @@ def inspect_repo_local_hooks_fast(repo:str|Path,common_dir:Optional[str]=None,ti
    elif r.returncode==1 and(not(r.stderr or '').strip()):f=None
    else:return{'indeterminate':True,'ungated_hooks_dir':'','shadowed_special_hooks':[]}
   except(OSError,subprocess.SubprocessError):return{'indeterminate':True,'ungated_hooks_dir':'','shadowed_special_hooks':[]}
+ repo_mode=str(wbconf.load().get('git_hooks_mode')or 'global').strip().lower()=='repo'
  if f:
   b=Path(os.path.expanduser(f))
   if not b.is_absolute():b=Path(e)/b
+  if repo_mode and is_inherited_global_hooks_dir(e,b):
+   l='' if _is_active_managed_pre_push(b/'pre-push')else str(b);return{'indeterminate':False,'ungated_hooks_dir':l,'shadowed_special_hooks':[]}
   l='' if _is_active_managed_pre_push(b/'pre-push')else str(b);a=[]
   if os.path.realpath(b)!=os.path.realpath(g):
    for c in NON_PASSTHROUGH_SPECIAL_HOOKS:
     d=g/c
     if d.is_file()and os.access(d,os.X_OK):a.append(c)
   return{'indeterminate':False,'ungated_hooks_dir':l,'shadowed_special_hooks':a}
+ if repo_mode:
+  l='' if _is_active_managed_pre_push(g/'pre-push')else str(g);return{'indeterminate':False,'ungated_hooks_dir':l,'shadowed_special_hooks':[]}
  a=[]
  for c in NON_PASSTHROUGH_SPECIAL_HOOKS:
   d=g/c
@@ -765,9 +778,9 @@ def _load_verified_admin_preserved_meta(repo,hooks_dir,wt_git_dir='',_registry_l
  c=str(a.get('installed_hooks_path')or '')
  if not c or os.path.realpath(c)!=os.path.realpath(hooks_dir):return None
  return a
-def install_repo_pre_push_hook(repo:str|Path,pre_push_bin:str,dry:bool=False)->Dict[str,Any]:
+def install_repo_pre_push_hook(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None)->Dict[str,Any]:
  a=contextlib.nullcontext()if dry else _hold_repo_hooks_lock()
- with a:return _install_repo_pre_push_hook_locked(repo,pre_push_bin,dry=dry)
+ with a:return _install_repo_pre_push_hook_locked(repo,pre_push_bin,dry=dry,ignore_global_dir=ignore_global_dir)
 def _list_all_worktree_roots(rp,clean_env,fallback_top=''):
  a=[]
  if fallback_top:a.append(os.path.realpath(fallback_top))
@@ -783,7 +796,7 @@ def _list_all_worktree_roots(rp,clean_env,fallback_top=''):
       if e not in a:a.append(e)
   return(a,True)
  except(OSError,subprocess.SubprocessError):return(a,False)
-def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False)->Dict[str,Any]:
+def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None)->Dict[str,Any]:
  if any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError("refused pre-push binary path containing CR/LF/NUL control characters")
  rp=os.path.abspath(os.path.expanduser(str(repo)));common=wbconf.git_common_dir(rp)
  if not common:raise RuntimeError(f"not a Git repository: {repo}")
@@ -798,14 +811,18 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
    if hp_vals:raw_cfg_hp=hp_vals[-1]
  except RuntimeError:raise
  except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f"git config core.hooksPath lookup failed in {rp}: {exc}")from exc
- hooks_dir=resolve_effective_hooks_dir(rp)
+ hooks_dir=resolve_effective_hooks_dir(rp,ignore_dir=ignore_global_dir)
  if hooks_dir is None:raise RuntimeError(f"not a Git repository: {repo}")
  real_hd=os.path.realpath(hooks_dir);real_cd=os.path.realpath(common);toplevel=resolve_worktree_toplevel(rp);real_top=os.path.realpath(toplevel)if toplevel else "";cfg_scope="--local"
  try:
   r_sc=subprocess.run(["git","-C",rp,"config","-z","--includes","--show-scope","--get-all","core.hooksPath"],capture_output=True,text=False,env=clean_env,timeout=5,)
   if r_sc.returncode==0 and r_sc.stdout:
    sc_toks=[b.decode("utf-8",errors="surrogateescape")for b in r_sc.stdout.split(b"\x00")if b]
-   if len(sc_toks)>=2 and sc_toks[-2].strip().lower()=="worktree":cfg_scope="--worktree"
+   for idx_s in range(len(sc_toks)-2,-1,-2):
+    val_s=os.path.expanduser(sc_toks[idx_s+1])
+    if ignore_global_dir is not None and os.path.isabs(val_s)and os.path.realpath(val_s)==os.path.realpath(ignore_global_dir):continue
+    if sc_toks[idx_s].strip().lower()=="worktree":cfg_scope="--worktree"
+    break
  except(OSError,subprocess.SubprocessError):pass
  wt_git_dir=_resolve_repo_worktree_gitdir(rp,clean_env)if cfg_scope=="--worktree" else "";admin_dir=Path(wt_git_dir)if wt_git_dir else Path(real_cd);expected_ext_hooks_dir=admin_dir/"wb-hooks"
  if admin_dir.is_symlink()or expected_ext_hooks_dir.is_symlink():raise RuntimeError(f"refused symlinked Git hooks dispatcher path: {expected_ext_hooks_dir}")
@@ -816,10 +833,11 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
  if not in_worktree and real_hd==os.path.realpath(expected_ext_hooks_dir)and not hooks_dir.is_symlink():
   mdoc=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=wt_git_dir)
   if(isinstance(mdoc,dict)and isinstance(mdoc.get("external_source_hooks_dir"),str)and mdoc["external_source_hooks_dir"]and mdoc.get("config_scope")in(None,cfg_scope)):existing_ext_src=mdoc["external_source_hooks_dir"]
- use_native_ext=bool(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS)))
+ inherited_global=bool(not existing_ext_src and is_inherited_global_hooks_dir(rp,hooks_dir))
+ use_native_ext=bool(inherited_global or(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS))))
  if not in_worktree and not existing_ext_src and not use_native_ext:
   was_managed=_is_our_managed_hook(hooks_dir/"pre-push");info=install_pre_push_hook_at(hooks_dir,pre_push_bin,dry=dry)
-  if not dry and not is_inherited_global_hooks_dir(rp,hooks_dir):
+  if not dry and not inherited_global:
    rec_cb=Path(info["chained"]).name if info.get("chained")else "none"
    try:record_repo_hook_install(rp,hooks_dir,chained_backup=rec_cb,worktree_git_dir=wt_git_dir)
    except(OSError,RuntimeError):
@@ -828,7 +846,8 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
   return info
  ext_hooks_dir=hooks_dir if existing_ext_src else(admin_dir/"wb-hooks")
  if existing_ext_src:ext_src_spec=existing_ext_src
- elif raw_cfg_hp and not os.path.isabs(os.path.expanduser(raw_cfg_hp)):ext_src_spec=raw_cfg_hp
+ elif inherited_global and os.path.realpath(hooks_dir)==os.path.realpath(managed_git_hooks_dir()):ext_src_spec=str(Path(real_cd)/"hooks")
+ elif not inherited_global and raw_cfg_hp and not os.path.isabs(os.path.expanduser(raw_cfg_hp)):ext_src_spec=raw_cfg_hp
  else:ext_src_spec=str(hooks_dir)
  if any(c in ext_src_spec for c in("\r","\n","\x00"))or any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError(f"refused hook specification containing CR/LF/NUL control characters in {rp}")
  exp_src_spec=os.path.expanduser(ext_src_spec);ext_src_dir=Path(exp_src_spec)if os.path.isabs(exp_src_spec)else((Path(real_top)/exp_src_spec)if real_top else hooks_dir)

@@ -371,8 +371,11 @@ def handle(event):
   if track_merge.startswith('refs/heads/'):
    tm_short=track_merge[len('refs/heads/'):]
    if push_default in('upstream','tracking')and tm_short not in cand_head_branches:cand_head_branches.append(tm_short)
+  non_base_rems=[rn for rn in remotes if rn!=base_remote];trk_base_trunk=bool(track_remote==base_remote and non_base_rems and track_merge in('',f"refs/heads/{gseg['base_ref'] or 'main'}",'refs/heads/main','refs/heads/master'))
+  exp_push_dest=push_rem_override or(track_remote if track_remote and track_remote!='.' and(not trk_base_trunk)else '')
+  inferred_nb=non_base_rems if(not exp_push_dest and len(non_base_rems)==1)else[]
   head_remotes:List[str]=[]
-  for r_cand in[push_rem_override,track_remote if track_remote!='.' else '','origin' if 'origin' in remotes else '',base_remote]+gh_resolved_remotes:
+  for r_cand in[push_rem_override,track_remote if track_remote!='.' else '','origin' if 'origin' in remotes else '',*inferred_nb,base_remote]+gh_resolved_remotes:
    if r_cand and r_cand in remotes and r_cand not in head_remotes:head_remotes.append(r_cand)
   published_matches:List[Tuple[str,str]] = []
   for rem_chk in head_remotes:
@@ -397,8 +400,6 @@ def handle(event):
     if len(set(seen_on_urls)) >1:return{'decision':'deny','reason':f'Remote `{rem_chk}` fetch and push URLs disagree on `refs/heads/{cand_hb}`; push reviewed HEAD first.'}
     if seen_on_urls and seen_on_urls[0]:published_matches.append((rem_chk,cand_hb))
   if len(remotes)>1 and not published_matches:
-   non_base_rems=[rn for rn in remotes if rn!=base_remote];trk_base_trunk=bool(track_remote==base_remote and non_base_rems and track_merge in('',f"refs/heads/{gseg['base_ref'] or 'main'}",'refs/heads/main','refs/heads/master'))
-   exp_push_dest=push_rem_override or(track_remote if track_remote and track_remote!='.' and(not trk_base_trunk)else '')
    if not exp_push_dest and len(non_base_rems)!=1:return{'decision':'deny','reason':f"Multiple non-base Git remotes ({', '.join(non_base_rems)}) with no published `{cur_br}` branch or configured `branch.{cur_br}.pushRemote`; push `{cur_br}` or set `pushRemote` first."}
   base_oid='';resolved_base_ref='';rem_prefix=f'refs/remotes/{base_remote}/'
   if gseg['base_ref']:

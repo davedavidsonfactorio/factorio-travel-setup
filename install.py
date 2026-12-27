@@ -921,45 +921,106 @@ def cmd_install(args, journal: dict | None = None) -> int:
             _assert_shared_config_unchanged(shared_cfg)
     code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
     discovered_repos: List[Path] = []
-    seen_common: Set[str] = set()
+    seen_common: Set[Tuple[str, str]] = set()
     for crepo in _discover_existing_git_repos(home(), code_root, vault_dir, cfg.get("extra_repo_roots") or ()):
         c_gd = wbconf.git_common_dir(str(crepo))
         if not c_gd:
             raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
         rc_gd = os.path.realpath(c_gd)
-        if rc_gd not in seen_common:
-            seen_common.add(rc_gd)
+        wt_key = ""
+        dot_g = crepo / ".git"
+        if dot_g.is_file():
+            try:
+                gln = dot_g.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                if gln.startswith("gitdir:"):
+                    wraw = gln[7:].strip()
+                    wadm = Path(wraw) if os.path.isabs(wraw) else (crepo / wraw)
+                    wcfg = wadm / "config.worktree"
+                    if wcfg.is_file():
+                        whp, winc = wbverify._parse_local_git_config_hooks_path(str(wcfg))
+                        if whp is not None or winc:
+                            wt_key = os.path.realpath(wadm)
+            except (OSError, IndexError):
+                pass
+        d_key = (rc_gd, wt_key)
+        if d_key not in seen_common:
+            seen_common.add(d_key)
             discovered_repos.append(crepo)
     gh_mode = str(cfg.get("git_hooks_mode") or "global").strip().lower()
     preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
     if gh_mode == "repo":
-        if not args.dry_run:
-            prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
-            wbverify.uninstall_global_git_hooks(home(), p["share"], prev_gh_st)
+        managed_gh_dir = wbverify.managed_git_hooks_dir(p["share"])
         repo_installed: List[str] = []
+        clean_git_env = wbconf.scrub_git_context_env()
         for crepo in discovered_repos:
             c_gd_raw = wbconf.git_common_dir(str(crepo))
             if not c_gd_raw:
-                continue
+                raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}")
             c_gd = os.path.realpath(c_gd_raw)
-            h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
-            eff_before = wbverify.resolve_effective_hooks_dir(crepo)
-            if eff_before is None:
+            if wbverify.is_vault_common_dir(c_gd, cfg):
                 continue
-            was_already_managed = wbverify._is_our_managed_hook(Path(eff_before) / "pre-push")
+            eff_before = wbverify.resolve_effective_hooks_dir(crepo, ignore_dir=managed_gh_dir)
+            if eff_before is None:
+                raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}")
+            has_sp = any(
+                (Path(c_gd) / "hooks" / sp_h).is_file() and os.access(Path(c_gd) / "hooks" / sp_h, os.X_OK)
+                for sp_h in wbverify.NON_PASSTHROUGH_SPECIAL_HOOKS
+            ) and os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks")
+            cfg_sc = "--local"
+            try:
+                r_sc = subprocess.run(
+                    ["git", "-C", str(crepo), "config", "-z", "--includes", "--show-scope", "--get-all", "core.hooksPath"],
+                    capture_output=True, text=False, env=clean_git_env, timeout=5,
+                )
+                if r_sc.returncode == 0 and r_sc.stdout:
+                    stoks = [b.decode("utf-8", errors="surrogateescape") for b in r_sc.stdout.split(b"\x00") if b]
+                    for ix_s in range(len(stoks) - 2, -1, -2):
+                        vs_exp = os.path.expanduser(stoks[ix_s + 1])
+                        if os.path.isabs(vs_exp) and os.path.realpath(vs_exp) == os.path.realpath(managed_gh_dir):
+                            continue
+                        if stoks[ix_s].strip().lower() == "worktree":
+                            cfg_sc = "--worktree"
+                        break
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if has_sp:
+                dry_info = wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=True)
+            else:
+                dry_info = wbverify.install_repo_pre_push_hook(
+                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=True, ignore_global_dir=managed_gh_dir,
+                )
+            target_hdir = Path(dry_info["hook"]).parent
+            was_already_managed = wbverify._is_our_managed_hook(target_hdir / "pre-push")
             if not args.dry_run:
-                clean_git_env = wbconf.scrub_git_context_env()
-                prev_local_hp = wbverify._git_config_get_strict(
-                    ["git", "--git-dir", c_gd, "config", "--local", "--get", "core.hooksPath"], clean_git_env,
+                prev_scoped_hp = wbverify._git_config_get_strict(
+                    ["git", "-C", str(crepo), "config", cfg_sc, "--get", "core.hooksPath"], clean_git_env,
                 ) or None
-                p_rec = [str(crepo), str(eff_before), bool(was_already_managed), prev_local_hp, "--local"]
+                meta_ex = target_hdir / ".wb-preserved-hookspath.json"
+                if meta_ex.is_file() and not meta_ex.is_symlink():
+                    try:
+                        mdoc_ex = json.loads(meta_ex.read_text(encoding="utf-8"))
+                        if isinstance(mdoc_ex, dict) and "previous_local_hooks_path" in mdoc_ex:
+                            prev_scoped_hp = mdoc_ex["previous_local_hooks_path"]
+                    except (OSError, ValueError):
+                        pass
+                p_rec = [str(crepo), str(target_hdir), bool(was_already_managed), prev_scoped_hp, cfg_sc]
                 preserved_list.append(p_rec)
                 _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
-            if h_pre_diag["shadowed_special_hooks"]:
+            if has_sp:
                 wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
             else:
-                wbverify.install_repo_pre_push_hook(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+                wbverify.install_repo_pre_push_hook(
+                    crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, ignore_global_dir=managed_gh_dir,
+                )
             repo_installed.append(str(crepo))
+        if not args.dry_run:
+            prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
+            tracked_gh_paths = [home() / ".gitconfig", p["share"] / "git-hooks", p["share"] / "git-hooks-wrapped.json"]
+            for tp_gh in tracked_gh_paths:
+                _record_mutation_intent(tp_gh, _snapshot_single_path(tp_gh), force_fsync=True)
+            wbverify.uninstall_global_git_hooks(home(), p["share"], prev_gh_st)
+            for tp_gh in tracked_gh_paths:
+                _record_post_state(tp_gh)
         git_hooks_state = {"mode": "repo-scoped", "repos": repo_installed}
     else:
         # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
@@ -1423,6 +1484,21 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
                     )
                 except (OSError, subprocess.SubprocessError) as exc:
                     line(False, "codex-sandbox", str(exc)[:120], warn_only=True)
+
+    if p["manifest"].exists():
+        gh_m_chk = str(cfg.get("git_hooks_mode") or "global").strip().lower()
+        if gh_m_chk == "repo":
+            rec_gh = (_load_json(p["manifest"]).get("git_hooks") or {})
+            rec_rps = [rp_s for rp_s in (rec_gh.get("repos") or []) if isinstance(rp_s, str) and os.path.exists(rp_s)]
+            bad_rps = []
+            for rp_s in rec_rps:
+                ehd = wbverify.resolve_effective_hooks_dir(rp_s)
+                if ehd is None or not wbverify._is_active_managed_pre_push(ehd / "pre-push"):
+                    bad_rps.append(rp_s)
+            line(not bad_rps, "git-pre-push", f"repo-scoped ({len(rec_rps)} repo(s) gated)" if not bad_rps else f"missing active pre-push gate in {', '.join(bad_rps)}")
+        else:
+            gh_iss = wbverify.inspect_global_pre_push_hook(home())
+            line(not gh_iss, "git-pre-push", str(wbverify.managed_git_hooks_dir(p["share"])) if not gh_iss else gh_iss)
 
     cr = p["bin"] / "cross-review"
     if cr.exists():

@@ -665,52 +665,42 @@ REPO_SCAN_SKIP_NAMES = frozenset({
 })
 
 
-def discover_git_repos(
-    roots: Iterable[Path | str],
-    include_bare: bool = False,
-    deadline_mono: Optional[float] = None,
-    on_error: Optional[Any] = None,
-) -> Tuple[List[Path], bool]:
-    out: List[Path] = []
-    seen_ino = set()
-    deferred = False
-    for r_raw in roots:
-        if deadline_mono is not None and time.perf_counter() >= deadline_mono:
-            deferred = True
-            break
-        rp = Path(os.path.expanduser(str(r_raw)))
-        if not rp.is_dir() or rp.is_symlink():
-            continue
-        r_real = os.path.realpath(rp)
-        for cur, dirs, files in os.walk(r_real, topdown=True, followlinks=False, onerror=on_error):
-            if deadline_mono is not None and time.perf_counter() >= deadline_mono:
-                deferred = True
-                dirs[:] = []
-                break
-            try:
-                st = os.lstat(cur)
-                ino_k = (st.st_dev, st.st_ino)
-            except OSError:
-                dirs[:] = []
-                continue
-            if ino_k in seen_ino:
-                dirs[:] = []
-                continue
-            seen_ino.add(ino_k)
-            cp = Path(cur)
-            if '.git' in dirs or '.git' in files:
-                if not (cp / '.git').is_symlink():
-                    out.append(cp)
-                if '.git' in dirs:
-                    dirs.remove('.git')
-            elif include_bare and 'HEAD' in files and 'objects' in dirs and 'refs' in dirs and (cp / 'HEAD').is_file():
-                out.append(cp)
-                dirs[:] = []
-                continue
-            dirs[:] = [
-                d for d in sorted(dirs)
-                if d not in REPO_SCAN_SKIP_NAMES
-                and not d.startswith('.')
-                and not (cp / d).is_symlink()
-            ]
-    return out, deferred
+def discover_git_repos(roots: Iterable[Path | str], include_bare: bool=False, deadline_mono: Optional[float]=None, on_error: Optional[Any]=None) -> Tuple[List[Path], bool]:
+ out: List[Path] = []
+ seen_ino = set()
+ deferred = False
+ for r_raw in roots:
+  if deadline_mono is not None and time.perf_counter() >= deadline_mono:
+   deferred = True
+   break
+  rp = Path(os.path.expanduser(str(r_raw)))
+  if not rp.is_dir() or rp.is_symlink():
+   continue
+  r_real = os.path.realpath(rp)
+  for cur, dirs, files in os.walk(r_real, topdown=True, followlinks=False, onerror=on_error):
+   if deadline_mono is not None and time.perf_counter() >= deadline_mono:
+    deferred = True
+    dirs[:] = []
+    break
+   try:
+    st = os.lstat(cur)
+    ino_k = (st.st_dev, st.st_ino)
+   except OSError:
+    dirs[:] = []
+    continue
+   if ino_k in seen_ino:
+    dirs[:] = []
+    continue
+   seen_ino.add(ino_k)
+   cp = Path(cur)
+   if '.git' in dirs or '.git' in files:
+    if not (cp / '.git').is_symlink():
+     out.append(cp)
+    if '.git' in dirs:
+     dirs.remove('.git')
+   elif include_bare and 'HEAD' in files and ('objects' in dirs) and ('refs' in dirs) and (cp / 'HEAD').is_file():
+    out.append(cp)
+    dirs[:] = []
+    continue
+   dirs[:] = [d for d in sorted(dirs) if d not in REPO_SCAN_SKIP_NAMES and (not d.startswith('.')) and (not (cp / d).is_symlink())]
+ return (out, deferred)
