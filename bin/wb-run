@@ -83,13 +83,13 @@ def _pgid_has_live_members(pgid:int)->bool:
  except PermissionError:return True
  except OSError:return False
  try:
-  for entry in os.listdir("/proc"):
-   if not entry.isdigit():continue
-   _c=f"/proc/{entry}/stat"
+  for a in os.listdir("/proc"):
+   if not a.isdigit():continue
+   _c=f"/proc/{a}/stat"
    try:
-    raw=open(_c,encoding="utf-8",errors="replace").read();_b=raw.rfind(")")
+    b=open(_c,encoding="utf-8",errors="replace").read();_b=b.rfind(")")
     if _b>0:
-     _a=raw[_b+2:].split()
+     _a=b[_b+2:].split()
      if len(_a)>=3 and int(_a[2])==pgid and _a[0]!="Z":return True
    except(OSError,ValueError):continue
   return False
@@ -109,42 +109,42 @@ def _terminate_process_group(pgid,proc,grace_s=1.5):
   try:proc.wait(timeout=1.0)
   except subprocess.TimeoutExpired:pass
 def run_process_group_to_log(cmd:List[str],env:dict,timeout_s:float,log_path:str,log_fd:Optional[int]=None)->Tuple[int,bool]:
- proc=None;pgid=0;sig_count=[0];received_sig=[0]
+ proc=None;f=0;sig_count=[0];received_sig=[0]
  def _forward(signum,_frame):
   sig_count[0]+=1;received_sig[0]=signum
   if proc is None:return
   if sig_count[0]==1:_kill_group(proc,signum)
   elif sig_count[0]==2:_kill_group(proc,signal.SIGTERM)
   else:_kill_group(proc,signal.SIGKILL)
- prev_int=signal.getsignal(signal.SIGINT);prev_term=signal.getsignal(signal.SIGTERM);signal.signal(signal.SIGINT,_forward);signal.signal(signal.SIGTERM,_forward)
+ c=signal.getsignal(signal.SIGINT);b=signal.getsignal(signal.SIGTERM);signal.signal(signal.SIGINT,_forward);signal.signal(signal.SIGTERM,_forward)
  try:
-  log_stream=os.fdopen(os.dup(log_fd),'wb')if log_fd is not None else open(log_path,'ab')
-  with log_stream as log_f:
-   if received_sig[0]:log_f.write(b'INTERRUPTED\n');return(128+received_sig[0],False)
-   proc=subprocess.Popen(cmd,stdout=log_f,stderr=subprocess.STDOUT,env=env,start_new_session=True);pgid=proc.pid
+  a=os.fdopen(os.dup(log_fd),'wb')if log_fd is not None else open(log_path,'ab')
+  with a as e:
+   if received_sig[0]:e.write(b'INTERRUPTED\n');return(128+received_sig[0],False)
+   proc=subprocess.Popen(cmd,stdout=e,stderr=subprocess.STDOUT,env=env,start_new_session=True);f=proc.pid
    if received_sig[0]:_kill_group(proc,received_sig[0])
-   deadline=time.monotonic()+timeout_s if timeout_s>0 else None
+   d=time.monotonic()+timeout_s if timeout_s>0 else None
    while True:
-    if received_sig[0]:_terminate_process_group(pgid,proc,grace_s=1.0);log_f.write(b'\nINTERRUPTED\n');return(128+received_sig[0],False)
-    if deadline is not None:
-     rem=deadline-time.monotonic()
-     if rem<=0:_terminate_process_group(pgid,proc,grace_s=1.5);log_f.write(f'\nTIMEOUT: killed process group after {timeout_s}s\n'.encode('utf-8'));return(124,True)
-     step=min(0.15,rem)
-    else:step=0.15
+    if received_sig[0]:_terminate_process_group(f,proc,grace_s=1.0);e.write(b'\nINTERRUPTED\n');return(128+received_sig[0],False)
+    if d is not None:
+     h=d-time.monotonic()
+     if h<=0:_terminate_process_group(f,proc,grace_s=1.5);e.write(f'\nTIMEOUT: killed process group after {timeout_s}s\n'.encode('utf-8'));return(124,True)
+     g=min(0.15,h)
+    else:g=0.15
     try:
-     rc=proc.wait(timeout=step)
-     if received_sig[0]:_terminate_process_group(pgid,proc,grace_s=1.0);log_f.write(b'\nINTERRUPTED\n');return(128+received_sig[0],False)
+     rc=proc.wait(timeout=g)
+     if received_sig[0]:_terminate_process_group(f,proc,grace_s=1.0);e.write(b'\nINTERRUPTED\n');return(128+received_sig[0],False)
      return(rc,False)
     except subprocess.TimeoutExpired:continue
  finally:
-  if pgid>0 and _pgid_has_live_members(pgid):
-   try:os.killpg(pgid,signal.SIGKILL)
+  if f>0 and _pgid_has_live_members(f):
+   try:os.killpg(f,signal.SIGKILL)
    except OSError:pass
   if proc is not None and proc.poll()is None:
    _kill_group(proc,signal.SIGKILL)
    try:proc.wait(timeout=2)
    except subprocess.TimeoutExpired:pass
-  signal.signal(signal.SIGINT,prev_int if prev_int is not None else signal.SIG_DFL);signal.signal(signal.SIGTERM,prev_term if prev_term is not None else signal.SIG_DFL)
+  signal.signal(signal.SIGINT,c if c is not None else signal.SIG_DFL);signal.signal(signal.SIGTERM,b if b is not None else signal.SIG_DFL)
 def _iter_log_lines(log_source,max_line_chars=8192):
  _c=32768
  if isinstance(log_source,int):os.lseek(log_source,0,os.SEEK_SET);_e=os.fdopen(os.dup(log_source),encoding='utf-8',errors='replace')
@@ -260,11 +260,11 @@ def _parse_adapter_struct_fields(body):
 def _adapter_identity_key(rec):
  return(rec.get('name','').strip().lower(),rec.get('device_type','').strip().lower(),rec.get('backend','').strip().lower(),rec.get('driver','').strip().lower(),rec.get('driver_info','').strip().lower())
 def _no_dup_json_pairs(pairs):
- obj={}
- for k_p,v_p in pairs:
-  if k_p in obj:raise ValueError(f'duplicate JSON key {k_p!r}')
-  obj[k_p]=v_p
- return obj
+ a={}
+ for b,c in pairs:
+  if b in a:raise ValueError(f'duplicate JSON key {b!r}')
+  a[b]=c
+ return a
 def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[str,str]]:
  records=[];seen_keys=set()
  def _remember(rec:Dict[str,str])->bool:
@@ -337,50 +337,50 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
  return records
 def extract_selected_adapter_records(raw_output:str)->List[Dict[str,str]]:return extract_selected_adapter_records_from_lines(raw_output.splitlines())
 def _is_software_record(rec):
- dt=rec.get('device_type','').lower();combined=f"{rec.get('name','')} {rec.get('driver','')} {rec.get('driver_info','')}".lower();return dt=='cpu' or any((tok in combined for tok in SOFTWARE_TOKENS))
+ dt=rec.get('device_type','').lower();a=f"{rec.get('name','')} {rec.get('driver','')} {rec.get('driver_info','')}".lower();return dt=='cpu' or any((b in a for b in SOFTWARE_TOKENS))
 def verify_adapter_records(mode:str,records:List[Dict[str,str]])->Tuple[bool,str]:
  if not records:return(False,'[UNVERIFIED-ADAPTER] No structured selected-adapter record found in runtime output.')
- distinct_keys={_adapter_identity_key(rec)for rec in records}
- if len(distinct_keys)>1:return(False,f'[UNVERIFIED-ADAPTER] Multiple distinct selected-adapter records emitted ({len(distinct_keys)}).')
+ a={_adapter_identity_key(d)for d in records}
+ if len(a)>1:return(False,f'[UNVERIFIED-ADAPTER] Multiple distinct selected-adapter records emitted ({len(a)}).')
  if mode=='bevy-lavapipe':
-  for rec in records:
-   dt=rec.get('device_type','').lower();bk=rec.get('backend','').lower();combined=f"{rec.get('name','')} {rec.get('driver','')} {rec.get('driver_info','')}".lower();_a=any((tok in combined for tok in LAVAPIPE_TOKENS))
-   if bk!='vulkan' or dt!='cpu' or(not _a):return(False,f"[UNVERIFIED-ADAPTER] Expected Vulkan CPU Lavapipe/llvmpipe software adapter, but runtime selected {rec.get('name')or '?'} (device_type={rec.get('device_type')or '?'}, backend={rec.get('backend')or '?'}).")
+  for d in records:
+   dt=d.get('device_type','').lower();bk=d.get('backend','').lower();b=f"{d.get('name','')} {d.get('driver','')} {d.get('driver_info','')}".lower();_a=any((e in b for e in LAVAPIPE_TOKENS))
+   if bk!='vulkan' or dt!='cpu' or(not _a):return(False,f"[UNVERIFIED-ADAPTER] Expected Vulkan CPU Lavapipe/llvmpipe software adapter, but runtime selected {d.get('name')or '?'} (device_type={d.get('device_type')or '?'}, backend={d.get('backend')or '?'}).")
   return(True,'[CPU-LAVAPIPE: VERIFIED - functional/CI only, invalid for GPU ms budgets]')
  if mode=='bevy-vulkan':
-  for rec in records:
-   bk=rec.get('backend','').lower();dt=rec.get('device_type','').lower();name=rec.get('name','').strip()
-   if bk!='vulkan' or dt!='discretegpu' or(not name)or _is_software_record(rec):return(False,f"[UNVERIFIED-ADAPTER] Expected hardware Vulkan DiscreteGpu, but runtime selected {name or '?'} (device_type={rec.get('device_type')or '?'}, backend={rec.get('backend')or '?'}).")
+  for d in records:
+   bk=d.get('backend','').lower();dt=d.get('device_type','').lower();c=d.get('name','').strip()
+   if bk!='vulkan' or dt!='discretegpu' or(not c)or _is_software_record(d):return(False,f"[UNVERIFIED-ADAPTER] Expected hardware Vulkan DiscreteGpu, but runtime selected {c or '?'} (device_type={d.get('device_type')or '?'}, backend={d.get('backend')or '?'}).")
   return(True,f"[HW-VULKAN: VERIFIED {records[-1]['name'].strip()}]")
  return(False,f'[UNVERIFIED-ADAPTER] Unknown adapter verification mode: {mode}')
 def _find_lavapipe_icd():
  _a=os.environ.get('WB_LAVAPIPE_ICD')
  if _a and os.path.isfile(_a):return _a
- _c=platform.machine().lower();arch_Aliases=('x86_64','amd64')if _c in('x86_64','amd64')else(_c,)if _c else();_d=[]
+ _c=platform.machine().lower();b=('x86_64','amd64')if _c in('x86_64','amd64')else(_c,)if _c else();_d=[]
  for _b in('/usr/share/vulkan/icd.d/lvp_icd*.json','/etc/vulkan/icd.d/lvp_icd*.json'):_d.extend(sorted(glob.glob(_b)))
  if not _d:return None
  for c in _d:
   bn=os.path.basename(c).lower()
-  if any((a in bn for a in arch_Aliases)):return c
+  if any((a in bn for a in b)):return c
  for c in _d:
   bn=os.path.basename(c).lower()
   if bn=='lvp_icd.json' or not any((x in bn for x in('i686','i386','armhf'))):return c
  return _d[0]
 def prepare_bevy_env(mode:str,base_env:Optional[dict]=None)->dict:
- env=dict(base_env if base_env is not None else os.environ)
- for k in CONFLICTING_GPU_ENV_KEYS:env.pop(k,None)
- cur_log=env.get("RUST_LOG","").strip()
- if not cur_log:env["RUST_LOG"]="info,wgpu_hal=warn,wgpu_core=warn,bevy_render::renderer=info"
+ c=dict(base_env if base_env is not None else os.environ)
+ for k in CONFLICTING_GPU_ENV_KEYS:c.pop(k,None)
+ b=c.get("RUST_LOG","").strip()
+ if not b:c["RUST_LOG"]="info,wgpu_hal=warn,wgpu_core=warn,bevy_render::renderer=info"
  else:
-  directives=[d.strip()for d in cur_log.split(",")if d.strip()];_a=[d.split("=",1)[1].strip().lower()for d in directives if d.startswith("bevy_render::renderer=")and "=" in d]
-  if not _a or _a[-1]not in("info","debug","trace"):_d=[d for d in directives if not d.startswith("bevy_render::renderer=")];_d.append("bevy_render::renderer=info");env["RUST_LOG"]=",".join(_d)
+  a=[d.strip()for d in b.split(",")if d.strip()];_a=[d.split("=",1)[1].strip().lower()for d in a if d.startswith("bevy_render::renderer=")and "=" in d]
+  if not _a or _a[-1]not in("info","debug","trace"):_d=[d for d in a if not d.startswith("bevy_render::renderer=")];_d.append("bevy_render::renderer=info");c["RUST_LOG"]=",".join(_d)
  if mode=="bevy-lavapipe":
-  env["LP_NUM_THREADS"]=str(_effective_nproc());env["LIBGL_ALWAYS_SOFTWARE"]="1";env["WGPU_BACKEND"]="vulkan";_b=_find_lavapipe_icd()
-  if _b:env["VK_DRIVER_FILES"]=_b;env["VK_ICD_FILENAMES"]=_b
+  c["LP_NUM_THREADS"]=str(_effective_nproc());c["LIBGL_ALWAYS_SOFTWARE"]="1";c["WGPU_BACKEND"]="vulkan";_b=_find_lavapipe_icd()
+  if _b:c["VK_DRIVER_FILES"]=_b;c["VK_ICD_FILENAMES"]=_b
  elif mode=="bevy-vulkan":
-  env["WGPU_BACKEND"]="vulkan";env["WGPU_POWER_PREFERENCE"]="high";_c=os.environ.get("WB_HW_VULKAN_ICD")
-  if _c and os.path.isfile(_c):env["VK_DRIVER_FILES"]=_c;env["VK_ICD_FILENAMES"]=_c
- return env
+  c["WGPU_BACKEND"]="vulkan";c["WGPU_POWER_PREFERENCE"]="high";_c=os.environ.get("WB_HW_VULKAN_ICD")
+  if _c and os.path.isfile(_c):c["VK_DRIVER_FILES"]=_c;c["VK_ICD_FILENAMES"]=_c
+ return c
 def cmd_cargo(sub:str,argv:List[str])->int:
  _d=shutil.which('cargo')
  if not _d:print('wb-run: cargo not found on PATH',file=sys.stderr);return 1
@@ -430,8 +430,8 @@ def cmd_bevy(mode:str,argv:List[str])->int:
  final_rc=rc if rc!=0 else 0 if verified else 2;print(f'RESULT: {mode} exit={final_rc} cmd_exit={rc} verified={str(verified).lower()} elapsed={elapsed:.1f}s full_log={log_path}');return final_rc
 def main(argv:List[str])->int:
  if not argv or argv[0]in("-h","--help"):print(__doc__.strip());return 0
- sub=argv[0]
- if sub in("cargo-test","clippy"):return cmd_cargo(sub,argv[1:])
- if sub in("bevy-lavapipe","bevy-vulkan"):return cmd_bevy(sub,argv[1:])
- print(f"wb-run: unknown subcommand {sub!r} (expected cargo-test, clippy, bevy-lavapipe, or bevy-vulkan)",file=sys.stderr);return 2
+ a=argv[0]
+ if a in("cargo-test","clippy"):return cmd_cargo(a,argv[1:])
+ if a in("bevy-lavapipe","bevy-vulkan"):return cmd_bevy(a,argv[1:])
+ print(f"wb-run: unknown subcommand {a!r} (expected cargo-test, clippy, bevy-lavapipe, or bevy-vulkan)",file=sys.stderr);return 2
 if __name__=="__main__":sys.exit(main(sys.argv[1:]))

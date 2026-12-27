@@ -6,19 +6,19 @@ for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.joi
   sys.path.insert(0,p)
 import wbclean;import wbconf;import wbverify;EXCLUDED_DIRS={"target","node_modules","__pycache__",".venv"};EXCLUDED_SUFFIXES=(".exr",".npy",".blend1",".tmp");SECRET_OVERLAP_BYTES=16384;MAX_STREAM_TOKEN_BYTES=262144;CHUNK_BYTES=1024*1024;_B64_DOT_BYTES=frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
 def _has_symlink_ancestor(path):
- cur=Path(os.path.abspath(str(path)))
+ a=Path(os.path.abspath(str(path)))
  while True:
-  if cur.is_symlink():return True
-  if cur.parent==cur:return False
-  cur=cur.parent
+  if a.is_symlink():return True
+  if a.parent==a:return False
+  a=a.parent
 def _resolve_dest_real(raw_dest):
  _c=Path(os.path.abspath(str(raw_dest)))
  if _has_symlink_ancestor(_c):return(None,f'destination or ancestor traverses a symlink: {raw_dest}')
- cur=_c;_d=[]
- while not cur.exists():
-  if cur.parent==cur:break
-  _d.append(cur.name);cur=cur.parent
- _a=os.path.realpath(cur);_b=os.path.normpath(os.path.join(_a,*reversed(_d)))if _d else _a;return(_b,None)
+ a=_c;_d=[]
+ while not a.exists():
+  if a.parent==a:break
+  _d.append(a.name);a=a.parent
+ _a=os.path.realpath(a);_b=os.path.normpath(os.path.join(_a,*reversed(_d)))if _d else _a;return(_b,None)
 def _open_dir_nofollow(name,parent_fd=None):
  _a=os.O_RDONLY
  if hasattr(os,'O_DIRECTORY'):_a|=os.O_DIRECTORY
@@ -33,66 +33,66 @@ def _open_rel_regular_from_root_fd(root_fd,rel_path,expected_id):
  _d=rel_path.split('/');_b=root_fd;_j=[];_c=os.fstat(root_fd).st_dev;_a,_=_linux_statx_mnt_info(root_fd,'')
  if platform.system()=='Linux' and _a is None:raise OSError('cannot verify source mount identity via statx')
  try:
-  for seg in _d[:-1]:
-   if _is_dirfd_mount_crossing(_b,seg,_c,_a):raise OSError(f'refused nested mountpoint while opening {rel_path}')
-   nxt=_open_dir_nofollow(seg,parent_fd=_b);_j.append(nxt);_b=nxt;_e,_h=_linux_statx_mnt_info(_b,'')
+  for a in _d[:-1]:
+   if _is_dirfd_mount_crossing(_b,a,_c,_a):raise OSError(f'refused nested mountpoint while opening {rel_path}')
+   d=_open_dir_nofollow(a,parent_fd=_b);_j.append(d);_b=d;_e,_h=_linux_statx_mnt_info(_b,'')
    if _h or os.fstat(_b).st_dev!=_c or(platform.system()=='Linux' and(_e is None or _e!=_a)):raise OSError(f'refused nested mountpoint while opening {rel_path}')
   if _is_dirfd_mount_crossing(_b,_d[-1],_c,_a):raise OSError(f'refused mounted file while opening {rel_path}')
   _f=os.O_RDONLY|getattr(os,'O_NONBLOCK',0)
   if hasattr(os,'O_NOFOLLOW'):_f|=os.O_NOFOLLOW
-  ffd=os.open(_d[-1],_f,dir_fd=_b)
+  b=os.open(_d[-1],_f,dir_fd=_b)
   try:
-   st=os.fstat(ffd);_g,_i=_linux_statx_mnt_info(ffd,'')
+   st=os.fstat(b);_g,_i=_linux_statx_mnt_info(b,'')
    if not stat.S_ISREG(st.st_mode):raise OSError(f'not a regular file: {rel_path}')
    if _i or st.st_dev!=_c or(platform.system()=='Linux' and(_g is None or _g!=_a)):raise OSError(f'refused mounted source file: {rel_path}')
    if(st.st_dev,st.st_ino)!=expected_id:
     raise OSError(f'source file inode changed concurrently during archiving: {rel_path}')
-   return ffd
-  except BaseException:os.close(ffd);raise
+   return b
+  except BaseException:os.close(b);raise
  finally:
-  for dfd in reversed(_j):
-   try:os.close(dfd)
+  for c in reversed(_j):
+   try:os.close(c)
    except OSError:pass
 def _stream_scan_and_optional_copy(root_fd,rel_path,expected_id,stage_root_fd=None):
- h=hashlib.sha256();_g=0;_k=b'';_png_buf=None;rfd=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(rfd).st_mode&73);_b=493 if _a else 420;wfd=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
+ h=hashlib.sha256();_g=0;_k=b'';a=None;b=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(b).st_mode&73);_b=493 if _a else 420;c=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
  try:
   if stage_root_fd is not None:
    _q=stage_root_fd
-   for seg in _l[:-1]:
-    try:os.mkdir(seg,493,dir_fd=_q)
+   for d in _l[:-1]:
+    try:os.mkdir(d,493,dir_fd=_q)
     except FileExistsError:pass
-    _e=_open_dir_nofollow(seg,parent_fd=_q);_p.append(_e);_q=_e
-   _m=os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0);wfd=os.open(_c,_m,_b,dir_fd=_q)
+    _e=_open_dir_nofollow(d,parent_fd=_q);_p.append(_e);_q=_e
+   _m=os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,'O_NOFOLLOW',0);c=os.open(_c,_m,_b,dir_fd=_q)
   while True:
-   _d=os.read(rfd,CHUNK_BYTES)
+   _d=os.read(b,CHUNK_BYTES)
    if not _d:break
-   if _g==0 and _d.startswith(b'\x89PNG\r\n\x1a\n'):_png_buf=bytearray()
-   if _png_buf is not None:
-    if len(_png_buf)+len(_d)>32*1024*1024:return(f'refused oversized PNG metadata scan (> 32 MiB) in {rel_path}','',_g,_a)
-    _png_buf.extend(_d)
+   if _g==0 and _d.startswith(b'\x89PNG\r\n\x1a\n'):a=bytearray()
+   if a is not None:
+    if len(a)+len(_d)>32*1024*1024:return(f'refused oversized PNG metadata scan (> 32 MiB) in {rel_path}','',_g,_a)
+    a.extend(_d)
    _n=_k+_d;_f,_k=wbconf.scan_stream_window_secrets(rel_path,_n,default_overlap=SECRET_OVERLAP_BYTES,max_token_bytes=MAX_STREAM_TOKEN_BYTES)
    if _f:return(_f,'',_g,_a)
    h.update(_d);_g+=len(_d)
-   if wfd is not None:wbconf.write_all_bytes(wfd,_d)
-  if _png_buf is not None:
-   _pf=wbconf.scan_png_compressed_chunks_secrets(bytes(_png_buf),rel_path)
-   if _pf:return(_pf,'',_g,_a)
-  if wfd is not None:os.fchmod(wfd,_b);os.fsync(wfd);os.close(wfd);wfd=None
+   if c is not None:wbconf.write_all_bytes(c,_d)
+  if a is not None:
+   e=wbconf.scan_png_compressed_chunks_secrets(bytes(a),rel_path)
+   if e:return(e,'',_g,_a)
+  if c is not None:os.fchmod(c,_b);os.fsync(c);os.close(c);c=None
   _h=h.hexdigest()
   if _q is not None:
-   vfd=os.open(_c,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0),dir_fd=_q)
+   f=os.open(_c,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0),dir_fd=_q)
    try:
-    if not stat.S_ISREG(os.fstat(vfd).st_mode):raise RuntimeError(f'staged entry is not a regular file: {rel_path}')
+    if not stat.S_ISREG(os.fstat(f).st_mode):raise RuntimeError(f'staged entry is not a regular file: {rel_path}')
     _i=hashlib.sha256()
     while True:
-     _j=os.read(vfd,CHUNK_BYTES)
+     _j=os.read(f,CHUNK_BYTES)
      if not _j:break
      _i.update(_j)
-   finally:os.close(vfd)
+   finally:os.close(f)
    if _i.hexdigest()!=_h:raise RuntimeError(f'staged SHA-256 mismatch for {rel_path}')
  finally:
-  os.close(rfd)
-  if wfd is not None:os.close(wfd)
+  os.close(b)
+  if c is not None:os.close(c)
   for _o in reversed(_p):
    try:os.close(_o)
    except OSError:pass
@@ -121,9 +121,9 @@ def _linux_statx_mnt_info(dir_fd,name=''):
  try:
   _c=ctypes.CDLL(None,use_errno=True)
   if not hasattr(_c,'statx'):return(None,False)
-  stx=_Statx();_d=256|(4096 if not name else 0);rc=_c.statx(ctypes.c_int(dir_fd),os.fsencode(name),ctypes.c_int(_d),ctypes.c_uint(4096),ctypes.byref(stx))
+  a=_Statx();_d=256|(4096 if not name else 0);rc=_c.statx(ctypes.c_int(dir_fd),os.fsencode(name),ctypes.c_int(_d),ctypes.c_uint(4096),ctypes.byref(a))
   if rc!=0:return(None,False)
-  _b=int(stx.stx_mnt_id)if stx.stx_mask&4096 else None;_a=bool(stx.stx_attributes_mask&8192 and stx.stx_attributes&8192);return(_b,_a)
+  _b=int(a.stx_mnt_id)if a.stx_mask&4096 else None;_a=bool(a.stx_attributes_mask&8192 and a.stx_attributes&8192);return(_b,_a)
  except Exception:return(None,False)
 def _is_dirfd_mount_crossing(parent_fd,child_name,parent_dev=None,parent_mnt_id=None):
  try:
@@ -139,27 +139,27 @@ def _snapshot_existing_dir_inventory(dir_fd,rel_prefix=''):
  _f={};_e=os.fstat(dir_fd).st_dev;_d,_c=_linux_statx_mnt_info(dir_fd,'')
  if platform.system()=='Linux' and _d is None:raise OSError('cannot verify mount identity via statx')
  if not rel_prefix and _c:raise OSError('refused mounted archive root directory')
- for name in sorted(os.listdir(dir_fd)):
-  rel=f'{rel_prefix}/{name}'if rel_prefix else name;st=os.stat(name,dir_fd=dir_fd,follow_symlinks=False);fmt=stat.S_IFMT(st.st_mode)
-  if stat.S_ISLNK(st.st_mode):_f[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,os.readlink(name,dir_fd=dir_fd))
+ for a in sorted(os.listdir(dir_fd)):
+  c=f'{rel_prefix}/{a}'if rel_prefix else a;st=os.stat(a,dir_fd=dir_fd,follow_symlinks=False);d=stat.S_IFMT(st.st_mode)
+  if stat.S_ISLNK(st.st_mode):_f[c]=(d,st.st_dev,st.st_ino,st.st_size,os.readlink(a,dir_fd=dir_fd))
   elif stat.S_ISDIR(st.st_mode):
-   if _is_dirfd_mount_crossing(dir_fd,name,_e,_d):raise OSError(f'refused nested mountpoint inside archive: {rel}')
-   _f[rel]=(fmt,st.st_dev,st.st_ino,0,'');cfd=_open_dir_nofollow(name,parent_fd=dir_fd)
+   if _is_dirfd_mount_crossing(dir_fd,a,_e,_d):raise OSError(f'refused nested mountpoint inside archive: {c}')
+   _f[c]=(d,st.st_dev,st.st_ino,0,'');e=_open_dir_nofollow(a,parent_fd=dir_fd)
    try:
-    _a,_b=_linux_statx_mnt_info(cfd,'')
-    if platform.system()=='Linux' and(_a is None or _a!=_d)or _b or os.fstat(cfd).st_dev!=_e:raise OSError(f'refused nested mountpoint inside archive: {rel}')
-    _f.update(_snapshot_existing_dir_inventory(cfd,rel))
-   finally:os.close(cfd)
+    _a,_b=_linux_statx_mnt_info(e,'')
+    if platform.system()=='Linux' and(_a is None or _a!=_d)or _b or os.fstat(e).st_dev!=_e:raise OSError(f'refused nested mountpoint inside archive: {c}')
+    _f.update(_snapshot_existing_dir_inventory(e,c))
+   finally:os.close(e)
   elif stat.S_ISREG(st.st_mode):
-   ffd=os.open(name,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0),dir_fd=dir_fd);h=hashlib.sha256()
+   f=os.open(a,os.O_RDONLY|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_NONBLOCK',0),dir_fd=dir_fd);h=hashlib.sha256()
    try:
     while True:
-     b=os.read(ffd,CHUNK_BYTES)
+     b=os.read(f,CHUNK_BYTES)
      if not b:break
      h.update(b)
-   finally:os.close(ffd)
-   _f[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,h.hexdigest(),bool(st.st_mode&73))
-  else:_f[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,str(st.st_mtime_ns))
+   finally:os.close(f)
+   _f[c]=(d,st.st_dev,st.st_ino,st.st_size,h.hexdigest(),bool(st.st_mode&73))
+  else:_f[c]=(d,st.st_dev,st.st_ino,st.st_size,str(st.st_mtime_ns))
  return _f
 def _open_or_create_nofollow_chain(base_real,rel_parts):
  _b=Path(base_real)
