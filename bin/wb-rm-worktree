@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""wb-rm-worktree: safe Orca / wt worktree remover with pre-removal `dist/` & `release/` SHA-256 guard.
-
-Compares any files under `dist/` or `release/` in the target worktree by relative path + SHA-256
-against the primary repository checkout (including when the primary checkout has no `dist/` dir yet).
-Refuses removal unless unique artifacts are preserved via `--preserve-dist <dir>` (rejecting targets
-inside the removed worktree, symlink escapes, or conflicting overwrites, and verifying copied SHA-256
-hashes before invoking `orca --json worktree rm` or `wt rm`).
-
-Usage:
-  wb-rm-worktree <id:...|path:...|name|dir> [--preserve-dist <dir>] [--delete-branch] [--force] [--dry-run]
-  wb-rm-worktree --worktree <selector> [--preserve-dist <dir>] [--delete-branch] [--force] [--dry-run]
-"""
 from __future__ import annotations;import argparse;import json;import os;import subprocess;import sys;from pathlib import Path;from typing import Any,Dict,List,Optional,Tuple
 for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),):
  if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)

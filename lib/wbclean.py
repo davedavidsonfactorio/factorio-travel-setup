@@ -1344,18 +1344,18 @@ def resolve_primary_repo_root(wt_path:str|Path)->Optional[Path]:
  try:
   r=subprocess.run(['git','-C',str(wp),'worktree','list','--porcelain'],capture_output=True,text=True,env=_d,timeout=10)
   if r.returncode==0:
-   _a=False;cur_wt=None;_b=False
+   _a=False;_f=None;_b=False
    for ln in r.stdout.splitlines()+['']:
     if not ln.strip():
-     if cur_wt is not None:
+     if _f is not None:
       if not _a:
        _a=True
        if _b:return None
-       if(cur_wt/'.git').is_dir():
-        return Path(os.path.realpath(cur_wt))
-      elif not _b and(cur_wt/'.git').is_dir():return Path(os.path.realpath(cur_wt))
-     cur_wt=None;_b=False;continue
-    if ln.startswith('worktree '):cur_wt=Path(ln[len('worktree '):].strip())
+       if(_f/'.git').is_dir():
+        return Path(os.path.realpath(_f))
+      elif not _b and(_f/'.git').is_dir():return Path(os.path.realpath(_f))
+     _f=None;_b=False;continue
+    if ln.startswith('worktree '):_f=Path(ln[len('worktree '):].strip())
     elif ln.strip()=='bare':_b=True
    return None
  except(OSError,subprocess.SubprocessError):pass
@@ -1368,10 +1368,10 @@ def resolve_primary_repo_root(wt_path:str|Path)->Optional[Path]:
 
 
 def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Path]=None,_mountinfo_text:Optional[str]=None)->Dict[str,Any]:
- wp=Path(os.path.realpath(os.path.expanduser(str(wt_path))));primary=Path(os.path.realpath(os.path.expanduser(str(primary_repo))))if primary_repo else resolve_primary_repo_root(wp)
+ eff_mi=_preload_mountinfo(_mountinfo_text);wp=Path(os.path.realpath(os.path.expanduser(str(wt_path))));primary=Path(os.path.realpath(os.path.expanduser(str(primary_repo))))if primary_repo else resolve_primary_repo_root(wp)
  if primary is not None and os.path.realpath(primary)==os.path.realpath(wp):primary=None
  wt_real_top=os.path.realpath(wp);wt_gd_top=_resolve_worktree_gitdir_real(wt_real_top)
- if primary is not None and _check_bind_mount_alias(os.path.realpath(primary),[wt_real_top,wt_gd_top],mountinfo_text=_mountinfo_text):primary=None
+ if primary is not None and _check_bind_mount_alias(os.path.realpath(primary),[wt_real_top,wt_gd_top],mountinfo_text=eff_mi):primary=None
  unique=[];unsafe=[]
  for sub_name in('dist','release'):
   sub=wp/sub_name
@@ -1412,24 +1412,24 @@ def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Pat
      if not has_sym_comp and pf.exists():
       pf_real=os.path.realpath(pf);inside_primary=pf_real==primary_real or pf_real.startswith(primary_real+os.sep);inside_removed_wt=pf_real==wt_real or pf_real.startswith(wt_real+os.sep)
       if inside_primary and(not inside_removed_wt)and pf.is_file()and(not pf.is_symlink()):
-       pf_st=pf.lstat();pf_bm=_check_bind_mount_alias(os.path.realpath(pf.parent),[wt_real,wt_gd_top],mountinfo_text=_mountinfo_text)
+       pf_st=pf.lstat();pf_bm=_check_bind_mount_alias(os.path.realpath(pf.parent),[wt_real,wt_gd_top],mountinfo_text=eff_mi)
        if not os.path.samestat(pf_st,fst)and(not pf_bm):p_exists=True;p_sha=_sha256_regular_file(pf);p_exec=bool(pf_st.st_mode&73)
     if p_sha!=wt_sha or(p_exists and p_exec!=wt_exec):reason='missing-in-primary' if not p_exists else 'sha256-differs' if p_sha!=wt_sha else 'exec-mode-differs';unique.append({'rel_path':rel,'src_path':str(fp),'sha256':wt_sha,'is_exec':wt_exec,'bytes':fst.st_size,'reason':reason})
  return{'ok':len(unique)==0 and len(unsafe)==0,'unique':unique,'unsafe':unsafe,'primary_repo':str(primary)if primary else ''}
 
 
 def _resolve_projected_realpath(raw_dest):
- _e=Path(os.path.abspath(str(raw_dest)));_a=False;cur=_e;tail_parts=[]
+ _e=Path(os.path.abspath(str(raw_dest)));_a=False;cur=_e;_f=[]
  while not cur.exists()and(not cur.is_symlink()):
   if cur.parent==cur:break
-  tail_parts.append(cur.name);cur=cur.parent
+  _f.append(cur.name);cur=cur.parent
  _d=cur
  while True:
   if _d.is_symlink():_a=True;break
   if _d.parent==_d:break
   _d=_d.parent
  _b=os.path.realpath(cur)
- if tail_parts:_c=os.path.join(_b,*reversed(tail_parts))
+ if _f:_c=os.path.join(_b,*reversed(_f))
  else:_c=_b
  return(os.path.normpath(_c),_a)
 
@@ -1446,6 +1446,11 @@ def _resolve_worktree_gitdir_real(wt_path):
 
 def _unescape_mountinfo_path(raw_s):
  return re.sub('\\\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),raw_s)
+
+def _preload_mountinfo(mountinfo_text=None):
+ if mountinfo_text is not None:return mountinfo_text
+ try:return open('/proc/self/mountinfo',encoding='utf-8',errors='replace').read()
+ except OSError:return None
 
 def _check_bind_mount_alias(dest_real:str,forbidden_roots:List[str],mountinfo_text:Optional[str]=None) ->Optional[str]:
  import sys as _sys
@@ -1486,52 +1491,52 @@ def preserve_dist_artifacts(wt_path:str|Path,inspection:Dict[str,Any],preserve_d
  if wt_gitdir_real and(dest_real==wt_gitdir_real or dest_real.startswith(wt_gitdir_real+os.sep)):return(False,[],[f'--preserve-dist target resolves inside worktree administrative gitdir removed with worktree ({dest_real} inside {wt_gitdir_real})'])
  _j=_check_bind_mount_alias(dest_real,[wt_real,wt_gitdir_real],mountinfo_text=_mountinfo_text)
  if _j:return(False,[],[_j])
- forb_inodes=set()
+ _v=set()
  for _k in(wt_real,wt_gitdir_real):
   if _k and os.path.exists(_k):
-   try:_o=os.lstat(_k);forb_inodes.add((_o.st_dev,_o.st_ino))
+   try:_o=os.lstat(_k);_v.add((_o.st_dev,_o.st_ino))
    except OSError:pass
  if os.path.exists(dest_real):
   try:
    _p=os.lstat(dest_real)
-   if(_p.st_dev,_p.st_ino)in forb_inodes:
+   if(_p.st_dev,_p.st_ino)in _v:
     return(False,[],[f'--preserve-dist target aliases worktree/gitdir inode: {dest_real}'])
   except OSError:pass
  if inspection.get('unsafe'):return(False,[],[f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"])
- unique_items=list(inspection.get('unique')or[])
- if not unique_items:return(True,[],[])
- copied=[];errors=[]
+ _u=list(inspection.get('unique')or[])
+ if not _u:return(True,[],[])
+ _w=[];_t=[]
  if not dry_run:
   try:Path(dest_real).mkdir(parents=True,exist_ok=True)
   except OSError as exc:return(False,[],[f'cannot create --preserve-dist directory {dest_real}: {exc}'])
   recheck_real=os.path.realpath(dest_real)
   if recheck_real!=dest_real or recheck_real==wt_real or recheck_real.startswith(wt_real+os.sep)or(wt_gitdir_real and(recheck_real==wt_gitdir_real or recheck_real.startswith(wt_gitdir_real+os.sep))):return(False,[],[f'--preserve-dist directory escaped expected realpath: {recheck_real}'])
- for _q in unique_items:
+ for _q in _u:
   rel=str(_q['rel_path']);src_p=Path(_q['src_path']);_a=str(_q['sha256']);dst_p=Path(dest_real)/rel;dst_proj,_h=_resolve_projected_realpath(dst_p)
-  if _h:errors.append(f'--preserve-dist destination traverses a symlink: {dst_p}');continue
-  if dst_proj==wt_real or dst_proj.startswith(wt_real+os.sep):errors.append(f'--preserve-dist artifact destination resolves inside removed worktree ({dst_proj} inside {wt_real})');continue
-  if wt_gitdir_real and(dst_proj==wt_gitdir_real or dst_proj.startswith(wt_gitdir_real+os.sep)):errors.append(f'--preserve-dist artifact destination resolves inside removed worktree gitdir ({dst_proj} inside {wt_gitdir_real})');continue
+  if _h:_t.append(f'--preserve-dist destination traverses a symlink: {dst_p}');continue
+  if dst_proj==wt_real or dst_proj.startswith(wt_real+os.sep):_t.append(f'--preserve-dist artifact destination resolves inside removed worktree ({dst_proj} inside {wt_real})');continue
+  if wt_gitdir_real and(dst_proj==wt_gitdir_real or dst_proj.startswith(wt_gitdir_real+os.sep)):_t.append(f'--preserve-dist artifact destination resolves inside removed worktree gitdir ({dst_proj} inside {wt_gitdir_real})');continue
   cur_sub=Path(dest_real);_i=False
   for _s in rel.split('/')[:-1]:
    cur_sub=cur_sub/_s
-   if cur_sub.is_symlink():errors.append(f'refusing symlinked subdirectory inside --preserve-dist: {cur_sub}');_i=True;break
+   if cur_sub.is_symlink():_t.append(f'refusing symlinked subdirectory inside --preserve-dist: {cur_sub}');_i=True;break
   if _i:continue
   try:
    _d=src_p.lstat()
-   if stat.S_ISLNK(_d.st_mode)or not stat.S_ISREG(_d.st_mode):errors.append(f'refusing non-regular source artifact during copy: {src_p}');continue
+   if stat.S_ISLNK(_d.st_mode)or not stat.S_ISREG(_d.st_mode):_t.append(f'refusing non-regular source artifact during copy: {src_p}');continue
    _b=_d.st_mode&511 or 420
-  except OSError as exc:errors.append(f'cannot stat source artifact {src_p}: {exc}');continue
+  except OSError as exc:_t.append(f'cannot stat source artifact {src_p}: {exc}');continue
   if dst_p.exists()or dst_p.is_symlink():
-   if dst_p.is_symlink()or not dst_p.is_file():errors.append(f'refusing conflicting non-regular target in --preserve-dist: {dst_p}');continue
-   if os.path.samestat(dst_p.lstat(),_d):errors.append(f'refusing --preserve-dist target that aliases source file inode (hardlink or bind mount): {dst_p}');continue
+   if dst_p.is_symlink()or not dst_p.is_file():_t.append(f'refusing conflicting non-regular target in --preserve-dist: {dst_p}');continue
+   if os.path.samestat(dst_p.lstat(),_d):_t.append(f'refusing --preserve-dist target that aliases source file inode (hardlink or bind mount): {dst_p}');continue
    _e=_sha256_regular_file(dst_p)
-   if _e!=_a:errors.append(f'refusing conflicting overwrite in --preserve-dist (SHA-256 differs): {dst_p}');continue
-   if dst_p.lstat().st_mode&73!=_b&73:errors.append(f'refusing conflicting target with mismatched executable permissions in --preserve-dist: {dst_p}');continue
-   copied.append(str(dst_p));continue
-  if dry_run:copied.append(str(dst_p));continue
+   if _e!=_a:_t.append(f'refusing conflicting overwrite in --preserve-dist (SHA-256 differs): {dst_p}');continue
+   if dst_p.lstat().st_mode&73!=_b&73:_t.append(f'refusing conflicting target with mismatched executable permissions in --preserve-dist: {dst_p}');continue
+   _w.append(str(dst_p));continue
+  if dry_run:_w.append(str(dst_p));continue
   try:
    dst_p.parent.mkdir(parents=True,exist_ok=True);_c=os.path.realpath(dst_p.parent)
-   if not(_c==dest_real or _c.startswith(dest_real+os.sep)):errors.append(f'destination parent escaped --preserve-dist boundary: {dst_p.parent}');continue
+   if not(_c==dest_real or _c.startswith(dest_real+os.sep)):_t.append(f'destination parent escaped --preserve-dist boundary: {dst_p.parent}');continue
    fd,_r=tempfile.mkstemp(dir=str(dst_p.parent),prefix=f'.{dst_p.name}.',suffix='.tmp');_l=Path(_r);h=hashlib.sha256()
    try:
     try:
@@ -1543,48 +1548,48 @@ def preserve_dist_artifacts(wt_path:str|Path,inspection:Dict[str,Any],preserve_d
        h.update(_m);wbconf.write_all_bytes(fd,_m)
      os.fchmod(fd,_b);os.fsync(fd)
     finally:os.close(fd)
-    if h.hexdigest()!=_a:errors.append(f'source file changed during copy: {src_p}');continue
+    if h.hexdigest()!=_a:_t.append(f'source file changed during copy: {src_p}');continue
     try:os.link(_l,dst_p)
     except FileExistsError:
-     if dst_p.is_symlink()or not dst_p.is_file()or _sha256_regular_file(dst_p)!=_a or(dst_p.lstat().st_mode&73!=_b&73):errors.append(f'refusing conflicting concurrent overwrite in --preserve-dist: {dst_p}');continue
-     copied.append(str(dst_p));continue
+     if dst_p.is_symlink()or not dst_p.is_file()or _sha256_regular_file(dst_p)!=_a or(dst_p.lstat().st_mode&73!=_b&73):_t.append(f'refusing conflicting concurrent overwrite in --preserve-dist: {dst_p}');continue
+     _w.append(str(dst_p));continue
    finally:
     if os.path.lexists(_l):_l.unlink(missing_ok=True)
    wbconf.fsync_dir(dst_p.parent);_f=_sha256_regular_file(dst_p)
-   if _f!=_a or dst_p.lstat().st_mode&73!=_b&73:errors.append(f'copied SHA-256 or executable permission verification failed for {dst_p}');continue
-   copied.append(str(dst_p))
-  except OSError as exc:errors.append(f'failed preserving {rel} -> {dst_p}: {exc}')
- return(len(errors)==0,copied,errors)
+   if _f!=_a or dst_p.lstat().st_mode&73!=_b&73:_t.append(f'copied SHA-256 or executable permission verification failed for {dst_p}');continue
+   _w.append(str(dst_p))
+  except OSError as exc:_t.append(f'failed preserving {rel} -> {dst_p}: {exc}')
+ return(len(_t)==0,_w,_t)
 
 def verify_preserved_dist_destination(wt_path:str|Path,inspection:Dict[str,Any],preserve_dir:str|Path,_mountinfo_text:Optional[str]=None)->List[str]:
- _b=os.path.realpath(os.path.expanduser(str(wt_path)));_a=_resolve_worktree_gitdir_real(_b);_e=Path(os.path.expanduser(str(preserve_dir)));dest_real,_h=_resolve_projected_realpath(_e)
+ _p=_preload_mountinfo(_mountinfo_text);_b=os.path.realpath(os.path.expanduser(str(wt_path)));_a=_resolve_worktree_gitdir_real(_b);_e=Path(os.path.expanduser(str(preserve_dir)));dest_real,_h=_resolve_projected_realpath(_e)
  if _h or _e.is_symlink():return[f'--preserve-dist target or ancestor traverses a symlink: {preserve_dir}']
  if dest_real==_b or dest_real.startswith(_b+os.sep)or(_a and(dest_real==_a or dest_real.startswith(_a+os.sep))):return[f'--preserve-dist target resolves inside removed worktree or gitdir: {dest_real}']
- _f=_check_bind_mount_alias(dest_real,[_b,_a],mountinfo_text=_mountinfo_text)
+ _f=_check_bind_mount_alias(dest_real,[_b,_a],mountinfo_text=_p)
  if _f:return[_f]
- forb_inodes=set()
+ _n=set()
  for _g in(_b,_a):
   if _g and os.path.exists(_g):
-   try:_j=os.lstat(_g);forb_inodes.add((_j.st_dev,_j.st_ino))
+   try:_j=os.lstat(_g);_n.add((_j.st_dev,_j.st_ino))
    except OSError:pass
  try:
   _k=os.lstat(dest_real)
-  if(_k.st_dev,_k.st_ino)in forb_inodes:
+  if(_k.st_dev,_k.st_ino)in _n:
    return[f'--preserve-dist target aliases worktree/gitdir inode: {dest_real}']
  except OSError as exc:return[f'cannot stat --preserve-dist target {dest_real}: {exc}']
- errs=[]
+ _o=[]
  for _i in inspection.get('unique')or[]:
   rel=str(_i['rel_path']);_m=Path(_i['src_path']);_d=Path(dest_real)/rel;_c,_l=_resolve_projected_realpath(_d)
-  if _l or _d.is_symlink()or(not _d.is_file()):errs.append(f'unpreserved or non-regular artifact: {rel}');continue
-  if _c==_b or _c.startswith(_b+os.sep)or(_a and(_c==_a or _c.startswith(_a+os.sep))):errs.append(f'preserved artifact resolves inside worktree/gitdir: {rel}');continue
-  pbm=_check_bind_mount_alias(os.path.realpath(_d.parent),[_b,_a],mountinfo_text=_mountinfo_text)
-  if pbm:errs.append(pbm);continue
+  if _l or _d.is_symlink()or(not _d.is_file()):_o.append(f'unpreserved or non-regular artifact: {rel}');continue
+  if _c==_b or _c.startswith(_b+os.sep)or(_a and(_c==_a or _c.startswith(_a+os.sep))):_o.append(f'preserved artifact resolves inside worktree/gitdir: {rel}');continue
+  pbm=_check_bind_mount_alias(os.path.realpath(_d.parent),[_b,_a],mountinfo_text=_p)
+  if pbm:_o.append(pbm);continue
   try:
    pst=_d.lstat();sst=_m.lstat()
-   if os.path.samestat(pst,sst):errs.append(f'preserved artifact aliases source inode: {rel}');continue
-   if _sha256_regular_file(_d)!=_i['sha256']or bool(pst.st_mode&73)!=bool(_i.get('is_exec')):errs.append(f'preserved artifact SHA-256 or mode mismatch: {rel}')
-  except OSError as exc:errs.append(f'cannot verify preserved artifact {rel}: {exc}')
- return errs
+   if os.path.samestat(pst,sst):_o.append(f'preserved artifact aliases source inode: {rel}');continue
+   if _sha256_regular_file(_d)!=_i['sha256']or bool(pst.st_mode&73)!=bool(_i.get('is_exec')):_o.append(f'preserved artifact SHA-256 or mode mismatch: {rel}')
+  except OSError as exc:_o.append(f'cannot verify preserved artifact {rel}: {exc}')
+ return _o
 
 
 _SEG_SPLIT_RE = re.compile(r"(?:&&|\|\||[;&|\n])+")

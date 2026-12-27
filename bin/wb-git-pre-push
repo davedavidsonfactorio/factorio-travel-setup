@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""wb-git-pre-push: authoritative Git pre-push hook enforcing fresh `--kind code` cross-review
-markers and committed-tree regular-blob asset manifest integrity, with buffered stdin chaining.
-
-Usage:
-  wb-git-pre-push <remote_name> <remote_url>                      (direct Git pre-push invocation)
-  wb-git-pre-push run [--invoked-hook <path>] -- <remote> <url>   (managed wrapper invocation)
-  wb-git-pre-push install [--repo <dir>]                          (install/wrap effective repo pre-push hook)
-  wb-git-pre-push uninstall [--repo <dir>]                        (restore wrapped repo pre-push hook)
-"""
 from __future__ import annotations;import argparse;import os;import sys;from pathlib import Path;from typing import List
 for p in(os.path.expanduser('~/.local/share/factorio-workbench/lib'),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'lib')):
  if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)

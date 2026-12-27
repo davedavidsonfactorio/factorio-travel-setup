@@ -4,8 +4,7 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 
 ## Working style
 
-- Answer conversational questions in the first sentence.
-- Keep scope tied to what was asked; confirm before widening scope or architecture.
+- Answer conversational questions in the first sentence; confirm before widening scope or architecture.
 - Report outcomes faithfully: cite actual test/adapter output, name skipped checks, never claim "fixed" without verification.
 - Never commit secrets, API keys, or private host paths.
 
@@ -21,7 +20,7 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 - Before handing over a plan, visual slice, PR (`gh pr create`), or `git push` to `main`, run `cross-review` in the background:
   - From Antigravity (`agy`) -> runs **Codex** (`codex exec`, `codex:chatgpt`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, `agy:claude_gpt`) in parallel, caching pool cooldowns separately from `agy:gemini` (`--probe-quota` rechecks; `--author-family claude` when authoring on Claude).
   - From Codex -> runs headless **Antigravity Gemini** (`agy`, `agy:gemini`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) in parallel with zero tools (run outside Codex's no-network sandbox).
-  - Visual parity (`--kind visual --ref <ref.png> --image <cand.png>`) uses `codex exec -i` and fails closed on text-only routes.
+  - Visual parity (`--kind visual --ref <ref.png> --image <cand.png>`) runs from Carbon/`agy` via `codex exec -i` (fails closed on text-only routes).
 - Code pushes require a fresh committed-range `--kind code --repo . --diff auto` (`origin/main...HEAD`) marker (`Verdict: OK` or Round-2 `0`-Blocker pass) AND committed regular-blob manifest integrity (`pre-push` hook).
 - Evaluate findings on evidence (Accept / Reject / Question), max 2 rounds (`--round 2 --notes notes.md`). `REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or 1-line fixes (never skips manifest checks).
 

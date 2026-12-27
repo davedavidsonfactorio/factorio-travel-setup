@@ -31,7 +31,7 @@ for p in (
 
 import wbconf
 
-MAX_CHARS = 1_046_500
+MAX_CHARS = 1_047_800
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
@@ -196,11 +196,11 @@ def _detect_image_format(header):
 
 def _zlib_Bounded(raw_z:bytes,cap:int=8388608)->bytes:
  import zlib as _zl
- d=_zl.decompressobj();_a=d.decompress(raw_z,cap+1)
- if len(_a)>cap or d.unconsumed_tail:raise ValueError('oversized compressed image chunk')
- _b=d.flush(cap+1-len(_a))
- if len(_a)+len(_b)>cap or not d.eof:raise ValueError('truncated or oversized compressed image stream')
- return _a+_b
+ d=_zl.decompressobj();a=d.decompress(raw_z,cap+1)
+ if len(a)>cap or d.unconsumed_tail:raise ValueError('oversized compressed image chunk')
+ b=d.flush(cap+1-len(a))
+ if len(a)+len(b)>cap or not d.eof:raise ValueError('truncated or oversized compressed image stream')
+ return a+b
 
 MAX_IMAGE_DIM = 16384
 MAX_SINGLE_IMAGE_PIXELS = 33554432
@@ -210,77 +210,78 @@ def _check_img_dims(w,h,raw_path):
  if not(1<=w<=MAX_IMAGE_DIM and 1<=h<=MAX_IMAGE_DIM)or w*h>MAX_SINGLE_IMAGE_PIXELS:raise ValueError(f'invalid or excessive image dimensions ({w}x{h}): {raw_path}')
 
 def _verify_gif_lzw_pixels(lzw_min,payload,expected_px,raw_path):
- _d=1<<lzw_min;_h=_d+1;_a=lzw_min+1;_c=_h+1;_b=0;_j=[1]*_d+[0,0]+[0]*(4096-_d-2);_e=0;_f=0;px=0;_g=False
+ e=1<<lzw_min;g=e+1;a=lzw_min+1;c=g+1;d=0;j=[1]*e+[0,0]+[0]*(4096-e-2);h=0;f=0;px=0;k=False
  for b in payload:
-  _e|=b<<_f;_f+=8
-  while _f>=_a:
-   code=_e&(1<<_a)-1;_e>>=_a;_f-=_a
-   if code==_d:_a=lzw_min+1;_c=_h+1;_b=0;continue
-   if code==_h:_g=True;break
-   if code<_c:_i=1 if code<_d else _j[code]
-   elif code==_c and _b>0:_i=_b+1
+  h|=b<<f;f+=8
+  while f>=a:
+   code=h&(1<<a)-1;h>>=a;f-=a
+   if code==e:a=lzw_min+1;c=g+1;d=0;continue
+   if code==g:k=True;break
+   if code<c:i=1 if code<e else j[code]
+   elif code==c and d>0:i=d+1
    else:raise ValueError(f'corrupt GIF LZW code {code}: {raw_path}')
-   px+=_i
+   px+=i
    if px>expected_px:raise ValueError(f'GIF LZW pixel count overflow: {raw_path}')
-   if _b>0 and _c<4096:
-    _j[_c]=_b+1;_c+=1
-    if _c==1<<_a and _a<12:_a+=1
-   _b=_i
-  if _g:break
+   if d>0 and c<4096:
+    j[c]=d+1;c+=1
+    if c==1<<a and a<12:a+=1
+   d=i
+  if k:break
  if px!=expected_px:raise ValueError(f'GIF LZW decoded {px} pixels (expected {expected_px}): {raw_path}')
 
 def _png_expected_raw_bytes(w,h,bd,ct,interlace):
- ch={0:1,2:3,3:1,4:2,6:4}[ct]
- if interlace==0:rb=(w*ch*bd+7)//8;return(h*(1+rb),[(h,1+rb)])
- _b=[(0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),(0,2,2,4),(1,0,2,2),(0,1,1,2)];tot=0;_a=[]
- for x0,y0,dx,dy in _b:
-  pw=(w-x0+dx-1)//dx if w>x0 else 0;ph=(h-y0+dy-1)//dy if h>y0 else 0
-  if pw>0 and ph>0:rb=(pw*ch*bd+7)//8;tot+=ph*(1+rb);_a.append((ph,1+rb))
- return(tot,_a)
+ d={0:1,2:3,3:1,4:2,6:4}[ct]
+ if interlace==0:a=(w*d*bd+7)//8;return(h*(1+a),[(h,1+a)])
+ l=[(0,0,8,8),(4,0,8,8),(0,4,4,8),(2,0,4,4),(0,2,2,4),(1,0,2,2),(0,1,1,2)];b=0;e=[]
+ for f,g,i,j in l:
+  k=(w-f+i-1)//i if w>f else 0;c=(h-g+j-1)//j if h>g else 0
+  if k>0 and c>0:a=(k*d*bd+7)//8;b+=c*(1+a);e.append((c,1+a))
+ return(b,e)
 
 def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
  import struct as _st,zlib as _zl
  if ext=='.png':
   if len(img_bytes)<33 or not img_bytes.startswith(b'\x89PNG\r\n\x1a\n'):raise ValueError(f'malformed PNG header: {raw_path}')
-  pos=8;_e=False;_f=False;_u=False;w=h=bd=ct=an=0;idat_parts=[];ae=[img_bytes[:8]];_k={b'tEXt',b'zTXt',b'iTXt',b'eXIf',b'tIME'};ai={0:(1,2,4,8,16),2:(8,16),3:(1,2,4,8),4:(8,16),6:(8,16)}
-  while pos<len(img_bytes):
-   if _f or pos+12>len(img_bytes):raise ValueError(f'truncated or trailing PNG chunk data: {raw_path}')
-   _l=_st.unpack('>I',img_bytes[pos:pos+4])[0];ctype=img_bytes[pos+4:pos+8]
-   if pos+12+_l>len(img_bytes):raise ValueError(f'truncated PNG chunk {ctype!r}: {raw_path}')
-   _a=img_bytes[pos+8:pos+8+_l];ak=_st.unpack('>I',img_bytes[pos+8+_l:pos+12+_l])[0]
-   if _zl.crc32(ctype+_a)&4294967295!=ak:raise ValueError(f'PNG chunk CRC mismatch in {ctype!r}: {raw_path}')
-   if not _e:
-    if ctype!=b'IHDR' or _l!=13:raise ValueError(f'missing valid IHDR in PNG: {raw_path}')
-    w,h,bd,ct,cm,fm,an=_st.unpack('>IIBBBBB',_a);_check_img_dims(w,h,raw_path)
-    if ct not in ai or bd not in ai[ct]or cm!=0 or(fm!=0)or(an not in(0,1)):raise ValueError(f'invalid PNG IHDR parameters: {raw_path}')
-    _e=True
+  a=8;y=False;z=False;_u=False;w=h=bd=i=an=0;av=[];ae=[img_bytes[:8]];_k={b'tEXt',b'zTXt',b'iTXt',b'eXIf',b'tIME'};ai={0:(1,2,4,8,16),2:(8,16),3:(1,2,4,8),4:(8,16),6:(8,16)}
+  while a<len(img_bytes):
+   if z or a+12>len(img_bytes):raise ValueError(f'truncated or trailing PNG chunk data: {raw_path}')
+   e=_st.unpack('>I',img_bytes[a:a+4])[0];ctype=img_bytes[a+4:a+8]
+   if a+12+e>len(img_bytes):raise ValueError(f'truncated PNG chunk {ctype!r}: {raw_path}')
+   b=img_bytes[a+8:a+8+e];ak=_st.unpack('>I',img_bytes[a+8+e:a+12+e])[0]
+   if _zl.crc32(ctype+b)&4294967295!=ak:raise ValueError(f'PNG chunk CRC mismatch in {ctype!r}: {raw_path}')
+   if not y:
+    if ctype!=b'IHDR' or e!=13:raise ValueError(f'missing valid IHDR in PNG: {raw_path}')
+    w,h,bd,i,cm,fm,an=_st.unpack('>IIBBBBB',b);_check_img_dims(w,h,raw_path)
+    if i not in ai or bd not in ai[i]or cm!=0 or(fm!=0)or(an not in(0,1)):raise ValueError(f'invalid PNG IHDR parameters: {raw_path}')
+    y=True
+   if ctype in(b'acTL',b'fcTL',b'fdAT'):raise ValueError(f'refused animated PNG (APNG) in static visual review: {raw_path}')
    if ctype==b'PLTE':
-    if _l<3 or _l>768 or _l%3!=0:raise ValueError(f'invalid PNG PLTE chunk: {raw_path}')
+    if e<3 or e>768 or e%3!=0:raise ValueError(f'invalid PNG PLTE chunk: {raw_path}')
     _u=True
    elif ctype in(b'zTXt',b'iCCP'):
-    _b=_a.find(b'\x00')
-    if _b<0 or _b+2>len(_a)or _a[_b+1]!=0:raise ValueError(f'malformed PNG {ctype!r} chunk: {raw_path}')
-    af=_zlib_Bounded(_a[_b+2:]);_q=check_secrets(f"{raw_path} ({ctype.decode('ascii','replace')})",af.decode('latin-1'))
-    if _q:raise _SecretDetectedError(_q)
+    f=b.find(b'\x00')
+    if f<0 or f+2>len(b)or b[f+1]!=0:raise ValueError(f'malformed PNG {ctype!r} chunk: {raw_path}')
+    af=_zlib_Bounded(b[f+2:]);j=check_secrets(f"{raw_path} ({ctype.decode('ascii','replace')})",af.decode('latin-1'))
+    if j:raise _SecretDetectedError(j)
    elif ctype==b'iTXt':
-    _b=_a.find(b'\x00')
-    if _b<0 or _b+3>len(_a):raise ValueError(f'malformed PNG iTXt chunk: {raw_path}')
-    _r,ag=(_a[_b+1],_a[_b+2]);_g=_a[_b+3:]
+    f=b.find(b'\x00')
+    if f<0 or f+3>len(b):raise ValueError(f'malformed PNG iTXt chunk: {raw_path}')
+    _r,ag=(b[f+1],b[f+2]);k=b[f+3:]
     if _r not in(0,1)or(_r==1 and ag!=0):raise ValueError(f'unsupported PNG iTXt compression: {raw_path}')
     for _ in range(2):
-     ni2=_g.find(b'\x00')
-     if ni2<0:raise ValueError(f'malformed PNG iTXt fields: {raw_path}')
-     _g=_g[ni2+1:]
-    ad=_zlib_Bounded(_g)if _r==1 else _g;_q=check_secrets(f'{raw_path} (iTXt)',ad.decode('latin-1'))
-    if _q:raise _SecretDetectedError(_q)
-   elif ctype==b'IDAT':idat_parts.append(_a)
+     l=k.find(b'\x00')
+     if l<0:raise ValueError(f'malformed PNG iTXt fields: {raw_path}')
+     k=k[l+1:]
+    ad=_zlib_Bounded(k)if _r==1 else k;j=check_secrets(f'{raw_path} (iTXt)',ad.decode('latin-1'))
+    if j:raise _SecretDetectedError(j)
+   elif ctype==b'IDAT':av.append(b)
    elif ctype==b'IEND':
-    if _l!=0:raise ValueError(f'non-empty PNG IEND: {raw_path}')
-    _f=True
-   if ctype not in _k:ae.append(img_bytes[pos:pos+12+_l])
-   pos+=12+_l
-  if not _e or not idat_parts or(not _f)or(ct==3 and(not _u)):raise ValueError(f'incomplete PNG structure: {raw_path}')
-  exp_raw,aq=_png_expected_raw_bytes(w,h,bd,ct,an);raw_idat=_zlib_Bounded(b''.join(idat_parts),cap=max(exp_raw,65536))
+    if e!=0:raise ValueError(f'non-empty PNG IEND: {raw_path}')
+    z=True
+   if ctype not in _k:ae.append(img_bytes[a:a+12+e])
+   a+=12+e
+  if not y or not av or(not z)or(i==3 and(not _u)):raise ValueError(f'incomplete PNG structure: {raw_path}')
+  exp_raw,aq=_png_expected_raw_bytes(w,h,bd,i,an);raw_idat=_zlib_Bounded(b''.join(av),cap=max(exp_raw,65536))
   if len(raw_idat)!=exp_raw:raise ValueError(f'PNG decompressed raster size mismatch ({len(raw_idat)} != {exp_raw}): {raw_path}')
   ar=0
   for at,ao in aq:
@@ -290,153 +291,155 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
   return(b''.join(ae),w,h)
  if ext=='.jpg':
   if len(img_bytes)<12 or not img_bytes.startswith(b'\xff\xd8\xff')or(not img_bytes.endswith(b'\xff\xd9')):raise ValueError(f'malformed JPEG framing: {raw_path}')
-  pos=2;_i=False;_n=False;_o=False;aj=False;al=False;w=h=am=0;_h=[b'\xff\xd8']
-  while pos<len(img_bytes):
-   if img_bytes[pos]!=255:raise ValueError(f'invalid JPEG marker alignment: {raw_path}')
-   while pos<len(img_bytes)and img_bytes[pos]==255:pos+=1
-   if pos>=len(img_bytes):raise ValueError(f'truncated JPEG marker: {raw_path}')
-   mk=img_bytes[pos];pos+=1
+  a=2;_i=False;_n=False;_o=False;aj=False;al=False;w=h=u=0;m=[b'\xff\xd8']
+  while a<len(img_bytes):
+   if img_bytes[a]!=255:raise ValueError(f'invalid JPEG marker alignment: {raw_path}')
+   while a<len(img_bytes)and img_bytes[a]==255:a+=1
+   if a>=len(img_bytes):raise ValueError(f'truncated JPEG marker: {raw_path}')
+   mk=img_bytes[a];a+=1
    if mk==217:
-    if pos!=len(img_bytes):raise ValueError(f'trailing bytes after JPEG EOI: {raw_path}')
-    _o=True;_h.append(b'\xff\xd9');break
-   if mk in(1,*range(208,216)):_h.append(bytes([255,mk]));continue
-   if pos+2>len(img_bytes):raise ValueError(f'truncated JPEG segment length: {raw_path}')
-   _s=_st.unpack('>H',img_bytes[pos:pos+2])[0]
-   if _s<2 or pos+_s>len(img_bytes):raise ValueError(f'truncated JPEG segment 0xff{mk:02x}: {raw_path}')
-   aa=img_bytes[pos:pos+_s];pos+=_s
+    if a!=len(img_bytes):raise ValueError(f'trailing bytes after JPEG EOI: {raw_path}')
+    _o=True;m.append(b'\xff\xd9');break
+   if mk in(1,*range(208,216)):m.append(bytes([255,mk]));continue
+   if a+2>len(img_bytes):raise ValueError(f'truncated JPEG segment length: {raw_path}')
+   g=_st.unpack('>H',img_bytes[a:a+2])[0]
+   if g<2 or a+g>len(img_bytes):raise ValueError(f'truncated JPEG segment 0xff{mk:02x}: {raw_path}')
+   n=img_bytes[a:a+g];a+=g
    if mk==219:aj=True
    elif mk in(196,204):al=True
    elif mk in(192,193,194,195,197,198,199,201,202,203,205,206,207):
-    if _s<8:raise ValueError(f'malformed JPEG SOF: {raw_path}')
-    au=aa[2];h,w,am=_st.unpack('>HHB',aa[3:8]);_check_img_dims(w,h,raw_path)
-    if au not in(8,12)or am not in(1,3,4)or _s!=8+3*am:raise ValueError(f'invalid JPEG SOF components: {raw_path}')
+    if g<8:raise ValueError(f'malformed JPEG SOF: {raw_path}')
+    au=n[2];h,w,u=_st.unpack('>HHB',n[3:8]);_check_img_dims(w,h,raw_path)
+    if au not in(8,12)or u not in(1,3,4)or g!=8+3*u:raise ValueError(f'invalid JPEG SOF components: {raw_path}')
     _i=True
    if mk==254 or 225<=mk<=239:continue
-   _h.append(bytes([255,mk])+aa)
+   m.append(bytes([255,mk])+n)
    if mk==218:
     if not _i or not aj or(not al):raise ValueError(f'JPEG SOS missing SOF/DQT/DHT tables: {raw_path}')
-    if _s<6 or not 1<=aa[2]<=am or _s!=6+2*aa[2]:raise ValueError(f'invalid JPEG SOS header: {raw_path}')
-    _n=True;_p=pos
+    if g<6 or not 1<=n[2]<=u or g!=6+2*n[2]:raise ValueError(f'invalid JPEG SOS header: {raw_path}')
+    _n=True;_p=a
     while True:
-     _w=img_bytes.find(b'\xff',pos)
-     if _w<0:raise ValueError(f'unterminated JPEG entropy scan: {raw_path}')
-     q=_w+1
+     o=img_bytes.find(b'\xff',a)
+     if o<0:raise ValueError(f'unterminated JPEG entropy scan: {raw_path}')
+     q=o+1
      while q<len(img_bytes)and img_bytes[q]==255:q+=1
      if q>=len(img_bytes):raise ValueError(f'truncated JPEG marker after scan: {raw_path}')
-     nmk=img_bytes[q]
-     if nmk==0 or 208<=nmk<=215:pos=q+1;continue
-     if _w<=_p:raise ValueError(f'empty JPEG entropy scan: {raw_path}')
-     _h.append(img_bytes[_p:_w]);pos=_w;break
+     p=img_bytes[q]
+     if p==0 or 208<=p<=215:a=q+1;continue
+     if o<=_p:raise ValueError(f'empty JPEG entropy scan: {raw_path}')
+     m.append(img_bytes[_p:o]);a=o;break
   if not _i or not _n or(not _o):raise ValueError(f'incomplete JPEG stream: {raw_path}')
-  return(b''.join(_h),w,h)
+  return(b''.join(m),w,h)
  if ext=='.gif':
   if len(img_bytes)<14:raise ValueError(f'truncated GIF header: {raw_path}')
-  w,h,ab=_st.unpack('<HHB',img_bytes[6:11]);_check_img_dims(w,h,raw_path);pos=13+(3*(2<<(ab&7))if ab&128 else 0)
-  if pos>len(img_bytes):raise ValueError(f'truncated GIF global color table: {raw_path}')
-  _j=[img_bytes[:pos]];_t=0;_d=False
-  while pos<len(img_bytes):
-   intro=img_bytes[pos]
+  w,h,ab=_st.unpack('<HHB',img_bytes[6:11]);_check_img_dims(w,h,raw_path);a=13+(3*(2<<(ab&7))if ab&128 else 0)
+  if a>len(img_bytes):raise ValueError(f'truncated GIF global color table: {raw_path}')
+  v=[img_bytes[:a]];_t=0;_d=False
+  while a<len(img_bytes):
+   intro=img_bytes[a]
    if intro==59:
-    if pos+1!=len(img_bytes):raise ValueError(f'trailing bytes after GIF trailer: {raw_path}')
-    _d=True;_j.append(b';');pos+=1;break
+    if a+1!=len(img_bytes):raise ValueError(f'trailing bytes after GIF trailer: {raw_path}')
+    _d=True;v.append(b';');a+=1;break
    if intro==33:
-    if pos+2>len(img_bytes):raise ValueError(f'truncated GIF extension: {raw_path}')
-    _x=img_bytes[pos+1];es=pos;pos+=2
+    if a+2>len(img_bytes):raise ValueError(f'truncated GIF extension: {raw_path}')
+    _x=img_bytes[a+1];es=a;a+=2
     while True:
-     if pos>=len(img_bytes):raise ValueError(f'unterminated GIF extension sub-blocks: {raw_path}')
-     bsz=img_bytes[pos];pos+=1
-     if bsz==0:break
-     if pos+bsz>len(img_bytes):raise ValueError(f'truncated GIF extension sub-block: {raw_path}')
-     pos+=bsz
-    if _x not in(254,255):_j.append(img_bytes[es:pos])
+     if a>=len(img_bytes):raise ValueError(f'unterminated GIF extension sub-blocks: {raw_path}')
+     d=img_bytes[a];a+=1
+     if d==0:break
+     if a+d>len(img_bytes):raise ValueError(f'truncated GIF extension sub-block: {raw_path}')
+     a+=d
+    if _x not in(254,255):v.append(img_bytes[es:a])
     continue
    if intro==44:
-    if pos+10>len(img_bytes):raise ValueError(f'truncated GIF image descriptor: {raw_path}')
-    fs=pos;ix,iy,iw,ih,ac=_st.unpack('<HHHHB',img_bytes[pos+1:pos+10]);_check_img_dims(iw,ih,raw_path)
+    if a+10>len(img_bytes):raise ValueError(f'truncated GIF image descriptor: {raw_path}')
+    fs=a;ix,iy,iw,ih,ac=_st.unpack('<HHHHB',img_bytes[a+1:a+10]);_check_img_dims(iw,ih,raw_path)
     if ix+iw>w or iy+ih>h:raise ValueError(f'GIF frame exceeds logical screen bounds: {raw_path}')
-    pos+=10+(3*(2<<(ac&7))if ac&128 else 0)
-    if pos+1>len(img_bytes):raise ValueError(f'truncated GIF LZW header: {raw_path}')
-    _y=img_bytes[pos];pos+=1
+    a+=10+(3*(2<<(ac&7))if ac&128 else 0)
+    if a+1>len(img_bytes):raise ValueError(f'truncated GIF LZW header: {raw_path}')
+    _y=img_bytes[a];a+=1
     if not 2<=_y<=8:raise ValueError(f'invalid GIF LZW minimum code size: {raw_path}')
-    lzw_chunks=[]
+    aw=[]
     while True:
-     if pos>=len(img_bytes):raise ValueError(f'unterminated GIF frame data: {raw_path}')
-     bsz=img_bytes[pos];pos+=1
-     if bsz==0:break
-     if pos+bsz>len(img_bytes):raise ValueError(f'truncated GIF frame sub-block: {raw_path}')
-     lzw_chunks.append(img_bytes[pos:pos+bsz]);pos+=bsz
-    if not lzw_chunks:raise ValueError(f'empty GIF frame LZW payload: {raw_path}')
-    _verify_gif_lzw_pixels(_y,b''.join(lzw_chunks),iw*ih,raw_path);_t+=1;_j.append(img_bytes[fs:pos]);continue
+     if a>=len(img_bytes):raise ValueError(f'unterminated GIF frame data: {raw_path}')
+     d=img_bytes[a];a+=1
+     if d==0:break
+     if a+d>len(img_bytes):raise ValueError(f'truncated GIF frame sub-block: {raw_path}')
+     aw.append(img_bytes[a:a+d]);a+=d
+    if not aw:raise ValueError(f'empty GIF frame LZW payload: {raw_path}')
+    _verify_gif_lzw_pixels(_y,b''.join(aw),iw*ih,raw_path);_t+=1
+    if _t>1:raise ValueError(f'refused multi-frame animated GIF in static visual review: {raw_path}')
+    v.append(img_bytes[fs:a]);continue
    raise ValueError(f'unknown GIF block introducer 0x{intro:02x}: {raw_path}')
   if not _d or _t<1:raise ValueError(f'GIF missing valid image frame or trailer: {raw_path}')
-  return(b''.join(_j),w,h)
+  return(b''.join(v),w,h)
  if ext=='.webp':
   if len(img_bytes)<20:raise ValueError(f'truncated WebP header: {raw_path}')
   ah=_st.unpack('<I',img_bytes[4:8])[0]
   if ah+8!=len(img_bytes):raise ValueError(f'WebP RIFF size mismatch: {raw_path}')
-  pos=12;_c=False;_m=[];w=h=0;vp8x_wh=None
-  while pos<len(img_bytes):
-   if pos+8>len(img_bytes):raise ValueError(f'truncated WebP chunk header: {raw_path}')
-   cid=img_bytes[pos:pos+4];csz=_st.unpack('<I',img_bytes[pos+4:pos+8])[0];pad=csz+(csz&1)
-   if pos+8+csz>len(img_bytes):raise ValueError(f'truncated WebP chunk {cid!r}: {raw_path}')
-   _a=img_bytes[pos+8:pos+8+csz]
+  a=12;_c=False;_m=[];w=h=0;x=None
+  while a<len(img_bytes):
+   if a+8>len(img_bytes):raise ValueError(f'truncated WebP chunk header: {raw_path}')
+   cid=img_bytes[a:a+4];c=_st.unpack('<I',img_bytes[a+4:a+8])[0];a9=c+(c&1)
+   if a+8+c>len(img_bytes):raise ValueError(f'truncated WebP chunk {cid!r}: {raw_path}')
+   b=img_bytes[a+8:a+8+c]
    if cid==b'VP8 ':
-    if csz<11 or _a[0]&1!=0 or _a[3:6]!=b'\x9d\x01*':raise ValueError(f'malformed WebP VP8 keyframe header: {raw_path}')
-    fw=_st.unpack('<H',_a[6:8])[0]&16383;fh=_st.unpack('<H',_a[8:10])[0]&16383;_check_img_dims(fw,fh,raw_path);w,h=(fw,fh);_c=True
+    if c<11 or b[0]&1!=0 or b[3:6]!=b'\x9d\x01*':raise ValueError(f'malformed WebP VP8 keyframe header: {raw_path}')
+    s=_st.unpack('<H',b[6:8])[0]&16383;t=_st.unpack('<H',b[8:10])[0]&16383;_check_img_dims(s,t,raw_path);w,h=(s,t);_c=True
    elif cid==b'VP8L':
-    if csz<8 or _a[0]!=47:raise ValueError(f'malformed WebP VP8L header or missing bitstream: {raw_path}')
-    ap=int.from_bytes(_a[1:5],'little');fw=(ap&16383)+1;fh=(ap>>14&16383)+1;ver=ap>>29&7
-    if ver!=0:raise ValueError(f'unsupported WebP VP8L version: {raw_path}')
-    _check_img_dims(fw,fh,raw_path);w,h=(fw,fh);_c=True
+    if c<8 or b[0]!=47:raise ValueError(f'malformed WebP VP8L header or missing bitstream: {raw_path}')
+    ap=int.from_bytes(b[1:5],'little');s=(ap&16383)+1;t=(ap>>14&16383)+1;bb=ap>>29&7
+    if bb!=0:raise ValueError(f'unsupported WebP VP8L version: {raw_path}')
+    _check_img_dims(s,t,raw_path);w,h=(s,t);_c=True
    if cid==b'VP8X':
-    if csz!=10:raise ValueError(f'malformed WebP VP8X chunk size: {raw_path}')
-    cw=int.from_bytes(_a[4:7],'little')+1;ch=int.from_bytes(_a[7:10],'little')+1;_check_img_dims(cw,ch,raw_path);vp8x_wh=(cw,ch);_z=bytes([_a[0]&~12])+_a[1:];_m.append(b'VP8X'+_st.pack('<I',10)+_z)
-   elif cid not in(b'EXIF',b'XMP '):_m.append(cid+_st.pack('<I',csz)+_a+(b'\x00' if csz&1 else b''))
-   pos+=8+pad
-  if not _c or(vp8x_wh is not None and(w>vp8x_wh[0]or h>vp8x_wh[1])):raise ValueError(f'WebP missing valid VP8/VP8L bitstream or exceeds VP8X canvas: {raw_path}')
+    if c!=10:raise ValueError(f'malformed WebP VP8X chunk size: {raw_path}')
+    cw=int.from_bytes(b[4:7],'little')+1;ch=int.from_bytes(b[7:10],'little')+1;_check_img_dims(cw,ch,raw_path);x=(cw,ch);_z=bytes([b[0]&~12])+b[1:];_m.append(b'VP8X'+_st.pack('<I',10)+_z)
+   elif cid not in(b'EXIF',b'XMP '):_m.append(cid+_st.pack('<I',c)+b+(b'\x00' if c&1 else b''))
+   a+=8+a9
+  if not _c or(x is not None and(w>x[0]or h>x[1])):raise ValueError(f'WebP missing valid VP8/VP8L bitstream or exceeds VP8X canvas: {raw_path}')
   _v=b'WEBP'+b''.join(_m);return(b'RIFF'+_st.pack('<I',len(_v))+_v,w,h)
  raise ValueError(f'unsupported image extension {ext!r}: {raw_path}')
 
 def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[VisualAttachment],str]:
  if not images:raise ValueError('--kind visual requires at least one --image <candidate.png>')
- ordered_inputs:List[Tuple[str,str]] = [('REFERENCE',r)for r in refs] + [('CANDIDATE',c)for c in images];attachments:List[VisualAttachment] = [];_c= ['Attached images in your current working directory (in attachment order):'];_o=0
+ ordered_inputs:List[Tuple[str,str]] = [('REFERENCE',r)for r in refs] + [('CANDIDATE',c)for c in images];attachments:List[VisualAttachment] = [];e= ['Attached images in your current working directory (in attachment order):'];h=0
  for idx, (role,raw_path)in enumerate(ordered_inputs,1):
-  _d=os.path.expanduser(raw_path);_g=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0) |getattr(os,'O_NONBLOCK',0)
+  f=os.path.expanduser(raw_path);n=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0) |getattr(os,'O_NONBLOCK',0)
   try:
-   _j=os.lstat(_d)
-   if stat.S_ISLNK(_j.st_mode):raise ValueError(f'refused symlinked {role.lower()} image: {raw_path}')
-   if not stat.S_ISREG(_j.st_mode):raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
-   fd=os.open(_d,_g)
+   i=os.lstat(f)
+   if stat.S_ISLNK(i.st_mode):raise ValueError(f'refused symlinked {role.lower()} image: {raw_path}')
+   if not stat.S_ISREG(i.st_mode):raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
+   g=os.open(f,n)
   except ValueError:raise
   except OSError as exc:raise ValueError(f'cannot open {role.lower()} image {raw_path!r}: {exc}')from exc
   try:
-   st=os.fstat(fd)
+   st=os.fstat(g)
    if not stat.S_ISREG(st.st_mode):raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
    if st.st_size<=0:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
    if st.st_size>MAX_IMAGE_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} ({st.st_size} bytes > {MAX_IMAGE_BYTES} byte limit)')
-   chunks:List[bytes] = [];_e=0
+   chunks:List[bytes] = [];j=0
    while True:
-    buf=os.read(fd,1024*1024)
-    if not buf:break
-    _e+=len(buf)
-    if _e>MAX_IMAGE_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)')
-    chunks.append(buf)
-   _b=b''.join(chunks)
-  finally:os.close(fd)
-  if not _b:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
-  _a=_detect_image_format(_b[:16])
-  if not _a:raise ValueError(f'refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)')
-  _f=os.path.basename(_d)
-  for _l,_m in((f'{role.lower()} image path',raw_path), (f'{role.lower()} image filename',_f), (f'{role.lower()} image metadata',_b.decode('latin-1'))):
-   _h=check_secrets(_l,_m)
-   if _h:raise _SecretDetectedError(_h)
-  _b,iw,ih=_validate_and_strip_image_bytes(_b,_a,raw_path);_o+=iw*ih
-  if _o>MAX_TOTAL_VISUAL_PIXELS:raise ValueError(f'aggregate visual attachment pixels exceed {MAX_TOTAL_VISUAL_PIXELS} pixel limit')
-  _n,_k=os.path.splitext(_f);_i=_k.lower()
-  if _i in('.jpg','.jpeg')and _a=='.jpg':final_ext=_i
-  else:final_ext=_a
-  sandbox_name=f'{idx:02d}_{role}{final_ext}';attachments.append((role,_b,sandbox_name));_c.append(f'- `{sandbox_name}` -> **{role}**')
- _c.extend(['','Evaluate the CANDIDATE image(s) rigorously on:','1. Value distribution (overall luma distribution, highlight blowout, crushed shadow massing).','2. Silhouette clarity & material/layer separation at gameplay read distance.','3. HUD occlusion, text contrast, overlap, or framing collisions.','4. Reference parity against every attached REFERENCE image (if REFERENCE attachments are present).']);return(attachments,NL.join(_c))
+    a=os.read(g,1024*1024)
+    if not a:break
+    j+=len(a)
+    if j>MAX_IMAGE_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)')
+    chunks.append(a)
+   b=b''.join(chunks)
+  finally:os.close(g)
+  if not b:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
+  d=_detect_image_format(b[:16])
+  if not d:raise ValueError(f'refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)')
+  k=os.path.basename(f)
+  for o,p in((f'{role.lower()} image path',raw_path), (f'{role.lower()} image filename',k), (f'{role.lower()} image metadata',b.decode('latin-1'))):
+   l=check_secrets(o,p)
+   if l:raise _SecretDetectedError(l)
+  b,q,s=_validate_and_strip_image_bytes(b,d,raw_path);h+=q*s
+  if h>MAX_TOTAL_VISUAL_PIXELS:raise ValueError(f'aggregate visual attachment pixels exceed {MAX_TOTAL_VISUAL_PIXELS} pixel limit')
+  u,t=os.path.splitext(k);m=t.lower()
+  if m in('.jpg','.jpeg')and d=='.jpg':final_ext=m
+  else:final_ext=d
+  sandbox_name=f'{idx:02d}_{role}{final_ext}';attachments.append((role,b,sandbox_name));e.append(f'- `{sandbox_name}` -> **{role}**')
+ e.extend(['','Evaluate the CANDIDATE image(s) rigorously on:','1. Value distribution (overall luma distribution, highlight blowout, crushed shadow massing).','2. Silhouette clarity & material/layer separation at gameplay read distance.','3. HUD occlusion, text contrast, overlap, or framing collisions.','4. Reference parity against every attached REFERENCE image (if REFERENCE attachments are present).']);return(attachments,NL.join(e))
 
 
 def reviewer_pool_key(label:str,harness:str,model:Optional[str]) ->Tuple[str,str,str]:
@@ -478,13 +481,13 @@ def _detect_agy_settings_family(env: dict) -> str:
 
 
 def detect_author_family(author_family:Optional[str],env:dict,cfg:Optional[dict]=None)->str:
- _c=cfg if cfg is not None else wbconf.load();_a=str(author_family or env.get('WB_AUTHOR_FAMILY')or _c.get('author_family')or '').strip().lower()
- if _a in('gemini','claude','gpt'):return _a
+ c=cfg if cfg is not None else wbconf.load();a=str(author_family or env.get('WB_AUTHOR_FAMILY')or c.get('author_family')or '').strip().lower()
+ if a in('gemini','claude','gpt'):return a
  if any((env.get(k)for k in('CODEX_THREAD_ID','CODEX_SESSION_ID','CODEX_SANDBOX','CODEX_CI'))):return 'gpt'
  if env.get('CLAUDECODE')=='1':return 'claude'
  if env.get('GEMINI_CLI')=='1':return 'gemini'
- _b=_detect_agy_settings_family(env)
- if _b in('claude','gpt','gemini'):return _b
+ b=_detect_agy_settings_family(env)
+ if b in('claude','gpt','gemini'):return b
  return 'gemini'
 
 
@@ -569,52 +572,52 @@ class _InputFileError(Exception):
  pass
 
 def _read_bounded_regular_file_checked(raw_path,label,max_chars=MAX_CHARS):
- import codecs as _codecs;_k=os.path.expanduser(raw_path)
- try:fd=os.open(_k,os.O_RDONLY|getattr(os,'O_NONBLOCK',0))
+ import codecs as _codecs;n=os.path.expanduser(raw_path)
+ try:g=os.open(n,os.O_RDONLY|getattr(os,'O_NONBLOCK',0))
  except OSError as exc:raise _InputFileError(f'cannot open {label} {raw_path!r}: {exc}')from exc
  try:
-  st=os.fstat(fd)
-  if not stat.S_ISREG(st.st_mode):raise _InputFileError(f'{label} is not a regular file: {raw_path}')
-  dec=_codecs.getincrementaldecoder('utf-8')(errors='replace');chunks_s=[];_b=0;_a=False;_h=b''
+  o=os.fstat(g)
+  if not stat.S_ISREG(o.st_mode):raise _InputFileError(f'{label} is not a regular file: {raw_path}')
+  b=_codecs.getincrementaldecoder('utf-8')(errors='replace');c=[];a=0;d=False;j=b''
   while True:
-   _f=os.read(fd,262144)
-   if not _f:break
-   _i,_h=wbconf.scan_stream_window_secrets(raw_path,_h+_f)
-   if _i:raise ValueError(_i)
-   if not _a:
-    _d=dec.decode(_f,final=False)
-    if _b+len(_d)>max_chars:
-     _g=max(0,max_chars-_b)
-     if _g>0:chunks_s.append(_d[:_g]);_b+=_g
-     _a=True
-    elif _d:chunks_s.append(_d);_b+=len(_d)
-  if not _a:
-   _c=dec.decode(b'',final=True)
-   if _b+len(_c)>max_chars:chunks_s.append(_c[:max(0,max_chars-_b)]);_a=True
-   elif _c:chunks_s.append(_c)
-  _e=''.join(chunks_s);_j=check_secrets(raw_path,_e)
-  if _j:raise ValueError(_j)
-  return(_e,_a)
+   h=os.read(g,262144)
+   if not h:break
+   k,j=wbconf.scan_stream_window_secrets(raw_path,j+h)
+   if k:raise ValueError(k)
+   if not d:
+    e=b.decode(h,final=False)
+    if a+len(e)>max_chars:
+     i=max(0,max_chars-a)
+     if i>0:c.append(e[:i]);a+=i
+     d=True
+    elif e:c.append(e);a+=len(e)
+  if not d:
+   f=b.decode(b'',final=True)
+   if a+len(f)>max_chars:c.append(f[:max(0,max_chars-a)]);d=True
+   elif f:c.append(f)
+  l=''.join(c);m=check_secrets(raw_path,l)
+  if m:raise ValueError(m)
+  return(l,d)
  finally:
-  try:os.close(fd)
+  try:os.close(g)
   except OSError:pass
 
 def build_prompt_checked(args:argparse.Namespace,parts:List[Tuple[str,str]])->Tuple[str,bool]:
- _f=check_secrets('--goal',str(args.goal or ''))
- if _f:raise ValueError(_f)
- _c=[SYSTEM_PROMPT,NL+'---'+NL+f'Review kind: {args.kind} (round {args.round})',f'Goal: {args.goal}'];_a=False
+ c=check_secrets('--goal',str(args.goal or ''))
+ if c:raise ValueError(c)
+ b=[SYSTEM_PROMPT,NL+'---'+NL+f'Review kind: {args.kind} (round {args.round})',f'Goal: {args.goal}'];d=False
  if args.notes:
-  _d=check_secrets('--notes path',str(args.notes))
-  if _d:raise ValueError(_d)
-  notes,_a=_read_bounded_regular_file_checked(args.notes,'--notes',max_chars=MAX_CHARS//4);_c.append(NL+f'## Notes from previous round ({args.notes})'+NL+notes)
- for label,_h in parts:
-  _g=check_secrets('prompt section header',str(label))
-  if _g:raise ValueError(_g)
-  _c.append(NL+f'## {label}'+NL+_h)
- _e=NL.join(_c);_b=check_secrets('assembled review prompt',_e)
- if _b:raise ValueError(_b)
- if len(_e)>MAX_CHARS:return(_e[:MAX_CHARS]+NL+NL+f'... [truncated at {MAX_CHARS//1000}k chars]',True)
- return(_e,_a)
+  e=check_secrets('--notes path',str(args.notes))
+  if e:raise ValueError(e)
+  notes,d=_read_bounded_regular_file_checked(args.notes,'--notes',max_chars=MAX_CHARS//4);b.append(NL+f'## Notes from previous round ({args.notes})'+NL+notes)
+ for label,h in parts:
+  f=check_secrets('prompt section header',str(label))
+  if f:raise ValueError(f)
+  b.append(NL+f'## {label}'+NL+h)
+ a=NL.join(b);g=check_secrets('assembled review prompt',a)
+ if g:raise ValueError(g)
+ if len(a)>MAX_CHARS:return(a[:MAX_CHARS]+NL+NL+f'... [truncated at {MAX_CHARS//1000}k chars]',True)
+ return(a,d)
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -630,15 +633,15 @@ GIT_ZERO_OID = "0" * 40
 
 def _repo_empty_tree_and_zero_oid(repo,sample_oid=''):
  try:
-  r=subprocess.run(['git','--no-replace-objects','-C',repo,'hash-object','-t','tree','/dev/null'],capture_output=True,text=True,env=_git_no_replace_env(),timeout=5);et=r.stdout.strip()
-  if r.returncode==0 and len(et)in(40,64):return(et,'0'*len(et))
+  r=subprocess.run(['git','--no-replace-objects','-C',repo,'hash-object','-t','tree','/dev/null'],capture_output=True,text=True,env=_git_no_replace_env(),timeout=5);a=r.stdout.strip()
+  if r.returncode==0 and len(a)in(40,64):return(a,'0'*len(a))
  except(OSError,subprocess.SubprocessError):pass
  if len(sample_oid)==64:return(GIT_EMPTY_TREE_SHA256,'0'*64)
  return(GIT_EMPTY_TREE_SHA1,'0'*40)
 
 
 def _git_no_replace_env():
- env=wbconf.scrub_git_context_env();env['GIT_NO_REPLACE_OBJECTS']='1';env['LC_ALL']='C';env['LANG']='C';env.pop('LANGUAGE',None);return env
+ a=wbconf.scrub_git_context_env();a['GIT_NO_REPLACE_OBJECTS']='1';a['LC_ALL']='C';a['LANG']='C';a.pop('LANGUAGE',None);return a
 
 
 def resolve_diff_range(repo: str, diff_range: str) -> str:
@@ -704,42 +707,42 @@ _BINARY_SIG_SIDECAR_EXTS = (".sig", ".gpg", ".pgp", ".ots", ".der", ".p7s", ".cm
 
 
 def _is_reviewable_source_path(rel_path):
- _a=rel_path.replace('\\','/')
- while _a.startswith('./'):_a=_a[2:]
- _c=os.path.basename(_a);_b=_c.lower()
- if _b.endswith(_BINARY_SIG_SIDECAR_EXTS):return False
- _d,ext=os.path.splitext(_b)
- if ext in _REVIEWABLE_SOURCE_EXTS or ext in('.asc','.minisig','.pem'):return True
- if _b in _REVIEWABLE_SOURCE_BASENAMES or _b.startswith('sha256sums')or _c.startswith('.'):return True
- if not ext and _a.startswith(_REVIEWABLE_SCRIPT_PREFIXES):return True
+ b=rel_path.replace('\\','/')
+ while b.startswith('./'):b=b[2:]
+ d=os.path.basename(b);c=d.lower()
+ if c.endswith(_BINARY_SIG_SIDECAR_EXTS):return False
+ e,a=os.path.splitext(c)
+ if a in _REVIEWABLE_SOURCE_EXTS or a in('.asc','.minisig','.pem'):return True
+ if c in _REVIEWABLE_SOURCE_BASENAMES or c.startswith('sha256sums')or d.startswith('.'):return True
+ if not a and b.startswith(_REVIEWABLE_SCRIPT_PREFIXES):return True
  return False
 
 
 def _classify_single_blob_prefix(diff_root,oid,nr_env,deadline_mono,sample_bytes=65536):
- proc=None;sel=None
+ c=None;b=None
  try:
   if deadline_mono-time.monotonic()<=0:return(None,False)
-  proc=subprocess.Popen(['git','--no-replace-objects','-C',diff_root,'cat-file','blob',oid],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,env=nr_env);assert proc.stdout is not None;_a=proc.stdout.fileno();sel=selectors.DefaultSelector();sel.register(_a,selectors.EVENT_READ);buf=bytearray()
-  while len(buf)<sample_bytes:
-   rem=deadline_mono-time.monotonic()
-   if rem<=0:return(None,False)
-   if not sel.select(min(0.25,rem)):continue
-   _b=os.read(_a,sample_bytes-len(buf))
-   if not _b:break
-   buf.extend(_b)
-  if not buf:rc=proc.wait(timeout=max(0.2,deadline_mono-time.monotonic()));return(None,True)if rc==0 else(None,False)
-  return(bool(buf.startswith(b'#!')or b'\x00' not in buf),True)
+  c=subprocess.Popen(['git','--no-replace-objects','-C',diff_root,'cat-file','blob',oid],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,env=nr_env);assert c.stdout is not None;e=c.stdout.fileno();b=selectors.DefaultSelector();b.register(e,selectors.EVENT_READ);a=bytearray()
+  while len(a)<sample_bytes:
+   d=deadline_mono-time.monotonic()
+   if d<=0:return(None,False)
+   if not b.select(min(0.25,d)):continue
+   f=os.read(e,sample_bytes-len(a))
+   if not f:break
+   a.extend(f)
+  if not a:g=c.wait(timeout=max(0.2,deadline_mono-time.monotonic()));return(None,True)if g==0 else(None,False)
+  return(bool(a.startswith(b'#!')or b'\x00' not in a),True)
  except(OSError,subprocess.SubprocessError,TimeoutError):return(None,False)
  finally:
-  if sel is not None:
-   try:sel.close()
+  if b is not None:
+   try:b.close()
    except OSError:pass
-  if proc is not None:
-   if proc.stdout is not None:
-    try:proc.stdout.close()
+  if c is not None:
+   if c.stdout is not None:
+    try:c.stdout.close()
     except OSError:pass
-   if proc.poll()is None:
-    try:proc.kill();proc.wait(timeout=1)
+   if c.poll()is None:
+    try:c.kill();c.wait(timeout=1)
     except(OSError,subprocess.SubprocessError):pass
 
 
@@ -822,15 +825,15 @@ def _classify_textual_blobs_batch(diff_root:str,oids:List[str],nr_env:dict,timeo
 
 
 def _blobs_are_textual(diff_root,oids,nr_env):
- _b=[o for o in oids if o and(not re.fullmatch('0+',o))]
- if not _b:return True
- _d=_classify_textual_blobs_batch(diff_root,_b,nr_env);_a=False
- for oid in _b:
-  _c=_d.get(oid)
-  if _c is None:continue
-  _a=True
-  if _c:return True
- return not _a
+ a=[o for o in oids if o and(not re.fullmatch('0+',o))]
+ if not a:return True
+ e=_classify_textual_blobs_batch(diff_root,a,nr_env);c=False
+ for b in a:
+  d=e.get(b)
+  if d is None:continue
+  c=True
+  if d:return True
+ return not c
 
 
 _executable_blobs_are_textual = _blobs_are_textual
@@ -838,151 +841,163 @@ _executable_blobs_are_textual = _blobs_are_textual
 
 def _run_chunked_git_diff_bounded(diff_root,diff_args,paths,force_text,nr_env,max_patch_bytes=None):
  if not paths:return('',set(),0,False)
- _l=max(4096,int(max_patch_bytes if max_patch_bytes is not None else MAX_CHARS*4));base_cmd=['git','--literal-pathspecs','--no-replace-objects','-C',diff_root,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none'];patch_cmd=list(base_cmd)+(['--text']if force_text else[])+list(diff_args)+['--'];names_cmd=list(base_cmd)+['--name-only','-z']+list(diff_args)+['--'];chunks=[];matched=set();_b=0;_d=0;_a=False
+ u=max(4096,int(max_patch_bytes if max_patch_bytes is not None else MAX_CHARS*4));i=['git','--literal-pathspecs','--no-replace-objects','-C',diff_root,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none'];v=list(i)+(['--text']if force_text else[])+list(diff_args)+['--'];w=list(i)+['--name-only','-z']+list(diff_args)+['--'];j=[];k=set();l=0;g=0;h=False
  for idx in range(0,len(paths),512):
-  _g=[os.fsencode(p)for p in paths[idx:idx+512]];rn=subprocess.run(names_cmd+_g,capture_output=True,env=nr_env,timeout=30)
+  m=[os.fsencode(p)for p in paths[idx:idx+512]];rn=subprocess.run(w+m,capture_output=True,env=nr_env,timeout=30)
   if rn.returncode!=0:raise RuntimeError(f"git diff failed: {rn.stderr.decode('utf-8',errors='replace').strip()}")
-  for _m in rn.stdout.split(b'\x00'):
-   if _m:matched.add(os.fsdecode(_m))
-  if _a:continue
-  _i=time.monotonic()+30.0;proc_p=None;sel_p=None;_j=tempfile.TemporaryFile(mode='w+b');_e=bytearray();_c=False
+  for n in rn.stdout.split(b'\x00'):
+   if n:k.add(os.fsdecode(n))
+  if h:continue
+  o=time.monotonic()+30.0;a=None;b=None;d=tempfile.TemporaryFile(mode='w+b');e=bytearray();q=False
   try:
-   proc_p=subprocess.Popen(patch_cmd+_g,stdout=subprocess.PIPE,stderr=_j,bufsize=0,env=nr_env);assert proc_p.stdout is not None;_o=proc_p.stdout.fileno();sel_p=selectors.DefaultSelector();sel_p.register(_o,selectors.EVENT_READ)
+   a=subprocess.Popen(v+m,stdout=subprocess.PIPE,stderr=d,bufsize=0,env=nr_env);assert a.stdout is not None;r=a.stdout.fileno();b=selectors.DefaultSelector();b.register(r,selectors.EVENT_READ)
    while True:
-    _n=_i-time.monotonic()
-    if _n<=0:raise RuntimeError('git diff patch stream timed out')
-    if not sel_p.select(min(0.25,_n)):continue
-    _k=os.read(_o,65536)
-    if not _k:break
-    _h=_l-_d
-    if len(_k)>_h:
-     if _h>0:_e.extend(_k[:_h]);_d+=_h
-     _a=True;_c=True;break
-    _e.extend(_k);_d+=len(_k)
-   if _c:
-    try:proc_p.kill()
+    s=o-time.monotonic()
+    if s<=0:raise RuntimeError('git diff patch stream timed out')
+    if not b.select(min(0.25,s)):continue
+    c=os.read(r,65536)
+    if not c:break
+    f=u-g
+    if len(c)>f:
+     if f>0:e.extend(c[:f]);g+=f
+     h=True;q=True;break
+    e.extend(c);g+=len(c)
+   if q:
+    try:a.kill()
     except OSError:pass
-    proc_p.wait(timeout=2)
+    a.wait(timeout=2)
    else:
-    rc_p=proc_p.wait(timeout=max(1.0,_i-time.monotonic()))
-    if rc_p!=0:_j.seek(0);err_s=_j.read(4096).decode('utf-8',errors='replace').strip();raise RuntimeError(f"git diff failed: {err_s or f'exit {rc_p}'}")
+    rc_p=a.wait(timeout=max(1.0,o-time.monotonic()))
+    if rc_p!=0:d.seek(0);err_s=d.read(4096).decode('utf-8',errors='replace').strip();raise RuntimeError(f"git diff failed: {err_s or f'exit {rc_p}'}")
   finally:
-   if sel_p is not None:
-    try:sel_p.close()
+   if b is not None:
+    try:b.close()
     except OSError:pass
-   if proc_p is not None:
-    if proc_p.stdout is not None:
-     try:proc_p.stdout.close()
+   if a is not None:
+    if a.stdout is not None:
+     try:a.stdout.close()
      except OSError:pass
-    if proc_p.poll()is None:
-     try:proc_p.kill();proc_p.wait(timeout=2)
+    if a.poll()is None:
+     try:a.kill();a.wait(timeout=2)
      except(OSError,subprocess.SubprocessError):pass
-   try:_j.close()
+   try:d.close()
    except OSError:pass
-  if _e:_f=bytes(_e).decode('utf-8',errors='surrogateescape');_b+=len(re.findall('^diff --git ',_f,re.MULTILINE));chunks.append(_f)
- return(''.join(chunks),matched,_b,_a)
+  if e:t=bytes(e).decode('utf-8',errors='surrogateescape');l+=len(re.findall('^diff --git ',t,re.MULTILINE));j.append(t)
+ return(''.join(j),k,l,h)
 
 
 def _run_chunked_git_diff(diff_root,diff_args,paths,force_text,nr_env):
- _a,_b,_c,_d=_run_chunked_git_diff_bounded(diff_root,diff_args,paths,force_text,nr_env);return(_a,_b,_c)
+ a,b,c,d=_run_chunked_git_diff_bounded(diff_root,diff_args,paths,force_text,nr_env);return(a,b,c)
 
 
 def read_diff_detailed(repo:str,diff_range:str,allow_tree_bind:bool=True) ->Tuple[str,str,str,str,str,str]:
- nr_env=_git_no_replace_env();resolved=resolve_diff_range(repo,diff_range);_r=wbconf.git_common_dir(repo)or '';base_oid='';target_oid='';_i='';diff_args:List[str] = [resolved]
+ nr_env=_git_no_replace_env();resolved=resolve_diff_range(repo,diff_range);t=wbconf.git_common_dir(repo)or '';base_oid='';target_oid='';u='';diff_args:List[str] = [resolved]
  if '...' in resolved:
-  _s,_n=resolved.split('...',1);left=_s.strip()or 'HEAD';right=_n.strip()or 'HEAD';an=_resolve_commit_oid(repo,left);target_oid=_resolve_commit_oid(repo,right);mb=subprocess.run(['git','--no-replace-objects','-C',repo,'merge-base',an,target_oid],capture_output=True,text=True,env=nr_env,timeout=10)
+  i,j=resolved.split('...',1);left=i.strip()or 'HEAD';right=j.strip()or 'HEAD';an=_resolve_commit_oid(repo,left);target_oid=_resolve_commit_oid(repo,right);mb=subprocess.run(['git','--no-replace-objects','-C',repo,'merge-base',an,target_oid],capture_output=True,text=True,env=nr_env,timeout=10)
   if mb.returncode!=0 or not mb.stdout.strip():raise RuntimeError(f'git merge-base {left} {right} failed: {mb.stderr.strip()}')
   base_oid=mb.stdout.strip();diff_args= [f'{base_oid}..{target_oid}']
  elif '..' in resolved:
-  _s,_n=resolved.split('..',1);left=_s.strip()or 'HEAD';right=_n.strip()or 'HEAD';target_oid=_resolve_commit_oid(repo,right)
+  i,j=resolved.split('..',1);left=i.strip()or 'HEAD';right=j.strip()or 'HEAD';target_oid=_resolve_commit_oid(repo,right)
   if left.upper()in('EMPTY','EMPTY_TREE','ROOT')or left in(GIT_EMPTY_TREE_SHA1,GIT_EMPTY_TREE_SHA256)or re.fullmatch('0{40}|0{64}',left):_t,ao=_repo_empty_tree_and_zero_oid(repo,sample_oid=target_oid);base_oid=ao;diff_args= [_t,target_oid]
   else:base_oid=_resolve_commit_oid(repo,left);diff_args= [f'{base_oid}..{target_oid}']
  else:ag=_resolve_commit_oid(repo,resolved);diff_args= [ag]
- ap=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=nr_env,timeout=10);_e=ap.stdout.strip()if ap.returncode==0 and ap.stdout.strip()else repo;_j=subprocess.run(['git','--no-replace-objects','-C',_e,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--ignore-submodules=none','--stat'] +diff_args,capture_output=True,text=True,env=nr_env,timeout=30);full_names_r=subprocess.run(['git','--no-replace-objects','-C',_e,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-status'] +diff_args,capture_output=True,text=True,env=nr_env,timeout=30);name_only_z_r=subprocess.run(['git','--no-replace-objects','-C',_e,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-only','-z'] +diff_args,capture_output=True,env=nr_env,timeout=30);_x=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',_e,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--raw','-z'] +diff_args,capture_output=True,env=nr_env,timeout=30)
- if _x.returncode!=0 or full_names_r.returncode!=0 or name_only_z_r.returncode!=0:err_msg= (_x.stderr or name_only_z_r.stderr or b'').decode('utf-8',errors='replace').strip()or full_names_r.stderr.strip();raise RuntimeError(f'git diff {resolved} failed: {err_msg}')
- source_paths:List[str] = [];other_paths:List[str] = [];other_meta_lines:List[str] = [];enumerated_paths:Set[str] =set();pending_unknown_regs:List[Tuple[str,List[str]]] = [];pending_unknown_oids:List[str] = [];_m=_x.stdout.split(b'\x00');aa=0
- while aa+1<len(_m):
-  aq=_m[aa];ar=_m[aa+1]
-  if not aq.startswith(b':'):aa+=1;continue
-  aa+=2
-  if not ar:continue
-  _b=os.fsdecode(ar);enumerated_paths.add(_b);at=aq.decode('ascii',errors='replace');mparts=at[1:].split();ah=len(mparts) >=2 and(mparts[0] =='160000' or mparts[1] =='160000');ai=len(mparts) >=2 and(mparts[0] =='120000' or mparts[1] =='120000');ab=len(mparts) >=4 and(mparts[0]in('100644','100755')or mparts[1]in('100644','100755'));_q=_is_reviewable_source_path(_b)
-  if ah or ai or _q:source_paths.append(_b)
+ k=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=nr_env,timeout=10);d=k.stdout.strip()if k.returncode==0 and k.stdout.strip()else repo;l=subprocess.run(['git','--no-replace-objects','-C',d,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--ignore-submodules=none','--stat'] +diff_args,capture_output=True,text=True,env=nr_env,timeout=30);full_names_r=subprocess.run(['git','--no-replace-objects','-C',d,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-status'] +diff_args,capture_output=True,text=True,env=nr_env,timeout=30);name_only_z_r=subprocess.run(['git','--no-replace-objects','-C',d,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-only','-z'] +diff_args,capture_output=True,env=nr_env,timeout=30);m=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',d,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--raw','-z'] +diff_args,capture_output=True,env=nr_env,timeout=30)
+ if m.returncode!=0 or full_names_r.returncode!=0 or name_only_z_r.returncode!=0:err_msg= (m.stderr or name_only_z_r.stderr or b'').decode('utf-8',errors='replace').strip()or full_names_r.stderr.strip();raise RuntimeError(f'git diff {resolved} failed: {err_msg}')
+ source_paths:List[str] = [];other_paths:List[str] = [];other_meta_lines:List[str] = [];enumerated_paths:Set[str] =set();pending_unknown_regs:List[Tuple[str,List[str]]] = [];pending_unknown_oids:List[str] = [];n=m.stdout.split(b'\x00');f=0
+ while f+1<len(n):
+  w=n[f];x=n[f+1]
+  if not w.startswith(b':'):f+=1;continue
+  f+=2
+  if not x:continue
+  a=os.fsdecode(x);enumerated_paths.add(a);at=w.decode('ascii',errors='replace');mparts=at[1:].split();ah=len(mparts) >=2 and(mparts[0] =='160000' or mparts[1] =='160000');ai=len(mparts) >=2 and(mparts[0] =='120000' or mparts[1] =='120000');ab=len(mparts) >=4 and(mparts[0]in('100644','100755')or mparts[1]in('100644','100755'));_q=_is_reviewable_source_path(a)
+  if ah or ai or _q:source_paths.append(a)
   elif ab:
-   pending_unknown_regs.append((_b,mparts))
-   for _u in(mparts[2],mparts[3]):
-    if _u and(not re.fullmatch('0+',_u)):pending_unknown_oids.append(_u)
-  elif os.path.basename(_b).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
+   pending_unknown_regs.append((a,mparts))
+   for p in(mparts[2],mparts[3]):
+    if p and(not re.fullmatch('0+',p)):pending_unknown_oids.append(p)
+  elif os.path.basename(a).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
   else:
-   other_paths.append(_b)
-   if len(mparts) >=5:_sm,_dm,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=_b.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
- _f=False
+   other_paths.append(a)
+   if len(mparts) >=5:g,h,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=a.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
+ q=False
  if pending_unknown_regs:
-  cls_status:Dict[str,bool] = {};_k=_classify_textual_blobs_batch(_e,pending_unknown_oids,nr_env,_status_out=cls_status)
-  if not cls_status.get('complete',True):_f=True
-  for _b,mparts in pending_unknown_regs:
-   _w= [o for o in(mparts[2],mparts[3])if o and(not re.fullmatch('0+',o))];au=False;av=False;_o=False
-   for o in _w:
-    if o not in _k:_o=True;continue
-    v=_k[o]
+  cls_status:Dict[str,bool] = {};y=_classify_textual_blobs_batch(d,pending_unknown_oids,nr_env,_status_out=cls_status)
+  if not cls_status.get('complete',True):q=True
+  for a,mparts in pending_unknown_regs:
+   z= [o for o in(mparts[2],mparts[3])if o and(not re.fullmatch('0+',o))];au=False;av=False;_o=False
+   for o in z:
+    if o not in y:_o=True;continue
+    v=y[o]
     if v is None:continue
     au=True
     if v:av=True;break
    if _o:
-    _f=True
-    if os.path.basename(_b).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
-    other_paths.append(_b)
-    if len(mparts) >=5:_sm,_dm,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=_b.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}` [classification timed out])')
-   elif not _w or not au or av:source_paths.append(_b)
-   elif os.path.basename(_b).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
+    q=True
+    if os.path.basename(a).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
+    other_paths.append(a)
+    if len(mparts) >=5:g,h,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=a.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}` [classification timed out])')
+   elif not z or not au or av:source_paths.append(a)
+   elif os.path.basename(a).lower().endswith(DIFF_EXCLUDED_SUFFIXES):continue
    else:
-    other_paths.append(_b)
-    if len(mparts) >=5:_sm,_dm,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=_b.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
- unfiltered_paths= {os.fsdecode(b)for b in name_only_z_r.stdout.split(b'\x00')if b};patch_budget=max(4096,int(MAX_CHARS*4));_c,ac,src_hdr_n,ak=_run_chunked_git_diff_bounded(_e,diff_args,source_paths,force_text=True,nr_env=nr_env,max_patch_bytes=patch_budget);aj=max(4096,patch_budget-len(_c.encode('utf-8',errors='surrogateescape')));_p,ad,oth_hdr_n,al=_run_chunked_git_diff_bounded(_e,diff_args,other_paths,force_text=False,nr_env=nr_env,max_patch_bytes=aj);_d=bool(ak or al);_g=_f or enumerated_paths!=unfiltered_paths or ac!=set(source_paths)or(ad!=set(other_paths))or(not _d and(src_hdr_n!=len(source_paths)or oth_hdr_n!=len(other_paths)))or bool(source_paths and(not _c.strip()));_h=_d or _g or '\x00' in _c or bool(re.search('^Binary files .* differ$',_c,re.MULTILINE));_y=_c+ (NL if _c and _p and(not _c.endswith(NL))else '') +_p;_a=_y.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace')
- if _d:_z=f'> **WARNING - INCOMPLETE PATCH COVERAGE:** Git diff patch stream exceeded {patch_budget} bytes and was stopped early across {len(unfiltered_paths)} changed file(s) (`{src_hdr_n+oth_hdr_n}` file header(s) captured). Incomplete patch coverage CANNOT authorize protected code pushes.';_a=_z+NL+NL+_a.rstrip(NL) +NL+NL+'[... PATCH STREAM TRUNCATED AT BYTE CAP ...]'+NL
- if other_meta_lines:_v='### Non-Source / Binary Asset Metadata'+NL+NL.join(other_meta_lines);_a=_a.rstrip(NL) +NL+NL+_v+NL if _a.strip()else _v+NL
- _l=bool(unfiltered_paths);ay=_a
- if _j.returncode==0 and _j.stdout.strip():am=_a if _a.strip()else f'(binary/lockfile-only changes; full file list:\n{full_names_r.stdout.strip()}\n)';ay='### Diff stat (all changed files, unfiltered)'+NL+_j.stdout.strip() +NL+NL+'### Patch'+NL+am
- if allow_tree_bind and _r and base_oid and target_oid and(base_oid!=target_oid)and _l and(not _h):
+    other_paths.append(a)
+    if len(mparts) >=5:g,h,soid,doid,st_code= (mparts[0],mparts[1],mparts[2],mparts[3],mparts[4]);clean_p=a.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace');other_meta_lines.append(f'- `{st_code}` `{clean_p}` (`{soid[:12]} -> {doid[:12]}`)')
+ unfiltered_paths= {os.fsdecode(b)for b in name_only_z_r.stdout.split(b'\x00')if b};patch_budget=max(4096,int(MAX_CHARS*4));e,ac,src_hdr_n,ak=_run_chunked_git_diff_bounded(d,diff_args,source_paths,force_text=True,nr_env=nr_env,max_patch_bytes=patch_budget);aj=max(4096,patch_budget-len(e.encode('utf-8',errors='surrogateescape')));_p,ad,oth_hdr_n,al=_run_chunked_git_diff_bounded(d,diff_args,other_paths,force_text=False,nr_env=nr_env,max_patch_bytes=aj);r=bool(ak or al);_g=q or enumerated_paths!=unfiltered_paths or ac!=set(source_paths)or(ad!=set(other_paths))or(not r and(src_hdr_n!=len(source_paths)or oth_hdr_n!=len(other_paths)))or bool(source_paths and(not e.strip()));_h=r or _g or '\x00' in e or bool(re.search('^Binary files .* differ$',e,re.MULTILINE));_y=e+ (NL if e and _p and(not e.endswith(NL))else '') +_p;c=_y.encode('utf-8',errors='surrogateescape').decode('utf-8',errors='replace')
+ if r:_z=f'> **WARNING - INCOMPLETE PATCH COVERAGE:** Git diff patch stream exceeded {patch_budget} bytes and was stopped early across {len(unfiltered_paths)} changed file(s) (`{src_hdr_n+oth_hdr_n}` file header(s) captured). Incomplete patch coverage CANNOT authorize protected code pushes.';c=_z+NL+NL+c.rstrip(NL) +NL+NL+'[... PATCH STREAM TRUNCATED AT BYTE CAP ...]'+NL
+ if other_meta_lines:_v='### Non-Source / Binary Asset Metadata'+NL+NL.join(other_meta_lines);c=c.rstrip(NL) +NL+NL+_v+NL if c.strip()else _v+NL
+ _l=bool(unfiltered_paths);ay=c
+ if l.returncode==0 and l.stdout.strip():am=c if c.strip()else f'(binary/lockfile-only changes; full file list:\n{full_names_r.stdout.strip()}\n)';ay='### Diff stat (all changed files, unfiltered)'+NL+l.stdout.strip() +NL+NL+'### Patch'+NL+am
+ if allow_tree_bind and t and base_oid and target_oid and(base_oid!=target_oid)and _l and(not _h):
   aw=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=nr_env,timeout=10);ae=aw.stdout.strip()if aw.returncode==0 else '';af=False
   if ae and target_oid==ae:az=subprocess.run(['git','--no-replace-objects','-C',repo,'status','--porcelain','--untracked-files=normal','--ignore-submodules=none'],capture_output=True,text=True,env=nr_env,timeout=15);af=az.returncode!=0 or bool(az.stdout.strip())
   if not af:
-   ax=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--verify','--quiet',f'{target_oid}^{{tree}}'],capture_output=True,text=True,env=nr_env,timeout=10)
-   if ax.returncode==0 and ax.stdout.strip():_i=ax.stdout.strip()
- return(resolved,ay,_r,base_oid,target_oid,_i)
+   s=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--verify','--quiet',f'{target_oid}^{{tree}}'],capture_output=True,text=True,env=nr_env,timeout=10)
+   if s.returncode==0 and s.stdout.strip():u=s.stdout.strip()
+ return(resolved,ay,t,base_oid,target_oid,u)
 
 
 def _read_exact_deadline(sel,fd,nbytes,deadline_mono):
- chunks=[];rem=nbytes
- while rem>0:
-  _a=deadline_mono-time.monotonic()
-  if _a<=0:raise RuntimeError('timed out streaming git cat-file --batch during commit history secret scan')
-  if not sel.select(min(0.5,_a)):continue
-  buf=os.read(fd,min(262144,rem))
-  if not buf:raise RuntimeError('unexpected EOF from git cat-file --batch during commit history secret scan')
-  chunks.append(buf);rem-=len(buf)
- return b''.join(chunks)
+ c=[];a=nbytes
+ while a>0:
+  d=deadline_mono-time.monotonic()
+  if d<=0:raise RuntimeError('timed out streaming git cat-file --batch during commit history secret scan')
+  if not sel.select(min(0.5,d)):continue
+  b=os.read(fd,min(262144,a))
+  if not b:raise RuntimeError('unexpected EOF from git cat-file --batch during commit history secret scan')
+  c.append(b);a-=len(b)
+ return b''.join(c)
 
 
 def _readline_deadline(sel,fd,deadline_mono):
- buf=bytearray()
+ a=bytearray()
  while True:
-  _a=buf.find(b'\n')
-  if _a>=0:return(bytes(buf[:_a]),bytes(buf[_a+1:]))
-  _b=deadline_mono-time.monotonic()
-  if _b<=0:raise RuntimeError('timed out waiting for git cat-file --batch header during commit history secret scan')
-  if not sel.select(min(0.5,_b)):continue
-  _c=os.read(fd,4096)
-  if not _c:raise RuntimeError('unexpected EOF reading git cat-file --batch header during commit history secret scan')
-  buf.extend(_c)
-  if len(buf)>65536:raise RuntimeError('oversized header from git cat-file --batch')
+  b=a.find(b'\n')
+  if b>=0:return(bytes(a[:b]),bytes(a[b+1:]))
+  c=deadline_mono-time.monotonic()
+  if c<=0:raise RuntimeError('timed out waiting for git cat-file --batch header during commit history secret scan')
+  if not sel.select(min(0.5,c)):continue
+  d=os.read(fd,4096)
+  if not d:raise RuntimeError('unexpected EOF reading git cat-file --batch header during commit history secret scan')
+  a.extend(d)
+  if len(a)>65536:raise RuntimeError('oversized header from git cat-file --batch')
 
 
-def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeout_s:float=30.0) ->Optional[str]:
+def _clean_blob_cache_state()->Tuple[str,str,Set[str]]:
+ import hashlib as _hl
+ a=_hl.sha256(repr(SECRET_PATTERNS).encode('utf-8')).hexdigest()[:16]
+ p=os.path.join(wbconf.state_dir('cross-review'),'clean-blobs-v1.json')
+ try:
+  doc=json.loads(open(p,encoding='utf-8').read())
+  if isinstance(doc,dict)and doc.get('ver')==a and isinstance(doc.get('oids'),list):
+   return p,a,{str(x)for x in doc['oids']if isinstance(x,str)}
+ except(OSError,ValueError):pass
+ return p,a,set()
+
+def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeout_s:float=45.0) ->Optional[str]:
  if not target_commit_oid or base_oid==target_commit_oid:return None
+ eff_to=float(os.environ.get('WB_HISTORY_SCAN_TIMEOUT_S')or timeout_s)
  clean_t=target_commit_oid.strip();clean_b= (base_oid or '').strip()
  if clean_t.startswith('-')or clean_b.startswith('-'):raise ValueError('invalid commit range for secret scan')
- rev_spec=clean_t if not clean_b or re.fullmatch('0+',clean_b)else f'{clean_b}..{clean_t}';deadline_mono=time.monotonic() +max(1.0,timeout_s);nr_env=_git_no_replace_env()
+ rev_spec=clean_t if not clean_b or re.fullmatch('0+',clean_b)else f'{clean_b}..{clean_t}';deadline_mono=time.monotonic() +max(1.0,eff_to);nr_env=_git_no_replace_env()
  try:
   top_r=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=nr_env,timeout=max(1.0,min(5.0,deadline_mono-time.monotonic())))
  except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f'commit history root lookup failed ({repo}): {type(exc).__name__}')from exc
@@ -1083,7 +1098,10 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
   except OSError:pass
  for rd_cand in raw_changed_doids:
   if rd_cand not in hunk_scanned_doids and rd_cand not in seen_bin_doids:seen_bin_doids.add(rd_cand);binary_doids.append(rd_cand)
+ cache_p,cache_ver,clean_cached=_clean_blob_cache_state()
+ binary_doids=[oid for oid in binary_doids if oid not in clean_cached]
  if not binary_doids:return None
+ newly_clean:List[str]=[]
  proc:Optional[subprocess.Popen] =None;sel:Optional[selectors.BaseSelector] =None;sel_w:Optional[selectors.BaseSelector] =None;cf_err_tf=tempfile.TemporaryFile(mode='w+b')
  try:
   proc=subprocess.Popen(['git','--no-replace-objects','-C',scan_root,'cat-file','--batch'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=cf_err_tf,bufsize=0,env=nr_env);assert proc.stdin is not None and proc.stdout is not None;in_fd=proc.stdin.fileno();out_fd=proc.stdout.fileno();sel=selectors.DefaultSelector();sel.register(out_fd,selectors.EVENT_READ);sel_w=selectors.DefaultSelector();sel_w.register(in_fd,selectors.EVENT_WRITE);leftover=bytearray()
@@ -1122,8 +1140,13 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
     if b_err:return b_err
    trailing_nl=_pull_bytes(1)
    if trailing_nl!=b'\n':raise RuntimeError(f'git cat-file --batch framing error on {expected_oid}')
+   newly_clean.append(expected_oid)
   sel_w.close();sel_w=None;proc.stdin.close();proc.stdin=None;rem_wait=max(0.5,deadline_mono-time.monotonic());rc_cf=proc.wait(timeout=rem_wait)
   if rc_cf!=0:cf_err_tf.seek(0);err_cf=cf_err_tf.read(4096).decode('utf-8',errors='replace').strip();raise RuntimeError(f'git cat-file --batch exited {rc_cf}: {err_cf}')
+  if newly_clean:
+   merged_oids=list(dict.fromkeys([*clean_cached,*newly_clean]))[-4096:]
+   try:wbconf.atomic_write_json(cache_p,{'ver':cache_ver,'oids':merged_oids},fsync_parent=False)
+   except OSError:pass
  except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f'commit history blob scan failed ({rev_spec}): {type(exc).__name__}')from exc
  finally:
   if sel_w is not None:
@@ -1698,10 +1721,10 @@ def run_reviewers_parallel(
 
 
 def _first_verdict_kind(review_text):
- for ln in(review_text or '').splitlines():
-  if ln.strip():
-   if VERDICT_OK_RX.match(ln):return 'ok'
-   if VERDICT_ISSUES_RX.match(ln):return 'issues'
+ for a in(review_text or '').splitlines():
+  if a.strip():
+   if VERDICT_OK_RX.match(a):return 'ok'
+   if VERDICT_ISSUES_RX.match(a):return 'issues'
    return ''
  return ''
 
@@ -1711,26 +1734,26 @@ def _is_verdict_ok(review_text: str) -> bool:
 
 
 def _has_unresolved_blocker(review_text):
- _a=False;sec_lines=[]
- for _c in(review_text or '').splitlines():
-  ln=_c.strip();_d=_BLOCKER_HEADING_RX.match(_c)
-  if _d:
-   if _a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _b=(_d.group(1)or _d.group(2)or '').strip()
-   if _b and(not _NONE_TEXT_RX.match(_b)):return True
-   _a=True;sec_lines=[_b]if _b else[];continue
-  if _BARE_BLOCKER_HEADER_RX.match(_c):
-   if _a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _a=True;sec_lines=[];continue
-  if _a:
-   if _OTHER_HEADING_RX.match(_c):
+ a=False;sec_lines=[]
+ for b in(review_text or '').splitlines():
+  e=b.strip();d=_BLOCKER_HEADING_RX.match(b)
+  if d:
+   if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   c=(d.group(1)or d.group(2)or '').strip()
+   if c and(not _NONE_TEXT_RX.match(c)):return True
+   a=True;sec_lines=[c]if c else[];continue
+  if _BARE_BLOCKER_HEADER_RX.match(b):
+   if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   a=True;sec_lines=[];continue
+  if a:
+   if _OTHER_HEADING_RX.match(b):
     if not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines)):return True
-    _a=False;sec_lines=[]
-   elif ln:sec_lines.append(ln)
-  _e=_INLINE_BLOCKER_RX.match(_c)
-  if _e and(not _NONE_TEXT_RX.match(_e.group(1))):return True
-  if not _a and _ANY_BLOCKER_WORD_RX.search(_c)and(not _EXPLICIT_NO_BLOCKER_LINE_RX.match(_c)):return True
- if _a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+    a=False;sec_lines=[]
+   elif e:sec_lines.append(e)
+  f=_INLINE_BLOCKER_RX.match(b)
+  if f and(not _NONE_TEXT_RX.match(f.group(1))):return True
+  if not a and _ANY_BLOCKER_WORD_RX.search(b)and(not _EXPLICIT_NO_BLOCKER_LINE_RX.match(b)):return True
+ if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
  return False
 
 
@@ -1758,91 +1781,91 @@ _OK_EXPLICIT_CLEAN_LINE_RX = re.compile(
 
 
 def _has_non_blocker_findings(review_text):
- _b=False;sec_lines=[]
- for _c in(review_text or '').splitlines():
-  ln=_c.strip();_d=_NON_BLOCKER_HEADING_RX.match(_c)
-  if _d:
-   if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _a=(_d.group(1)or _d.group(2)or '').strip()
-   if _a and(not _NONE_TEXT_RX.match(_a)):return True
-   _b=True;sec_lines=[_a]if _a else[];continue
-  if _BARE_NON_BLOCKER_HEADER_RX.match(_c):
-   if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _b=True;sec_lines=[];continue
-  if _b:
-   if _OTHER_HEADING_RX.match(_c)or _BLOCKER_HEADING_RX.match(_c)or _BARE_BLOCKER_HEADER_RX.match(_c):
+ a=False;sec_lines=[]
+ for b in(review_text or '').splitlines():
+  e=b.strip();d=_NON_BLOCKER_HEADING_RX.match(b)
+  if d:
+   if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   c=(d.group(1)or d.group(2)or '').strip()
+   if c and(not _NONE_TEXT_RX.match(c)):return True
+   a=True;sec_lines=[c]if c else[];continue
+  if _BARE_NON_BLOCKER_HEADER_RX.match(b):
+   if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   a=True;sec_lines=[];continue
+  if a:
+   if _OTHER_HEADING_RX.match(b)or _BLOCKER_HEADING_RX.match(b)or _BARE_BLOCKER_HEADER_RX.match(b):
     if sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-    _b=False;sec_lines=[]
-   elif ln:sec_lines.append(ln)
-  _e=_INLINE_NON_BLOCKER_RX.match(_c)
-  if _e and(not _NONE_TEXT_RX.match(_e.group(1))):return True
- if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+    a=False;sec_lines=[]
+   elif e:sec_lines.append(e)
+  f=_INLINE_NON_BLOCKER_RX.match(b)
+  if f and(not _NONE_TEXT_RX.match(f.group(1))):return True
+ if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
  return False
 
 
 def _is_consistent_ok(review_text):
  if not _is_verdict_ok(review_text)or _has_unresolved_blocker(review_text)or _has_non_blocker_findings(review_text):return False
- _b=[ln for ln in(review_text or '').splitlines()if ln.strip()]
- if not _b or not VERDICT_OK_RX.match(_b[0]):return False
- _c=False;sec_lines=[]
- for _a in _b[1:]:
-  _f=_BLOCKER_HEADING_RX.match(_a);_g=_NON_BLOCKER_HEADING_RX.match(_a);_d=bool(_BARE_BLOCKER_HEADER_RX.match(_a)or _BARE_NON_BLOCKER_HEADER_RX.match(_a))
-  if _f or _g or _d:
-   if _c and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return False
-   mh=_f or _g;_e=(mh.group(1)or mh.group(2)or '').strip()if mh else ''
-   if _e and(not _NONE_TEXT_RX.match(_e)):return False
-   _c=True;sec_lines=[_e]if _e else[];continue
-  if _c:
-   if _NONE_TEXT_RX.match(_a.strip()):sec_lines.append(_a.strip());continue
+ d=[ln for ln in(review_text or '').splitlines()if ln.strip()]
+ if not d or not VERDICT_OK_RX.match(d[0]):return False
+ b=False;sec_lines=[]
+ for a in d[1:]:
+  f=_BLOCKER_HEADING_RX.match(a);g=_NON_BLOCKER_HEADING_RX.match(a);h=bool(_BARE_BLOCKER_HEADER_RX.match(a)or _BARE_NON_BLOCKER_HEADER_RX.match(a))
+  if f or g or h:
+   if b and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return False
+   e=f or g;c=(e.group(1)or e.group(2)or '').strip()if e else ''
+   if c and(not _NONE_TEXT_RX.match(c)):return False
+   b=True;sec_lines=[c]if c else[];continue
+  if b:
+   if _NONE_TEXT_RX.match(a.strip()):sec_lines.append(a.strip());continue
    if not sec_lines:return False
-   _c=False;sec_lines=[]
-  if not _OK_EXPLICIT_CLEAN_LINE_RX.match(_a):return False
- if _c and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return False
+   b=False;sec_lines=[]
+  if not _OK_EXPLICIT_CLEAN_LINE_RX.match(a):return False
+ if b and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return False
  return True
 
 
 def _has_substantive_blocker_findings(review_text):
- _b=False;sec_lines=[]
- for _c in(review_text or '').splitlines():
-  ln=_c.strip();_d=_BLOCKER_HEADING_RX.match(_c)
-  if _d:
-   if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _a=(_d.group(1)or _d.group(2)or '').strip()
-   if _a and(not _NONE_TEXT_RX.match(_a)):return True
-   _b=True;sec_lines=[_a]if _a else[];continue
-  if _BARE_BLOCKER_HEADER_RX.match(_c):
-   if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   _b=True;sec_lines=[];continue
-  if _b:
-   if _OTHER_HEADING_RX.match(_c):
+ a=False;sec_lines=[]
+ for b in(review_text or '').splitlines():
+  e=b.strip();d=_BLOCKER_HEADING_RX.match(b)
+  if d:
+   if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   c=(d.group(1)or d.group(2)or '').strip()
+   if c and(not _NONE_TEXT_RX.match(c)):return True
+   a=True;sec_lines=[c]if c else[];continue
+  if _BARE_BLOCKER_HEADER_RX.match(b):
+   if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   a=True;sec_lines=[];continue
+  if a:
+   if _OTHER_HEADING_RX.match(b):
     if sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-    _b=False;sec_lines=[]
-   elif ln:sec_lines.append(ln)
-  _e=_INLINE_BLOCKER_RX.match(_c)
-  if _e and(not _NONE_TEXT_RX.match(_e.group(1))):return True
- if _b and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+    a=False;sec_lines=[]
+   elif e:sec_lines.append(e)
+  f=_INLINE_BLOCKER_RX.match(b)
+  if f and(not _NONE_TEXT_RX.match(f.group(1))):return True
+ if a and sec_lines and(not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
  return False
 
 
 def _has_substantive_issues_body(review_text):
- text=review_text or '';_b=[ln.strip()for ln in text.splitlines()if ln.strip()]
- if len(_b)<2:return False
- _a=NL.join(_b[1:]);return _has_substantive_blocker_findings(_a)or _has_non_blocker_findings(_a)
+ text=review_text or '';a=[ln.strip()for ln in text.splitlines()if ln.strip()]
+ if len(a)<2:return False
+ b=NL.join(a[1:]);return _has_substantive_blocker_findings(b)or _has_non_blocker_findings(b)
 
 
 def _resolve_checkout_series(repo):
  if not repo:return('','')
- _c=_git_no_replace_env();_a='';_b=''
+ d=_git_no_replace_env();a='';e=''
  try:
-  tr=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=_c,timeout=5)
-  if tr.returncode==0 and tr.stdout.strip():_a=os.path.realpath(tr.stdout.strip())
+  b=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=d,timeout=5)
+  if b.returncode==0 and b.stdout.strip():a=os.path.realpath(b.stdout.strip())
  except(OSError,subprocess.SubprocessError):pass
- if not _a:_a=os.path.realpath(os.path.expanduser(repo))
+ if not a:a=os.path.realpath(os.path.expanduser(repo))
  try:
-  br=subprocess.run(['git','--no-replace-objects','-C',repo,'symbolic-ref','--quiet','--short','HEAD'],capture_output=True,text=True,env=_c,timeout=5)
-  if br.returncode==0 and br.stdout.strip():_b=br.stdout.strip()
+  c=subprocess.run(['git','--no-replace-objects','-C',repo,'symbolic-ref','--quiet','--short','HEAD'],capture_output=True,text=True,env=d,timeout=5)
+  if c.returncode==0 and c.stdout.strip():e=c.stdout.strip()
  except(OSError,subprocess.SubprocessError):pass
- return(_a,_b)
+ return(a,e)
 
 
 def _is_commit_ancestor(repo,anc_oid,desc_oid):
@@ -1855,12 +1878,12 @@ def _is_commit_ancestor(repo,anc_oid,desc_oid):
 def _changed_paths_for_range(repo,base_oid,target_oid):
  if not repo or not target_oid:return None
  if base_oid==target_oid:return set()
- _b=_git_no_replace_env()
+ c=_git_no_replace_env()
  try:
-  tr=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=_b,timeout=5);_a=tr.stdout.strip()if tr.returncode==0 and tr.stdout.strip()else repo
-  if not base_oid or re.fullmatch('0+',base_oid):_c,_z=_repo_empty_tree_and_zero_oid(_a,sample_oid=target_oid);_d=[_c,target_oid]
-  else:_d=[f'{base_oid}..{target_oid}']
-  r=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',_a,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-only','-z','--end-of-options']+_d,capture_output=True,env=_b,timeout=10)
+  a=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=c,timeout=5);d=a.stdout.strip()if a.returncode==0 and a.stdout.strip()else repo
+  if not base_oid or re.fullmatch('0+',base_oid):f,g=_repo_empty_tree_and_zero_oid(d,sample_oid=target_oid);e=[f,target_oid]
+  else:e=[f'{base_oid}..{target_oid}']
+  r=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',d,'--no-pager','diff','--no-color','--no-relative','--no-ext-diff','--no-textconv','--no-renames','--ignore-submodules=none','--name-only','-z','--end-of-options']+e,capture_output=True,env=c,timeout=10)
   if r.returncode!=0:return None
   return{os.fsdecode(b)for b in r.stdout.split(b'\x00')if b}
  except Exception:return None
@@ -1869,38 +1892,38 @@ def _changed_paths_for_range(repo,base_oid,target_oid):
 _TEST_ONLY_ALLOWED_EXTS = ('.py', '.rs', '.lua', '.ts', '.tsx', '.js', '.jsx')
 
 def _is_test_only_relpath(rel_path):
- _a=rel_path.replace('\\','/')
- while _a.startswith('./'):_a=_a[2:]
- if not(_a.startswith('tests/')or '/tests/' in _a):return False
- _c=os.path.basename(_a).lower();_b,ext=os.path.splitext(_c)
- if ext not in _TEST_ONLY_ALLOWED_EXTS or not _b:return False
- return _b.startswith('test_')or _b.endswith(('_test','.test','.spec'))
+ a=rel_path.replace('\\','/')
+ while a.startswith('./'):a=a[2:]
+ if not(a.startswith('tests/')or '/tests/' in a):return False
+ d=os.path.basename(a).lower();b,c=os.path.splitext(d)
+ if c not in _TEST_ONLY_ALLOWED_EXTS or not b:return False
+ return b.startswith('test_')or b.endswith(('_test','.test','.spec'))
 
 def _are_new_test_paths_regular_nonexec(repo,target_oid,rel_paths):
  if not rel_paths:return True
- _b=_git_no_replace_env()
+ f=_git_no_replace_env()
  try:
-  tr=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=_b,timeout=5);_a=tr.stdout.strip()if tr.returncode==0 and tr.stdout.strip()else repo;r=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',_a,'ls-tree','-z','--end-of-options',target_oid,'--']+list(rel_paths),capture_output=True,env=_b,timeout=10)
+  c=subprocess.run(['git','--no-replace-objects','-C',repo,'rev-parse','--show-toplevel'],capture_output=True,text=True,env=f,timeout=5);h=c.stdout.strip()if c.returncode==0 and c.stdout.strip()else repo;r=subprocess.run(['git','--literal-pathspecs','--no-replace-objects','-C',h,'ls-tree','-z','--end-of-options',target_oid,'--']+list(rel_paths),capture_output=True,env=f,timeout=10)
   if r.returncode!=0:return False
-  seen_p=set()
-  for rec in r.stdout.split(b'\x00'):
-   if not rec:continue
-   _c=rec.find(b'\t')
-   if _c<=0:return False
-   hdr=rec[:_c].decode('ascii',errors='replace').split();pth=os.fsdecode(rec[_c+1:])
-   if len(hdr)<3 or hdr[0]!='100644' or hdr[1]!='blob':return False
-   seen_p.add(pth)
-  return seen_p==set(rel_paths)
+  g=set()
+  for a in r.stdout.split(b'\x00'):
+   if not a:continue
+   d=a.find(b'\t')
+   if d<=0:return False
+   b=a[:d].decode('ascii',errors='replace').split();e=os.fsdecode(a[d+1:])
+   if len(b)<3 or b[0]!='100644' or b[1]!='blob':return False
+   g.add(e)
+  return g==set(rel_paths)
  except Exception:return False
 
 
 def _prior_round_receipt_key(kind,common_dir,files,checkout_root='',branch_name=''):
  import hashlib as _hl
  if common_dir:
-  if checkout_root or branch_name:_a=f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root)if checkout_root else '')}\x00{branch_name}\x00{kind}"
-  else:_a=f'{os.path.realpath(common_dir)}\x00{kind}'
- else:norm_f='\x00'.join(sorted((os.path.realpath(os.path.expanduser(f))for f in files)));_a=f'files\x00{kind}\x00{norm_f}'
- return _hl.sha256(_a.encode('utf-8',errors='surrogateescape')).hexdigest()
+  if checkout_root or branch_name:a=f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root)if checkout_root else '')}\x00{branch_name}\x00{kind}"
+  else:a=f'{os.path.realpath(common_dir)}\x00{kind}'
+ else:norm_f='\x00'.join(sorted((os.path.realpath(os.path.expanduser(f))for f in files)));a=f'files\x00{kind}\x00{norm_f}'
+ return _hl.sha256(a.encode('utf-8',errors='surrogateescape')).hexdigest()
 
 
 @contextmanager
@@ -1930,58 +1953,58 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='')
 def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False):
  if was_truncated or not notes_path:return False
  if kind=='code' and(not common_dir or not base_oid or(not target_commit_oid)or(base_oid==target_commit_oid)or(not target_tree_oid)):return False
- _c=os.path.expanduser(notes_path)
- if os.path.islink(_c)or not os.path.isfile(_c):return False
+ b=os.path.expanduser(notes_path)
+ if os.path.islink(b)or not os.path.isfile(b):return False
  try:
-  with open(_c,encoding='utf-8',errors='replace')as nf:
-   if not nf.read(8192).strip():return False
+  with open(b,encoding='utf-8',errors='replace')as l:
+   if not l.read(8192).strip():return False
  except OSError:return False
- _n=now if now is not None else time.time()
- try:_o=wbconf.state_dir('cross-review')
+ m=now if now is not None else time.time()
+ try:n=wbconf.state_dir('cross-review')
  except OSError:return False
- _b,_f=_resolve_checkout_series(repo)if kind=='code' and repo else('','');_q=_prior_round_receipt_key(kind,common_dir,files,checkout_root=_b,branch_name=_f);_e=os.path.join(_o,'rounds-r1',_q+'.json')
- if not os.path.isfile(_e)or os.path.islink(_e):return False
+ c,e=_resolve_checkout_series(repo)if kind=='code' and repo else('','');o=_prior_round_receipt_key(kind,common_dir,files,checkout_root=c,branch_name=e);d=os.path.join(n,'rounds-r1',o+'.json')
+ if not os.path.isfile(d)or os.path.islink(d):return False
  try:
-  with open(_e,encoding='utf-8')as rf:doc=json.load(rf)
+  with open(d,encoding='utf-8')as p:doc=json.load(p)
  except(OSError,ValueError):return False
  if not isinstance(doc,dict):return False
  if doc.get('round')!=1 or doc.get('opposite_family_ok')is not True or doc.get('valid_review')is not True or(doc.get('kind')!=kind)or(doc.get('was_truncated')is True):return False
- try:ts=float(doc.get('ts')or 0.0)
+ try:q=float(doc.get('ts')or 0.0)
  except(TypeError,ValueError):return False
- if not 0.0<=_n-ts<=max(60.0,float(ttl_minutes)*60.0):return False
- _g=wbconf.review_scope();_h=str(doc.get('scope')or '')
- if(_g or _h)and _h!=_g:
+ if not 0.0<=m-q<=max(60.0,float(ttl_minutes)*60.0):return False
+ g=wbconf.review_scope();h=str(doc.get('scope')or '')
+ if(g or h)and h!=g:
   return False
- _k=os.path.realpath(common_dir)if common_dir else ''
+ i=os.path.realpath(common_dir)if common_dir else ''
  if kind=='code':
-  _l=str(doc.get('git_common_dir')or '')
-  if not _k or not _l or os.path.realpath(_l)!=_k:return False
+  j=str(doc.get('git_common_dir')or '')
+  if not i or not j or os.path.realpath(j)!=i:return False
   if str(doc.get('base_oid')or '')!=str(base_oid or ''):return False
-  _a=str(doc.get('target_commit_oid')or '').strip();_i=str(doc.get('target_tree_oid')or '').strip()
-  if not _a or not _i or _a==base_oid:return False
-  _d=str(doc.get('checkout_root')or '');_j=str(doc.get('branch')or '')
-  if not _d or not _b or os.path.realpath(_d)!=os.path.realpath(_b):return False
-  if _j!=_f:return False
-  if not repo or not _is_commit_ancestor(repo,_a,target_commit_oid):return False
-  if _a!=target_commit_oid:
-   r1_paths=_changed_paths_for_range(repo,base_oid,_a);delta_paths=_changed_paths_for_range(repo,_a,target_commit_oid)
+  a=str(doc.get('target_commit_oid')or '').strip();r=str(doc.get('target_tree_oid')or '').strip()
+  if not a or not r or a==base_oid:return False
+  k=str(doc.get('checkout_root')or '');s=str(doc.get('branch')or '')
+  if not k or not c or os.path.realpath(k)!=os.path.realpath(c):return False
+  if s!=e:return False
+  if not repo or not _is_commit_ancestor(repo,a,target_commit_oid):return False
+  if a!=target_commit_oid:
+   r1_paths=_changed_paths_for_range(repo,base_oid,a);delta_paths=_changed_paths_for_range(repo,a,target_commit_oid)
    if r1_paths is None or delta_paths is None:return False
    new_delta_paths=[dp for dp in delta_paths if dp not in r1_paths]
    if any((not _is_test_only_relpath(dp)for dp in new_delta_paths)):return False
    if new_delta_paths and(not _are_new_test_paths_regular_nonexec(repo,target_commit_oid,new_delta_paths)):return False
  elif files:
-  _m={os.path.realpath(os.path.expanduser(f))for f in files};_p={os.path.realpath(str(x))for x in doc.get('files')or[]if isinstance(x,str)}
-  if _m!=_p:return False
+  t={os.path.realpath(os.path.expanduser(f))for f in files};u={os.path.realpath(str(x))for x in doc.get('files')or[]if isinstance(x,str)}
+  if t!=u:return False
  return True
 
 
 def evaluate_review_verdict(ok_outcomes:List[ReviewerOutcome],round_num:int,author_family:str,round2_eligible:bool=False)->Tuple[str,bool,bool]:
  if not ok_outcomes:return('issues',True,False)
- _a=any((target_reviewer_family(o.label,o.harness,o.model)!=author_family for o in ok_outcomes));_f=all((_is_consistent_ok(o.text)for o in ok_outcomes))
- if _f:return('ok',False,_a)
- _c=any((_first_verdict_kind(o.text)not in('ok','issues')for o in ok_outcomes));_b=any((_first_verdict_kind(o.text)=='ok' and(not _is_consistent_ok(o.text))for o in ok_outcomes));_e=any((_first_verdict_kind(o.text)=='issues' and(not _has_substantive_issues_body(o.text))for o in ok_outcomes));_d=_c or _b or _e or any((_has_unresolved_blocker(o.text)for o in ok_outcomes))
- if round_num>=2 and round2_eligible and(not _d):return('adjudicated_ok',False,_a)
- return('issues',_d,_a)
+ a=any((target_reviewer_family(o.label,o.harness,o.model)!=author_family for o in ok_outcomes));c=all((_is_consistent_ok(o.text)for o in ok_outcomes))
+ if c:return('ok',False,a)
+ d=any((_first_verdict_kind(o.text)not in('ok','issues')for o in ok_outcomes));e=any((_first_verdict_kind(o.text)=='ok' and(not _is_consistent_ok(o.text))for o in ok_outcomes));f=any((_first_verdict_kind(o.text)=='issues' and(not _has_substantive_issues_body(o.text))for o in ok_outcomes));b=d or e or f or any((_has_unresolved_blocker(o.text)for o in ok_outcomes))
+ if round_num>=2 and round2_eligible and(not b):return('adjudicated_ok',False,a)
+ return('issues',b,a)
 
 
 def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
@@ -2004,9 +2027,9 @@ def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
 
 
 def _is_substantive_valid_outcome(review_text):
- vk=_first_verdict_kind(review_text)
- if vk=='ok':return _is_consistent_ok(review_text)
- if vk=='issues':return _has_substantive_issues_body(review_text)
+ a=_first_verdict_kind(review_text)
+ if a=='ok':return _is_consistent_ok(review_text)
+ if a=='issues':return _has_substantive_issues_body(review_text)
  return False
 
 

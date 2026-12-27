@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""wb-memory: manage private, unsynced, project-scoped workbench memories and safe legacy Claude imports.
-
-Canonical store: `~/.local/share/factorio-workbench/memory/` (strictly outside git-synced `~/vault`).
-Memories are tagged with canonical project identity (`realpath(git_common_dir)` slug) or explicit `--global`.
-
-Usage:
-  wb-memory add "<title>" [--tags "a,b"] [--body "..." | stdin] [--type feedback|project|reference|user]
-                [--description "..."] [--triggers "regex"] [--cwd <dir>] [--global]
-  wb-memory list [--cwd <dir>] [--all]
-  wb-memory import [--preview | --apply] [--claude-dir <dir>] [--code-dir <dir>]
-"""
 from __future__ import annotations;import argparse;from contextlib import nullcontext;import datetime;import json;import os;import re;import stat;import sys;from pathlib import Path;from typing import Dict,List,Optional,Tuple;NL=chr(10)
 for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),):
  if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)

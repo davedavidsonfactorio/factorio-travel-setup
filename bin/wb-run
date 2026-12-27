@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""wb-run: quiet, context-saving Rust/Cargo & runtime-verified Bevy GPU/Lavapipe runner.
-
-Streams full stdout/stderr directly to a private user-owned log file under `/tmp/wb-logs/`
-(override with `WB_LOG_DIR`), kills whole process groups on timeout, suppresses green Cargo noise
-while keeping compiler diagnostics and failing test panics, and verifies single-record runtime
-Vulkan GPU vs CPU Lavapipe adapter selection for Bevy workloads.
-
-Usage:
-  wb-run cargo-test [--timeout SEC] [cargo test args...]
-  wb-run clippy [--timeout SEC] [cargo clippy args...]
-  wb-run bevy-lavapipe [--timeout SEC] [--] <cmd...>
-  wb-run bevy-vulkan [--timeout SEC] [--] <cmd...>
-"""
 from __future__ import annotations;from collections import deque;import glob;import json;import math;import os;import platform;import re;import shutil;import signal;import stat;import subprocess;import sys;import tempfile;import time;from typing import Dict,Iterable,List,Optional,Tuple;NL=chr(10);MAX_PRINT_LINES=140;_OWNED_LOG_NAME_RX=re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$");ANSI_RX=re.compile(r"\x1b\[[0-9;]*[A-Za-z]");CONFLICTING_GPU_ENV_KEYS=("VK_ICD_FILENAMES","VK_DRIVER_FILES","LIBGL_ALWAYS_SOFTWARE","MESA_LOADER_DRIVER_OVERRIDE","WGPU_ADAPTER_NAME","WGPU_BACKEND","WGPU_POWER_PREFERENCE",);SOFTWARE_TOKENS=("llvmpipe","lavapipe","softpipe","swiftshader","warppipe");LAVAPIPE_TOKENS=("llvmpipe","lavapipe");_ENUMERATION_PREFIX_RX=re.compile(r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core)\b",re.IGNORECASE,);_POSITIVE_SELECTION_PREFIX_RX=re.compile(r"(?:\bbevy_render::renderer\b|\bselected[_ ]adapter\b|\busing[_ ]adapter\b)",re.IGNORECASE,);_ADAPTER_INFO_RX=re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}");_SELECTED_KV_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$",re.IGNORECASE);_SELECTED_KV_HEAD_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*",re.IGNORECASE);_CARGO_GREEN_NOISE_RX=re.compile(r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|" r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|" r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)");_DIAG_START_RX=re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)");_DIAG_CONT_RX=re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)");_TEST_SUMMARY_RX=re.compile(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored");_BEVY_KEEP_RX=re.compile(r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)",re.IGNORECASE,)
 def _effective_nproc():
  if hasattr(os,'sched_getaffinity'):
@@ -73,16 +60,16 @@ def _read_env_timeout():
  if not raw:return 0.0
  return _parse_positive_timeout(raw,flag_name='WB_RUN_TIMEOUT')
 def _split_timeout(argv,strip_leading_dashdash=False):
- _a=_read_env_timeout();rest=[];i=0
+ _a=_read_env_timeout();_b=[];i=0
  while i<len(argv):
   if argv[i]=='--':
-   if strip_leading_dashdash:rest.extend(argv[i+1:])
-   else:rest.extend(argv[i:])
+   if strip_leading_dashdash:_b.extend(argv[i+1:])
+   else:_b.extend(argv[i:])
    break
   if argv[i]=='--timeout' and i+1<len(argv):_a=_parse_positive_timeout(argv[i+1]);i+=2
   elif argv[i].startswith('--timeout='):_a=_parse_positive_timeout(argv[i].split('=',1)[1]);i+=1
-  else:rest.extend(argv[i:]);break
- return(_a,rest)
+  else:_b.extend(argv[i:]);break
+ return(_a,_b)
 def _kill_group(proc,sig):
  try:os.killpg(proc.pid,sig)
  except OSError:
@@ -256,10 +243,19 @@ def filter_cargo_lines(lines:Iterable[str])->Tuple[List[str],Dict[str,int],List[
   if any((k in clean for k in('FAILED','panicked at','error:','error[','TIMEOUT:'))):_keep(clean,critical=True)
  crit_list=list(critical_lines);keep_ord=max(0,MAX_PRINT_LINES-len(crit_list));kept=ordinary_lines[:keep_ord]+crit_list;return(kept,totals,list(tail),kept_total)
 def filter_cargo_output(raw_output:str)->Tuple[List[str],Dict[str,int]]:_b,_a,_,_=filter_cargo_lines(raw_output.splitlines());return _b,_a
-def _parse_adapter_struct_fields(body:str)->Dict[str,str]:
- def _str_field(key:str)->str:m=re.search(rf'\b{key}\s*:\s*"([^"]*)"',body);return m.group(1).strip()if m else ""
- def _ident_field(key:str)->str:m=re.search(rf'\b{key}\s*:\s*"?([A-Za-z0-9_]+)"?',body);return m.group(1).strip()if m else ""
- return{"name":_str_field("name"),"device_type":_ident_field("device_type"),"driver":_str_field("driver"),"driver_info":_str_field("driver_info"),"backend":_ident_field("backend"),}
+def _parse_adapter_struct_fields(body):
+ dup=[False]
+ def _str_field(key:str)->str:
+  ms=list(re.finditer(rf'\b{key}\s*:\s*"([^"]*)"',body))
+  if len(ms)>1:dup[0]=True
+  return ms[0].group(1).strip()if ms else ""
+ def _ident_field(key:str)->str:
+  ms=list(re.finditer(rf'\b{key}\s*:\s*"?([A-Za-z0-9_]+)"?',body))
+  if len(ms)>1:dup[0]=True
+  return ms[0].group(1).strip()if ms else ""
+ res={"name":_str_field("name"),"device_type":_ident_field("device_type"),"driver":_str_field("driver"),"driver_info":_str_field("driver_info"),"backend":_ident_field("backend")}
+ if dup[0]:return{"name":"<duplicate-struct-adapter-field>","device_type":"Malformed","driver":"","driver_info":"","backend":"Unknown"}
+ return res
 def _adapter_identity_key(rec):
  return(rec.get('name','').strip().lower(),rec.get('device_type','').strip().lower(),rec.get('backend','').strip().lower(),rec.get('driver','').strip().lower(),rec.get('driver_info','').strip().lower())
 def _no_dup_json_pairs(pairs):
@@ -323,11 +319,15 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if m_lead_ai:
      tail=tail[m_lead_ai.end():].lstrip()
      if not tail:continue
-    def _kv_val(m_obj:Optional[re.Match])->str:
-     if not m_obj:return ''
-     raw_v=m_obj.group(1)if m_obj.group(1)is not None else m_obj.group(2)or '';return raw_v.strip()
-    name_m=re.search('\\bname=(?:"([^"]*)"|(\\S+))',tail);dt_m=re.search('\\bdevice_type=(?:"([^"]*)"|([A-Za-z0-9_]+))',tail);bk_m=re.search('\\bbackend=(?:"([^"]*)"|([A-Za-z0-9_]+))',tail);dr_m=re.search('\\bdriver=(?:"([^"]*)"|(\\S+))',tail);di_m=re.search('\\bdriver_info=(?:"([^"]*)"|(\\S+))',tail);rec={'name':_kv_val(name_m),'device_type':_kv_val(dt_m),'backend':_kv_val(bk_m),'driver':_kv_val(dr_m),'driver_info':_kv_val(di_m)}
-    if not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{idx_kv}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
+    dup_kv=[False]
+    def _kv_single(rx_s:str)->str:
+     ms=list(re.finditer(rx_s,tail))
+     if len(ms)>1:dup_kv[0]=True;return ''
+     if not ms:return ''
+     m_obj=ms[0];raw_v=m_obj.group(1)if m_obj.group(1)is not None else m_obj.group(2)or '';return raw_v.strip()
+    rec={'name':_kv_single('\\bname=(?:"([^"]*)"|(\\S+))'),'device_type':_kv_single('\\bdevice_type=(?:"([^"]*)"|([A-Za-z0-9_]+))'),'backend':_kv_single('\\bbackend=(?:"([^"]*)"|([A-Za-z0-9_]+))'),'driver':_kv_single('\\bdriver=(?:"([^"]*)"|(\\S+))'),'driver_info':_kv_single('\\bdriver_info=(?:"([^"]*)"|(\\S+))')}
+    if dup_kv[0]:rec={'name':f'<duplicate-kv-adapter-field-{idx_kv}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}
+    elif not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{idx_kv}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
     if _remember(rec):stop_kv=True;break
    if stop_kv:break
  return records
@@ -352,16 +352,16 @@ def verify_adapter_records(mode:str,records:List[Dict[str,str]])->Tuple[bool,str
 def _find_lavapipe_icd():
  _a=os.environ.get('WB_LAVAPIPE_ICD')
  if _a and os.path.isfile(_a):return _a
- _c=platform.machine().lower();arch_Aliases=('x86_64','amd64')if _c in('x86_64','amd64')else(_c,)if _c else();candidates=[]
- for _b in('/usr/share/vulkan/icd.d/lvp_icd*.json','/etc/vulkan/icd.d/lvp_icd*.json'):candidates.extend(sorted(glob.glob(_b)))
- if not candidates:return None
- for c in candidates:
+ _c=platform.machine().lower();arch_Aliases=('x86_64','amd64')if _c in('x86_64','amd64')else(_c,)if _c else();_d=[]
+ for _b in('/usr/share/vulkan/icd.d/lvp_icd*.json','/etc/vulkan/icd.d/lvp_icd*.json'):_d.extend(sorted(glob.glob(_b)))
+ if not _d:return None
+ for c in _d:
   bn=os.path.basename(c).lower()
   if any((a in bn for a in arch_Aliases)):return c
- for c in candidates:
+ for c in _d:
   bn=os.path.basename(c).lower()
   if bn=='lvp_icd.json' or not any((x in bn for x in('i686','i386','armhf'))):return c
- return candidates[0]
+ return _d[0]
 def prepare_bevy_env(mode:str,base_env:Optional[dict]=None)->dict:
  env=dict(base_env if base_env is not None else os.environ)
  for k in CONFLICTING_GPU_ENV_KEYS:env.pop(k,None)
@@ -407,18 +407,18 @@ def cmd_bevy(mode:str,argv:List[str])->int:
   except OSError as exc:print(f'wb-run {mode}: failed launching {rest[0]!r}: {exc}',file=sys.stderr);return 1
   elapsed=time.monotonic()-t0
   if _f:print(f'[TIMEOUT] Killed process group after {timeout_s}s (full_log={log_path})');return 124
-  _g=extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(log_fd));verified,_i=verify_adapter_records(mode,_g);print(_i);ordinary_lines=[];critical_lines=deque(maxlen=40);kept_total=0;_k=deque(maxlen=30);_a=0;_h=re.compile("(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)",re.IGNORECASE)
+  _g=extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(log_fd));verified,_i=verify_adapter_records(mode,_g);print(_i);_l=[];_m=deque(maxlen=40);kept_total=0;_k=deque(maxlen=30);_a=0;_h=re.compile("(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)",re.IGNORECASE)
   for _j in _iter_log_lines(log_fd):
    _b=ANSI_RX.sub('',_j);_k.append(_b);_d=bool(_h.search(_b))
    if _d:_a=12
    elif _a>0 and _b.strip():_d=True;_a-=1
    else:_a=0
-   if _d:kept_total+=1;critical_lines.append(_b)
+   if _d:kept_total+=1;_m.append(_b)
    elif _BEVY_KEEP_RX.search(_b):
     kept_total+=1
-    if len(ordinary_lines)<MAX_PRINT_LINES:ordinary_lines.append(_b)
+    if len(_l)<MAX_PRINT_LINES:_l.append(_b)
  finally:os.close(log_fd)
- _c=list(critical_lines);kept=ordinary_lines[:max(0,MAX_PRINT_LINES-len(_c))]+_c
+ _c=list(_m);kept=_l[:max(0,MAX_PRINT_LINES-len(_c))]+_c
  if(rc!=0 or not verified)and(not kept):
   kept=list(_k);kept_total=len(kept)
  for ln in kept:print(ln)

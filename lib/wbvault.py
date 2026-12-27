@@ -1,7 +1,3 @@
-"""Fenced-code-aware Vault Markdown parser, bloat detector, and crash-safe project compactor.
-
-Stdlib only, Python 3.9+. Used by `bin/vault-compact`, `bin/vault-recall`, and `bin/wb-status`.
-"""
 from __future__ import annotations;from contextlib import contextmanager,nullcontext;import datetime;import hashlib;import os;import re;import tempfile;from pathlib import Path;from typing import Any,Callable,Dict,Iterator,List,Optional,Tuple
 try:import fcntl
 except ImportError:fcntl=None
