@@ -59,7 +59,7 @@ def _claude_slug_for_path(p):
  return re.sub('[^A-Za-z0-9]','-',str(p))
 def _find_existing_paths_matching_claude_slug(slug:str)->List[Path]:
  if not slug.startswith("-")or len(slug)<2:return[]
- found:List[Path]=[];n=len(slug)
+ found=[];n=len(slug)
  def _walk(cur_dir:str,pos:int)->None:
   try:
    with os.scandir(cur_dir)as it:
@@ -76,7 +76,7 @@ def _find_existing_paths_matching_claude_slug(slug:str)->List[Path]:
   except OSError:return
  _walk(os.sep,0);return found
 def _extract_claude_transcript_cwds(slug_dir:Path)->Tuple[List[str],Optional[str]]:
- cwds:List[str]=[];seen=set()
+ cwds=[];seen=set()
  def _add_path(val:object)->None:
   if isinstance(val,str)and val and val not in seen:seen.add(val);cwds.append(val)
  try:d=sorted(os.scandir(slug_dir),key=lambda e:e.name)
@@ -151,7 +151,7 @@ def cmd_import(args:argparse.Namespace)->int:
  if not k.is_dir():print(f"wb-memory import: no legacy Claude projects directory at {k}");return 0
  _a,g=_discover_allowed_code_dir_slugs(d)
  for f in list(_a.keys()):
-  a,proj_id=_a[f];_k=_find_existing_paths_matching_claude_slug(f);m:List[str]=[]
+  a,proj_id=_a[f];_k=_find_existing_paths_matching_claude_slug(f);m=[]
   for mp in _k:
    _x=wbmemory.canonical_project_id(mp)if _is_repo_or_worktree_root(mp)else ""
    if _x==proj_id:continue
@@ -160,7 +160,7 @@ def cmd_import(args:argparse.Namespace)->int:
    except OSError:pass
    m.append(str(mp))
   if m:del _a[f];g[f]=[str(d/a)]+m
- j:Dict[str,Tuple[str,str,Path]]={}
+ j={}
  for a0 in getattr(args,"slug_maps",None)or[]:
   if "=" not in a0:print(f"wb-memory import: invalid --map {a0!r} (expected <slug>=<repo-path>)",file=sys.stderr);return 2
   _v,_s=a0.split("=",1);_m=_s.strip()
@@ -174,7 +174,7 @@ def cmd_import(args:argparse.Namespace)->int:
  if d.is_dir()and not d.is_symlink():
   _n=d.resolve()
   for u in{_claude_slug_for_path(Path(os.path.abspath(d))),_claude_slug_for_path(_n),}:
-   s:List[str]=[]
+   s=[]
    for a7 in _find_existing_paths_matching_claude_slug(u):
     try:
      if a7.resolve()==_n:continue
@@ -184,11 +184,11 @@ def cmd_import(args:argparse.Namespace)->int:
    else:_h.add(u)
  _q=wbmemory.hold_memory_lock(h)if args.apply else nullcontext()
  with _q:
-  existing_files:Dict[str,str]={}
+  existing_files={}
   if h.is_dir():
    for p in sorted(h.glob("*.md")):
     if p.name!="MEMORY.md" and p.is_file()and not p.is_symlink():existing_files[p.name]=p.read_text(encoding="utf-8",errors="replace")
-  _f=set(existing_files.keys());y:List[Tuple[str,Path,Path,str,str]]=[];l=0;i:List[str]=[];b:List[str]=[]
+  _f=set(existing_files.keys());y=[];l=0;i=[];b=[]
   for _b in sorted(k.iterdir()):
    if _b.is_symlink()or not _b.is_dir():continue
    f=_b.name;_c=False

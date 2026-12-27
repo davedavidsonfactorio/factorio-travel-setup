@@ -200,7 +200,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
   if expected_inv is not None:
    f=sorted(k[len(rel_prefix)+1:]if rel_prefix else k for k in expected_inv if((k.startswith(rel_prefix+"/")and "/" not in k[len(rel_prefix)+1:])if rel_prefix else("/" not in k)))
    if m!=f:return False
-  e:List[Tuple[str,str]]=[]
+  e=[]
   for nm in m:
    b=f"{rel_prefix}/{nm}" if rel_prefix else nm;h=os.stat(nm,dir_fd=dfd,follow_symlinks=False)
    if stat.S_ISDIR(h.st_mode)and not stat.S_ISLNK(h.st_mode):
@@ -219,7 +219,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
     if stat.S_ISLNK(c.st_mode)or(c.st_dev,c.st_ino)!=v:return False
     os.rmdir(nm,dir_fd=dfd);_bump_removed()
    else:e.append((nm,b))
-  p:List[Tuple[str,str]]=[]
+  p=[]
   for nm,b in e:
    if not _qmove_noreplace(dfd,q_dfd,nm):return False
    p.append((nm,b));moved_total[0]+=1
@@ -257,7 +257,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
    if(e.st_dev,e.st_ino)!=expected_id:return False
    dfd=os.dup(pinned_dir_fd)
   else:dfd=_open_dir_nofollow(entry_name,parent_fd=parent_fd)
-  a=f".{entry_name}.wb-rmq-{os.getpid()}-{os.urandom(6).hex()}";c:Optional[int]=None;b=False
+  a=f".{entry_name}.wb-rmq-{os.getpid()}-{os.urandom(6).hex()}";c=None;b=False
   try:
    if expected_inv is not None and _snapshot_existing_dir_inventory(dfd)!=expected_inv:return False
    os.mkdir(a,0o700,dir_fd=parent_fd);c=_open_dir_nofollow(a,parent_fd=parent_fd)
@@ -291,7 +291,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
   bn=os.path.realpath(os.path.expanduser("~"));bh=os.path.realpath(aj)
   if l in("/",bn,bh,i):print(f"wb-archive-lab: refused root destination {l}",file=sys.stderr);return 2
  if(l==q or l.startswith(q+os.sep)or q.startswith(l+os.sep)):print(f"wb-archive-lab: source and destination overlap ({q} vs {l})",file=sys.stderr);return 2
- e=Path(l);o=False;r:Optional[Tuple[int,int]]=None;w:Optional[Dict[str,Tuple[Any,...]]]=None;p=False
+ e=Path(l);o=False;r=None;w=None;p=False
  if os.path.lexists(e):
   try:ak=os.lstat(e)
   except OSError as exc:print(f"wb-archive-lab: cannot stat destination {e}: {exc}",file=sys.stderr);return 2
@@ -310,13 +310,13 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
  try:root_fd=_open_dir_nofollow(q)
  except OSError as exc:print(f"wb-archive-lab: cannot open source directory {q}: {exc}",file=sys.stderr);return 2
  def _collect_eligible_source_tree(start_fd:int)->Tuple[Optional[str],List[Tuple[str,Tuple[int,int],int,int,int]],int]:
-  acc:List[Tuple[str,Tuple[int,int],int,int,int]]=[];excl=0;src_dev=os.fstat(start_fd).st_dev;src_mnt,_=_linux_statx_mnt_info(start_fd,"")
+  acc=[];excl=0;src_dev=os.fstat(start_fd).st_dev;src_mnt,_=_linux_statx_mnt_info(start_fd,"")
   if platform.system()=="Linux" and src_mnt is None:return "cannot verify source mount identity via statx",[],0
   def _inspect_fd_tree(dir_fd:int,rel_prefix:str)->Optional[str]:
    nonlocal excl
    try:names=sorted(os.listdir(dir_fd))
    except OSError as exc:return f"traversal error in {rel_prefix or '.'}: {exc}"
-   subdirs:List[Tuple[str,str]]=[]
+   subdirs=[]
    for name in names:
     rel_entry=f"{rel_prefix}/{name}" if rel_prefix else name
     try:est=os.stat(name,dir_fd=dir_fd,follow_symlinks=False)
@@ -352,7 +352,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
   if not accepted:print(f"wb-archive-lab: refused archiving {q}: 0 eligible regular files after exclusions " f"({u} bloat item(s) excluded)",file=sys.stderr,);return 2
   aw="\n".join([os.path.basename(q)]+[rel_f for rel_f,*_rest in accepted]);ag=wbconf.scan_text_secrets("archive path/filename metadata",aw)
   if ag:print(f"wb-archive-lab: {ag}",file=sys.stderr);return 3
-  a4=0;first_pass_meta:Dict[str,Tuple[str,int,bool]]={}
+  a4=0;first_pass_meta={}
   for rel_f,al,bs,*ci in accepted:
    try:ab,bx,ax,bo=_stream_scan_and_optional_copy(root_fd,rel_f,al,stage_root_fd=None)
    except OSError as exc:print(f"wb-archive-lab: failed reading {rel_f}: {exc}",file=sys.stderr);return 2
@@ -361,7 +361,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
    first_pass_meta[rel_f]=(bx,ax,bo);a4+=ax
   if aa.dry_run:print(f"[dry-run] wb-archive-lab: {len(accepted)} file(s) ({wbclean.format_bytes(a4)}), " f"{u} bloat item(s) excluded -> {e}");return 0
   if _after_scan_hook is not None:_after_scan_hook()
-  g=e.parent;b:Optional[int]=None;stage_parent_fd:Optional[int]=None;stage_dir_fd:Optional[int]=None;j:Optional[int]=None;stage_base:Path=g;stage_leaf:str="";orig_stage_id:Optional[Tuple[int,int]]=None;stage_dir:Optional[Path]=None;c=False
+  g=e.parent;b=None;stage_parent_fd=None;stage_dir_fd=None;j=None;stage_base=g;stage_leaf="";orig_stage_id=None;stage_dir=None;c=False
   def _stage_identity_intact()->bool:
    if(stage_dir is None or stage_parent_fd is None or stage_dir_fd is None or not stage_leaf or orig_stage_id is None):return False
    try:
@@ -383,7 +383,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
    if not aa.allow_dest:
     b0=os.path.realpath(g)
     if b0!=i and not b0.startswith(i+os.sep):raise _ConcurrentMutationError(f"destination parent escaped {i}: {b0}")
-   a5=False;t=False;h:Optional[Tuple[int,int]]=r;n:Optional[Dict[str,Tuple[Any,...]]]=w
+   a5=False;t=False;h=r;n=w
    try:
     am=os.stat(d,dir_fd=b,follow_symlinks=False)
     if stat.S_ISLNK(am.st_mode)or not stat.S_ISDIR(am.st_mode):raise _ConcurrentMutationError(f"destination exists and is not a regular directory: {e}")
@@ -418,7 +418,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
       if stat.S_ISLNK(bt.st_mode)or not stat.S_ISREG(bt.st_mode):raise _ConcurrentMutationError(f"refused non-regular .gitignore in staging directory: {stage_base/'.gitignore'}")
    stage_dir=Path(tempfile.mkdtemp(prefix=f".{d}.wb-stage-",dir=str(stage_base)));stage_leaf=stage_dir.name;stage_dir_fd=_open_dir_nofollow(stage_leaf,parent_fd=stage_parent_fd);os.fchmod(stage_dir_fd,0o700);bk=os.fstat(stage_dir_fd);orig_stage_id=(bk.st_dev,bk.st_ino)
    if not _stage_identity_intact():c=True;raise _ConcurrentMutationError(f"staging directory replaced concurrently during creation: {stage_dir}")
-   manifest_assets:List[Dict[str,Any]]=[];y:List[str]=[]
+   manifest_assets=[];y=[]
    for rel_f,al,cn,*ci in accepted:
     ab,at,bl,an=_stream_scan_and_optional_copy(root_fd,rel_f,al,stage_root_fd=stage_dir_fd)
     if ab:raise _SecretRefusedError(ab)
@@ -531,7 +531,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
        finally:os.close(b4)
      except OSError:a3=False
      if not a3:raise _ConcurrentMutationError(f"published archive at {e} was modified or removed concurrently before cleanup; retained previous archive untouched at {stage_dir}")
-     bf=[0];az:Dict[str,Any]={}
+     bf=[0];az={}
      if(bc.st_dev,bc.st_ino)==h and _rmtree_dirfd_verified(stage_parent_fd,stage_leaf,h,pinned_dir_fd=j,expected_inv=n,removed_counter=bf,quarantine_info=az):c=False
      elif bf[0]>0 or az.get("moved",0)>0:
       c3=az.get("quarantine_path");ce=(f" and quarantine {stage_base/c3}" if c3 else "")

@@ -6,7 +6,7 @@ def _is_valid_iso_date(s):
  try:datetime.date.fromisoformat(s);return True
  except ValueError:return False
 def annotate_fences(lines:List[str])->Tuple[List[bool],bool]:
- b:List[bool]=[];a:Optional[str]=None;c=0
+ b=[];a=None;c=0
  for d in lines:
   ln=d.rstrip("\r\n")
   if a is None:
@@ -207,7 +207,7 @@ def compact_project(vault_dir:str|Path,topic:str,dry_run:bool=False,keep:int=1,_
   k=a.read_bytes()
   try:_m=k.decode("utf-8")
   except UnicodeDecodeError as exc:return 2,f"vault-compact: {a} is not valid UTF-8: {exc}"
-  g:Optional[str]=None
+  g=None
   if c.exists():
    try:g=c.read_bytes().decode("utf-8")
    except UnicodeDecodeError as exc:return 2,f"vault-compact: {c} is not valid UTF-8: {exc}"
@@ -221,7 +221,7 @@ def compact_project(vault_dir:str|Path,topic:str,dry_run:bool=False,keep:int=1,_
   if len(blocks)<=1:return 0,f"vault-compact: {a.name} is already compact ({len(blocks)} dated block(s))"
   newest_date=blocks[0][0];_i=sum(1 for d_str,_b in blocks if d_str==newest_date);_q=max(max(1,int(keep)),_i);kept_blocks=blocks[:_q];f=blocks[_q:]
   if not f:return 0,f"vault-compact: {a.name} is already compact (all {len(blocks)} block(s) dated {newest_date})"
-  _g=NL+(NL+NL).join(b.rstrip(NL)for _d,b in kept_blocks)+NL+NL;e:List[str]=["".join(_n)]
+  _g=NL+(NL+NL).join(b.rstrip(NL)for _d,b in kept_blocks)+NL+NL;e=["".join(_n)]
   for p,(_lno,head,_u)in enumerate(sections):
    e.append(head)
    if p==_p:e.append(_g)
