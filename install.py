@@ -1720,6 +1720,29 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
         if not chosen or [x for x in chosen if x not in VALID_HARNESSES]:
             return cmd_install(args)
     with _hold_tx_lock() as tx_dir:
+        bp_live = tx_dir / "pending.json"
+        if bp_live.is_file() and not bp_live.is_symlink():
+            live_tx = ""
+            try:
+                st_b = bp_live.lstat()
+                if not hasattr(os, "getuid") or st_b.st_uid == os.getuid():
+                    bdoc = json.loads(bp_live.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(bdoc, dict)
+                        and bdoc.get("home") == os.path.realpath(str(home()))
+                        and str(bdoc.get("tx_id") or "").strip()
+                        and 0.0 <= (time.time() - float(bdoc.get("ts") or 0.0)) <= 300.0
+                    ):
+                        live_tx = str(bdoc.get("tx_id") or "").strip()
+            except Exception:
+                live_tx = ""
+            if live_tx:
+                print(
+                    f"ERROR: paired install transaction {live_tx!r} is still awaiting './install.sh check'; "
+                    "complete that check before starting another installation.",
+                    file=sys.stderr,
+                )
+                return 1
         _clear_pending_rollback_unlocked(tx_dir)
         enable_sys = bool(getattr(args, "systemd", False))
         snapshot = snapshot_managed_inventory(enable_systemd=enable_sys)

@@ -770,103 +770,104 @@ def handle(event):
                 "reason": "Cannot verify remote PR head from a detached HEAD checkout; switch to your reviewed branch before running `gh pr create`.",
             }
 
-        push_remote = ""
-        for cfg_k in (f"branch.{cur_br}.pushRemote", "remote.pushDefault", f"branch.{cur_br}.remote"):
+        def _get_git_cfg(cfg_key: str) -> str:
             try:
-                pr_r = subprocess.run(
-                    ["git", "--no-replace-objects", "-C", cwd, "config", "--get", cfg_k],
+                cr = subprocess.run(
+                    ["git", "--no-replace-objects", "-C", cwd, "config", "--get", cfg_key],
                     capture_output=True, text=True, env=git_env, timeout=2.0,
                 )
-                cand_pr = pr_r.stdout.strip() if pr_r.returncode == 0 else ""
-                if cand_pr and cand_pr in remotes:
-                    push_remote = cand_pr
-                    break
+                return cr.stdout.strip() if cr.returncode == 0 else ""
             except (OSError, subprocess.SubprocessError):
-                pass
-        if not push_remote:
-            if "origin" in remotes:
-                push_remote = "origin"
-            elif len(remotes) == 1:
-                push_remote = remotes[0]
-            else:
-                return {
-                    "decision": "deny",
-                    "reason": "Cannot unambiguously determine push remote for implicit PR head verification; configure branch upstream or use `REVIEW_SKIP='<reason>'`.",
-                }
+                return ""
 
-        remote_head_branch = cur_br
-        try:
-            pd_r = subprocess.run(
-                ["git", "--no-replace-objects", "-C", cwd, "config", "--get", "push.default"],
-                capture_output=True, text=True, env=git_env, timeout=2.0,
-            )
-            if pd_r.returncode == 0 and pd_r.stdout.strip() in ("upstream", "tracking"):
-                br_merge = subprocess.run(
-                    ["git", "--no-replace-objects", "-C", cwd, "config", "--get", f"branch.{cur_br}.merge"],
-                    capture_output=True, text=True, env=git_env, timeout=2.0,
-                )
-                m_val = br_merge.stdout.strip() if br_merge.returncode == 0 else ""
-                if m_val.startswith("refs/heads/"):
-                    remote_head_branch = m_val[len("refs/heads/"):]
-        except (OSError, subprocess.SubprocessError):
-            pass
+        def _query_remote_urls(rem_name: str) -> Tuple[Optional[List[str]], str]:
+            urls: List[str] = []
+            for extra_f in ([], ["--push"]):
+                try:
+                    ur = subprocess.run(
+                        ["git", "--no-replace-objects", "-C", cwd, "remote", "get-url"] + extra_f + ["--all", rem_name],
+                        capture_output=True, text=True, env=git_env, timeout=2.0,
+                    )
+                    u_list = [ln.strip() for ln in ur.stdout.splitlines() if ln.strip()] if ur.returncode == 0 else []
+                except (OSError, subprocess.SubprocessError):
+                    u_list = []
+                if not u_list:
+                    return None, f"Cannot resolve URL for remote `{rem_name}`; configure remote URL or use `REVIEW_SKIP='<reason>'`."
+                if len(set(u_list)) > 1:
+                    return None, f"Remote `{rem_name}` configures multiple distinct push/fetch URLs; cannot unambiguously verify PR head."
+                if u_list[0] not in urls:
+                    urls.append(u_list[0])
+            return urls, ""
 
-        push_query_target = push_remote
-        try:
-            purl_r = subprocess.run(
-                ["git", "--no-replace-objects", "-C", cwd, "remote", "get-url", "--push", "--all", push_remote],
-                capture_output=True, text=True, env=git_env, timeout=2.0,
-            )
-            push_urls = [ln.strip() for ln in purl_r.stdout.splitlines() if ln.strip()] if purl_r.returncode == 0 else []
-        except (OSError, subprocess.SubprocessError):
-            push_urls = []
-        if not push_urls:
-            return {
-                "decision": "deny",
-                "reason": f"Cannot resolve push URL for remote `{push_remote}`; configure remote URL or use `REVIEW_SKIP='<reason>'`.",
-            }
-        if len(set(push_urls)) > 1:
-            return {
-                "decision": "deny",
-                "reason": f"Remote `{push_remote}` configures multiple distinct push URLs ({len(set(push_urls))}); cannot unambiguously verify PR head.",
-            }
-        push_query_target = push_urls[0]
+        if not remotes:
+            return {"decision": "deny", "reason": "No Git remotes configured; cannot verify PR head or base branch."}
 
-        try:
-            lsr = subprocess.run(
-                ["git", "--no-replace-objects", "-C", cwd, "ls-remote", "--", push_query_target, f"refs/heads/{remote_head_branch}"],
-                capture_output=True, text=True, env=git_env, timeout=3.0,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            err_kind = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else type(exc).__name__
-            return {
-                "decision": "deny",
-                "reason": f"Cannot verify remote PR head `{push_remote}/{remote_head_branch}` ({err_kind}); push/verify remote connectivity or use `REVIEW_SKIP='<reason>'`.",
-            }
-        if lsr.returncode != 0:
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"Cannot verify remote PR head `{push_remote}/{remote_head_branch}` (git ls-remote exit {lsr.returncode}); "
-                    "verify remote connectivity or use `REVIEW_SKIP='<reason>'`."
-                ),
-            }
-        for ls_ln in lsr.stdout.splitlines():
-            clean_ls = ls_ln.rstrip("\r\n")
-            if "\t" not in clean_ls:
-                continue
-            oid_ls, ref_ls = clean_ls.split("\t", 1)
-            if ref_ls == f"refs/heads/{remote_head_branch}":
-                rem_head_oid = oid_ls.strip()
-                if rem_head_oid != head_oid:
+        track_remote = _get_git_cfg(f"branch.{cur_br}.remote")
+        track_merge = _get_git_cfg(f"branch.{cur_br}.merge")
+        push_default = _get_git_cfg("push.default")
+        push_rem_override = _get_git_cfg(f"branch.{cur_br}.pushRemote") or _get_git_cfg("remote.pushDefault")
+        if push_rem_override and push_rem_override not in remotes:
+            return {"decision": "deny", "reason": f"Configured push remote `{push_rem_override}` is not a valid Git remote."}
+        if track_remote and track_remote not in remotes and track_remote != ".":
+            return {"decision": "deny", "reason": f"Configured tracking remote `{track_remote}` is not a valid Git remote."}
+
+        cand_head_branches = [cur_br]
+        if track_merge.startswith("refs/heads/"):
+            tm_short = track_merge[len("refs/heads/"):]
+            if push_default in ("upstream", "tracking") and tm_short not in cand_head_branches:
+                cand_head_branches.append(tm_short)
+
+        # Verify `refs/heads/<cand>` across EVERY remote (fetch + push URLs) so fork/upstream collisions or divergent remote tips NEVER slip through!
+        published_matches: List[Tuple[str, str]] = []
+        for rem_chk in remotes:
+            r_urls, r_uerr = _query_remote_urls(rem_chk)
+            if r_urls is None:
+                return {"decision": "deny", "reason": r_uerr}
+            for cand_hb in cand_head_branches:
+                seen_on_urls: List[bool] = []
+                for rq_url in r_urls:
+                    try:
+                        lsr = subprocess.run(
+                            ["git", "--no-replace-objects", "-C", cwd, "ls-remote", "--", rq_url, f"refs/heads/{cand_hb}"],
+                            capture_output=True, text=True, env=git_env, timeout=3.0,
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        err_kind = "timed out" if isinstance(exc, subprocess.TimeoutExpired) else type(exc).__name__
+                        return {
+                            "decision": "deny",
+                            "reason": f"Cannot verify remote PR head `{rem_chk}/{cand_hb}` ({err_kind}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`.",
+                        }
+                    if lsr.returncode != 0:
+                        return {
+                            "decision": "deny",
+                            "reason": f"Cannot verify remote PR head `{rem_chk}/{cand_hb}` (git ls-remote exit {lsr.returncode}); verify remote connectivity or use `REVIEW_SKIP='<reason>'`.",
+                        }
+                    found_u = False
+                    for ls_ln in lsr.stdout.splitlines():
+                        clean_ls = ls_ln.rstrip("\r\n")
+                        if "\t" not in clean_ls:
+                            continue
+                        oid_ls, ref_ls = clean_ls.split("\t", 1)
+                        if ref_ls == f"refs/heads/{cand_hb}":
+                            found_u = True
+                            rem_head_oid = oid_ls.strip()
+                            if rem_head_oid != head_oid:
+                                return {
+                                    "decision": "deny",
+                                    "reason": (
+                                        f"Remote branch `{rem_chk}/{cand_hb}` ({rem_head_oid[:12]}) diverges from "
+                                        f"local HEAD ({(head_oid or '?')[:12]}), so `gh pr create` could open a PR for unreviewed remote commits. "
+                                        "Push your reviewed local HEAD first."
+                                    ),
+                                }
+                    seen_on_urls.append(found_u)
+                if len(set(seen_on_urls)) > 1:
                     return {
                         "decision": "deny",
-                        "reason": (
-                            f"Remote branch `{push_remote}/{remote_head_branch}` ({rem_head_oid[:12]}) diverges from "
-                            f"local HEAD ({(head_oid or '?')[:12]}), so `gh pr create` could open a PR for unreviewed remote commits. "
-                            "Push your reviewed local HEAD first."
-                        ),
+                        "reason": f"Remote `{rem_chk}` fetch and push URLs disagree on `refs/heads/{cand_hb}`; push reviewed HEAD first.",
                     }
+                if seen_on_urls and seen_on_urls[0]:
+                    published_matches.append((rem_chk, cand_hb))
 
         base_oid = ""
         resolved_base_ref = ""
@@ -967,6 +968,21 @@ def handle(event):
                 if resolved_base_ref.startswith(rem_prefix)
                 else resolved_base_ref
             )
+            if not published_matches and cur_br == base_br_short:
+                return {
+                    "decision": "deny",
+                    "reason": f"Current branch `{cur_br}` matches PR base branch `{base_br_short}` and has no distinct published PR head.",
+                }
+            if track_merge.startswith("refs/heads/"):
+                tm_short = track_merge[len("refs/heads/"):]
+                if tm_short not in (cur_br, base_br_short):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"Branch `{cur_br}` tracks custom non-base remote ref `{track_merge}`; align branch tracking "
+                            f"(`git push -u <remote> {cur_br}`) before running `gh pr create`."
+                        ),
+                    }
             try:
                 lsr_b = subprocess.run(
                     ["git", "--no-replace-objects", "-C", cwd, "ls-remote", "--", base_remote, f"refs/heads/{base_br_short}"],

@@ -663,8 +663,7 @@ def _classify_textual_blobs_batch(
                     need -= len(chunk)
                 return b"".join(parts_b)
 
-            restart_batch = False
-            while idx < len(unique_oids) and not restart_batch:
+            while idx < len(unique_oids):
                 cur_oid = unique_oids[idx]
                 _write_oid(cur_oid)
                 hdr_parts = _read_header().strip().split()
@@ -681,13 +680,8 @@ def _classify_textual_blobs_batch(
                     results[cur_oid] = bool(sample.startswith(b"#!") or (b"\x00" not in sample))
                 idx += 1
                 rem_drain = (bsize - sample_len) + 1
-                if rem_drain > 8 * 1024 * 1024 and idx < len(unique_oids):
-                    restart_batch = True
-                    break
-                if rem_drain > 8 * 1024 * 1024:
-                    break
                 while rem_drain > 0:
-                    step = min(262144, rem_drain)
+                    step = min(1048576, rem_drain)
                     _ = _pull_n(step)
                     rem_drain -= step
         except (OSError, subprocess.SubprocessError, TimeoutError, EOFError):
@@ -2179,30 +2173,21 @@ def _has_prior_round1_evidence(
     now_s = now if now is not None else time.time()
     state = wbconf.state_dir("cross-review")
     cur_checkout, cur_branch = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
-    cand_keys = [_prior_round_receipt_key(kind, common_dir, files, checkout_root=cur_checkout, branch_name=cur_branch)]
-    legacy_key = _prior_round_receipt_key(kind, common_dir, files)
-    if legacy_key not in cand_keys:
-        cand_keys.append(legacy_key)
-
-    doc: Optional[Dict[str, Any]] = None
-    matched_legacy_only = False
-    for k_idx, rkey in enumerate(cand_keys):
-        receipt_p = os.path.join(state, "rounds-r1", rkey + ".json")
-        if os.path.isfile(receipt_p) and not os.path.islink(receipt_p):
-            try:
-                with open(receipt_p, encoding="utf-8") as rf:
-                    loaded_doc = json.load(rf)
-                if isinstance(loaded_doc, dict):
-                    doc = loaded_doc
-                    matched_legacy_only = (k_idx > 0)
-                    break
-            except (OSError, ValueError):
-                continue
+    rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=cur_checkout, branch_name=cur_branch)
+    receipt_p = os.path.join(state, "rounds-r1", rkey + ".json")
+    if not os.path.isfile(receipt_p) or os.path.islink(receipt_p):
+        return False
+    try:
+        with open(receipt_p, encoding="utf-8") as rf:
+            doc = json.load(rf)
+    except (OSError, ValueError):
+        return False
     if not isinstance(doc, dict):
         return False
     if (
         doc.get("round") != 1
         or doc.get("opposite_family_ok") is not True
+        or doc.get("valid_review") is not True
         or doc.get("kind") != kind
         or doc.get("was_truncated") is True
     ):
@@ -2230,23 +2215,12 @@ def _has_prior_round1_evidence(
             return False
         doc_checkout = str(doc.get("checkout_root") or "")
         doc_branch = str(doc.get("branch") or "")
-        if matched_legacy_only:
-            if doc_checkout or doc_branch or not repo or not _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
-                return False
-        else:
-            if doc_checkout and cur_checkout and os.path.realpath(doc_checkout) != os.path.realpath(cur_checkout):
-                return False
-            if doc_branch != cur_branch:
-                return False
-            has_continuity = False
-            if repo and _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
-                has_continuity = True
-            elif repo and cur_branch:
-                r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid)
-                r2_paths = _changed_paths_for_range(repo, base_oid, target_commit_oid)
-                has_continuity = bool(r1_paths and r2_paths and (r1_paths & r2_paths))
-            if not has_continuity:
-                return False
+        if not doc_checkout or not cur_checkout or os.path.realpath(doc_checkout) != os.path.realpath(cur_checkout):
+            return False
+        if doc_branch != cur_branch:
+            return False
+        if not repo or not _is_commit_ancestor(repo, r1_target_oid, target_commit_oid):
+            return False
     elif files:
         want_f = {os.path.realpath(os.path.expanduser(f)) for f in files}
         got_f = {os.path.realpath(str(x)) for x in (doc.get("files") or []) if isinstance(x, str)}
@@ -2301,6 +2275,15 @@ def format_combined_review(outcomes: List[ReviewerOutcome]) -> str:
     return (NL + NL).join(blocks)
 
 
+def _is_substantive_valid_outcome(review_text: str) -> bool:
+    vk = _first_verdict_kind(review_text)
+    if vk == "ok":
+        return _is_consistent_ok(review_text)
+    if vk == "issues":
+        return _has_substantive_issues_body(review_text) or _has_unresolved_blocker(review_text)
+    return False
+
+
 def write_marker(
     files: List[str],
     reviewer: str,
@@ -2316,6 +2299,7 @@ def write_marker(
     target_tree_oid: str = "",
     repo: str = "",
     was_truncated: bool = False,
+    valid_review: bool = True,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2331,6 +2315,7 @@ def write_marker(
     authorizes_push = bool(
         kind == "code"
         and not was_truncated
+        and valid_review
         and common_dir
         and target_tree_oid
         and opposite_family_ok
@@ -2345,6 +2330,7 @@ def write_marker(
         "verdict": verdict,
         "has_blockers": bool(has_blockers),
         "opposite_family_ok": bool(opposite_family_ok),
+        "valid_review": bool(valid_review),
         "was_truncated": bool(was_truncated),
         "scope": cur_scope,
         "authorizes_push": authorizes_push,
@@ -2366,9 +2352,9 @@ def write_marker(
             os.replace(tmp, path)
         code_r1_complete = (
             kind != "code"
-            or bool(common_dir and base_oid and target_commit_oid and base_oid != target_commit_oid and target_tree_oid)
+            or bool(common_dir and checkout_root and base_oid and target_commit_oid and base_oid != target_commit_oid and target_tree_oid)
         )
-        if int(round_num) == 1 and opposite_family_ok is True and not was_truncated and code_r1_complete:
+        if int(round_num) == 1 and opposite_family_ok is True and valid_review and not was_truncated and code_r1_complete:
             rounds_dir = os.path.join(state, "rounds-r1")
             os.makedirs(rounds_dir, exist_ok=True)
             rec_key = _prior_round_receipt_key(
@@ -2605,6 +2591,7 @@ def main(argv: List[str]) -> int:
     verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
         ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible,
     )
+    all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
     saved = None
     if not standalone_probe:
         saved = write_marker(
@@ -2622,6 +2609,7 @@ def main(argv: List[str]) -> int:
             target_tree_oid=target_tree_oid,
             repo=repo_arg,
             was_truncated=was_truncated,
+            valid_review=all_valid_review,
         )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
