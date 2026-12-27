@@ -26,8 +26,8 @@ from typing import Dict, List, Optional, Set, Tuple
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
+except ImportError:
+    fcntl = None
 
 NL = chr(10)
 REPO = Path(__file__).resolve().parent
@@ -83,7 +83,6 @@ def codex_dir(cfg: dict) -> Path:
 
 
 def antigravity_dir() -> Path:
-    # agy reads ~/.gemini/GEMINI.md and ~/.gemini/config/hooks.json; it ignores GEMINI_CLI_HOME.
     return home() / ".gemini"
 
 
@@ -407,7 +406,6 @@ def seed_vault(
     seeded_out: Dict[Path, str] | None = None,
 ) -> None:
     if os.environ.get("WB_SKIP_VAULT_SEED") and not vault_dir.exists():
-        # bootstrap's vault clone failed: keep ~/vault absent so the retry `git clone` can create it.
         print(f"  skip vault seed: {vault_dir} absent and WB_SKIP_VAULT_SEED set (clone your vault, then re-run install.sh)")
         return
     tmpl = REPO / "vault-template"
@@ -425,29 +423,39 @@ def seed_vault(
             if not dry and seeded_out is not None and dst.is_file() and not dst.is_symlink():
                 seeded_out[Path(os.path.abspath(str(dst)))] = hashlib.sha256(dst.read_bytes()).hexdigest()
         elif rel == ".gitignore" and dst.is_file() and not dst.is_symlink():
-            cur_gi = dst.read_text(encoding="utf-8", errors="replace")
-            gi_entries = {ln.strip() for ln in cur_gi.splitlines() if ln.strip() and not ln.lstrip().startswith("#")}
-            if "Projects/.vault-compact.lock" not in gi_entries and ".vault-compact.lock" not in gi_entries:
+            raw_gi = dst.read_bytes()
+            gi_entries = {
+                ln.strip()
+                for ln in raw_gi.splitlines()
+                if ln.strip() and not ln.lstrip().startswith(b"#")
+            }
+            if b"Projects/.vault-compact.lock" not in gi_entries and b".vault-compact.lock" not in gi_entries:
                 if dry:
                     print(f"  [dry] add Projects/.vault-compact.lock to {dst}")
                 else:
-                    sep = "" if (not cur_gi or cur_gi.endswith(NL)) else NL
-                    updated_gi = (cur_gi + sep + "Projects/.vault-compact.lock" + NL).encode("utf-8")
+                    _assert_shared_config_unchanged(dst)
+                    sep_b = b"" if (not raw_gi or raw_gi.endswith(b"\n")) else b"\n"
+                    updated_gi = raw_gi + sep_b + b"Projects/.vault-compact.lock\n"
                     orig_gi_mode = dst.lstat().st_mode & 0o7777
                     gfd, gtmp_s = tempfile.mkstemp(prefix=".gitignore.", suffix=".tmp", dir=str(dst.parent))
                     gtmp = Path(gtmp_s)
                     try:
                         try:
+                            os.fchmod(gfd, 0o600)
                             wbconf.write_all_bytes(gfd, updated_gi)
                             os.fsync(gfd)
                             os.fchmod(gfd, orig_gi_mode)
                         finally:
                             os.close(gfd)
+                        _maybe_simulate_concurrent_edit(dst)
+                        if dst.is_symlink():
+                            raise RuntimeError(f"refusing to write through symlinked vault .gitignore: {dst}")
+                        _assert_shared_config_unchanged(dst)
                         os.replace(gtmp, dst)
                         _record_post_state(dst)
                     finally:
                         if os.path.lexists(gtmp):
-                            gtmp.unlink(missing_ok=True)
+                            _remove_existing_path(gtmp)
     vp_dst = voice_profile or (vault_dir / "Projects" / "Voice Profile.md")
     if not vp_dst.exists():
         _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
@@ -606,8 +614,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
         cur["harnesses_explicit"] = True
         _save_json(p["config"], cur, args.dry_run)
     elif p["config"].exists():
-        # Re-running install on a machine set up by an older version updates it in place: configs still on a
-        # previous default pairing move to the current one (Antigravity + Codex). Explicit --harnesses wins.
         cur = _load_json(p["config"])
         if cur.get("harnesses") in LEGACY_DEFAULT_HARNESSES and not cur.get("harnesses_explicit"):
             print(f"Note: updating harnesses {cur['harnesses']} -> {list(DEFAULT_HARNESSES)} (previous default pairing).")
@@ -657,12 +663,11 @@ def cmd_install(args, journal: dict | None = None) -> int:
             _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
             installed_skills.append(str(dst))
 
-    # Skills from the factorio-agent-lab checkout, symlinked so `git pull` there updates them.
     lab_skills = lab_dir(cfg) / "skills"
     if lab_skills.is_dir():
         for src in sorted(d for d in lab_skills.iterdir() if (d / "SKILL.md").is_file()):
             if src.name in skill_names:
-                continue  # never shadow a travel-setup skill
+                continue
             for root in (p["agents_skills"], p["claude_skills"]):
                 dst = root / src.name
                 _place(src, dst, symlink=True, executable=False, dry=args.dry_run)
@@ -713,7 +718,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
             gemini_adapter.add_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, args.dry_run)
     elif (gd / "settings.json").is_file():
-        # Prune stale workbench hooks left over after migrating off legacy Gemini CLI, keeping user/Orca hooks intact.
         gs_path = gd / "settings.json"
         gs = _load_json(gs_path)
         stale_gemini = _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])
@@ -796,7 +800,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 cur_md_snap = _snapshot_single_path(sk_md) if sk_dir.is_dir() else {"kind": "absent"}
                 if cur_md_snap != pre_md_snap:
                     if not orca_ran:
-                        # Recover partial external Orca SKILL.md write immediately without deleting concurrent sibling user files!
                         _restore_single_path(sk_md, pre_md_snap)
                     _record_post_state(sk_md)
                 if not orca_ran and not orca_dir_existed.get(sk_dir, True) and sk_dir.is_dir():
@@ -897,7 +900,6 @@ def cmd_uninstall(_args) -> int:
     manifest = _load_json(p["manifest"])
     cfg = wbconf.load(str(p["config"]))
 
-    # Restore repository-scoped and global Git `core.hooksPath` configs FIRST (before deleting `wb-git-pre-push` or `git-hooks/`)!
     try:
         wbverify.uninstall_tracked_repo_hooks(cfg=cfg)
         wbverify.uninstall_global_git_hooks(home(), p["share"], manifest.get("git_hooks"))
@@ -1155,8 +1157,6 @@ def managed_inventory_paths() -> List[Path]:
     gd = gemini_dir(cfg)
     ad = antigravity_dir()
 
-    # Note: user-data directories (`memory_dir`, `vault_dir`) are NEVER recursively replaced on rollback;
-    # they are tracked separately as non-destructive create-if-absent entries.
     targets: List[Path] = [
         p["config"],
         p["manifest"],
@@ -1176,7 +1176,6 @@ def managed_inventory_paths() -> List[Path]:
         gd / "settings.json",
     ]
 
-    # Pre-existing custom core.hooksPath (including XDG git config, includes, & all numbered .wb-chained* backups)
     targets.append(h / ".config" / "git" / "config")
     xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
     if xdg_cfg:
@@ -1255,7 +1254,6 @@ def _seeded_user_paths() -> Tuple[List[Path], List[Path]]:
         vault_dir / ".gitignore",
         voice_profile,
     ]
-    # Ordered deepest-first so empty newly-created child directories tidy cleanly before parent
     create_dirs = [
         mem_dir,
         vault_dir / "Log",
@@ -1317,7 +1315,6 @@ def _lookup_recorded_post_snap(path: Path, post_map: Optional[Dict[str, dict]]) 
     ap = os.path.abspath(str(path))
     if ap in post_map:
         return post_map[ap]
-    # Check if an ancestor directory was recorded as a whole tree (e.g. `_place` copytree of a skill dir)
     cur = Path(ap)
     parts: List[str] = []
     while cur.parent != cur:
@@ -1334,7 +1331,6 @@ def _lookup_recorded_post_snap(path: Path, post_map: Optional[Dict[str, dict]]) 
                     return {"kind": "absent"}
                 node = elist[seg]
             return node
-    # Check if any descendant path under `ap` was mutated: ONLY include explicitly journaled children!
     prefix = ap + os.sep
     desc = {k: v for k, v in post_map.items() if k.startswith(prefix)}
     if desc and path.is_dir() and not path.is_symlink():
@@ -1364,7 +1360,6 @@ def _restore_single_path(
     if cur_snap == snap:
         return
     if has_post_journal and post_snap is None:
-        # Installer never wrote to `path` -> preserve untouched!
         return
     if post_snap is not None and not post_snap.get("partial_journal") and post_snap == snap:
         return
@@ -1376,7 +1371,6 @@ def _restore_single_path(
         post_entries = dict(post_snap["entries"]) if (post_snap and post_snap.get("kind") == "dir") else None
         is_partial = bool(post_snap and post_snap.get("partial_journal"))
         snap_map = dict(snap["entries"])
-        # 1. Restore pre-existing entries FIRST (primary files before `.wb-chained*` backups) so conflicts on `pre-push` are visible!
         ordered_entries = sorted(
             snap["entries"],
             key=lambda kv: (1 if ".wb-chained" in kv[0] else 0),
@@ -1386,7 +1380,6 @@ def _restore_single_path(
                 continue
             cpost = post_entries.get(cname, {"kind": "absent"}) if post_entries is not None else None
             _restore_single_path(path / cname, csnap, post_snap=cpost, has_post_journal=(post_entries is not None))
-        # 2. Remove newly created installer entries, retaining `.wb-chained*` backups if sibling `pre-push` had a conflict!
         for child in list(path.iterdir()):
             cname = child.name
             if cname not in snap_map:
@@ -1407,7 +1400,6 @@ def _restore_single_path(
         return
 
     if kind == "absent" and cur_snap["kind"] == "dir" and post_snap and post_snap.get("partial_journal"):
-        # Directory was created during install, but only remove journaled children so concurrent user files survive!
         post_entries = dict(post_snap.get("entries") or [])
         for child in list(path.iterdir()):
             cname = child.name
@@ -1470,14 +1462,12 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
     journal_states = (journal or {}).get("post_states") if isinstance(journal, dict) else None
     post_map: Optional[Dict[str, dict]] = None
     if isinstance(journal_states, dict):
-        # Strictly restrict rollback ownership to explicitly journaled installer mutations!
         post_map = {os.path.abspath(str(k)): v for k, v in journal_states.items()}
     elif isinstance(post_snapshot, dict):
         post_map = {os.path.abspath(str(p)): s for p, s in (post_snapshot.get("managed") or [])}
 
     has_journal = post_map is not None
     pre_snap_by_abs = {os.path.abspath(str(p)): s for p, s in (snapshot.get("managed") or [])}
-    # Restore primary `pre-push` paths BEFORE `.wb-chained*` backups so any restoration conflict on `pre-push` retains its backup!
     ordered_managed = sorted(
         snapshot.get("managed") or [],
         key=lambda kv: (1 if ".wb-chained" in Path(kv[0]).name else 0),
@@ -1493,8 +1483,6 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
         ps = _lookup_recorded_post_snap(p_obj, post_map) if has_journal else None
         _restore_single_path(p_obj, snap, post_snap=ps, has_post_journal=has_journal)
 
-    # If ~/.gitconfig was preserved due to a concurrent user edit while our managed git-hooks dir was rolled back,
-    # unset `core.hooksPath` independently if it still points at our removed managed `git-hooks` directory!
     h_dir = home()
     gcfg = h_dir / ".gitconfig"
     managed_gh = wbverify.managed_git_hooks_dir(install_paths()["share"])
@@ -1514,7 +1502,6 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
         except (OSError, subprocess.SubprocessError):
             pass
 
-    # Remove ONLY template files that were absent before install AND actually created by seed_vault with unchanged bytes
     seeded_hashes = (journal or {}).get("seeded_files") if isinstance(journal, dict) else None
     norm_seeded = {os.path.abspath(str(k)): v for k, v in (seeded_hashes or {}).items()} if seeded_hashes is not None else None
     for fp in snapshot.get("absent_seed_files") or []:
@@ -1536,7 +1523,6 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
             except OSError:
                 pass
 
-    # Non-destructively rmdir ONLY directories that were absent before install AND contain no user files
     for dp in snapshot.get("absent_dirs") or []:
         dp_obj = Path(dp)
         if dp_obj.is_dir() and not dp_obj.is_symlink():
@@ -1699,7 +1685,6 @@ def _peek_pending_rollback_unlocked(
             return None
         if doc.get("home") != os.path.realpath(str(home())):
             return None
-        # Deferred rollback bundles require an explicit non-empty `tx_id` pairing install and check!
         saved_tx = str(doc.get("tx_id") or "").strip()
         if not saved_tx:
             bp.unlink(missing_ok=True)
@@ -1757,7 +1742,6 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             tx_id = str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "").strip()
             explicit_check = bool(getattr(args, "check_after", False))
             if explicit_check or not tx_id:
-                # Default to immediate in-memory verification so standalone installs never persist `pending.json` on disk!
                 chk_rc = cmd_check(args, quiet_fast=not explicit_check)
                 if chk_rc != 0:
                     print(
@@ -1812,7 +1796,6 @@ def main(argv: List[str]) -> int:
             try:
                 rc = cmd_check(args)
             except KeyboardInterrupt:
-                # Never roll back or delete pending bundle on user SIGINT during diagnostic check!
                 raise
             except BaseException as exc:
                 if pending is not None:

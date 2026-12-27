@@ -197,7 +197,6 @@ def _find_existing_paths_matching_claude_slug(slug: str) -> List[Path]:
     n = len(slug)
 
     def _walk(cur_dir: str, pos: int) -> None:
-        # `pos` points at the `'-'` in `slug` representing the `'/'` separator after `cur_dir`
         try:
             with os.scandir(cur_dir) as it:
                 for entry in it:
@@ -366,7 +365,6 @@ def cmd_import(args: argparse.Namespace) -> int:
         return 0
 
     allowed_slugs, ambiguous_slugs = _discover_allowed_code_dir_slugs(code_dir)
-    # Also detect outside-`code_dir` lossy slug collisions (e.g. `/home/u/code/game` vs `/home/u/code-game`)!
     for slug in list(allowed_slugs.keys()):
         proj_name, proj_id = allowed_slugs[slug]
         matching_on_disk = _find_existing_paths_matching_claude_slug(slug)
@@ -375,7 +373,6 @@ def cmd_import(args: argparse.Namespace) -> int:
             mp_pid = wbmemory.canonical_project_id(mp) if _is_repo_or_worktree_root(mp) else ""
             if mp_pid == proj_id:
                 continue
-            # Check if `mp` is merely a symlink alias to the same repo root
             try:
                 if mp.resolve() == (code_dir / proj_name).resolve():
                     continue
@@ -433,7 +430,7 @@ def cmd_import(args: argparse.Namespace) -> int:
                     existing_files[p.name] = p.read_text(encoding="utf-8", errors="replace")
 
         planned_names = set(existing_files.keys())
-        plan: List[Tuple[str, Path, Path, str, str]] = []  # (action, src, dst, content, proj_name)
+        plan: List[Tuple[str, Path, Path, str, str]] = []
         skipped_unmatched = 0
         legacy_root_hint_slugs: List[str] = []
         ambiguous_warnings: List[str] = []
@@ -455,7 +452,6 @@ def cmd_import(args: argparse.Namespace) -> int:
                 continue
             elif slug in allowed_slugs:
                 proj_name, proj_id = allowed_slugs[slug]
-                # Require complete, readable, matching `"cwd"` provenance in Claude transcripts/index!
                 rec_cwds, prov_err = _extract_claude_transcript_cwds(slug_dir)
                 expected_real = (code_dir / proj_name).resolve()
                 if prov_err or not rec_cwds:

@@ -20,8 +20,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+except ImportError:
+    fcntl = None
 
 import wbconf
 
@@ -120,7 +120,6 @@ def _parse_toml(text: str) -> Tuple[Optional[Dict[str, Any]], bool]:
 
 
 def _is_slim_debug_value(val: Any) -> bool:
-    # Handle bool BEFORE int because isinstance(True, int) and True == 1 in Python.
     if isinstance(val, bool):
         return not val
     if isinstance(val, int):
@@ -161,7 +160,6 @@ def cargo_config_status(home_dir: Optional[Path | str] = None) -> Tuple[bool, st
                 return True, f"profile.dev debug={dbg!r}{dep_note} ({cfg_path})"
         return False, f"no slim [profile.dev] debug setting in {cfg_path}"
 
-    # Conservative fallback for Python 3.9-3.10 without tomllib/tomli
     in_dev = False
     for line in raw.splitlines():
         s = line.split("#", 1)[0].strip()
@@ -347,7 +345,7 @@ def _has_tracked_files_under(target_dir: Path) -> bool:
         err_low = (top.stderr or "").lower()
         if "not a git repository" in err_low:
             return False
-        return True  # fail closed on unexpected git failure
+        return True
     toplevel = Path(top.stdout.strip())
     try:
         rel = os.path.relpath(os.path.realpath(target_dir), os.path.realpath(toplevel))
@@ -448,7 +446,7 @@ def _lockfile_candidates(target_dir: Path, root_real: str) -> Optional[List[Path
             cand = d / n
             try:
                 if cand.is_symlink():
-                    return False  # fail closed on ambiguous symlinked lockfile
+                    return False
                 if cand.is_file():
                     candidates.append(cand)
             except OSError:
@@ -710,7 +708,6 @@ def clean_cargo_targets(
 
             newest_target = _newest_mtime(tdir, max_depth=4)
             if newest_target > 0 and newest_target < target_cutoff:
-                # Preserve CACHEDIR.TAG, ALL Cargo lockfiles (root & nested), and their ancestor dirs
                 lockfiles = _lockfile_candidates(tdir, root_real) or []
                 preserved_dirs: Set[str] = {root_real}
                 for lf in lockfiles:
@@ -728,7 +725,6 @@ def clean_cargo_targets(
                 continue
 
             for prof in _iter_profile_dirs(tdir, root_real):
-                # 1. Cargo 1.100+ layout: target/<profile>/build/<pkg>/<16hex>/
                 build_dir = prof / "build"
                 if build_dir.is_dir() and not build_dir.is_symlink() and _is_within(build_dir, root_real):
                     try:
@@ -790,7 +786,6 @@ def clean_cargo_targets(
                                     freed_bytes += sz
                                     actions.append({"kind": "cargo-build-hash", "path": str(hdir), "bytes": sz})
 
-                # 2. Classic Cargo layout: target/<profile>/deps/
                 deps_dir = prof / "deps"
                 if deps_dir.is_dir() and not deps_dir.is_symlink() and _is_within(deps_dir, root_real):
                     groups: Dict[str, List[Tuple[float, str, Path]]] = {}
@@ -833,7 +828,6 @@ def clean_cargo_targets(
                                         freed_bytes += sz
                                         actions.append({"kind": "cargo-deps-stale", "path": str(f), "bytes": sz})
 
-                # 3. Incremental compilation dirs: target/<profile>/incremental/<crate>-<hash>/
                 incr_dir = prof / "incremental"
                 if incr_dir.is_dir() and not incr_dir.is_symlink() and _is_within(incr_dir, root_real):
                     igroups: Dict[str, List[Tuple[float, Path]]] = {}
@@ -891,7 +885,6 @@ def _is_disposable_ignored(wt_path: Path, rel_path: str) -> bool:
     norm = rel_path.strip().strip('"')
     if norm in _DISPOSABLE_IGNORED_NAMES or norm.endswith(".pyc"):
         return True
-    # Only allow an ignored target/ directory if it is a verified Cargo cache directory (CACHEDIR.TAG)
     clean_rel = norm.rstrip("/")
     if clean_rel == "target" or clean_rel.endswith("/target"):
         return _has_valid_cachedir_tag(wt_path / clean_rel)
@@ -1072,7 +1065,6 @@ def clean_orca_worktrees(
                 removed.append({"name": name, "path": str(path), "bytes": size, "dry_run": True})
                 return
 
-            # Recheck git identity, cleanliness, ignored files, ancestry AND Orca activity right before rm
             head1, branch1 = _git_head_and_branch(path)
             is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
             if head1 != head0 or branch1 != branch0 or not is_clean2 or not is_merged2 or not inspect_unique_dist_artifacts(path)["ok"]:
@@ -1215,7 +1207,6 @@ def clean_dev_caches(
         except (OSError, ValueError) as exc:
             errors.append(f"wt cards prune failed: {exc}")
 
-    # Purge abandoned (> 300s or malformed) install rollback transaction bundles under `.tx.lock`
     tx_dir = h / ".cache" / "factorio-workbench" / "install-tx"
     tx_pending = tx_dir / "pending.json"
     if tx_dir.is_dir() and not tx_dir.is_symlink() and os.path.lexists(tx_pending):
@@ -1353,7 +1344,6 @@ def inspect_unique_dist_artifacts(
     wp = Path(os.path.realpath(os.path.expanduser(str(wt_path))))
     primary = Path(os.path.realpath(os.path.expanduser(str(primary_repo)))) if primary_repo else resolve_primary_repo_root(wp)
     if primary is not None and os.path.realpath(primary) == os.path.realpath(wp):
-        # Never bypass artifact protection by comparing a worktree against itself!
         primary = None
 
     unique: List[Dict[str, Any]] = []
@@ -1427,7 +1417,6 @@ def inspect_unique_dist_artifacts(
                 p_exec = False
                 p_exists = False
                 if primary is not None:
-                    # Reject any intermediate symlink in primary/rel or comparison file resolving inside wt_real
                     cur_p = primary
                     has_sym_comp = False
                     for comp in rel.split("/"):
@@ -1567,7 +1556,6 @@ def preserve_dist_artifacts(
             )
             continue
 
-        # Verify no existing intermediate directory under dest_real is a symlink
         cur_sub = Path(dest_real)
         bad_sub = False
         for part in rel.split("/")[:-1]:
@@ -1637,7 +1625,6 @@ def preserve_dist_artifacts(
                 if h.hexdigest() != expected_sha:
                     errors.append(f"source file changed during copy: {src_p}")
                     continue
-                # Atomic no-replace publication via hardlink (`os.link`) so concurrent runs never silently overwrite conflicts
                 try:
                     os.link(tmp_p, dst_p)
                 except FileExistsError:

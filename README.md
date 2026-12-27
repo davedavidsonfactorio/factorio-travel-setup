@@ -82,7 +82,7 @@ Re-run `./install.sh` after cloning the lab by hand.
 
 ## Everyday commands
 
-- `wb-status [--deep]` — fast `<= 150 ms` warm session-triage cockpit (`380 ms` internal cold-probe scheduling deadline; unpushed `main`, unmerged/dirty/detached worktrees, review markers, `tree_oid`-cached manifest checks, quota pools; `--deep` verifies full disk SHA-256 hashes & unarchived `/tmp/*lab*` dirs)
+- `wb-status [--deep]` — fast `<= 150 ms` warm median session-triage cockpit (`145 ms` warm / `580 ms` cold-bootstrap internal probe scheduling deadlines; unpushed `main`, unmerged/dirty/detached worktrees, review markers, `tree_oid`-cached manifest checks, quota pools; `--deep` verifies full disk SHA-256 hashes & unarchived `/tmp/*lab*` dirs)
 - `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan ...` — quiet Cargo test/clippy runner + single-record runtime-verified CPU Lavapipe (`LP_NUM_THREADS=$(nproc)`) vs discrete hardware Vulkan GPU runner (`/tmp/wb-logs/`)
 - `cross-review --kind plan|code|doc|visual ...` — parallel opposite-family review (`--kind visual --ref <ref.png> --image <cand.png>` via `codex exec -i`; pool-keyed `quota-cooldowns.json` cache with `--probe-quota`)
 - `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware Git `pre-push` gate enforcing fresh `--kind code` review markers (`git_common_dir` + `tree_oid`) and committed-tree regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json`

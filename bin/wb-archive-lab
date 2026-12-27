@@ -177,7 +177,6 @@ def _stream_scan_and_optional_copy(
 
         digest = h.hexdigest()
         if cur_sfd is not None:
-            # Re-open staged leaf via pinned `cur_sfd` + `O_NOFOLLOW | O_NONBLOCK` to verify staged SHA-256 matches scanned bytes
             vfd = os.open(leaf_seg, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=cur_sfd)
             try:
                 if not stat.S_ISREG(os.fstat(vfd).st_mode):
@@ -234,7 +233,7 @@ def _linux_rename_exchange(
             ctypes.c_char_p(os.fsencode(name_a)),
             dfd_b,
             ctypes.c_char_p(os.fsencode(str(path_b))),
-            ctypes.c_uint(2),  # RENAME_EXCHANGE
+            ctypes.c_uint(2),
         )
         if rc == 0:
             return True, 0
@@ -281,7 +280,6 @@ def _open_or_create_nofollow_chain(base_real: str, rel_parts: List[str]) -> int:
     base_p = Path(base_real)
     if _has_symlink_ancestor(base_p):
         raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {base_real}")
-    # Ensure `base_p` itself exists without following any newly introduced symlink
     missing_base: List[str] = []
     cur = base_p
     while not cur.exists():
@@ -312,17 +310,76 @@ def _open_or_create_nofollow_chain(base_real: str, rel_parts: List[str]) -> int:
     return cur_fd
 
 
+def _rmtree_dirfd_verified(
+    parent_fd: int,
+    entry_name: str,
+    expected_id: Tuple[int, int],
+    pinned_dir_fd: Optional[int] = None,
+) -> bool:
+    """Recursively remove `entry_name` under `parent_fd` ONLY if its `(st_dev, st_ino)` matches `expected_id`."""
+    def _empty_verified_dir(dfd: int, dir_id: Tuple[int, int]) -> bool:
+        fst = os.fstat(dfd)
+        if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != dir_id:
+            return False
+        for nm in os.listdir(dfd):
+            cst = os.stat(nm, dir_fd=dfd, follow_symlinks=False)
+            if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+                cid = (cst.st_dev, cst.st_ino)
+                cfd = _open_dir_nofollow(nm, parent_fd=dfd)
+                try:
+                    if not _empty_verified_dir(cfd, cid):
+                        return False
+                finally:
+                    os.close(cfd)
+                cst_after = os.stat(nm, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISLNK(cst_after.st_mode) or (cst_after.st_dev, cst_after.st_ino) != cid:
+                    return False
+                os.rmdir(nm, dir_fd=dfd)
+            else:
+                os.unlink(nm, dir_fd=dfd)
+        return True
+
+    try:
+        st_entry = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st_entry.st_mode) or not stat.S_ISDIR(st_entry.st_mode):
+            return False
+        if (st_entry.st_dev, st_entry.st_ino) != expected_id:
+            return False
+        if pinned_dir_fd is not None:
+            pst = os.fstat(pinned_dir_fd)
+            if (pst.st_dev, pst.st_ino) != expected_id:
+                return False
+            dfd = os.dup(pinned_dir_fd)
+        else:
+            dfd = _open_dir_nofollow(entry_name, parent_fd=parent_fd)
+        try:
+            if not _empty_verified_dir(dfd, expected_id):
+                return False
+        finally:
+            os.close(dfd)
+        st_fin = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st_fin.st_mode) or (st_fin.st_dev, st_fin.st_ino) != expected_id:
+            return False
+        os.rmdir(entry_name, dir_fd=parent_fd)
+        return True
+    except OSError:
+        return False
+
+
 class _SecretRefusedError(Exception):
     pass
 
 
 class _ConcurrentMutationError(Exception):
     pass
+
+
 def main(
     argv: List[str],
     _after_scan_hook: Optional[Callable[[], None]] = None,
     _before_publish_hook: Optional[Callable[[], None]] = None,
     _during_final_recheck_hook: Optional[Callable[[], None]] = None,
+    _before_cleanup_hook: Optional[Callable[[], None]] = None,
 ) -> int:
     ap = argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/.")
     ap.add_argument("src", help="Source lab directory")
@@ -487,14 +544,12 @@ def main(
             )
             return 2
 
-        # Scrub source basename and all published relative path names for embedded credentials!
         meta_path_blob = "\n".join([os.path.basename(src_real)] + [rel_f for rel_f, *_rest in accepted])
         path_sec_err = wbconf.scan_text_secrets("archive path/filename metadata", meta_path_blob)
         if path_sec_err:
             print(f"wb-archive-lab: {path_sec_err}", file=sys.stderr)
             return 3
 
-        # Full-stream secret scan pass BEFORE staging any bytes inside the destination filesystem!
         total_scan_bytes = 0
         first_pass_meta: Dict[str, Tuple[str, int]] = {}
         for rel_f, exp_id, exp_sz, *_ts in accepted:
@@ -526,6 +581,7 @@ def main(
         dest_parent_fd: Optional[int] = None
         stage_parent_fd: Optional[int] = None
         stage_dir_fd: Optional[int] = None
+        displaced_dir_fd: Optional[int] = None
         stage_base: Path = dest_parent
         stage_leaf: str = ""
         orig_stage_id: Optional[Tuple[int, int]] = None
@@ -557,7 +613,6 @@ def main(
                 return False
 
         try:
-            # Re-validate containment and pin `dest_parent_fd` via `O_DIRECTORY | O_NOFOLLOW` AFTER scan!
             if not args.allow_dest:
                 rel_to_plans = os.path.relpath(str(dest_p), plans_real)
                 if rel_to_plans in ("", ".") or rel_to_plans.startswith("..") or os.path.isabs(rel_to_plans):
@@ -604,7 +659,6 @@ def main(
                     raise _ConcurrentMutationError(f"destination directory removed concurrently before staging: {dest_p}")
 
             dp_stat = os.fstat(dest_parent_fd)
-            # Prefer staging outside git-synced `~/vault` on the same filesystem device when possible (`os.replace` atomic!)
             stage_base = dest_parent
             for ext_base in (Path(wbconf.state_dir("archive-stage")), Path(tempfile.gettempdir())):
                 try:
@@ -675,7 +729,6 @@ def main(
                     except OSError:
                         pass
 
-            # Snapshot verified staged inventory via pinned `stage_dir_fd` (`O_NOFOLLOW` + full SHA-256)
             expected_staged_inv = _snapshot_existing_dir_inventory(stage_dir_fd)
             expected_reg_files = {k: v for k, v in first_pass_meta.items()}
             expected_reg_files["ARCHIVE_MANIFEST.json"] = (manifest_sha, len(manifest_bytes))
@@ -695,7 +748,6 @@ def main(
             if seen_staged_regs != set(expected_reg_files):
                 raise _ConcurrentMutationError("staged directory missing expected files")
 
-            # Durably fsync every nested staged directory AND `stage_dir` bottom-up with strict error propagation!
             for walk_root, _wdirs, _wfiles in os.walk(stage_dir, topdown=False):
                 wbconf.fsync_dir(walk_root, strict=True)
             os.fsync(stage_dir_fd)
@@ -736,7 +788,6 @@ def main(
                 _during_final_recheck_hook()
             _assert_source_root_and_inventory_unchanged()
 
-            # Final pre-publication check that `stage_dir` identity AND complete staged contents/hashes match pre-hook state!
             if not _stage_identity_intact():
                 preserve_stage_on_err = True
                 raise _ConcurrentMutationError(
@@ -775,15 +826,16 @@ def main(
                     if became_nonempty and not args.overwrite:
                         raise _ConcurrentMutationError(f"destination became non-empty concurrently during staging: {dest_p}")
                 if not dest_leaf_nonempty:
-                    # POSIX renameat(2) atomically replaces an existing empty directory directly via pinned parent fds!
                     os.replace(stage_leaf, leaf_name, src_dir_fd=stage_parent_fd, dst_dir_fd=dest_parent_fd)
                     os.fsync(dest_parent_fd)
                     if stage_parent_fd != dest_parent_fd:
                         os.fsync(stage_parent_fd)
                 else:
-                    # Set `preserve_stage_on_err = True` BEFORE entering `_linux_rename_exchange` so an asynchronous
-                    # `KeyboardInterrupt` after the kernel syscall completes can NEVER trigger `rmtree(stage_dir)`!
-                    assert orig_stage_id is not None
+                    assert orig_stage_id is not None and orig_leaf_id is not None
+                    displaced_dir_fd = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd)
+                    disp_init_st = os.fstat(displaced_dir_fd)
+                    if (disp_init_st.st_dev, disp_init_st.st_ino) != orig_leaf_id:
+                        raise _ConcurrentMutationError(f"destination directory replaced concurrently right before exchange: {dest_p}")
                     preserve_stage_on_err = True
                     ex_ok, ex_errno = _linux_rename_exchange(
                         stage_dir, leaf_name, dst_dir_fd=dest_parent_fd, src_dir_fd=stage_parent_fd,
@@ -797,7 +849,6 @@ def main(
                         )
                     swapped_st = os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False)
                     if (swapped_st.st_dev, swapped_st.st_ino) != orig_leaf_id:
-                        # Preserve BOTH directories on any identity mismatch (never blind-reversing or deleting `stage_dir`)!
                         try:
                             os.fsync(dest_parent_fd)
                             os.fsync(stage_parent_fd)
@@ -808,11 +859,7 @@ def main(
                             f"preserved displaced directory for recovery at {stage_dir} and current destination at {dest_p}"
                         )
                     if pre_overwrite_inv is not None:
-                        sw_fd = _open_dir_nofollow(stage_leaf, parent_fd=stage_parent_fd)
-                        try:
-                            post_exch_inv = _snapshot_existing_dir_inventory(sw_fd)
-                        finally:
-                            os.close(sw_fd)
+                        post_exch_inv = _snapshot_existing_dir_inventory(displaced_dir_fd)
                         if post_exch_inv != pre_overwrite_inv:
                             os.fsync(dest_parent_fd)
                             os.fsync(stage_parent_fd)
@@ -822,9 +869,13 @@ def main(
                             )
                     os.fsync(dest_parent_fd)
                     os.fsync(stage_parent_fd)
-                    if os.path.samestat(os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False), os.lstat(stage_dir)):
+                    lstat_sw = os.lstat(stage_dir)
+                    if _before_cleanup_hook is not None:
+                        _before_cleanup_hook()
+                    if (lstat_sw.st_dev, lstat_sw.st_ino) == orig_leaf_id and _rmtree_dirfd_verified(
+                        stage_parent_fd, stage_leaf, orig_leaf_id, pinned_dir_fd=displaced_dir_fd,
+                    ):
                         preserve_stage_on_err = False
-                        shutil.rmtree(stage_dir, ignore_errors=True)
             else:
                 try:
                     os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False)
@@ -836,22 +887,40 @@ def main(
                 if stage_parent_fd != dest_parent_fd:
                     os.fsync(stage_parent_fd)
         except _SecretRefusedError as sec_exc:
-            if stage_dir is not None and not preserve_stage_on_err and _stage_identity_intact():
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            if (
+                stage_parent_fd is not None
+                and stage_leaf
+                and orig_stage_id is not None
+                and not preserve_stage_on_err
+                and _stage_identity_intact()
+            ):
+                _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
             print(f"wb-archive-lab: {sec_exc}", file=sys.stderr)
             return 3
         except _ConcurrentMutationError as mut_exc:
             msg = str(mut_exc)
             if stage_dir is not None:
-                if not preserve_stage_on_err and _stage_identity_intact():
-                    shutil.rmtree(stage_dir, ignore_errors=True)
+                if (
+                    stage_parent_fd is not None
+                    and stage_leaf
+                    and orig_stage_id is not None
+                    and not preserve_stage_on_err
+                    and _stage_identity_intact()
+                ):
+                    _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
                 elif preserve_stage_on_err and str(stage_dir) not in msg:
                     msg = f"{msg}; previous archive preserved for recovery at {stage_dir} (new archive published at {dest_p})"
             print(f"wb-archive-lab: {msg}", file=sys.stderr)
             return 2
         except BaseException as exc:
-            if stage_dir is not None and not preserve_stage_on_err and _stage_identity_intact():
-                shutil.rmtree(stage_dir, ignore_errors=True)
+            if (
+                stage_parent_fd is not None
+                and stage_leaf
+                and orig_stage_id is not None
+                and not preserve_stage_on_err
+                and _stage_identity_intact()
+            ):
+                _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 if preserve_stage_on_err and stage_dir is not None:
                     print(
@@ -868,7 +937,7 @@ def main(
             print(f"wb-archive-lab: failed: {exc}{extra}", file=sys.stderr)
             return 1
         finally:
-            for extra_fd in (stage_dir_fd, stage_parent_fd, dest_parent_fd):
+            for extra_fd in (displaced_dir_fd, stage_dir_fd, stage_parent_fd, dest_parent_fd):
                 if extra_fd is not None:
                     try:
                         os.close(extra_fd)

@@ -235,7 +235,6 @@ def _pgid_has_live_members(pgid: int) -> bool:
         return True
     except OSError:
         return False
-    # Ignore pure zombie groups where leader is already zombie and no live tasks remain
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
@@ -427,7 +426,6 @@ def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536
                 yield part.rstrip("\r\n")
                 continue
 
-            # Single-line JSON events (`{...}`) require intact framing up to `max_json_chars`, failing closed if oversized
             lead_clean = ANSI_RX.sub("", part).lstrip()
             if lead_clean.startswith("{"):
                 jbuf = part
@@ -482,11 +480,8 @@ def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536
                 all_heads = list(_ADAPTER_BOUNDARY_HEAD_RX.finditer(buf))
                 last_m = all_heads[-1] if all_heads else None
                 if last_m is not None and last_m.start() >= 64:
-                    # Cut immediately BEFORE `last_m` so the declaration receives a fresh full `eff_window` in the next iteration!
                     cut = last_m.start()
                 elif last_m is not None:
-                    # `last_m` begins at the very start of `buf` and the line still hasn't hit `\n` after `eff_window` chars:
-                    # check if the declaration itself is still unclosed (unclosed `AdapterInfo {` or unclosed quote / trailing `key=val`)!
                     decl_slice = buf[last_m.start():]
                     head_low = last_m.group(0).lower()
                     unclosed_struct = head_low.startswith("adapterinfo") and ("{" in decl_slice and "}" not in decl_slice)
@@ -494,7 +489,6 @@ def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536
                     tail_probe = buf[-512:]
                     trailing_kv = bool(re.search(r"\b(?:name|device_type|backend|driver|driver_info)=\S*$", tail_probe))
                     if unclosed_struct or unclosed_quotes or trailing_kv:
-                        # Single adapter declaration exceeds bounded parser capacity -> emit indeterminate truncated sentinel & drain line!
                         yield "selected_adapter ...[truncated]"
                         while True:
                             dr = f.readline(read_step)
@@ -653,7 +647,6 @@ def extract_selected_adapter_records_from_lines(lines: Iterable[str]) -> List[Di
                 break
             continue
 
-        # Format B: structured single-line JSON event
         if clean.startswith("{") and clean.endswith("}"):
             try:
                 obj = json.loads(clean)
@@ -676,7 +669,6 @@ def extract_selected_adapter_records_from_lines(lines: Iterable[str]) -> List[Di
             except ValueError:
                 pass
 
-        # Format A: Bevy `bevy_render::renderer` / `Selected adapter` `AdapterInfo { ... }` struct record(s)
         all_ai = list(_ADAPTER_INFO_RX.finditer(clean))
         if all_ai:
             first_prefix = clean[:all_ai[0].start()]
@@ -702,7 +694,6 @@ def extract_selected_adapter_records_from_lines(lines: Iterable[str]) -> List[Di
             if stop_now:
                 break
 
-        # Format C: Explicit `SELECTED_ADAPTER: name="..." device_type=... backend=...` (supports multiple declarations per line)
         kv_heads = list(_SELECTED_KV_HEAD_RX.finditer(clean))
         if kv_heads and not _ENUMERATION_PREFIX_RX.search(clean[:kv_heads[0].start()]):
             stop_kv = False
@@ -764,7 +755,6 @@ def verify_adapter_records(mode: str, records: List[Dict[str, str]]) -> Tuple[bo
     if not records:
         return False, "[UNVERIFIED-ADAPTER] No structured selected-adapter record found in runtime output."
 
-    # Reject ambiguous runs that selected distinct conflicting adapters (matching `_remember()` identity key!)
     distinct_keys = {_adapter_identity_key(rec) for rec in records}
     if len(distinct_keys) > 1:
         return False, f"[UNVERIFIED-ADAPTER] Multiple distinct selected-adapter records emitted ({len(distinct_keys)})."
@@ -815,7 +805,6 @@ def _find_lavapipe_icd() -> Optional[str]:
         candidates.extend(sorted(glob.glob(pattern)))
     if not candidates:
         return None
-    # Prefer native 64-bit / host-arch ICD manifest over multiarch 32-bit i686 manifest, then arch-neutral `lvp_icd.json`
     for c in candidates:
         bn = os.path.basename(c).lower()
         if any(a in bn for a in arch_Aliases):

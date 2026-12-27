@@ -15,8 +15,8 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
+except ImportError:
+    fcntl = None
 
 import wbconf
 import wbclean
@@ -54,7 +54,6 @@ def annotate_fences(lines: List[str]) -> Tuple[List[bool], bool]:
             if m:
                 seq, info = m.group(1), m.group(2)
                 ch = seq[0]
-                # CommonMark: backtick fence info string cannot contain backticks
                 if not (ch == "`" and "`" in info):
                     fence_char = ch
                     fence_len = len(seq)
@@ -214,7 +213,6 @@ def _parse_start_here_blocks(
             if not _is_valid_iso_date(d_str):
                 return None, [], f"line {lineno}: invalid ISO date {d_str!r}"
             if style == "subheading":
-                # Inside a `### YYYY-MM-DD` subheading, bullets belong to that subheading
                 assert cur_date is not None
                 cur_lines.append(ln)
                 continue
@@ -225,12 +223,10 @@ def _parse_start_here_blocks(
             cur_lines = [ln]
             continue
 
-        # Neither a `### YYYY-MM-DD` subheading nor a top-level dated bullet
         if cur_date is None:
             return None, [], f"line {lineno}: undated leading content in '## Next session (start here)': {stripped[:80]!r}"
 
         if style == "bullet":
-            # In bullet mode, child lines MUST be indented (spaces or tab); any column-0 line is an undated top-level item!
             if not (stripped.startswith(" ") or stripped.startswith("\t")):
                 return (
                     None,
@@ -252,7 +248,6 @@ def _parse_start_here_blocks(
         raw_block = "".join(blines).strip(NL) + NL
         normalized.append((d_str, raw_block))
 
-    # Chronological ambiguity check: must be ordered newest-first (`d[i] >= d[i+1]`)
     for i in range(len(normalized) - 1):
         if normalized[i][0] < normalized[i + 1][0]:
             return (
@@ -369,7 +364,6 @@ def _existing_history_block_digests(existing_hist_text: Optional[str]) -> set:
                 for _d, btxt in parsed_blocks:
                     digests.add(hashlib.sha256(btxt.strip().encode("utf-8")).hexdigest())
             else:
-                # Fallback: exact blank-line-separated top-level blocks
                 cur: List[str] = []
                 for ln in body:
                     s = ln.rstrip("\r\n")
@@ -554,7 +548,6 @@ def compact_project(
             return 4, f"vault-compact: aborted: {topic_path.name} or {history_path.name} changed concurrently since snapshot"
 
         try:
-            # Step 1: Write & fsync temp History.md -> revalidate immediately before os.replace -> fsync Projects/ dir FD
             _write_fsync_replace(
                 history_path,
                 new_hist_bytes,
@@ -566,7 +559,6 @@ def compact_project(
             if _after_history_write_hook is not None:
                 _after_history_write_hook()
 
-            # Step 2: Revalidate BOTH <Topic>.md and published History.md immediately before shortening <Topic>.md
             _write_fsync_replace(
                 topic_path,
                 new_src_bytes,

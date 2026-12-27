@@ -21,8 +21,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
+except ImportError:
+    fcntl = None
 
 ORCA_SKILLS: Tuple[str, ...] = ("orca-cli", "orchestration")
 
@@ -269,7 +269,6 @@ def scan_stream_window_secrets(
             break
         pos = end + 1
 
-    # Also check any trailing `[A-Za-z0-9_.-]+` token run reaching the end of `window`
     t_idx = wlen
     t_limit = max(0, wlen - (max_token_bytes + 2))
     while t_idx > t_limit and window[t_idx - 1] in _STREAM_TOKEN_BYTES:
@@ -501,7 +500,7 @@ def review_scope() -> str:
 
     pane = os.environ.get("ORCA_PANE_KEY")
     if pane:
-        return "pane-" + hashlib.sha256(pane.encode()).hexdigest()[:48]  # Keep the marker under the gate’s 64-character limit.
+        return "pane-" + hashlib.sha256(pane.encode()).hexdigest()[:48]
     pid = os.getppid()
     for _ in range(32):
         if pid <= 1:
@@ -651,7 +650,6 @@ def load_authorizing_code_review(
     if not repo_or_common_dir or not tree_oid:
         return None
     raw = os.path.expanduser(str(repo_or_common_dir))
-    # Fast-check if raw is already a git common dir (contains HEAD + objects) to save a subprocess when pre-resolved
     if os.path.isdir(raw) and os.path.isfile(os.path.join(raw, "HEAD")) and os.path.isdir(os.path.join(raw, "objects")):
         common = os.path.realpath(raw)
     else:
@@ -712,7 +710,7 @@ def has_authorizing_code_review(
     )
 
 
-DEFAULT_QUOTA_COOLDOWN_S = 900.0  # 15m cap for ambiguous clock or bare quota errors
+DEFAULT_QUOTA_COOLDOWN_S = 900.0
 MAX_QUOTA_COOLDOWN_S = 14 * 86400.0
 MIN_QUOTA_COOLDOWN_S = 30.0
 

@@ -23,8 +23,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
+except ImportError:
+    fcntl = None
 
 import wbconf
 
@@ -34,7 +34,6 @@ PASSTHROUGH_MARKER = "# factorio-workbench-managed-passthrough-v1"
 ZERO_OID_RX = re.compile(r"^(?:0{40}|0{64})$")
 SHA256_LINE_RX = re.compile(r"^([0-9a-fA-F]{64})(?: [ *]|\s+)(.+)$")
 PROTECTED_REFS = ("refs/heads/main", "refs/heads/master", "main", "master")
-# Only hooks whose absence in Git is strictly equivalent to exiting 0 (excludes push-to-checkout & proc-receive).
 PASSTHROUGH_CLIENT_HOOKS = (
     "applypatch-msg",
     "pre-applypatch",
@@ -225,7 +224,6 @@ def _hash_blobs_streaming(
             if timed_out_flag[0] or time.perf_counter() >= eff_deadline:
                 proc.kill()
                 return None
-            # Send exactly ONE OID and flush before reading its complete response (never fills stdin pipe!)
             proc.stdin.write((req_oid + NL).encode("ascii"))
             proc.stdin.flush()
 
@@ -247,7 +245,7 @@ def _hash_blobs_streaming(
                     return None
                 h.update(chunk)
                 rem -= len(chunk)
-            proc.stdout.read(1)  # trailing LF
+            proc.stdout.read(1)
             digests[oid] = h.hexdigest()
 
         proc.stdin.close()
@@ -474,7 +472,7 @@ def verify_committed_tree_manifests(
             }
         manifest_blobs = read_res
 
-    pending_hash_checks: List[Tuple[str, str, str, str]] = []  # (ctx_label, target_path, blob_oid, expected_hex)
+    pending_hash_checks: List[Tuple[str, str, str, str]] = []
 
     for tree_path, base, mkind, manifest_oid, manifest_dir in manifest_candidates:
         if deadline_mono is not None and time.perf_counter() >= deadline_mono:
@@ -548,7 +546,6 @@ def verify_committed_tree_manifests(
                 if not isinstance(doc.get("assets"), list) or len(doc["assets"]) == 0:
                     errors.append(f"{tree_path}: ARCHIVE_MANIFEST.json must contain a non-empty 'assets' array with sha256 digests")
                     continue
-                # Only iterate `assets` for ARCHIVE_MANIFEST.json and require `files` (if present) to match exact paths
                 raw_items = [(f"assets[{idx}]", item) for idx, item in enumerate(doc["assets"])]
                 if "files" in doc and isinstance(doc["files"], list):
                     norm_files = [normalize_manifest_relpath(x) if isinstance(x, str) else None for x in doc["files"]]
@@ -745,7 +742,6 @@ def evaluate_workbench_pre_push(
     use_env = env if env is not None else os.environ
     loaded = cfg if cfg is not None else wbconf.load()
 
-    # Parse raw LF-delimited stdin records using literal ASCII spaces (`b" "`), rejecting malformed records or Unicode-whitespace shifts!
     protected_updates: List[Tuple[str, str, str]] = []
     for raw_rec in stdin_bytes.split(b"\n"):
         if raw_rec.endswith(b"\r"):
@@ -771,7 +767,7 @@ def evaluate_workbench_pre_push(
         remote_oid = roid_b.decode("ascii").lower()
         remote_ref = rref_b.decode("utf-8", errors="surrogateescape")
         if ZERO_OID_RX.match(local_oid):
-            continue  # Ref deletion is always exempt
+            continue
         if remote_ref in PROTECTED_REFS:
             protected_updates.append((local_oid, remote_ref, remote_oid))
 
@@ -783,7 +779,6 @@ def evaluate_workbench_pre_push(
         return 1, [
             f"[wb-pre-push] BLOCKED protected push in {repo}: failed to resolve git_common_dir (fail-closed)."
         ]
-    # Pass explicit `cfg` only if caller supplied one; otherwise `is_vault_common_dir` uses `trusted_vault_dir()` (never `VAULT_DIR` env)!
     if is_vault_common_dir(common_dir, cfg):
         return 0, []
 
@@ -798,7 +793,6 @@ def evaluate_workbench_pre_push(
             errors.append(f"[wb-pre-push] Cannot resolve tree OID for outgoing commit {local_oid[:12]} -> {remote_ref}.")
             continue
 
-        # Check A: Code review freshness + full outgoing commit range coverage
         if review_skip:
             messages.append(
                 f"[wb-pre-push] REVIEW_SKIP={review_skip!r}: bypassing code-review check for {local_oid[:12]} -> {remote_ref} "
@@ -821,7 +815,6 @@ def evaluate_workbench_pre_push(
                     f"  Re-run against the full outgoing range: cross-review --kind code --goal '...' --repo . --diff {sug_range}"
                 )
 
-        # Check B: Committed-tree regular-blob manifest integrity & SHA-256 digests (NEVER bypassed by REVIEW_SKIP!)
         mres = verify_committed_tree_manifests(repo, rev=local_oid, verify_hashes=True, check_disk_hashes=False)
         if not mres["ok"]:
             errors.append(
@@ -836,7 +829,12 @@ def evaluate_workbench_pre_push(
     return 0, messages
 
 
-NON_PASSTHROUGH_SPECIAL_HOOKS = ("push-to-checkout", "proc-receive")
+NON_PASSTHROUGH_SPECIAL_HOOKS = ("push-to-checkout", "proc-receive", "fsmonitor-watchman")
+
+
+def _reject_control_chars_in_hook_spec(val: str, field_name: str) -> None:
+    if any(ch in val for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"refused CR/LF/NUL control character in {field_name}")
 
 
 def _parse_local_git_config_hooks_path(config_file: str) -> Tuple[Optional[str], bool]:
@@ -913,7 +911,6 @@ def inspect_repo_local_hooks_fast(
                     shadowed.append(hname)
         return {"indeterminate": False, "ungated_hooks_dir": ungated, "shadowed_special_hooks": shadowed}
 
-    # Inherits global `core.hooksPath`: check `<common>/hooks/{push-to-checkout,proc-receive}` in 0 subprocesses
     shadowed = []
     for hname in NON_PASSTHROUGH_SPECIAL_HOOKS:
         hp = local_hooks_dir / hname
@@ -941,7 +938,7 @@ def _hold_hooks_dir_lock(hooks_dir: Path):
         if rlock is None:
             rlock = threading.RLock()
             _HOOKS_DIR_PROCESS_LOCKS[real_hd] = rlock
-    held_depths: Dict[str, int] = getattr(_HOOKS_DIR_LOCAL, "depths", None)  # type: ignore[assignment]
+    held_depths: Dict[str, int] = getattr(_HOOKS_DIR_LOCAL, "depths", None)
     if held_depths is None:
         held_depths = {}
         _HOOKS_DIR_LOCAL.depths = held_depths
@@ -996,7 +993,6 @@ def _create_backup_noreplace(
     except FileExistsError:
         raise
     except OSError:
-        # Fallback for filesystems without hardlinks: Linux `renameat2(..., RENAME_NOREPLACE=1)`
         import ctypes as _ctypes
         import platform as _platform
         if _platform.system() == "Linux":
@@ -1006,15 +1002,15 @@ def _create_backup_noreplace(
                 libc = _ctypes.CDLL(None, use_errno=True)
                 _ctypes.set_errno(0)
                 dfd = _ctypes.c_int(dir_fd if dir_fd is not None else -100)
-                s_arg = src_name if dir_fd is not None else str(hooks_dir / src_name)  # type: ignore[operator]
-                d_arg = dst_name if dir_fd is not None else str(hooks_dir / dst_name)  # type: ignore[operator]
+                s_arg = src_name if dir_fd is not None else str(hooks_dir / src_name)
+                d_arg = dst_name if dir_fd is not None else str(hooks_dir / dst_name)
                 rc = libc.syscall(
                     _ctypes.c_long(sys_nr),
                     dfd,
                     _ctypes.c_char_p(os.fsencode(s_arg)),
                     dfd,
                     _ctypes.c_char_p(os.fsencode(d_arg)),
-                    _ctypes.c_uint(1),  # RENAME_NOREPLACE
+                    _ctypes.c_uint(1),
                 )
                 if rc == 0:
                     return
@@ -1257,7 +1253,6 @@ def uninstall_tracked_repo_hooks(cfg: Optional[Dict[str, Any]] = None) -> None:
                 continue
             seen.add(key)
             if wt_gd_e and not os.path.exists(wt_gd_e):
-                # Distinguish a removed linked worktree (surviving common `gd` online without `wt_gd_e`) from an offline repo!
                 if gd and os.path.isdir(gd) and (Path(gd) / "HEAD").is_file():
                     if hd.is_dir():
                         try:
@@ -1292,6 +1287,8 @@ def uninstall_tracked_repo_hooks(cfg: Optional[Dict[str, Any]] = None) -> None:
 
 
 def _external_dir_passthrough_script(ext_hooks_spec: str, hook_name: str) -> str:
+    _reject_control_chars_in_hook_spec(ext_hooks_spec, "external hooks directory")
+    _reject_control_chars_in_hook_spec(hook_name, "hook name")
     exp_spec = os.path.expanduser(ext_hooks_spec)
     if os.path.isabs(exp_spec):
         hook_expr = f"ext_hook={shlex.quote(os.path.join(exp_spec, hook_name))}"
@@ -1395,7 +1392,7 @@ def _is_valid_managed_hook_text(text: str) -> bool:
     if len(lns) < 4 or lns[0] != "#!/bin/sh" or lns[-1] != "":
         return False
     if lns[1] == HOOK_MARKER:
-        if len(lns) not in (4, 5, 6):
+        if len(lns) not in (4, 5, 6, 7):
             return False
         cmd_ln = lns[-2]
         try:
@@ -1405,6 +1402,8 @@ def _is_valid_managed_hook_text(text: str) -> bool:
         if len(toks) not in (4, 7) or toks[0] != "exec":
             return False
         exe_p = toks[1]
+        if any(c in exe_p for c in ("\r", "\n", "\x00")):
+            return False
         if not os.path.isabs(exe_p) or os.path.basename(exe_p) != "wb-git-pre-push":
             return False
         if len(toks) == 4:
@@ -1415,6 +1414,7 @@ def _is_valid_managed_hook_text(text: str) -> bool:
         if toks[2:] != ["run", "--invoked-hook", "$0", "--", "$@"]:
             return False
         cb_val: Optional[str] = None
+        ce_val: Optional[bool] = None
         ext_val = ""
         for hdr in lns[2:-2]:
             if hdr.startswith("# wb-chained-backup: ") and cb_val is None:
@@ -1422,16 +1422,29 @@ def _is_valid_managed_hook_text(text: str) -> bool:
                 if cand_cb != "none" and not _is_valid_chained_backup_name(cand_cb):
                     return False
                 cb_val = cand_cb
+            elif hdr.startswith("# wb-chained-exec: ") and ce_val is None:
+                cand_ce = hdr[len("# wb-chained-exec: "):]
+                if cand_ce not in ("0", "1") or cb_val in (None, "none"):
+                    return False
+                ce_val = (cand_ce == "1")
             elif hdr.startswith("# wb-chained-external-dir: ") and not ext_val:
                 cand_ext = hdr[len("# wb-chained-external-dir: "):]
-                if not cand_ext or "\x00" in cand_ext:
+                if not cand_ext or any(c in cand_ext for c in ("\r", "\n", "\x00")):
                     return False
                 ext_val = cand_ext
             else:
                 return False
         if cb_val is None:
             return False
-        expected_wrap = _wrapper_script(exe_p, "" if cb_val == "none" else cb_val, external_hooks_dir=ext_val)
+        try:
+            expected_wrap = _wrapper_script(
+                exe_p,
+                "" if cb_val == "none" else cb_val,
+                external_hooks_dir=ext_val,
+                chained_exec=ce_val,
+            )
+        except ValueError:
+            return False
         return norm == expected_wrap
     if lns[1] == PASSTHROUGH_MARKER:
         for hname in PASSTHROUGH_CLIENT_HOOKS:
@@ -1645,24 +1658,27 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
     raw_cfg_hp = ""
     try:
         r_raw_hp = subprocess.run(
-            ["git", "-C", rp, "config", "--includes", "--get-all", "core.hooksPath"],
-            capture_output=True, text=True, env=clean_env, timeout=5,
+            ["git", "-C", rp, "config", "-z", "--includes", "--get-all", "core.hooksPath"],
+            capture_output=True, text=False, env=clean_env, timeout=5,
         )
-        if r_raw_hp.returncode == 0 and r_raw_hp.stdout.strip():
-            hp_lns = [ln.strip() for ln in r_raw_hp.stdout.splitlines() if ln.strip()]
-            if hp_lns:
-                raw_cfg_hp = hp_lns[-1]
+        if r_raw_hp.returncode == 0 and r_raw_hp.stdout:
+            hp_vals = [b.decode("utf-8", errors="surrogateescape") for b in r_raw_hp.stdout.split(b"\x00") if b]
+            if hp_vals:
+                raw_cfg_hp = hp_vals[-1]
     except (OSError, subprocess.SubprocessError):
         pass
+    if any(c in raw_cfg_hp for c in ("\r", "\n", "\x00")):
+        raise RuntimeError(f"refused core.hooksPath containing CR/LF/NUL control characters in {rp}")
 
     ext_hooks_dir = hooks_dir if existing_ext_src else (admin_dir / "wb-hooks")
     if existing_ext_src:
         ext_src_spec = existing_ext_src
     elif raw_cfg_hp and not os.path.isabs(os.path.expanduser(raw_cfg_hp)):
-        # Preserve relative `core.hooksPath` (e.g. `.githooks`) so every linked worktree resolves against its own checkout!
         ext_src_spec = raw_cfg_hp
     else:
         ext_src_spec = str(hooks_dir)
+    if any(c in ext_src_spec for c in ("\r", "\n", "\x00")) or any(c in pre_push_bin for c in ("\r", "\n", "\x00")):
+        raise RuntimeError(f"refused hook specification containing CR/LF/NUL control characters in {rp}")
     exp_src_spec = os.path.expanduser(ext_src_spec)
     ext_src_dir = Path(exp_src_spec) if os.path.isabs(exp_src_spec) else ((Path(real_top) / exp_src_spec) if real_top else hooks_dir)
 
@@ -1672,7 +1688,7 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
             if sp_p.is_file() and os.access(sp_p, os.X_OK):
                 raise RuntimeError(
                     f"refusing external dispatcher for worktree hooks directory {ext_src_dir} containing executable special hook "
-                    f"{sp_h!r} (presence/absence alters native Git push-to-checkout/proc-receive semantics)"
+                    f"{sp_h!r} (presence/absence alters native Git special-hook semantics)"
                 )
 
     meta_file = ext_hooks_dir / ".wb-preserved-hookspath.json"
@@ -1745,8 +1761,6 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
             pre_push_restored = ("pre-push" not in pending)
             bak_slot = displaced_ext_backup[0]
 
-            # 1. If original `pre-push` is ALREADY intact (e.g. `os.link` succeeded and second rename failed), mark restored so Step 3 unlinks `bak_slot`;
-            #    otherwise try atomic zero-allocation reverse rename `bak_slot -> pre-push` FIRST!
             if bak_slot and bak_slot in pending and bak_slot not in pre_ext_entries:
                 try:
                     if _read_entry_at_dirfd(ext_dir_fd, "pre-push") == pre_ext_entries.get("pre-push"):
@@ -1764,7 +1778,6 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                 except OSError:
                     pass
 
-            # 2. Restore all non-backup entries BEFORE considering backup cleanup
             for nm in sorted(n for n in pending if ".wb-chained" not in n):
                 prev_entry = pre_ext_entries.get(nm)
                 expected_state = prev_entry if prev_entry is not None else ("absent", None)
@@ -1788,7 +1801,6 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                     rec_hint = f" (recovery backup retained at {ext_hooks_dir / bak_slot})" if (nm == "pre-push" and bak_slot) else ""
                     rb_errors.append(f"failed restoring {ext_hooks_dir / nm}: {r_exc}{rec_hint}")
 
-            # 3. Clean up or restore `.wb-chained*` slots ONLY when `pre-push` restoration succeeded and was verified!
             for nm in sorted(n for n in pending if ".wb-chained" in n):
                 prev_entry = pre_ext_entries.get(nm)
                 if prev_entry is None and nm == bak_slot and not pre_push_restored:
@@ -1825,7 +1837,6 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
 
         info: Dict[str, Any] = {"hook": str(ext_hooks_dir / "pre-push"), "chained": chained_disp, "preserved": False}
         try:
-            # Stage & install `pre-push` strictly relative to pinned `ext_dir_fd`
             selected_ext_chained = ""
             ext_pp_prev = pre_ext_entries.get("pre-push")
             if ext_pp_prev is not None and ext_pp_prev[0] == "file" and _is_modified_managed_hook_bytes(ext_pp_prev[1][0]):
@@ -1848,6 +1859,7 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                 and _is_valid_managed_hook_text(ext_pp_prev[1][0].decode("utf-8", errors="replace"))
             )
             dest_ext_bak = ""
+            selected_ext_exec: Optional[bool] = None
             if is_prev_managed and ext_pp_prev is not None:
                 prev_txt = ext_pp_prev[1][0].decode("utf-8", errors="replace")
                 for pln in prev_txt.splitlines():
@@ -1859,7 +1871,14 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                                     f"recorded chained pre-push backup is missing ({ext_hooks_dir / pval}); refusing reinstall"
                                 )
                             selected_ext_chained = pval
-                        break
+                    elif pln.startswith("# wb-chained-exec:"):
+                        eval_s = pln.split(":", 1)[1].strip()
+                        if eval_s in ("0", "1"):
+                            selected_ext_exec = (eval_s == "1")
+                if selected_ext_chained and selected_ext_exec is None:
+                    bk_ent = pre_ext_entries.get(selected_ext_chained)
+                    if bk_ent is not None and bk_ent[0] == "file":
+                        selected_ext_exec = bool((bk_ent[1][1] & 0o111) != 0)
             elif ext_pp_prev is not None:
                 if not ext_baks and "pre-push.wb-chained" not in pre_ext_entries:
                     dest_ext_bak = "pre-push.wb-chained"
@@ -1869,10 +1888,21 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                         nxt_idx += 1
                     dest_ext_bak = f"pre-push.wb-chained.{nxt_idx}"
                 selected_ext_chained = dest_ext_bak
+                if ext_pp_prev[0] == "file":
+                    selected_ext_exec = bool((ext_pp_prev[1][1] & 0o111) != 0)
+                else:
+                    selected_ext_exec = bool(os.access(ext_hooks_dir / "pre-push", os.X_OK))
 
-            pp_payload = _wrapper_script(pre_push_bin, selected_ext_chained, external_hooks_dir=ext_src_spec).encode("utf-8")
+            pp_txt = _wrapper_script(
+                pre_push_bin,
+                selected_ext_chained,
+                external_hooks_dir=ext_src_spec,
+                chained_exec=selected_ext_exec if selected_ext_chained else None,
+            )
+            if not _is_valid_managed_hook_text(pp_txt):
+                raise RuntimeError("generated pre-push wrapper failed template validation")
+            pp_payload = pp_txt.encode("utf-8")
             if dest_ext_bak:
-                # Stage temp wrapper first, then move existing non-managed `pre-push` to backup slot via `ext_dir_fd`
                 tmp_pp = f".pre-push.{os.getpid()}.{time.monotonic_ns()}.tmp"
                 pfd0 = os.open(tmp_pp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=ext_dir_fd)
                 pub_pp = False
@@ -1915,7 +1945,10 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                     and _is_valid_managed_hook_text(cur_h[1][0].decode("utf-8", errors="replace"))
                 )
                 if cur_h is None or cur_is_managed:
-                    pt_bytes = _external_dir_passthrough_script(ext_src_spec, hname).encode("utf-8")
+                    pt_txt = _external_dir_passthrough_script(ext_src_spec, hname)
+                    if not _is_valid_managed_hook_text(pt_txt):
+                        raise RuntimeError(f"generated passthrough script for {hname} failed template validation")
+                    pt_bytes = pt_txt.encode("utf-8")
                     _atomic_write_at_dirfd(ext_dir_fd, hname, pt_bytes, 0o755)
                     mutated_ext_names.add(hname)
             if not os.path.samestat(os.fstat(ext_dir_fd), os.lstat(ext_hooks_dir)):
@@ -1994,7 +2027,6 @@ def _install_repo_pre_push_hook_locked(repo: str | Path, pre_push_bin: str, dry:
                         f"failed configuring external worktree hooks dispatcher ({exc}); rollback incomplete: {'; '.join(rb_errs2)}"
                     ) from exc
             else:
-                # Never delete active dispatcher files when Git remains pointed at `ext_hooks_dir`!
                 try:
                     _atomic_write_at_dirfd(ext_dir_fd, meta_file.name, meta_bytes, 0o600)
                     os.fsync(ext_dir_fd)
@@ -2349,18 +2381,44 @@ def _is_active_managed_pre_push(path: Path) -> bool:
         return False
 
 
-def _wrapper_script(pre_push_bin: str, chained_name: str = "", external_hooks_dir: str = "") -> str:
+def _wrapper_script(
+    pre_push_bin: str,
+    chained_name: str = "",
+    external_hooks_dir: str = "",
+    chained_exec: Optional[bool] = None,
+) -> str:
+    _reject_control_chars_in_hook_spec(pre_push_bin, "pre-push binary path")
+    _reject_control_chars_in_hook_spec(chained_name, "chained backup name")
+    _reject_control_chars_in_hook_spec(external_hooks_dir, "external hooks directory")
     rec = chained_name if chained_name else "none"
     lines = [
         "#!/bin/sh",
         HOOK_MARKER,
         f"# wb-chained-backup: {rec}",
     ]
+    if rec != "none" and chained_exec is not None:
+        lines.append(f"# wb-chained-exec: {'1' if chained_exec else '0'}")
     if external_hooks_dir:
         lines.append(f"# wb-chained-external-dir: {external_hooks_dir}")
     lines.append(f'exec {shlex.quote(pre_push_bin)} run --invoked-hook "$0" -- "$@"')
     lines.append("")
     return NL.join(lines)
+
+
+def _read_recorded_chained_exec(path: Path) -> Optional[bool]:
+    if not _is_our_managed_hook(path):
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.read(1024)
+    except OSError:
+        return None
+    for ln in head.splitlines():
+        if ln.startswith("# wb-chained-exec:"):
+            val = ln.split(":", 1)[1].strip()
+            if val in ("0", "1"):
+                return val == "1"
+    return None
 
 
 def _read_recorded_external_hooks_dir(path: Path) -> Optional[str]:
@@ -2467,18 +2525,25 @@ def install_pre_push_hook_at(
             raise RuntimeError(f"modified workbench hook wrapper conflict at {target}; preserving customized hook untouched")
         dest_bak: Optional[Path] = None
         selected_chained = ""
+        selected_chained_exec: Optional[bool] = None
         if _is_our_managed_pre_push_wrapper(target):
             has_rec, rec_p = _read_recorded_chained_backup(target)
+            selected_chained_exec = _read_recorded_chained_exec(target)
             if has_rec:
                 if rec_p is not None and not os.path.lexists(rec_p):
                     raise RuntimeError(
                         f"recorded chained pre-push backup is missing ({rec_p}); refusing reinstall so missing backup reference is preserved"
                     )
                 selected_chained = rec_p.name if rec_p is not None else ""
+                if rec_p is not None and selected_chained_exec is None:
+                    selected_chained_exec = bool(rec_p.is_file() and os.access(rec_p, os.X_OK))
             else:
                 existing_baks = _list_chained_backups(hooks_dir)
                 selected_chained = existing_baks[-1].name if existing_baks else ""
+                if existing_baks and selected_chained_exec is None:
+                    selected_chained_exec = bool(existing_baks[-1].is_file() and os.access(existing_baks[-1], os.X_OK))
         elif os.path.lexists(target):
+            selected_chained_exec = bool(target.is_file() and os.access(target, os.X_OK))
             existing_backups = _list_chained_backups(hooks_dir)
             latest_bak = existing_backups[-1] if existing_backups else None
             matches_latest_active = False
@@ -2498,15 +2563,22 @@ def install_pre_push_hook_at(
                 dest_bak = _next_chained_backup_slot(hooks_dir, existing_backups)
                 selected_chained = dest_bak.name
 
+        wrapper_txt = _wrapper_script(
+            pre_push_bin,
+            selected_chained,
+            external_hooks_dir=external_hooks_dir,
+            chained_exec=selected_chained_exec if selected_chained else None,
+        )
+        if not _is_valid_managed_hook_text(wrapper_txt):
+            raise RuntimeError(f"generated pre-push wrapper for {target} failed template validation")
         chained_full = str(hooks_dir / selected_chained) if selected_chained else ""
         if dry:
             return {"hook": str(target), "chained": chained_full, "preserved": dest_bak is not None}
 
         hooks_dir.mkdir(parents=True, exist_ok=True)
-        # Stage and fsync replacement wrapper via exclusive `mkstemp` FIRST so any error or symlink trap leaves user hook untouched!
         fd, tmp_s = tempfile.mkstemp(prefix=".pre-push.", suffix=".tmp", dir=str(hooks_dir))
         tmp = Path(tmp_s)
-        payload = _wrapper_script(pre_push_bin, selected_chained, external_hooks_dir=external_hooks_dir).encode("utf-8")
+        payload = wrapper_txt.encode("utf-8")
         try:
             try:
                 os.fchmod(fd, 0o600)
@@ -2841,8 +2913,7 @@ def install_global_git_hooks(
                     tmp_left.unlink(missing_ok=True)
         if pending_swaps:
             wbconf.fsync_dir(gdir)
-        # Clean up any legacy passthrough hook removed from PASSTHROUGH_CLIENT_HOOKS
-        for legacy_h in ("push-to-checkout", "proc-receive"):
+        for legacy_h in NON_PASSTHROUGH_SPECIAL_HOOKS:
             lp = gdir / legacy_h
             if _is_our_managed_hook(lp):
                 lp.unlink()
@@ -2919,8 +2990,6 @@ def uninstall_global_git_hooks(home_dir: Path, share_dir: Path, state_entry: Opt
     if gdir.is_dir():
         has_user_hooks = any(not _is_our_managed_hook(child) for child in gdir.iterdir())
 
-    # Unset and verify global `core.hooksPath` FIRST when no user hook remains in `gdir`,
-    # so a `.gitconfig.lock` or malformed-config failure never deletes passthrough wrappers while `core.hooksPath` still points to `gdir`!
     if points_to_gdir and not has_user_hooks:
         if gitconfig.is_symlink():
             raise RuntimeError(f"refused modifying symlinked Git config {gitconfig}")
@@ -2971,17 +3040,33 @@ def _verify_and_discover_chained_pre_push_hooks(
         inv_top = resolve_worktree_toplevel(repo)
         return (Path(inv_top) / exp_s) if inv_top else (Path(repo) / exp_s)
 
+    def _validate_recorded_backup(wrapper_p: Path, rec_p: Path) -> Optional[str]:
+        if not os.path.lexists(rec_p) or (rec_p.is_symlink() and not rec_p.exists()):
+            return (
+                f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is missing ({rec_p}); "
+                f"restore {rec_p} or reinstall your pre-push hook before pushing."
+            )
+        if not rec_p.is_file():
+            return (
+                f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is not a regular file ({rec_p}); "
+                f"restore {rec_p} or reinstall your pre-push hook before pushing."
+            )
+        if _read_recorded_chained_exec(wrapper_p) is True and not os.access(rec_p, os.X_OK):
+            return (
+                f"[wb-pre-push] BLOCKED push: recorded executable chained pre-push backup lost execute permission ({rec_p}); "
+                f"restore `chmod +x {rec_p}` or reinstall your pre-push hook before pushing."
+            )
+        return None
+
     if invoked_hook:
         ih = Path(invoked_hook)
         ext_spec = _read_recorded_external_hooks_dir(ih)
         has_rec, rec_p = _read_recorded_chained_backup(ih)
         if has_rec:
             if rec_p is not None:
-                if not os.path.lexists(rec_p) or (rec_p.is_symlink() and not rec_p.exists()):
-                    return [], (
-                        f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is missing ({rec_p}); "
-                        f"restore {rec_p} or reinstall your pre-push hook before pushing."
-                    )
+                berr = _validate_recorded_backup(ih, rec_p)
+                if berr:
+                    return [], berr
                 candidates.append(rec_p)
         elif ext_spec is None:
             ih_backups = _list_chained_backups(ih.parent)
@@ -2991,8 +3076,6 @@ def _verify_and_discover_chained_pre_push_hooks(
             candidates.append(_resolve_ext_hook_spec(ext_spec) / "pre-push")
             delegate_to_repo_local = False
         else:
-            # Only delegate to `<common>/hooks/pre-push` when invoked from our managed global `git-hooks` directory;
-            # a pre-existing custom `core.hooksPath` natively supersedes `<common>/hooks` in Git.
             managed_gdir = os.path.realpath(managed_git_hooks_dir())
             if os.path.realpath(ih.parent) != managed_gdir:
                 delegate_to_repo_local = False
@@ -3006,11 +3089,9 @@ def _verify_and_discover_chained_pre_push_hooks(
                 has_crec, crec_p = _read_recorded_chained_backup(ch_dir / "pre-push")
                 if has_crec:
                     if crec_p is not None:
-                        if not os.path.lexists(crec_p) or (crec_p.is_symlink() and not crec_p.exists()):
-                            return [], (
-                                f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is missing ({crec_p}); "
-                                f"restore {crec_p} or reinstall your pre-push hook before pushing."
-                            )
+                        berr_c = _validate_recorded_backup(ch_dir / "pre-push", crec_p)
+                        if berr_c:
+                            return [], berr_c
                         candidates.append(crec_p)
                 elif ext_cspec is None:
                     ch_baks = _list_chained_backups(ch_dir)
@@ -3063,7 +3144,6 @@ def _invoke_chained_hook_preserving_basename(
         root_dir = Path(root_raw)
         os.chmod(root_dir, 0o700)
         dir_seg = src_dir.name or "hooks"
-        # Level 1: mirror `src_parent` siblings (e.g. `.husky/pre-push` for Husky `.husky/_/pre-push` calling `../pre-push`!)
         if src_parent != src_dir:
             try:
                 for p_sib in src_parent.iterdir():
@@ -3074,7 +3154,6 @@ def _invoke_chained_hook_preserving_basename(
                         lp1.symlink_to(p_sib.resolve() if not p_sib.is_symlink() else os.path.abspath(str(p_sib)))
             except OSError:
                 pass
-        # Level 2: mirror `src_dir` siblings + executable `pre-push` copy
         disp_dir = root_dir / dir_seg
         disp_dir.mkdir(mode=0o700, exist_ok=True)
         exec_target = disp_dir / "pre-push"

@@ -45,7 +45,6 @@ EMBEDDED_DYNAMIC_GH_RX = re.compile(
 
 def _tokenize_posix_shell(cmd: str) -> Dict[str, Any]:
     """Tokenize POSIX shell syntax, distinguishing quoted vs unquoted variable expansions, literals, operators, and redirections."""
-    # Each token: (kind: WORD|OP|REDIR, text, has_quoted_var, has_unquoted_var)
     tokens: List[Tuple[str, str, bool, bool]] = []
     buf: List[str] = []
     in_word = False
@@ -235,7 +234,6 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
     has_redirection = any(k == "REDIR" for k, _t, _qv, _uv in tokens)
     has_operator = any(k == "OP" and t != "\n" for k, t, _qv, _uv in tokens)
 
-    # Split into command segments at OP tokens, consuming each REDIR operator's following target WORD operand!
     segments: List[List[Tuple[str, bool, bool]]] = []
     cur_seg: List[Tuple[str, bool, bool]] = []
     skip_redir_target = False
@@ -307,11 +305,9 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                     continue
                 sub_topic = wtxt
                 if sub_topic not in ("pr", "issue"):
-                    # Literal non-pr/non-issue topic (`gh api`, `gh repo`, `gh auth`, etc.) cannot be `pr/issue create`
                     seen_gh = False
                 continue
 
-            # `sub_topic` is literal `"pr"` or `"issue"`, awaiting action token:
             if has_var:
                 return True
             if wtxt in GH_GLOBAL_VALUE_FLAGS:
@@ -321,7 +317,6 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                 continue
             if wtxt == "create":
                 return True
-            # Literal non-`create` action (`view`, `list`, `checks`, `diff`, `status`, etc.): later `$VAR` args are safe!
             seen_gh = False
         return False
 
@@ -444,8 +439,6 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                 i += 1
                 continue
 
-            # Inside subcommand arguments: allow QUOTED `$VAR` ONLY inside `-t/--title/-b/--body` values (cannot word-split!);
-            # reject UNQUOTED `$VAR` everywhere (even after `--title`), and reject all `$VAR` on other flags/arguments!
             if w.startswith("-") and not w.startswith("--") and len(w) > 1:
                 if uvar:
                     flag_has_var = True
@@ -508,7 +501,6 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                             if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
                                 flag_has_var = True
                         break
-                    # Unknown short option in cluster on gated `create`: fail closed!
                     flag_has_var = True
                     break
                 i += 2 if consumed_next else 1
@@ -575,7 +567,6 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                 i += 1
                 continue
             if w.startswith("--"):
-                # Reject unknown/abbreviated long flags fail-closed so value operands can never shift `--head`/`--repo`/`--base`!
                 flag_has_var = True
                 i += 1
                 continue
@@ -701,7 +692,13 @@ def handle(event):
 
     cfg = wbconf.load()
     ttl = float(cfg.get("review_ttl_minutes") or 45)
-    cwd = event.get("cwd") or ""
+    raw_cwd = event.get("cwd")
+    cwd = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+    if is_pr and event.get("cwd_present") and not cwd:
+        return {
+            "decision": "deny",
+            "reason": "Hook event provided an empty or untrusted working directory (`cwd`); cannot verify PR review coverage.",
+        }
     if cwd and is_pr:
         if not os.path.isdir(cwd):
             return {"decision": "deny", "reason": f"Working directory {cwd!r} does not exist; cannot verify PR review coverage."}
@@ -719,7 +716,6 @@ def handle(event):
             head_oid = hr.stdout.strip() if hr.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):
             head_oid = ""
-        # Determine target Git remote (`origin` vs fork `upstream` via `remote.<name>.gh-resolved=base`)
         try:
             rem_r = subprocess.run(
                 ["git", "--no-replace-objects", "-C", cwd, "remote"],
@@ -774,7 +770,6 @@ def handle(event):
                 "reason": "Cannot verify remote PR head from a detached HEAD checkout; switch to your reviewed branch before running `gh pr create`.",
             }
 
-        # Verify actual implicit remote head branch does not diverge from reviewed local `HEAD`!
         push_remote = ""
         for cfg_k in (f"branch.{cur_br}.pushRemote", "remote.pushDefault", f"branch.{cur_br}.remote"):
             try:

@@ -755,7 +755,6 @@ def _read_refs_pure_python(
         if walk_failed[0]:
             return None
 
-    # Resolve one level of symref (e.g. refs/remotes/origin/HEAD -> refs/remotes/origin/main)
     resolved: Dict[str, Tuple[str, str]] = {}
     for rname, val in raw_refs.items():
         if val.startswith("@"):
@@ -1039,7 +1038,6 @@ def section_triage_and_worktrees(
 
     cards_file = os.path.join(wbconf.state_dir("wt"), "cards.json")
     cards = _load_json_dict(cards_file)
-    # Build canonical-path -> card-key index once (`O(N)`) so worktree discovery is linear rather than quadratic
     card_key_by_real: Dict[str, str] = {}
     for ck, cv in cards.items():
         if dl.expired():
@@ -1147,7 +1145,6 @@ def section_triage_and_worktrees(
         pool_timeout = dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S)
         per_call_to = min(repo_timeout_cap, pool_timeout)
         tasks: Dict[Tuple[str, str], Callable[[], Any]] = {}
-        # Resolve cached common_dirs synchronously in 0.1 ms without thread overhead!
         for cd in sorted(common_dirs):
             fast_r = None if dl.deep else _read_refs_pure_python(cd, commit_trees, dl=dl)
             if fast_r is not None and all(toid for (_coid, toid) in fast_r.values()):
@@ -1283,7 +1280,6 @@ def section_triage_and_worktrees(
                     rev_tag = "review:ok" if has_rev else "needs cross-review"
                     flags.append(f"{branch} +{ahead_n} ahead of origin/{branch} ({fetch_age}; {rev_tag})")
 
-        # Independently check local `main` vs `origin/main` even when another branch or detached HEAD is checked out!
         if branch != "main" and "refs/heads/main" in refs and "refs/remotes/origin/main" in refs:
             main_oid, main_tree = refs["refs/heads/main"]
             orig_main_oid = refs["refs/remotes/origin/main"][0]
@@ -1403,7 +1399,6 @@ def section_triage_and_worktrees(
             elif has_nondisp_ignored:
                 state = "ignored"
             elif not base_oid:
-                # No main/master base ref to prove merge ancestry -> clean, never claim merged
                 state = "clean"
             elif ahead_n is None:
                 state = "deferred"
@@ -1541,7 +1536,6 @@ def section_deep_tmp_labs(cfg: dict) -> List[str]:
     min_bytes = int(os.environ.get("WB_DEEP_LAB_MIN_BYTES") or str(DEEP_LAB_MIN_BYTES))
     vault_plans = Path(os.path.expanduser(cfg["vault_dir"])) / "Plans"
     audit_errors: List[str] = []
-    # Map archive key -> validated `{rel_path: (bytes, sha256)}`
     valid_archives: List[Tuple[str, str, Dict[str, Tuple[int, str]]]] = []
     if vault_plans.is_symlink():
         audit_errors.append(f"symlinked vault Plans dir: {vault_plans}")
