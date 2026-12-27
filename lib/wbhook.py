@@ -41,7 +41,9 @@ def record(hook: str, event: str, said: bool, code: int, wall_ms: float, cpu_ms:
         pass
 
 
-def timing_summary(hours: float = 24, path: Optional[str] = None, now: Optional[dt.datetime] = None) -> dict:
+def timing_summary(hours: float = 24, path: Optional[str] = None, now: Optional[dt.datetime] = None, deadline_mono: Optional[float] = None) -> Optional[dict]:
+    if deadline_mono is not None and time.perf_counter() >= deadline_mono:
+        return None
     try:
         first = ((now or dt.datetime.now()) - dt.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
     except (OverflowError, ValueError):
@@ -49,7 +51,9 @@ def timing_summary(hours: float = 24, path: Optional[str] = None, now: Optional[
     rows: Dict[Tuple[str, str], list] = {}
     try:
         with open(path or timings_path(), encoding="utf-8", errors="replace") as f:
-            for line in f:
+            for idx, line in enumerate(f):
+                if deadline_mono is not None and (idx & 255) == 0 and time.perf_counter() >= deadline_mono:
+                    return None
                 parts = line.rstrip(NL).split(TAB)
                 if len(parts) != 7 or parts[0] < first:
                     continue

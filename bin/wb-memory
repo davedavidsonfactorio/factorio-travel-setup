@@ -14,20 +14,22 @@ from __future__ import annotations;import argparse;from contextlib import nullco
 for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),):
  if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)
 import wbconf;import wbmemory
-def _slugify(text:str)->str:s=re.sub(r"[^a-z0-9]+","_",text.lower()).strip("_");return s[:56]or "note"
-def _yaml_quote(val:str)->str:_a=val.replace("\r"," ").replace("\n"," ").strip();return "'"+_a.replace("'","''")+"'"
-def _build_memory_markdown(name:str,description:str,mem_type:str,scope:str,project_id:str,tags:str,triggers:str,verified_date:str,body:str,source:str="",)->str:
- fm=["---",f"name: {_yaml_quote(name)}",f"description: {_yaml_quote(description)}",f"type: {mem_type}",f"scope: {scope}",]
- if scope=="project" and project_id:fm.append(f"project: {_yaml_quote(project_id)}")
- if tags:fm.append(f"tags: {_yaml_quote(tags)}")
- if triggers:fm.append(f"triggers: {_yaml_quote(triggers)}")
- if source:fm.append(f"source: {_yaml_quote(source)}")
- if verified_date:fm.append(f"verified: {verified_date}")
- fm.append("---");fm.append(body.strip());fm.append("");return NL.join(fm)
-def _atomic_write_md(dst:Path,content:str)->None:
- import tempfile as _tf;dst.parent.mkdir(parents=True,mode=0o700,exist_ok=True);fd,_a=_tf.mkstemp(prefix=f".{dst.name}.",suffix=".tmp",dir=str(dst.parent));tmp=Path(_a)
+def _slugify(text):
+ s=re.sub('[^a-z0-9]+','_',text.lower()).strip('_');return s[:56]or 'note'
+def _yaml_quote(val):
+ _a=val.replace('\r',' ').replace('\n',' ').strip();return "'"+_a.replace("'","''")+"'"
+def _build_memory_markdown(name,description,mem_type,scope,project_id,tags,triggers,verified_date,body,source=''):
+ fm=['---',f'name: {_yaml_quote(name)}',f'description: {_yaml_quote(description)}',f'type: {mem_type}',f'scope: {scope}']
+ if scope=='project' and project_id:fm.append(f'project: {_yaml_quote(project_id)}')
+ if tags:fm.append(f'tags: {_yaml_quote(tags)}')
+ if triggers:fm.append(f'triggers: {_yaml_quote(triggers)}')
+ if source:fm.append(f'source: {_yaml_quote(source)}')
+ if verified_date:fm.append(f'verified: {verified_date}')
+ fm.append('---');fm.append(body.strip());fm.append('');return NL.join(fm)
+def _atomic_write_md(dst,content):
+ import tempfile as _tf;dst.parent.mkdir(parents=True,mode=448,exist_ok=True);fd,_a=_tf.mkstemp(prefix=f'.{dst.name}.',suffix='.tmp',dir=str(dst.parent));tmp=Path(_a)
  try:
-  try:os.fchmod(fd,0o600);wbconf.write_all_bytes(fd,content.encode("utf-8"));os.fsync(fd)
+  try:os.fchmod(fd,384);wbconf.write_all_bytes(fd,content.encode('utf-8'));os.fsync(fd)
   finally:os.close(fd)
   os.replace(tmp,dst);wbconf.fsync_dir(dst.parent)
  finally:
@@ -61,10 +63,11 @@ def cmd_list(args:argparse.Namespace)->int:
  cfg=wbconf.load();mem_dir=wbconf.memory_dir(cfg);_a=wbmemory.load_memories(mem_dir)
  if args.all:_b=_a
  else:cwd=os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()));_c=wbmemory.canonical_project_id(cwd);_b=wbmemory.filter_for_project(_a,_c)
- if not _b:print(f"No matching memories in {mem_dir}.");return 0
- for m in _b:tag_label="global" if m.scope=="global" else(m.project or "untagged");print(f"- {os.path.basename(m.path)} [{tag_label}] ({m.type or 'untyped'}): {m.name}")
+ if not _b:print(f'No matching memories in {mem_dir}.');return 0
+ for m in _b:tag_label='global' if m.scope=='global' else m.project or 'untagged';print(f"- {os.path.basename(m.path)} [{tag_label}] ({m.type or 'untyped'}): {m.name}")
  return 0
-def _claude_slug_for_path(p:Path|str)->str:return re.sub(r"[^A-Za-z0-9]","-",str(p))
+def _claude_slug_for_path(p):
+ return re.sub('[^A-Za-z0-9]','-',str(p))
 def _find_existing_paths_matching_claude_slug(slug:str)->List[Path]:
  if not slug.startswith("-")or len(slug)<2:return[]
  found:List[Path]=[];n=len(slug)
@@ -131,26 +134,26 @@ def _extract_claude_transcript_cwds(slug_dir:Path)->Tuple[List[str],Optional[str
        _add_path(obj.get(k))
    except OSError as exc:return[],f"unreadable transcript {nm} in {slug_dir.name}: {type(exc).__name__}"
  return cwds,None
-def _is_repo_or_worktree_root(sub:Path)->bool:
- _a=sub/".git"
+def _is_repo_or_worktree_root(sub):
+ _a=sub/'.git'
  if os.path.lexists(_a):return bool(wbmemory.fast_git_common_dir(sub))
- return((sub/"HEAD").is_file()and not(sub/"HEAD").is_symlink()and(sub/"objects").is_dir()and not(sub/"objects").is_symlink()and(sub/"refs").is_dir()and not(sub/"refs").is_symlink())
-def _discover_allowed_code_dir_slugs(code_dir:Path)->Tuple[Dict[str,Tuple[str,str]],Dict[str,List[str]]]:
- candidates:Dict[str,List[Tuple[str,str]]]={}
- if not code_dir.is_dir()or code_dir.is_symlink():return{},{}
+ return(sub/'HEAD').is_file()and(not(sub/'HEAD').is_symlink())and(sub/'objects').is_dir()and(not(sub/'objects').is_symlink())and(sub/'refs').is_dir()and(not(sub/'refs').is_symlink())
+def _discover_allowed_code_dir_slugs(code_dir):
+ candidates={}
+ if not code_dir.is_dir()or code_dir.is_symlink():return({},{})
  for sub in sorted(code_dir.iterdir()):
-  if sub.name.startswith(".")or sub.is_symlink()or not sub.is_dir():continue
+  if sub.name.startswith('.')or sub.is_symlink()or(not sub.is_dir()):continue
   if not _is_repo_or_worktree_root(sub):continue
   proj_id=wbmemory.canonical_project_id(sub)
   if not proj_id:continue
   for _a in{Path(os.path.abspath(sub)),sub.resolve()}:
    _b=_claude_slug_for_path(_a);entries=candidates.setdefault(_b,[])
-   if all(existing_id!=proj_id for _n,existing_id in entries):entries.append((sub.name,proj_id))
- allowed:Dict[str,Tuple[str,str]]={};ambiguous:Dict[str,List[str]]={}
+   if all((existing_id!=proj_id for _n,existing_id in entries)):entries.append((sub.name,proj_id))
+ allowed={};ambiguous={}
  for _b,entries in candidates.items():
   if len(entries)==1:allowed[_b]=entries[0]
   else:ambiguous[_b]=[name for name,_pid in entries]
- return allowed,ambiguous
+ return(allowed,ambiguous)
 def cmd_import(args:argparse.Namespace)->int:
  cfg=wbconf.load()
  try:mem_dir=Path(wbconf.validate_private_memory_dir(wbconf.memory_dir(cfg),cfg))
@@ -251,9 +254,9 @@ def cmd_import(args:argparse.Namespace)->int:
   if args.apply and imported_n>0:wbmemory.sync_memory_index_unlocked(str(mem_dir));print(f"Imported {imported_n} memory file(s) into {mem_dir} (originals left untouched).")
  return 0
 def main(argv:List[str])->int:
- ap=argparse.ArgumentParser(description="Manage private project-scoped workbench memories.");sub=ap.add_subparsers(dest="cmd",required=True);_a=sub.add_parser("add",help="Add a project-scoped (or --global) memory");_a.add_argument("title",help="Short memory title");_a.add_argument("--tags",default="",help="Comma-separated search tags");_a.add_argument("--body",default=None,help="Memory body (or pipe via stdin)");_a.add_argument("--description",default="",help="One-line summary");_a.add_argument("--type",default="feedback",choices=wbmemory.TYPE_PREFIXES);_a.add_argument("--triggers",default="",help="Optional shell command trigger regex");_a.add_argument("--cwd",default=None,help="Project directory (defaults to current working directory)");_a.add_argument("--global",dest="is_global",action="store_true",help="Opt-in global memory across recognized repos");_a.set_defaults(fn=cmd_add);_c=sub.add_parser("list",help="List memories matching current project (+ global)");_c.add_argument("--cwd",default=None);_c.add_argument("--all",action="store_true",help="List all memories across all projects");_c.set_defaults(fn=cmd_list);_b=sub.add_parser("import",help="Preview or import legacy ~/.claude memories for code_dir projects");grp=_b.add_mutually_exclusive_group();grp.add_argument("--preview",action="store_true",help="Dry-run preview (default)");grp.add_argument("--apply",action="store_true",help="Write imported memories to canonical store");_b.add_argument("--claude-dir",default=None,help="Override ~/.claude/projects path");_b.add_argument("--code-dir",default=None,help="Override code_dir filter");_b.add_argument("--include-legacy-root-global",action="store_true",help="Opt-in import of root code_dir legacy memory folder as global scope",);_b.add_argument("--map",dest="slug_maps",action="append",default=[],help="Explicitly map an ambiguous legacy Claude slug to a repository (<slug>=<repo-dir>)",);_b.set_defaults(fn=cmd_import);norm_argv:List[str]=[];idx_a=0
+ ap=argparse.ArgumentParser(description='Manage private project-scoped workbench memories.');sub=ap.add_subparsers(dest='cmd',required=True);_a=sub.add_parser('add',help='Add a project-scoped (or --global) memory');_a.add_argument('title',help='Short memory title');_a.add_argument('--tags',default='',help='Comma-separated search tags');_a.add_argument('--body',default=None,help='Memory body (or pipe via stdin)');_a.add_argument('--description',default='',help='One-line summary');_a.add_argument('--type',default='feedback',choices=wbmemory.TYPE_PREFIXES);_a.add_argument('--triggers',default='',help='Optional shell command trigger regex');_a.add_argument('--cwd',default=None,help='Project directory (defaults to current working directory)');_a.add_argument('--global',dest='is_global',action='store_true',help='Opt-in global memory across recognized repos');_a.set_defaults(fn=cmd_add);_c=sub.add_parser('list',help='List memories matching current project (+ global)');_c.add_argument('--cwd',default=None);_c.add_argument('--all',action='store_true',help='List all memories across all projects');_c.set_defaults(fn=cmd_list);_b=sub.add_parser('import',help='Preview or import legacy ~/.claude memories for code_dir projects');grp=_b.add_mutually_exclusive_group();grp.add_argument('--preview',action='store_true',help='Dry-run preview (default)');grp.add_argument('--apply',action='store_true',help='Write imported memories to canonical store');_b.add_argument('--claude-dir',default=None,help='Override ~/.claude/projects path');_b.add_argument('--code-dir',default=None,help='Override code_dir filter');_b.add_argument('--include-legacy-root-global',action='store_true',help='Opt-in import of root code_dir legacy memory folder as global scope');_b.add_argument('--map',dest='slug_maps',action='append',default=[],help='Explicitly map an ambiguous legacy Claude slug to a repository (<slug>=<repo-dir>)');_b.set_defaults(fn=cmd_import);norm_argv=[];idx_a=0
  while idx_a<len(argv):
-  if argv[idx_a]=="--map" and idx_a+1<len(argv)and "=" in argv[idx_a+1]:norm_argv.append(f"--map={argv[idx_a+1]}");idx_a+=2;continue
+  if argv[idx_a]=='--map' and idx_a+1<len(argv)and('=' in argv[idx_a+1]):norm_argv.append(f'--map={argv[idx_a+1]}');idx_a+=2;continue
   norm_argv.append(argv[idx_a]);idx_a+=1
  _d=ap.parse_args(norm_argv);return _d.fn(_d)
 if __name__=="__main__":sys.exit(main(sys.argv[1:]))

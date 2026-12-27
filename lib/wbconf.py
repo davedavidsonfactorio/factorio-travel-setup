@@ -479,7 +479,8 @@ _GIT_CONTEXT_ENV_KEYS = (
  "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES",
  "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_GLOBAL",
- "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_LITERAL_PATHSPECS",
+ "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+ "GIT_LITERAL_PATHSPECS",
  "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
 )
 _GIT_CONTEXT_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
@@ -617,28 +618,27 @@ def format_duration_short(seconds:float) ->str:
  return f"{max(1,int(round(s)))}s"
 
 
-def load_active_quota_cooldowns(now:Optional[float] =None) ->Dict[str,Dict[str,Any]]:
- _b=now if now is not None else time.time()
- path=quota_cooldowns_path()
+def load_active_quota_cooldowns(now:Optional[float]=None)->Dict[str,Dict[str,Any]]:
+ _b=now if now is not None else time.time();path=quota_cooldowns_path()
  if not os.path.isfile(path):return{}
  try:
-  with open(path,encoding="utf-8")as f:doc=json.load(f)
+  with open(path,encoding='utf-8')as f:doc=json.load(f)
  except(OSError,ValueError):return{}
- _a=doc.get("pools")if isinstance(doc,dict)and isinstance(doc.get("pools"),dict)else doc
+ _a=doc.get('pools')if isinstance(doc,dict)and isinstance(doc.get('pools'),dict)else doc
  if not isinstance(_a,dict):return{}
- active:Dict[str,Dict[str,Any]] = {}
+ active={}
  for key,val in _a.items():
   if not isinstance(key,str)or not isinstance(val,dict):continue
-  try:exp=float(val.get("expires_at")or 0.0)
+  try:exp=float(val.get('expires_at')or 0.0)
   except(TypeError,ValueError):continue
-  if exp>_b:active[key] =dict(val)
+  if exp>_b:active[key]=dict(val)
  return active
 
 
 def update_quota_cooldowns(updates:Dict[str,Optional[Dict[str,Any]]],now:Optional[float]=None)->Dict[str,Dict[str,Any]]:
  _d=now if now is not None else time.time();path=quota_cooldowns_path()
  with _hold_quota_lock():
-  pools:Dict[str,Dict[str,Any]]={}
+  pools={}
   if os.path.isfile(path):
    try:
     with open(path,encoding='utf-8')as f:doc=json.load(f)

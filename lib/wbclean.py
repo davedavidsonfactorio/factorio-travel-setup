@@ -1325,12 +1325,12 @@ def load_last_run() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _sha256_regular_file(path:Path) ->Optional[str]:
+def _sha256_regular_file(path):
  h=hashlib.sha256()
  try:
   st=path.lstat()
   if stat.S_ISLNK(st.st_mode)or not stat.S_ISREG(st.st_mode):return None
-  with open(path,"rb")as f:
+  with open(path,'rb')as f:
    while True:
     _a=f.read(1024*1024)
     if not _a:break
@@ -1340,11 +1340,11 @@ def _sha256_regular_file(path:Path) ->Optional[str]:
 
 
 def resolve_primary_repo_root(wt_path:str|Path)->Optional[Path]:
- wp=Path(wt_path);_d={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS}
+ wp=Path(wt_path);_d=wbconf.scrub_git_context_env()
  try:
   r=subprocess.run(['git','-C',str(wp),'worktree','list','--porcelain'],capture_output=True,text=True,env=_d,timeout=10)
   if r.returncode==0:
-   _a=False;cur_wt:Optional[Path]=None;_b=False
+   _a=False;cur_wt=None;_b=False
    for ln in r.stdout.splitlines()+['']:
     if not ln.strip():
      if cur_wt is not None:
@@ -1372,7 +1372,7 @@ def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Pat
  if primary is not None and os.path.realpath(primary)==os.path.realpath(wp):primary=None
  wt_real_top=os.path.realpath(wp);wt_gd_top=_resolve_worktree_gitdir_real(wt_real_top)
  if primary is not None and _check_bind_mount_alias(os.path.realpath(primary),[wt_real_top,wt_gd_top],mountinfo_text=_mountinfo_text):primary=None
- unique:List[Dict[str,Any]]=[];unsafe:List[str]=[]
+ unique=[];unsafe=[]
  for sub_name in('dist','release'):
   sub=wp/sub_name
   try:st_sub=sub.lstat()
@@ -1385,7 +1385,7 @@ def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Pat
    unsafe.append(f'unreadable directory inside {sub_name}/: {exc}')
   primary_real=os.path.realpath(primary)if primary is not None else '';wt_real=os.path.realpath(wp)
   for root,dirs,files in os.walk(sub,followlinks=False,onerror=_on_walk_err):
-   root_p=Path(root);kept_dirs:List[str]=[]
+   root_p=Path(root);kept_dirs=[]
    for d in sorted(dirs):
     dp=root_p/d
     try:dst=dp.lstat()
@@ -1418,8 +1418,8 @@ def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Pat
  return{'ok':len(unique)==0 and len(unsafe)==0,'unique':unique,'unsafe':unsafe,'primary_repo':str(primary)if primary else ''}
 
 
-def _resolve_projected_realpath(raw_dest:Path)->Tuple[str,bool]:
- _e=Path(os.path.abspath(str(raw_dest)));_a=False;cur=_e;tail_parts:List[str]=[]
+def _resolve_projected_realpath(raw_dest):
+ _e=Path(os.path.abspath(str(raw_dest)));_a=False;cur=_e;tail_parts=[]
  while not cur.exists()and(not cur.is_symlink()):
   if cur.parent==cur:break
   tail_parts.append(cur.name);cur=cur.parent
@@ -1434,7 +1434,7 @@ def _resolve_projected_realpath(raw_dest:Path)->Tuple[str,bool]:
  return(os.path.normpath(_c),_a)
 
 
-def _resolve_worktree_gitdir_real(wt_path:str|Path)->str:
+def _resolve_worktree_gitdir_real(wt_path):
  _a=Path(wt_path)/'.git'
  try:
   if _a.is_file()and(not _a.is_symlink()):
@@ -1444,8 +1444,8 @@ def _resolve_worktree_gitdir_real(wt_path:str|Path)->str:
  return ''
 
 
-def _unescape_mountinfo_path(raw_s:str) ->str:
- return re.sub(r'\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),raw_s)
+def _unescape_mountinfo_path(raw_s):
+ return re.sub('\\\\([0-7]{3})',lambda m:chr(int(m.group(1),8)),raw_s)
 
 def _check_bind_mount_alias(dest_real:str,forbidden_roots:List[str],mountinfo_text:Optional[str]=None) ->Optional[str]:
  import sys as _sys
@@ -1486,7 +1486,7 @@ def preserve_dist_artifacts(wt_path:str|Path,inspection:Dict[str,Any],preserve_d
  if wt_gitdir_real and(dest_real==wt_gitdir_real or dest_real.startswith(wt_gitdir_real+os.sep)):return(False,[],[f'--preserve-dist target resolves inside worktree administrative gitdir removed with worktree ({dest_real} inside {wt_gitdir_real})'])
  _j=_check_bind_mount_alias(dest_real,[wt_real,wt_gitdir_real],mountinfo_text=_mountinfo_text)
  if _j:return(False,[],[_j])
- forb_inodes:Set[Tuple[int,int]]=set()
+ forb_inodes=set()
  for _k in(wt_real,wt_gitdir_real):
   if _k and os.path.exists(_k):
    try:_o=os.lstat(_k);forb_inodes.add((_o.st_dev,_o.st_ino))
@@ -1498,9 +1498,9 @@ def preserve_dist_artifacts(wt_path:str|Path,inspection:Dict[str,Any],preserve_d
     return(False,[],[f'--preserve-dist target aliases worktree/gitdir inode: {dest_real}'])
   except OSError:pass
  if inspection.get('unsafe'):return(False,[],[f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"])
- unique_items:List[Dict[str,Any]]=list(inspection.get('unique')or[])
+ unique_items=list(inspection.get('unique')or[])
  if not unique_items:return(True,[],[])
- copied:List[str]=[];errors:List[str]=[]
+ copied=[];errors=[]
  if not dry_run:
   try:Path(dest_real).mkdir(parents=True,exist_ok=True)
   except OSError as exc:return(False,[],[f'cannot create --preserve-dist directory {dest_real}: {exc}'])
@@ -1562,19 +1562,20 @@ def verify_preserved_dist_destination(wt_path:str|Path,inspection:Dict[str,Any],
  if dest_real==_b or dest_real.startswith(_b+os.sep)or(_a and(dest_real==_a or dest_real.startswith(_a+os.sep))):return[f'--preserve-dist target resolves inside removed worktree or gitdir: {dest_real}']
  _f=_check_bind_mount_alias(dest_real,[_b,_a],mountinfo_text=_mountinfo_text)
  if _f:return[_f]
- forb_inodes:Set[Tuple[int,int]]=set()
+ forb_inodes=set()
  for _g in(_b,_a):
   if _g and os.path.exists(_g):
    try:_j=os.lstat(_g);forb_inodes.add((_j.st_dev,_j.st_ino))
    except OSError:pass
  try:
   _k=os.lstat(dest_real)
-  if(_k.st_dev,_k.st_ino)in forb_inodes:return[f'--preserve-dist target aliases worktree/gitdir inode: {dest_real}']
+  if(_k.st_dev,_k.st_ino)in forb_inodes:
+   return[f'--preserve-dist target aliases worktree/gitdir inode: {dest_real}']
  except OSError as exc:return[f'cannot stat --preserve-dist target {dest_real}: {exc}']
- errs:List[str]=[]
- for _i in(inspection.get('unique')or[]):
+ errs=[]
+ for _i in inspection.get('unique')or[]:
   rel=str(_i['rel_path']);_m=Path(_i['src_path']);_d=Path(dest_real)/rel;_c,_l=_resolve_projected_realpath(_d)
-  if _l or _d.is_symlink()or not _d.is_file():errs.append(f'unpreserved or non-regular artifact: {rel}');continue
+  if _l or _d.is_symlink()or(not _d.is_file()):errs.append(f'unpreserved or non-regular artifact: {rel}');continue
   if _c==_b or _c.startswith(_b+os.sep)or(_a and(_c==_a or _c.startswith(_a+os.sep))):errs.append(f'preserved artifact resolves inside worktree/gitdir: {rel}');continue
   pbm=_check_bind_mount_alias(os.path.realpath(_d.parent),[_b,_a],mountinfo_text=_mountinfo_text)
   if pbm:errs.append(pbm);continue

@@ -284,7 +284,7 @@ def load_memories(memory_dir: str, today: Optional[datetime.date] = None) -> Lis
 
 def filter_for_project(memories:List[Memory],active_project_id:str,allow_untagged_legacy:bool=False)->List[Memory]:
  if not active_project_id:return[]
- kept:List[Memory]=[]
+ kept=[]
  for m in memories:
   if m.scope=='global':kept.append(m)
   elif m.project:
