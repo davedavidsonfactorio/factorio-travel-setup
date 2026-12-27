@@ -31,7 +31,7 @@ for p in (
 
 import wbconf
 
-MAX_CHARS = 1_047_800
+MAX_CHARS = 1_045_000
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
@@ -377,26 +377,28 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
   if len(img_bytes)<20:raise ValueError(f'truncated WebP header: {raw_path}')
   ah=_st.unpack('<I',img_bytes[4:8])[0]
   if ah+8!=len(img_bytes):raise ValueError(f'WebP RIFF size mismatch: {raw_path}')
-  a=12;_c=False;_m=[];w=h=0;x=None
+  a=12;bs_n=0;_m=[];w=h=0;x=None
   while a<len(img_bytes):
    if a+8>len(img_bytes):raise ValueError(f'truncated WebP chunk header: {raw_path}')
    cid=img_bytes[a:a+4];c=_st.unpack('<I',img_bytes[a+4:a+8])[0];a9=c+(c&1)
    if a+8+c>len(img_bytes):raise ValueError(f'truncated WebP chunk {cid!r}: {raw_path}')
    b=img_bytes[a+8:a+8+c]
+   if cid in(b'ANIM',b'ANMF'):raise ValueError(f'refused animated WebP chunk {cid!r}: {raw_path}')
    if cid==b'VP8 ':
     if c<11 or b[0]&1!=0 or b[3:6]!=b'\x9d\x01*':raise ValueError(f'malformed WebP VP8 keyframe header: {raw_path}')
-    s=_st.unpack('<H',b[6:8])[0]&16383;t=_st.unpack('<H',b[8:10])[0]&16383;_check_img_dims(s,t,raw_path);w,h=(s,t);_c=True
+    s=_st.unpack('<H',b[6:8])[0]&16383;t=_st.unpack('<H',b[8:10])[0]&16383;_check_img_dims(s,t,raw_path);w,h=(s,t);bs_n+=1
    elif cid==b'VP8L':
     if c<8 or b[0]!=47:raise ValueError(f'malformed WebP VP8L header or missing bitstream: {raw_path}')
     ap=int.from_bytes(b[1:5],'little');s=(ap&16383)+1;t=(ap>>14&16383)+1;bb=ap>>29&7
     if bb!=0:raise ValueError(f'unsupported WebP VP8L version: {raw_path}')
-    _check_img_dims(s,t,raw_path);w,h=(s,t);_c=True
+    _check_img_dims(s,t,raw_path);w,h=(s,t);bs_n+=1
    if cid==b'VP8X':
     if c!=10:raise ValueError(f'malformed WebP VP8X chunk size: {raw_path}')
+    if b[0]&2:raise ValueError(f'refused animated WebP VP8X flag: {raw_path}')
     cw=int.from_bytes(b[4:7],'little')+1;ch=int.from_bytes(b[7:10],'little')+1;_check_img_dims(cw,ch,raw_path);x=(cw,ch);_z=bytes([b[0]&~12])+b[1:];_m.append(b'VP8X'+_st.pack('<I',10)+_z)
    elif cid not in(b'EXIF',b'XMP '):_m.append(cid+_st.pack('<I',c)+b+(b'\x00' if c&1 else b''))
    a+=8+a9
-  if not _c or(x is not None and(w>x[0]or h>x[1])):raise ValueError(f'WebP missing valid VP8/VP8L bitstream or exceeds VP8X canvas: {raw_path}')
+  if bs_n!=1 or(x is not None and(w!=x[0]or h!=x[1])):raise ValueError(f'WebP requires exactly one static bitstream matching VP8X canvas: {raw_path}')
   _v=b'WEBP'+b''.join(_m);return(b'RIFF'+_st.pack('<I',len(_v))+_v,w,h)
  raise ValueError(f'unsupported image extension {ext!r}: {raw_path}')
 
@@ -1917,20 +1919,25 @@ def _are_new_test_paths_regular_nonexec(repo,target_oid,rel_paths):
  except Exception:return False
 
 
-def _prior_round_receipt_key(kind,common_dir,files,checkout_root='',branch_name=''):
+def _norm_visual_items(visual_items):
+ if not visual_items:return[]
+ return[[str(r),os.path.realpath(os.path.expanduser(str(p)))]for r,p,*_ in visual_items]
+
+def _prior_round_receipt_key(kind,common_dir,files,checkout_root='',branch_name='',visual_items=None):
  import hashlib as _hl
+ vi=_norm_visual_items(visual_items);vsfx=('\x00vis\x00'+'\x00'.join(f'{r}:{p}'for r,p in vi))if vi else ''
  if common_dir:
-  if checkout_root or branch_name:a=f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root)if checkout_root else '')}\x00{branch_name}\x00{kind}"
-  else:a=f'{os.path.realpath(common_dir)}\x00{kind}'
- else:norm_f='\x00'.join(sorted((os.path.realpath(os.path.expanduser(f))for f in files)));a=f'files\x00{kind}\x00{norm_f}'
+  if checkout_root or branch_name:a=f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root)if checkout_root else '')}\x00{branch_name}\x00{kind}{vsfx}"
+  else:a=f'{os.path.realpath(common_dir)}\x00{kind}{vsfx}'
+ else:norm_f='\x00'.join(sorted((os.path.realpath(os.path.expanduser(f))for f in files)));a=f'files\x00{kind}\x00{norm_f}{vsfx}'
  return _hl.sha256(a.encode('utf-8',errors='surrogateescape')).hexdigest()
 
 
 @contextmanager
-def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str=''):
+def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='',visual_items=None):
  fd:Optional[int] =None
  try:
-  state=wbconf.state_dir('cross-review');rounds_dir=os.path.join(state,'rounds-r1');os.makedirs(rounds_dir,exist_ok=True);co_root,br_nm=_resolve_checkout_series(repo)if kind=='code' and repo else('','');rkey=_prior_round_receipt_key(kind,common_dir,files,checkout_root=co_root,branch_name=br_nm);lock_p=os.path.join(rounds_dir,f'.{rkey}.lock');fd=os.open(lock_p,os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),384)
+  state=wbconf.state_dir('cross-review');rounds_dir=os.path.join(state,'rounds-r1');os.makedirs(rounds_dir,exist_ok=True);co_root,br_nm=_resolve_checkout_series(repo)if kind=='code' and repo else('','');rkey=_prior_round_receipt_key(kind,common_dir,files,checkout_root=co_root,branch_name=br_nm,visual_items=visual_items);lock_p=os.path.join(rounds_dir,f'.{rkey}.lock');fd=os.open(lock_p,os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),384)
   if wbconf.fcntl is not None:wbconf.fcntl.flock(fd,wbconf.fcntl.LOCK_EX)
  except OSError:
   if fd is not None:
@@ -1950,7 +1957,7 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='')
   except OSError:pass
 
 
-def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False):
+def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None):
  if was_truncated or not notes_path:return False
  if kind=='code' and(not common_dir or not base_oid or(not target_commit_oid)or(base_oid==target_commit_oid)or(not target_tree_oid)):return False
  b=os.path.expanduser(notes_path)
@@ -1962,7 +1969,7 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
  m=now if now is not None else time.time()
  try:n=wbconf.state_dir('cross-review')
  except OSError:return False
- c,e=_resolve_checkout_series(repo)if kind=='code' and repo else('','');o=_prior_round_receipt_key(kind,common_dir,files,checkout_root=c,branch_name=e);d=os.path.join(n,'rounds-r1',o+'.json')
+ c,e=_resolve_checkout_series(repo)if kind=='code' and repo else('','');o=_prior_round_receipt_key(kind,common_dir,files,checkout_root=c,branch_name=e,visual_items=visual_items);d=os.path.join(n,'rounds-r1',o+'.json')
  if not os.path.isfile(d)or os.path.islink(d):return False
  try:
   with open(d,encoding='utf-8')as p:doc=json.load(p)
@@ -1995,6 +2002,7 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
  elif files:
   t={os.path.realpath(os.path.expanduser(f))for f in files};u={os.path.realpath(str(x))for x in doc.get('files')or[]if isinstance(x,str)}
   if t!=u:return False
+ if kind=='visual' and _norm_visual_items(visual_items)!=(doc.get('visual_attachments')or[]):return False
  return True
 
 
@@ -2050,6 +2058,7 @@ def write_marker(
     was_truncated: bool = False,
     valid_review: bool = True,
     preserve_existing_tree_auth: bool = False,
+    visual_items=None,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2091,6 +2100,7 @@ def write_marker(
         "target_commit_oid": target_commit_oid,
         "target_tree_oid": target_tree_oid if kind == "code" else "",
         "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
+        "visual_attachments": _norm_visual_items(visual_items),
     }
     try:
         state = wbconf.state_dir("cross-review")
@@ -2106,7 +2116,7 @@ def write_marker(
         )
         if int(round_num) >= 2 and valid_review and opposite_family_ok and not was_truncated:
             rec_key2 = _prior_round_receipt_key(
-                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
+                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name, visual_items=visual_items,
             )
             rec_path2 = os.path.join(state, "rounds-r1", rec_key2 + ".json")
             if verdict == "adjudicated_ok" and not has_blockers:
@@ -2120,7 +2130,7 @@ def write_marker(
             rounds_dir = os.path.join(state, "rounds-r1")
             os.makedirs(rounds_dir, exist_ok=True)
             rec_key = _prior_round_receipt_key(
-                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
+                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name, visual_items=visual_items,
             )
             rec_path = os.path.join(rounds_dir, rec_key + ".json")
             wbconf.atomic_write_json(rec_path, payload, fsync_parent=False)
@@ -2140,7 +2150,7 @@ def write_marker(
             )
         if int(round_num) >= 2 and verdict == "ok" and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
             rec_key_ok = _prior_round_receipt_key(
-                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
+                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name, visual_items=visual_items,
             )
             try:
                 os.unlink(os.path.join(state, "rounds-r1", rec_key_ok + ".json"))
@@ -2192,6 +2202,7 @@ def main(argv: List[str]) -> int:
         return 2
 
     attachments: List[VisualAttachment] = []
+    visual_items_meta = []
     parts: List[Tuple[str, str]] = []
     if args.kind == "visual":
         try:
@@ -2202,6 +2213,12 @@ def main(argv: List[str]) -> int:
         except ValueError as exc:
             print(f"cross-review: {exc}", file=sys.stderr)
             return 2
+        import hashlib as _hl_v
+        raw_vis_paths = [*args.ref, *args.image]
+        visual_items_meta = [
+            (att[0], os.path.realpath(os.path.expanduser(rp)), _hl_v.sha256(att[1]).hexdigest())
+            for att, rp in zip(attachments, raw_vis_paths)
+        ]
         parts.append(("Visual Attachments & Evaluation Criteria", visual_header))
 
     file_stream_truncated = False
@@ -2346,7 +2363,7 @@ def main(argv: List[str]) -> int:
     repo_arg = os.path.expanduser(args.repo) if args.diff else ""
     all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
     saved = None
-    series_lock_ctx = nullcontext(None) if standalone_probe else _hold_round_series_lock(args.kind, common_dir, args.file, repo=repo_arg)
+    series_lock_ctx = nullcontext(None) if standalone_probe else _hold_round_series_lock(args.kind, common_dir, args.file, repo=repo_arg, visual_items=visual_items_meta)
     with series_lock_ctx as locked_rkey:
         r2_eligible = (
             args.round >= 2
@@ -2363,6 +2380,7 @@ def main(argv: List[str]) -> int:
                 target_commit_oid=target_commit_oid,
                 target_tree_oid=target_tree_oid,
                 was_truncated=was_truncated,
+                visual_items=visual_items_meta,
             )
         )
         verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
@@ -2401,6 +2419,7 @@ def main(argv: List[str]) -> int:
                 was_truncated=was_truncated,
                 valid_review=all_valid_review,
                 preserve_existing_tree_auth=keep_tree_auth,
+                visual_items=visual_items_meta,
             )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"

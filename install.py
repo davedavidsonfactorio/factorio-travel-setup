@@ -622,6 +622,8 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
     return False
 
 
+_KNOWN_LEGACY_SKILL_SHAS = {("cross-review", "SKILL.md"): "9969d14768743db20dd68d30ede44af132937fb383672f6fd5ec87a6efbb7bc3"}
+
 def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)->Optional[str]:
  unmgd=_check_unmanaged_dir_entries(src,dst)
  if unmgd is not None:return f'unmanaged entry {unmgd!r}'
@@ -638,7 +640,7 @@ def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)-
   if d==c.read_bytes():continue
   g=hashlib.sha256(d).hexdigest()
   if e is not None and e.get(rel)==g:continue
-  if b is None and str(dst)in f and rel=='SKILL.md' and d.startswith(f'---\nname: {src.name}\n'.encode('utf-8')):continue
+  if b is None and str(dst)in f and g==_KNOWN_LEGACY_SKILL_SHAS.get((src.name,rel)):continue
   return f'customized or pre-existing unmanaged file {rel!r}'
  return None
 
@@ -650,11 +652,24 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
   if rcand.is_symlink():raise RuntimeError(f'refused writing through symlinked install destination root: {rcand}')
  f=[p['agents_skills'],p['claude_skills']]
  if 'gemini' in e and b.parent.resolve()!=h.resolve():f.append(b/'skills')
+ bundled_names=set()
  for sk_src in sorted((REPO/'skills').iterdir()):
   if sk_src.is_dir():
+   bundled_names.add(sk_src.name)
    for sroot in f:
     sk_err=_verify_skill_dir_managed_for_install(sk_src,sroot/sk_src.name,g)
     if sk_err is not None:raise RuntimeError(f'refusing to overwrite skill directory {sroot/sk_src.name} ({sk_err})')
+ lab_sk=lab_dir(a)/'skills';prev_skills=set(g.get('skills')or[])if isinstance(g.get('skills'),list)else set()
+ if lab_sk.is_dir():
+  for lsrc in sorted((d_l for d_l in lab_sk.iterdir()if(d_l/'SKILL.md').is_file())):
+   if lsrc.name in bundled_names:continue
+   for sroot in(p['agents_skills'],p['claude_skills']):
+    ldst=sroot/lsrc.name
+    if ldst.is_symlink():
+     if str(ldst)not in prev_skills and os.path.realpath(ldst)!=os.path.realpath(lsrc):raise RuntimeError(f'refusing to overwrite external symlinked skill {ldst}')
+    elif ldst.exists():
+     l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
+     if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill directory {ldst}')
  if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
 
 def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=()):

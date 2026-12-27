@@ -429,7 +429,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
      try:became_nonempty=bool(os.listdir(lf_chk))
      finally:os.close(lf_chk)
      if became_nonempty and not args.overwrite:raise _ConcurrentMutationError(f"destination became non-empty concurrently during staging: {dest_p}")
-     pre_overwrite_inv=()
+     pre_overwrite_inv={}
     if True:
      assert orig_stage_id is not None and orig_leaf_id is not None;displaced_dir_fd=_open_dir_nofollow(leaf_name,parent_fd=dest_parent_fd);disp_init_st=os.fstat(displaced_dir_fd)
      if(disp_init_st.st_dev,disp_init_st.st_ino)!=orig_leaf_id:raise _ConcurrentMutationError(f"destination directory replaced concurrently right before exchange: {dest_p}")
@@ -497,8 +497,7 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
     nr_ok,nr_err=_linux_rename_exchange(stage_dir,leaf_name,dst_dir_fd=dest_parent_fd,src_dir_fd=stage_parent_fd,flags=1)
     if not nr_ok:
      if nr_err==17:raise _ConcurrentMutationError(f"destination appeared concurrently at publication boundary: {dest_p}")
-     if nr_err in(22,38):os.replace(stage_leaf,leaf_name,src_dir_fd=stage_parent_fd,dst_dir_fd=dest_parent_fd)
-     else:raise RuntimeError(f"atomic RENAME_NOREPLACE failed (errno={nr_err}: {os.strerror(nr_err)})")
+     raise RuntimeError(f"atomic RENAME_NOREPLACE failed or unavailable (errno={nr_err}: {os.strerror(nr_err)})")
     new_pub_ok=False
     try:
      nst=os.stat(leaf_name,dir_fd=dest_parent_fd,follow_symlinks=False)

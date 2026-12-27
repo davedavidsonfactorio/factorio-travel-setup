@@ -1560,7 +1560,9 @@ def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional
    try:gdir.rmdir()
    except OSError:pass
 def uninstall_global_pre_push_cli(hooks_dir:Path,dry:bool=False)->bool:
- h=Path(os.path.expanduser('~'));d=Path(os.path.expanduser('~/.local/share/factorio-workbench'));gdir=managed_git_hooks_dir(d);e=d/'manifest.json';a=None
+ h=Path(os.path.expanduser('~'));d=Path(os.path.expanduser('~/.local/share/factorio-workbench'));gdir=managed_git_hooks_dir(d);e=d/'install-state.json'
+ if not e.exists():e=d/'manifest.json'
+ a=None
  if e.is_file()and(not e.is_symlink()):
   try:
    f=json.loads(e.read_text(encoding='utf-8'))
@@ -1570,9 +1572,11 @@ def uninstall_global_pre_push_cli(hooks_dir:Path,dry:bool=False)->bool:
  if g.exists()or g.is_symlink():
   k=_git_config_get_strict(['git','config','--file',str(g),'--get','core.hooksPath'],p);b=os.path.expanduser(k)if k else ''
   if b and os.path.realpath(b)==os.path.realpath(gdir):j=True
- q=bool(gdir.is_dir()and any((_is_our_managed_hook(c)for c in gdir.iterdir())));l=_is_our_managed_pre_push_wrapper(hooks_dir/'pre-push');m=bool(j or q or i or l)
+ q=bool(gdir.is_dir()and any((_is_our_managed_hook(c)for c in gdir.iterdir())));l=_is_our_managed_pre_push_wrapper(hooks_dir/'pre-push');m=bool(j or q or i or l or a)
  if dry:
-  for n in i:
+  seen_d={n['hooks_dir']for n in i};dry_e=list(i)
+  if isinstance(a,dict)and a.get('mode')=='wrapped-existing' and isinstance(a.get('hooks_dir'),str)and a['hooks_dir']and a['hooks_dir']not in seen_d:dry_e.append({'hooks_dir':a['hooks_dir'],'chained_backup':a.get('chained_backup')})
+  for n in dry_e:
    o=Path(n['hooks_dir'])
    if o.is_dir():uninstall_pre_push_hook_at(o,dry=True,recorded_chained=n.get('chained_backup'))
   if gdir.is_dir():uninstall_pre_push_hook_at(gdir,dry=True)

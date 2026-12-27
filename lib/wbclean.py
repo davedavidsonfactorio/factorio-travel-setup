@@ -1373,6 +1373,7 @@ def inspect_unique_dist_artifacts(wt_path:str|Path,primary_repo:Optional[str|Pat
  wt_real_top=os.path.realpath(wp);wt_gd_top=_resolve_worktree_gitdir_real(wt_real_top)
  if primary is not None and _check_bind_mount_alias(os.path.realpath(primary),[wt_real_top,wt_gd_top],mountinfo_text=eff_mi):primary=None
  unique=[];unsafe=[]
+ for nmp in _find_nested_mountpoints(wt_real_top,eff_mi):unsafe.append(f'nested mountpoint inside worktree ({nmp})')
  for sub_name in('dist','release'):
   sub=wp/sub_name
   try:st_sub=sub.lstat()
@@ -1451,6 +1452,19 @@ def _preload_mountinfo(mountinfo_text=None):
  if mountinfo_text is not None:return mountinfo_text
  try:return open('/proc/self/mountinfo',encoding='utf-8',errors='replace').read()
  except OSError:return None
+
+def _find_nested_mountpoints(root_real:str,mountinfo_text:Optional[str])->List[str]:
+ import sys as _sys
+ is_lx=_sys.platform.startswith('linux')
+ if mountinfo_text is None:return([f'<unreadable /proc/self/mountinfo under {root_real}>']if is_lx else[])
+ hits=[];seen_mp=set();pref=root_real.rstrip('/')+'/'
+ for ln in mountinfo_text.splitlines():
+  ps=ln.split()
+  if len(ps)>=5:
+   mp=os.path.normpath(_unescape_mountinfo_path(ps[4]))
+   if(mp==root_real or mp.startswith(pref))and mp not in seen_mp:seen_mp.add(mp);hits.append(mp)
+ if not seen_mp and is_lx and not any(len(ln.split())>=5 for ln in mountinfo_text.splitlines()):return[f'<malformed /proc/self/mountinfo under {root_real}>']
+ return hits
 
 def _check_bind_mount_alias(dest_real:str,forbidden_roots:List[str],mountinfo_text:Optional[str]=None) ->Optional[str]:
  import sys as _sys
