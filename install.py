@@ -110,9 +110,9 @@ _FSYNC_SHARED_BASENAMES = frozenset({
 
 def _append_journal_wal(entry:dict,fsync_disk:bool=False)->None:
  if _ACTIVE_JOURNAL_WAL_PATH is None:return
- line_b=(json.dumps(entry)+NL).encode('utf-8');fd=os.open(str(_ACTIVE_JOURNAL_WAL_PATH),os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,'O_NOFOLLOW',0),384)
+ _a=(json.dumps(entry)+NL).encode('utf-8');fd=os.open(str(_ACTIVE_JOURNAL_WAL_PATH),os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,'O_NOFOLLOW',0),384)
  try:
-  wbconf.write_all_bytes(fd,line_b)
+  wbconf.write_all_bytes(fd,_a)
   if fsync_disk:os.fsync(fd)
  finally:os.close(fd)
 
@@ -131,28 +131,45 @@ def _record_displacement_intent(dst:Path,old_dir:Path,expected_snap:dict)->None:
 
 
 def _record_hook_before_mutate(dst:Path,staged_src:Optional[Path])->None:
- snap=_snapshot_single_path(staged_src)if staged_src is not None else{'kind':'absent'};_record_mutation_intent(dst,snap,force_fsync=True)
+ _a=_snapshot_single_path(staged_src)if staged_src is not None else{'kind':'absent'};_record_mutation_intent(dst,_a,force_fsync=True)
 
 
 def _record_post_state(path:Path)->None:
  if _ACTIVE_POST_STATES is not None:
-  ap=os.path.abspath(str(path));snap=_snapshot_single_path(Path(ap));prev=_ACTIVE_POST_STATES.get(ap);_ACTIVE_POST_STATES[ap]=snap
-  if prev!=snap:_append_journal_wal({'op':'post','path':ap,'snap':_encode_snap_json(snap)},fsync_disk=os.path.basename(ap)in _FSYNC_SHARED_BASENAMES)
+  ap=os.path.abspath(str(path));_a=_snapshot_single_path(Path(ap));_b=_ACTIVE_POST_STATES.get(ap);_ACTIVE_POST_STATES[ap]=_a
+  if _b!=_a:_append_journal_wal({'op':'post','path':ap,'snap':_encode_snap_json(_a)},fsync_disk=os.path.basename(ap)in _FSYNC_SHARED_BASENAMES)
 
 
 def _assert_shared_config_unchanged(path:Path)->None:
  if _ACTIVE_PRE_SNAPSHOT is None:return
  ap=os.path.abspath(str(path))
- if _ACTIVE_POST_STATES is not None and ap in _ACTIVE_POST_STATES:expected=_ACTIVE_POST_STATES.get(ap)
- else:expected=_ACTIVE_PRE_SNAPSHOT.get(ap)
- if expected is not None and _snapshot_single_path(Path(ap))!=expected:raise RuntimeError(f'concurrent user modification detected on shared configuration file {path} during installation; aborting and rolling back to preserve user edits')
+ if _ACTIVE_POST_STATES is not None and ap in _ACTIVE_POST_STATES:_a=_ACTIVE_POST_STATES.get(ap)
+ else:_a=_ACTIVE_PRE_SNAPSHOT.get(ap)
+ if _a is not None and _snapshot_single_path(Path(ap))!=_a:raise RuntimeError(f'concurrent user modification detected on shared configuration file {path} during installation; aborting and rolling back to preserve user edits')
 
 
 def _maybe_simulate_concurrent_edit(path:Path)->None:
  if _ACTIVE_BEFORE_REPLACE_HOOK is not None:_ACTIVE_BEFORE_REPLACE_HOOK(path)
 
 
+def _check_unmanaged_dir_entries(src:Path,dst:Path)->Optional[str]:
+ if not dst.is_dir()or dst.is_symlink():return None
+ if not src.is_dir():
+  for ch in sorted(dst.iterdir(),key=lambda x:x.name):return ch.name
+  return None
+ for _e,_h,_g in os.walk(dst,followlinks=False):
+  _a=Path(_e).relative_to(dst);_b=src/_a if str(_a)!='.' else src
+  for _c in sorted(_h):
+   dp=Path(_e)/_c;_f=str((_a/_c)if str(_a)!='.' else Path(_c))
+   if dp.is_symlink()or not(_b/_c).is_dir():return _f
+  for _d in sorted(_g):
+   fp=Path(_e)/_d;_f=str((_a/_d)if str(_a)!='.' else Path(_d))
+   if fp.is_symlink()or not(_b/_d).is_file():return _f
+ return None
+
 def _place(src:Path,dst:Path,symlink:bool,executable:bool,dry:bool) ->None:
+ unmgd=_check_unmanaged_dir_entries(src,dst)
+ if unmgd is not None:raise OSError(f'refusing to overwrite directory {dst} containing unmanaged entry {unmgd!r}; move or remove custom files first')
  if dry:
   print(f"  [dry] {'link' if symlink else 'copy'} {dst} <- {src}");return
  dst.parent.mkdir(parents=True,exist_ok=True);sim_fail=os.environ.get("WB_SIMULATE_WRITE_FAIL")or ""
@@ -606,11 +623,39 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
 
 
 def _validate_install_destination_roots(enable_systemd:bool=False,harnesses_arg:Optional[str]=None)->None:
- p=install_paths();h=home();cfg=_load_json(p['config'])if p['config'].is_file()and(not p['config'].is_symlink())else dict(wbconf.DEFAULTS);harnesses=[x.strip().lower()for x in harnesses_arg.split(',')if x.strip()]if harnesses_arg else cfg.get('harnesses')or list(DEFAULT_HARNESSES);cd=codex_dir(cfg);gd=gemini_dir(cfg);ad=antigravity_dir();roots=[p['config'].parent,p['share'],p['share']/'git-hooks',p['lib'],p['hooks'],p['bin'],h/'.cargo',h/'.agents',p['agents_skills'],h/'.claude',p['claude_skills'],ad,ad/'config',ad/'config'/'skills',cd,gd]
- if 'gemini' in harnesses and gd.parent.resolve()!=h.resolve():roots.append(gd/'skills')
- if enable_systemd:roots.extend([h/'.config',h/'.config'/'systemd',p['systemd_user']])
- for rcand in roots:
+ p=install_paths();h=home();cfg=_load_json(p['config'])if p['config'].is_file()and(not p['config'].is_symlink())else dict(wbconf.DEFAULTS);_b=[x.strip().lower()for x in harnesses_arg.split(',')if x.strip()]if harnesses_arg else cfg.get('harnesses')or list(DEFAULT_HARNESSES);cd=codex_dir(cfg);gd=gemini_dir(cfg);ad=antigravity_dir();_c=[p['config'].parent,p['share'],p['share']/'git-hooks',p['lib'],p['hooks'],p['bin'],h/'.cargo',h/'.agents',p['agents_skills'],h/'.claude',p['claude_skills'],ad,ad/'config',ad/'config'/'skills',cd,gd]
+ if 'gemini' in _b and gd.parent.resolve()!=h.resolve():_c.append(gd/'skills')
+ if enable_systemd:_c.extend([h/'.config',h/'.config'/'systemd',p['systemd_user']])
+ for rcand in _c:
   if rcand.is_symlink():raise RuntimeError(f'refused writing through symlinked install destination root: {rcand}')
+ _a=[p['agents_skills'],p['claude_skills']]
+ if 'gemini' in _b and gd.parent.resolve()!=h.resolve():_a.append(gd/'skills')
+ for sk_src in sorted((REPO/'skills').iterdir()):
+  if sk_src.is_dir():
+   for sroot in _a:
+    unmgd=_check_unmanaged_dir_entries(sk_src,sroot/sk_src.name)
+    if unmgd is not None:raise RuntimeError(f'refusing to overwrite skill directory {sroot/sk_src.name} containing unmanaged entry {unmgd!r}')
+ if enable_systemd and platform.system()=='Linux' and not shutil.which('systemctl'):
+  raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
+
+def _discover_existing_git_repos(home_dir:Path,code_root:Path,vault_dir:Path)->List[Path]:
+ skip_names={'.cache','.local','.cargo','.rustup','.npm','.nvm','.mozilla','.vscode','node_modules','target','.venv','venv','__pycache__','.tox','.mypy_cache','.pytest_cache'}
+ found:List[Path]=[];seen_dirs:Set[str]=set()
+ for _b in(code_root,home_dir/'orca'/'workspaces',vault_dir,home_dir):
+  if not _b.is_dir()or _b.is_symlink():continue
+  _a=os.path.realpath(_b)
+  for _c,dirs,_d in os.walk(_a,topdown=True,followlinks=False):
+   if _c in seen_dirs:dirs[:]=[] ;continue
+   seen_dirs.add(_c);_e=os.path.relpath(_c,_a);_f=0 if _e=='.' else _e.count(os.sep)+1
+   cur_p=Path(_c)
+   if '.git' in dirs or '.git' in _d:
+    if not(cur_p/'.git').is_symlink():found.append(cur_p)
+    if '.git' in dirs:dirs.remove('.git')
+   elif 'HEAD' in _d and 'objects' in dirs and 'refs' in dirs and(cur_p/'HEAD').is_file():
+    found.append(cur_p);dirs[:]=[] ;continue
+   if _f>=5:dirs[:]=[] ;continue
+   dirs[:]=[d for d in sorted(dirs)if d not in skip_names and not d.startswith('.wb-')and not(cur_p/d).is_symlink()]
+ return found
 
 
 def cmd_install(args, journal: dict | None = None) -> int:
@@ -833,23 +878,14 @@ def cmd_install(args, journal: dict | None = None) -> int:
     code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
     discovered_repos: List[Path] = []
     seen_common: Set[str] = set()
-    cand_roots: List[Path] = []
-    if code_root.is_dir() and not code_root.is_symlink():
-        cand_roots.extend(sorted(code_root.iterdir()))
-    orca_ws_root = home() / "orca" / "workspaces"
-    if orca_ws_root.is_dir() and not orca_ws_root.is_symlink():
-        for op in sorted(orca_ws_root.iterdir()):
-            if op.is_dir() and not op.is_symlink():
-                cand_roots.extend(sorted(op.iterdir()))
-    for crepo in cand_roots:
-        if crepo.is_dir() and not crepo.is_symlink() and os.path.exists(crepo / ".git"):
-            c_gd = wbconf.git_common_dir(str(crepo))
-            if not c_gd:
-                raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
-            rc_gd = os.path.realpath(c_gd)
-            if rc_gd not in seen_common:
-                seen_common.add(rc_gd)
-                discovered_repos.append(crepo)
+    for crepo in _discover_existing_git_repos(home(), code_root, vault_dir):
+        c_gd = wbconf.git_common_dir(str(crepo))
+        if not c_gd:
+            raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
+        rc_gd = os.path.realpath(c_gd)
+        if rc_gd not in seen_common:
+            seen_common.add(rc_gd)
+            discovered_repos.append(crepo)
     # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
     # (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`) BEFORE activating global `core.hooksPath`!
     preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
@@ -954,28 +990,29 @@ def cmd_install(args, journal: dict | None = None) -> int:
     systemd_units = ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer")
     if args.systemd:
         if platform.system() != "Linux":
-            print("Note: --systemd skipped (not Linux).")
-        else:
-            for fname in systemd_units:
-                dst = p["systemd_user"] / fname
-                _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
-                systemd_installed.append(str(dst))
-            if not args.dry_run and shutil.which("systemctl"):
-                if isinstance(journal, dict):
-                    journal["systemd_activated"] = True
-                _append_journal_wal({"op": "systemd_activate"}, fsync_disk=True)
-                r_dr = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
-                if r_dr.returncode != 0:
-                    raise RuntimeError(f"systemctl --user daemon-reload failed (exit {r_dr.returncode}): {(r_dr.stderr or r_dr.stdout).strip()}")
-                r_en = subprocess.run(
-                    ["systemctl", "--user", "enable", "--now", "vault-backup.timer", "wb-clean.timer"],
-                    capture_output=True, text=True,
-                )
-                if r_en.returncode != 0:
-                    raise RuntimeError(f"systemctl --user enable --now failed (exit {r_en.returncode}): {(r_en.stderr or r_en.stdout).strip()}")
-                for t_u in ("vault-backup.timer", "wb-clean.timer"):
-                    if subprocess.run(["systemctl", "--user", "is-enabled", t_u], capture_output=True).returncode != 0 or subprocess.run(["systemctl", "--user", "is-active", t_u], capture_output=True).returncode != 0:
-                        raise RuntimeError(f"systemd user timer {t_u} failed post-activation verification")
+            raise RuntimeError("--systemd is only supported on Linux")
+        if not shutil.which("systemctl"):
+            raise RuntimeError("--systemd requested, but systemctl is not available on PATH")
+        for fname in systemd_units:
+            dst = p["systemd_user"] / fname
+            _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
+            systemd_installed.append(str(dst))
+        if not args.dry_run:
+            if isinstance(journal, dict):
+                journal["systemd_activated"] = True
+            _append_journal_wal({"op": "systemd_activate"}, fsync_disk=True)
+            r_dr = subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True)
+            if r_dr.returncode != 0:
+                raise RuntimeError(f"systemctl --user daemon-reload failed (exit {r_dr.returncode}): {(r_dr.stderr or r_dr.stdout).strip()}")
+            r_en = subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "vault-backup.timer", "wb-clean.timer"],
+                capture_output=True, text=True,
+            )
+            if r_en.returncode != 0:
+                raise RuntimeError(f"systemctl --user enable --now failed (exit {r_en.returncode}): {(r_en.stderr or r_en.stdout).strip()}")
+            for t_u in ("vault-backup.timer", "wb-clean.timer"):
+                if subprocess.run(["systemctl", "--user", "is-enabled", t_u], capture_output=True).returncode != 0 or subprocess.run(["systemctl", "--user", "is-active", t_u], capture_output=True).returncode != 0:
+                    raise RuntimeError(f"systemd user timer {t_u} failed post-activation verification")
 
     if not args.dry_run:
         _save_json(
@@ -1026,7 +1063,19 @@ def cmd_uninstall(_args) -> int:
         if sp.is_symlink():
             sp.unlink()
         elif sp.is_dir():
-            shutil.rmtree(sp)
+            repo_sk = REPO / "skills" / sp.name
+            if repo_sk.is_dir() and _check_unmanaged_dir_entries(repo_sk, sp) is not None:
+                for rel_f in repo_sk.rglob("*"):
+                    if rel_f.is_file():
+                        cand_f = sp / rel_f.relative_to(repo_sk)
+                        if cand_f.is_file() and not cand_f.is_symlink():
+                            cand_f.unlink()
+                try:
+                    sp.rmdir()
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(sp)
 
     _remove_block(p["claude_md"])
     if p["claude_settings"].exists():
@@ -1257,30 +1306,30 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
 
 
 def managed_inventory_paths()->List[Path]:
- p=install_paths();h=home();cfg=wbconf.load(str(p['config']));prev_manifest=_load_json(p['manifest']);cd=codex_dir(cfg);gd=gemini_dir(cfg);ad=antigravity_dir();targets:List[Path]=[p['config'],p['manifest'],p['lib'],p['hooks'],p['share']/'git-hooks',p['share']/'git-hooks-wrapped.json',h/'.gitconfig',wbclean.cargo_config_path(h),p['claude_md'],p['claude_settings'],ad/'GEMINI.md',ad/'config'/'hooks.json',cd/'AGENTS.md',cd/'hooks.json',gd/'GEMINI.md',gd/'settings.json'];targets.append(h/'.config'/'git'/'config');xdg_cfg=os.environ.get('XDG_CONFIG_HOME')
- if xdg_cfg:targets.append(Path(os.path.expanduser(xdg_cfg))/'git'/'config')
- _raw_hp,abs_hp=wbverify.resolve_global_configured_hooks_dir(h)
- if abs_hp is not None:targets.extend(wbverify.hook_inventory_paths_for_dir(abs_hp))
+ p=install_paths();h=home();cfg=wbconf.load(str(p['config']));_b=_load_json(p['manifest']);cd=codex_dir(cfg);gd=gemini_dir(cfg);ad=antigravity_dir();targets:List[Path]=[p['config'],p['manifest'],p['lib'],p['hooks'],p['share']/'git-hooks',p['share']/'git-hooks-wrapped.json',h/'.gitconfig',wbclean.cargo_config_path(h),p['claude_md'],p['claude_settings'],ad/'GEMINI.md',ad/'config'/'hooks.json',cd/'AGENTS.md',cd/'hooks.json',gd/'GEMINI.md',gd/'settings.json'];targets.append(h/'.config'/'git'/'config');_f=os.environ.get('XDG_CONFIG_HOME')
+ if _f:targets.append(Path(os.path.expanduser(_f))/'git'/'config')
+ _m,_g=wbverify.resolve_global_configured_hooks_dir(h)
+ if _g is not None:targets.extend(wbverify.hook_inventory_paths_for_dir(_g))
  try:
-  for wd_prev in wbverify.load_tracked_global_wrapped_dirs(p['share']):targets.extend(wbverify.hook_inventory_paths_for_dir(Path(wd_prev)))
+  for _h in wbverify.load_tracked_global_wrapped_dirs(p['share']):targets.extend(wbverify.hook_inventory_paths_for_dir(Path(_h)))
  except RuntimeError:pass
  for src in sorted((REPO/'bin').iterdir()):
   if src.is_file():targets.append(p['bin']/src.name)
- for prev_f in prev_manifest.get('files')or[]:
-  if isinstance(prev_f,str)and prev_f:targets.append(Path(prev_f))
- skill_roots=[p['agents_skills'],p['claude_skills'],ad/'config'/'skills']
- if gd.parent.resolve()!=h.resolve():skill_roots.append(gd/'skills')
- all_skill_names=set(wbconf.ORCA_SKILLS);all_skill_names.update((d.name for d in(REPO/'skills').iterdir()if d.is_dir()));lab_sk=lab_dir(cfg)/'skills'
- if lab_sk.is_dir():all_skill_names.update((d.name for d in lab_sk.iterdir()if d.is_dir()))
- for sk_name in sorted(all_skill_names):
-  for sroot in skill_roots:targets.append(sroot/sk_name)
- for prev_s in prev_manifest.get('skills')or[]:
-  if isinstance(prev_s,str)and prev_s:targets.append(Path(prev_s))
- for fname in('vault-backup.service','vault-backup.timer','wb-clean.service','wb-clean.timer'):targets.append(p['systemd_user']/fname)
- targets.append(Path(os.path.expanduser(cfg['vault_dir']))/'.gitignore');deduped:List[Path]=[];seen=set()
+ for _d in _b.get('files')or[]:
+  if isinstance(_d,str)and _d:targets.append(Path(_d))
+ _c=[p['agents_skills'],p['claude_skills'],ad/'config'/'skills']
+ if gd.parent.resolve()!=h.resolve():_c.append(gd/'skills')
+ _a=set(wbconf.ORCA_SKILLS);_a.update((d.name for d in(REPO/'skills').iterdir()if d.is_dir()));lab_sk=lab_dir(cfg)/'skills'
+ if lab_sk.is_dir():_a.update((d.name for d in lab_sk.iterdir()if d.is_dir()))
+ for _i in sorted(_a):
+  for _j in _c:targets.append(_j/_i)
+ for _e in _b.get('skills')or[]:
+  if isinstance(_e,str)and _e:targets.append(Path(_e))
+ for _k in('vault-backup.service','vault-backup.timer','wb-clean.service','wb-clean.timer'):targets.append(p['systemd_user']/_k)
+ targets.append(Path(os.path.expanduser(cfg['vault_dir']))/'.gitignore');deduped:List[Path]=[];_l=set()
  for t in targets:
   key=os.path.abspath(str(t))
-  if key not in seen:seen.add(key);deduped.append(Path(key))
+  if key not in _l:_l.add(key);deduped.append(Path(key))
  return deduped
 
 
@@ -1288,59 +1337,65 @@ def _snapshot_single_path(path:Path)->dict:
  if path.is_symlink():return{'kind':'symlink','link':os.readlink(path)}
  if path.is_file():st=path.lstat();return{'kind':'file','mode':st.st_mode&4095,'bytes':path.read_bytes()}
  if path.is_dir():
-  st=path.lstat();entries=[]
-  for child in sorted(path.iterdir(),key=lambda x:x.name):entries.append((child.name,_snapshot_single_path(child)))
-  return{'kind':'dir','mode':st.st_mode&4095,'entries':entries}
+  st=path.lstat();_a=[]
+  for _b in sorted(path.iterdir(),key=lambda x:x.name):_a.append((_b.name,_snapshot_single_path(_b)))
+  return{'kind':'dir','mode':st.st_mode&4095,'entries':_a}
  return{'kind':'absent'}
 
 
 def _seeded_user_paths()->Tuple[List[Path],List[Path]]:
- p=install_paths();cfg=wbconf.load(str(p['config']));vault_dir=Path(os.path.expanduser(cfg['vault_dir']));voice_profile=Path(os.path.expanduser(cfg['voice_profile']));mem_dir=Path(wbconf.memory_dir(cfg));seed_files=[vault_dir/'Open Threads.md',vault_dir/'Templates'/'Project.md',vault_dir/'.gitignore',voice_profile];create_dirs=[mem_dir,vault_dir/'Log',vault_dir/'Projects',vault_dir/'Plans',vault_dir/'Templates',vault_dir];return(seed_files,create_dirs)
+ p=install_paths();cfg=wbconf.load(str(p['config']));_a=Path(os.path.expanduser(cfg['vault_dir']));_b=Path(os.path.expanduser(cfg['voice_profile']));_e=Path(wbconf.memory_dir(cfg));_d=[_a/'Open Threads.md',_a/'Templates'/'Project.md',_a/'.gitignore',_b];_c=[_e,_a/'Log',_a/'Projects',_a/'Plans',_a/'Templates',_a];return(_d,_c)
 
 
 def _snapshot_systemd_timers(enable_systemd:bool)->Dict[str,Tuple[Any,...]]:
  states:Dict[str,Tuple[Any,...]]={}
- if not enable_systemd or platform.system()!='Linux' or(not shutil.which('systemctl')):return states
- udir=install_paths()['systemd_user']
+ if not enable_systemd:return states
+ if platform.system()!='Linux':raise RuntimeError('--systemd is only supported on Linux')
+ if not shutil.which('systemctl'):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
+ _e=install_paths()['systemd_user']
  for unit in('vault-backup.timer','wb-clean.timer'):
-  pre_ex=(udir/unit).exists()or Path(f'/usr/lib/systemd/user/{unit}').exists()or Path(f'/lib/systemd/user/{unit}').exists();r_en=subprocess.run(['systemctl','--user','is-enabled',unit],capture_output=True,text=True);r_ac=subprocess.run(['systemctl','--user','is-active',unit],capture_output=True,text=True);err_l=((r_en.stderr or '')+' '+(r_ac.stderr or '')).lower()
-  if r_en.returncode<0 or r_ac.returncode<0 or 'connect to bus' in err_l or('not been booted with systemd' in err_l):raise RuntimeError(f'systemd --user bus unavailable while snapshotting {unit}; aborting before --systemd installation')
-  elif not pre_ex and r_en.returncode!=0 and(r_ac.returncode!=0):knd='absent'
+  _d=(_e/unit).exists()or Path(f'/usr/lib/systemd/user/{unit}').exists()or Path(f'/lib/systemd/user/{unit}').exists();r_en=subprocess.run(['systemctl','--user','is-enabled',unit],capture_output=True,text=True);_b=subprocess.run(['systemctl','--user','is-active',unit],capture_output=True,text=True);_c=((r_en.stderr or '')+' '+(_b.stderr or '')).lower()
+  if r_en.returncode<0 or _b.returncode<0 or 'connect to bus' in _c or('not been booted with systemd' in _c):raise RuntimeError(f'systemd --user bus unavailable while snapshotting {unit}; aborting before --systemd installation')
+  _a=[ln.strip().lower()for ln in(r_en.stdout or '').splitlines()if ln.strip()];en_state=_a[0]if _a else('enabled' if r_en.returncode==0 else 'disabled')
+  if en_state.startswith('masked'):raise RuntimeError(f'systemd user timer {unit} is {en_state}; unmask it before running --systemd')
+  if not _d and r_en.returncode!=0 and(_b.returncode!=0):knd='absent'
   else:knd='present'
-  states[unit]=(r_en.returncode==0,r_ac.returncode==0,knd)
+  states[unit]=(r_en.returncode==0,_b.returncode==0,knd,en_state)
  return states
 
 def _pre_stop_systemd_timers(timer_states:Dict[str,Tuple[Any, ...]]) ->bool:
  if not timer_states:return True
  if platform.system() !='Linux' or(not shutil.which('systemctl')):return False
- ok=True;udir=install_paths()['systemd_user']
- for unit,rec in timer_states.items():
-  was_en,was_ac= (bool(rec[0]),bool(rec[1]));knd=str(rec[2])if len(rec) >=3 else 'present'
+ ok=True;_i=install_paths()['systemd_user']
+ for _c,rec in timer_states.items():
+  _b,_f= (bool(rec[0]),bool(rec[1]));knd=str(rec[2])if len(rec) >=3 else 'present';_a=str(rec[3])if len(rec)>=4 else('enabled' if _b else 'disabled')
   if knd=='indeterminate':ok=False;continue
-  has_uf= (udir/unit).exists()
-  if not was_ac:
-   cur_ac=subprocess.run(['systemctl','--user','is-active',unit],capture_output=True).returncode==0
-   if cur_ac or(has_uf and knd=='absent'):
-    if subprocess.run(['systemctl','--user','stop',unit],check=False,capture_output=True).returncode!=0:ok=False
-  if not was_en:
-   cur_en=subprocess.run(['systemctl','--user','is-enabled',unit],capture_output=True).returncode==0
-   if cur_en or(has_uf and knd=='absent'):
-    if subprocess.run(['systemctl','--user','disable',unit],check=False,capture_output=True).returncode!=0:ok=False
+  _d= (_i/_c).exists()
+  if not _f:
+   _g=subprocess.run(['systemctl','--user','is-active',_c],capture_output=True).returncode==0
+   if _g or(_d and knd=='absent'):
+    if subprocess.run(['systemctl','--user','stop',_c],check=False,capture_output=True).returncode!=0:ok=False
+  if not _b or _a=='enabled-runtime':
+   _e=subprocess.run(['systemctl','--user','is-enabled',_c],capture_output=True,text=True);_h=((_e.stdout or '').strip().splitlines()or[''])[0].strip().lower()
+   if(not _b and(_e.returncode==0 or(_d and knd=='absent')))or(_a=='enabled-runtime' and _h=='enabled'):
+    if subprocess.run(['systemctl','--user','disable',_c],check=False,capture_output=True).returncode!=0:ok=False
  return ok
 
 def _restore_systemd_timers(timer_states:Dict[str,Tuple[Any, ...]],pre_ok:bool=True) ->bool:
  if not timer_states:return True
  if not pre_ok or platform.system() !='Linux' or(not shutil.which('systemctl')):return False
  ok=subprocess.run(['systemctl','--user','daemon-reload'],check=False,capture_output=True).returncode==0
- for unit,rec in timer_states.items():
-  was_en,was_ac= (bool(rec[0]),bool(rec[1]));knd=str(rec[2])if len(rec) >=3 else 'present'
+ for _f,rec in timer_states.items():
+  _c,_d= (bool(rec[0]),bool(rec[1]));knd=str(rec[2])if len(rec) >=3 else 'present';_a=str(rec[3])if len(rec)>=4 else('enabled' if _c else 'disabled')
   if knd=='indeterminate':ok=False;continue
   if knd=='present':
-   if was_en and subprocess.run(['systemctl','--user','enable',unit],check=False,capture_output=True).returncode!=0:ok=False
-   if was_ac and subprocess.run(['systemctl','--user','start',unit],check=False,capture_output=True).returncode!=0:ok=False
-  now_en=subprocess.run(['systemctl','--user','is-enabled',unit],capture_output=True).returncode==0
-  now_ac=subprocess.run(['systemctl','--user','is-active',unit],capture_output=True).returncode==0
-  if now_en!=was_en or now_ac!=was_ac:ok=False
+   if _c:
+    _g=['systemctl','--user','enable']+(['--runtime']if _a=='enabled-runtime' else[])+[_f]
+    if subprocess.run(_g,check=False,capture_output=True).returncode!=0:ok=False
+   if _d and subprocess.run(['systemctl','--user','start',_f],check=False,capture_output=True).returncode!=0:ok=False
+  _b=subprocess.run(['systemctl','--user','is-enabled',_f],capture_output=True,text=True);_h=(_b.returncode==0);_e=((_b.stdout or '').strip().splitlines()or[''])[0].strip().lower()
+  _i=subprocess.run(['systemctl','--user','is-active',_f],capture_output=True).returncode==0
+  if _h!=_c or _i!=_d or(_a=='enabled-runtime' and _e and _e!='enabled-runtime'):ok=False
  return ok
 
 def snapshot_managed_inventory(enable_systemd:bool=False)->dict:
@@ -1356,66 +1411,66 @@ def _lookup_recorded_post_snap(path:Path,post_map:Optional[Dict[str,dict]]) ->Op
  if ap in post_map:return post_map[ap]
  cur=Path(ap);parts:List[str] = []
  while cur.parent!=cur:
-  parts.append(cur.name);cur=cur.parent;anc_s=str(cur)
-  if anc_s in post_map:
-   node=post_map[anc_s]
+  parts.append(cur.name);cur=cur.parent;_e=str(cur)
+  if _e in post_map:
+   _d=post_map[_e]
    for seg in reversed(parts):
-    if node.get('kind') !='dir':return None
-    elist=dict(node.get('entries')or[])
-    if seg not in elist:return{'kind':'absent'}
-    node=elist[seg]
-   return node
- prefix=ap+os.sep;desc= {k:v for k,v in post_map.items()if k.startswith(prefix)}
- if desc and path.is_dir()and(not path.is_symlink()):
-  entries= [];seen_cnames=set()
-  for child in sorted(path.iterdir(),key=lambda x:x.name):
-   cs=_lookup_recorded_post_snap(child,post_map)
-   if cs is not None:entries.append((child.name,cs));seen_cnames.add(child.name)
-  for k,v in desc.items():
+    if _d.get('kind') !='dir':return None
+    _f=dict(_d.get('entries')or[])
+    if seg not in _f:return{'kind':'absent'}
+    _d=_f[seg]
+   return _d
+ prefix=ap+os.sep;_g= {k:v for k,v in post_map.items()if k.startswith(prefix)}
+ if _g and path.is_dir()and(not path.is_symlink()):
+  _b= [];_a=set()
+  for _c in sorted(path.iterdir(),key=lambda x:x.name):
+   cs=_lookup_recorded_post_snap(_c,post_map)
+   if cs is not None:_b.append((_c.name,cs));_a.add(_c.name)
+  for k,v in _g.items():
    rel=k[len(prefix):]
-   if os.sep not in rel and rel and(rel not in seen_cnames):entries.append((rel,v));seen_cnames.add(rel)
-  return{'kind':'dir','mode':path.lstat().st_mode&4095,'entries':entries,'partial_journal':True}
+   if os.sep not in rel and rel and(rel not in _a):_b.append((rel,v));_a.add(rel)
+  return{'kind':'dir','mode':path.lstat().st_mode&4095,'entries':_b,'partial_journal':True}
  return None
 
 def _restore_single_path(path:Path,snap:dict,post_snap:Optional[dict]=None,has_post_journal:bool=False,allow_absent_override:bool=False) ->None:
- cur_snap=_snapshot_single_path(path)
- if cur_snap==snap:return
+ _c=_snapshot_single_path(path)
+ if _c==snap:return
  if has_post_journal and post_snap is None:return
  if post_snap is not None and(not post_snap.get('partial_journal'))and(post_snap==snap):return
- kind=snap['kind']
- if kind=='dir' and cur_snap['kind'] =='dir':
+ _g=snap['kind']
+ if _g=='dir' and _c['kind'] =='dir':
   if post_snap is not None and post_snap.get('kind') !='dir':print(f'WARN: preserving concurrent user directory replacement at {path} during rollback',file=sys.stderr);return
-  post_entries=dict(post_snap['entries'])if post_snap and post_snap.get('kind') =='dir' else None;is_partial=bool(post_snap and post_snap.get('partial_journal'));snap_map=dict(snap['entries']);ordered_entries=sorted(snap['entries'],key=lambda kv:1 if '.wb-chained' in kv[0]else 0)
-  for cname,csnap in ordered_entries:
-   if is_partial and post_entries is not None and(cname not in post_entries):continue
-   cpost=post_entries.get(cname, {'kind':'absent'})if post_entries is not None else None;_restore_single_path(path/cname,csnap,post_snap=cpost,has_post_journal=post_entries is not None)
+  _a=dict(post_snap['entries'])if post_snap and post_snap.get('kind') =='dir' else None;_f=bool(post_snap and post_snap.get('partial_journal'));_e=dict(snap['entries']);_d=sorted(snap['entries'],key=lambda kv:1 if '.wb-chained' in kv[0]else 0)
+  for _b,_h in _d:
+   if _f and _a is not None and(_b not in _a):continue
+   _i=_a.get(_b, {'kind':'absent'})if _a is not None else None;_restore_single_path(path/_b,_h,post_snap=_i,has_post_journal=_a is not None)
   for child in list(path.iterdir()):
-   cname=child.name
-   if cname not in snap_map:
-    if cname.startswith('pre-push.wb-chained')and 'pre-push' in snap_map:
-     if _snapshot_single_path(path/'pre-push') !=snap_map['pre-push']:print(f"WARN: retaining backup {child} because {path/'pre-push'} had a concurrent edit conflict",file=sys.stderr);continue
-    if post_entries is not None and cname not in post_entries:continue
-    if post_entries is not None and _snapshot_single_path(child) !=post_entries[cname]:print(f'WARN: preserving concurrent user edit at {child}',file=sys.stderr);continue
+   _b=child.name
+   if _b not in _e:
+    if _b.startswith('pre-push.wb-chained')and 'pre-push' in _e:
+     if _snapshot_single_path(path/'pre-push') !=_e['pre-push']:print(f"WARN: retaining backup {child} because {path/'pre-push'} had a concurrent edit conflict",file=sys.stderr);continue
+    if _a is not None and _b not in _a:continue
+    if _a is not None and _snapshot_single_path(child) !=_a[_b]:print(f'WARN: preserving concurrent user edit at {child}',file=sys.stderr);continue
     _remove_existing_path(child)
   try:os.chmod(path,snap['mode'])
   except OSError:pass
   return
- if kind=='absent' and cur_snap['kind'] =='dir' and post_snap and post_snap.get('partial_journal'):
-  post_entries=dict(post_snap.get('entries')or[])
+ if _g=='absent' and _c['kind'] =='dir' and post_snap and post_snap.get('partial_journal'):
+  _a=dict(post_snap.get('entries')or[])
   for child in list(path.iterdir()):
-   cname=child.name
-   if cname not in post_entries:continue
-   _restore_single_path(child, {'kind':'absent'},post_snap=post_entries[cname],has_post_journal=True)
+   _b=child.name
+   if _b not in _a:continue
+   _restore_single_path(child, {'kind':'absent'},post_snap=_a[_b],has_post_journal=True)
   try:path.rmdir()
   except OSError:pass
   return
- if post_snap is not None and cur_snap!=post_snap and(not(allow_absent_override and cur_snap['kind'] =='absent')):print(f'WARN: preserving concurrent user edit at {path} during rollback',file=sys.stderr);return
- if kind=='absent':_remove_existing_path(path);return
+ if post_snap is not None and _c!=post_snap and(not(allow_absent_override and _c['kind'] =='absent')):print(f'WARN: preserving concurrent user edit at {path} during rollback',file=sys.stderr);return
+ if _g=='absent':_remove_existing_path(path);return
  path.parent.mkdir(parents=True,exist_ok=True)
- if kind=='symlink':_remove_existing_path(path);os.symlink(snap['link'],path);return
- if kind=='file':
+ if _g=='symlink':_remove_existing_path(path);os.symlink(snap['link'],path);return
+ if _g=='file':
   if path.is_symlink()or path.is_dir():_remove_existing_path(path)
-  tfd,tmp_s=tempfile.mkstemp(prefix=f'.{path.name}.rollback-',suffix='.tmp',dir=str(path.parent));tmp=Path(tmp_s)
+  tfd,_j=tempfile.mkstemp(prefix=f'.{path.name}.rollback-',suffix='.tmp',dir=str(path.parent));tmp=Path(_j)
   try:
    try:os.fchmod(tfd,384);wbconf.write_all_bytes(tfd,snap['bytes']);os.fsync(tfd);os.fchmod(tfd,snap['mode'])
    finally:os.close(tfd)
@@ -1423,9 +1478,9 @@ def _restore_single_path(path:Path,snap:dict,post_snap:Optional[dict]=None,has_p
   finally:
    if os.path.lexists(tmp):_remove_existing_path(tmp)
   return
- if kind=='dir':
+ if _g=='dir':
   _remove_existing_path(path);path.mkdir(parents=True,exist_ok=True)
-  for cname,csnap in snap['entries']:_restore_single_path(path/cname,csnap)
+  for _b,_h in snap['entries']:_restore_single_path(path/_b,_h)
   try:os.chmod(path,snap['mode'])
   except OSError:pass
 
@@ -1441,11 +1496,11 @@ def _validate_decoded_snap_tree(snap:dict) ->None:
   if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(snap.get('bytes'),(bytes,bytearray)):raise ValueError('invalid file snapshot')
   return
  if k=='dir':
-  m=snap.get('mode');ents=snap.get('entries')
-  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(ents,list):raise ValueError('invalid dir snapshot')
-  for item in ents:
-   if not isinstance(item,(list,tuple))or len(item)!=2 or not isinstance(item[0],str)or not item[0]or '/' in item[0]or item[0]in('.','..'):raise ValueError('invalid dir entry in snapshot')
-   _validate_decoded_snap_tree(item[1])
+  m=snap.get('mode');_b=snap.get('entries')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(_b,list):raise ValueError('invalid dir snapshot')
+  for _a in _b:
+   if not isinstance(_a,(list,tuple))or len(_a)!=2 or not isinstance(_a[0],str)or not _a[0]or '/' in _a[0]or _a[0]in('.','..'):raise ValueError('invalid dir entry in snapshot')
+   _validate_decoded_snap_tree(_a[1])
   return
  raise ValueError(f'unknown snapshot kind: {k!r}')
 
@@ -1549,17 +1604,17 @@ def _decode_snap_json(doc:dict) ->dict:
  if kind=='file':
   m=doc.get('mode');b64=doc.get('b64')
   if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(b64,str):raise ValueError('invalid file snapshot fields')
-  try:raw_b=base64.b64decode(b64.encode('ascii'),validate=True)
+  try:_c=base64.b64decode(b64.encode('ascii'),validate=True)
   except(_ba.Error,UnicodeEncodeError)as exc:raise ValueError(f'invalid base64 in file snapshot: {exc}')from exc
-  return{'kind':'file','mode':int(m),'bytes':raw_b}
+  return{'kind':'file','mode':int(m),'bytes':_c}
  if kind=='dir':
-  m=doc.get('mode');ents=doc.get('entries')
-  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(ents,list):raise ValueError('invalid dir snapshot fields')
-  out_e=[]
-  for pair in ents:
-   if not isinstance(pair,(list,tuple))or len(pair)!=2 or not isinstance(pair[0],str)or not pair[0]or '/' in pair[0]or pair[0]in('.','..'):raise ValueError('invalid dir snapshot child')
-   out_e.append((pair[0],_decode_snap_json(pair[1])))
-  return{'kind':'dir','mode':int(m),'entries':out_e}
+  m=doc.get('mode');_d=doc.get('entries')
+  if not isinstance(m,int)or isinstance(m,bool)or not(0<=m<=4095)or not isinstance(_d,list):raise ValueError('invalid dir snapshot fields')
+  _b=[]
+  for _a in _d:
+   if not isinstance(_a,(list,tuple))or len(_a)!=2 or not isinstance(_a[0],str)or not _a[0]or '/' in _a[0]or _a[0]in('.','..'):raise ValueError('invalid dir snapshot child')
+   _b.append((_a[0],_decode_snap_json(_a[1])))
+  return{'kind':'dir','mode':int(m),'entries':_b}
  raise ValueError(f'unknown snapshot kind: {kind!r}')
 
 def _serialize_inventory_json(inv:dict)->dict:
@@ -1567,21 +1622,21 @@ def _serialize_inventory_json(inv:dict)->dict:
 
 def _deserialize_inventory_json(doc:dict) ->dict:
  if not isinstance(doc,dict)or not isinstance(doc.get('managed'),list):raise ValueError('inventory JSON requires managed list')
- mgd_out=[]
- for item in doc['managed']:
-  if not isinstance(item,(list,tuple))or len(item)!=2 or not isinstance(item[0],str)or not item[0]:raise ValueError('invalid managed entry')
-  mgd_out.append((Path(item[0]),_decode_snap_json(item[1])))
- asf=doc.get('absent_seed_files')if 'absent_seed_files' in doc else[];adirs=doc.get('absent_dirs')if 'absent_dirs' in doc else[];st_raw=doc.get('systemd_timers')if 'systemd_timers' in doc else{}
+ _a=[]
+ for _b in doc['managed']:
+  if not isinstance(_b,(list,tuple))or len(_b)!=2 or not isinstance(_b[0],str)or not _b[0]:raise ValueError('invalid managed entry')
+  _a.append((Path(_b[0]),_decode_snap_json(_b[1])))
+ asf=doc.get('absent_seed_files')if 'absent_seed_files' in doc else[];adirs=doc.get('absent_dirs')if 'absent_dirs' in doc else[];_c=doc.get('systemd_timers')if 'systemd_timers' in doc else{}
  if not isinstance(asf,list)or any(not isinstance(x,str)or not x for x in asf):raise ValueError('invalid absent_seed_files')
  if not isinstance(adirs,list)or any(not isinstance(x,str)or not x for x in adirs):raise ValueError('invalid absent_dirs')
- if not isinstance(st_raw,dict):raise ValueError('invalid systemd_timers')
- st_out={}
- for k,v in st_raw.items():
-  if not isinstance(k,str)or not isinstance(v,(list,tuple))or len(v)not in(2,3)or not isinstance(v[0],bool)or not isinstance(v[1],bool):raise ValueError('invalid systemd_timers entry')
-  knd_v=str(v[2])if len(v)==3 else 'present'
+ if not isinstance(_c,dict):raise ValueError('invalid systemd_timers')
+ _d={}
+ for k,v in _c.items():
+  if not isinstance(k,str)or not isinstance(v,(list,tuple))or len(v)not in(2,3,4)or not isinstance(v[0],bool)or not isinstance(v[1],bool):raise ValueError('invalid systemd_timers entry')
+  knd_v=str(v[2])if len(v)>=3 else 'present';_e=str(v[3])if len(v)==4 else('enabled' if v[0]else 'disabled')
   if knd_v not in('present','absent'):raise ValueError(f'invalid systemd timer state kind: {knd_v!r}')
-  st_out[k]=(v[0],v[1],knd_v)
- return{'managed':mgd_out,'absent_seed_files':[Path(p)for p in asf],'absent_dirs':[Path(p)for p in adirs],'systemd_timers':st_out}
+  _d[k]=(v[0],v[1],knd_v,_e)
+ return{'managed':_a,'absent_seed_files':[Path(p)for p in asf],'absent_dirs':[Path(p)for p in adirs],'systemd_timers':_d}
 
 def _private_tx_dir() ->Path:
  d=home() /'.cache'/'factorio-workbench'/'install-tx'
@@ -1606,35 +1661,35 @@ def _hold_tx_lock():
   except OSError:pass
 
 def _clear_pending_rollback_unlocked(tx_dir:Path,_step_hook=None) ->None:
- bp=tx_dir/'pending.json';wal_p=tx_dir/'journal.jsonl'
- if os.path.lexists(wal_p)and bp.is_file()and(not bp.is_symlink()):
-  rec_home=os.path.realpath(str(home()))
+ bp=tx_dir/'pending.json';_c=tx_dir/'journal.jsonl'
+ if os.path.lexists(_c)and bp.is_file()and(not bp.is_symlink()):
+  _b=os.path.realpath(str(home()))
   try:
-   prev_d=json.loads(bp.read_text(encoding='utf-8'))
-   if isinstance(prev_d,dict)and isinstance(prev_d.get('home'),str)and prev_d['home']:rec_home=prev_d['home']
+   _a=json.loads(bp.read_text(encoding='utf-8'))
+   if isinstance(_a,dict)and isinstance(_a.get('home'),str)and _a['home']:_b=_a['home']
   except(OSError,UnicodeDecodeError,ValueError):pass
-  done_b= (json.dumps({'tx_completed':True,'ts':time.time(),'home':rec_home,'tx_id':'completed'}) +NL).encode('utf-8');cfd,ctmp_s=tempfile.mkstemp(prefix='.pending-done-',suffix='.tmp',dir=str(tx_dir));ctmp=Path(ctmp_s)
+  _d= (json.dumps({'tx_completed':True,'ts':time.time(),'home':_b,'tx_id':'completed'}) +NL).encode('utf-8');cfd,_e=tempfile.mkstemp(prefix='.pending-done-',suffix='.tmp',dir=str(tx_dir));_f=Path(_e)
   try:
-   try:os.fchmod(cfd,384);wbconf.write_all_bytes(cfd,done_b);os.fsync(cfd)
+   try:os.fchmod(cfd,384);wbconf.write_all_bytes(cfd,_d);os.fsync(cfd)
    finally:os.close(cfd)
-   os.replace(ctmp,bp);wbconf.fsync_dir(tx_dir)
+   os.replace(_f,bp);wbconf.fsync_dir(tx_dir)
   finally:
-   if os.path.lexists(ctmp):ctmp.unlink(missing_ok=True)
+   if os.path.lexists(_f):_f.unlink(missing_ok=True)
   if _step_hook is not None:_step_hook('after_mark_completed')
- if wal_p.is_file()or wal_p.is_symlink():wal_p.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
+ if _c.is_file()or _c.is_symlink():_c.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
  if _step_hook is not None:_step_hook('after_wal_unlink')
  if bp.is_file()or bp.is_symlink():bp.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
 
 def _save_pending_rollback_bundle(tx_dir:Path,snapshot:dict,post_snapshot:Optional[dict],journal:dict,tx_id:str='',rollback_incomplete:bool=False,install_in_progress:bool=False)->None:
- bp=tx_dir/'pending.json';enc_post_states={os.path.abspath(str(k)):_encode_snap_json(v)for k,v in(journal.get('post_states')or{}).items()};doc={'ts':time.time(),'home':os.path.realpath(str(home())),'repo_real':os.path.realpath(str(REPO)),'ppid':os.getppid(),'tx_id':tx_id or 'rollback-recovery','rollback_incomplete':bool(rollback_incomplete),'install_in_progress':bool(install_in_progress),'snapshot':_serialize_inventory_json(snapshot),'post_snapshot':_serialize_inventory_json(post_snapshot)if isinstance(post_snapshot,dict)else None,'journal':{'seeded_files':{os.path.abspath(str(k)):v for k,v in(journal.get('seeded_files')or{}).items()},'post_states':enc_post_states,'preserved_repos':list(journal.get('preserved_repos')or[]),'displaced_backups':{os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(journal.get('displaced_backups')or{}).items()},'global_hookspath':list(journal.get('global_hookspath')or[]),'systemd_activated':bool(journal.get('systemd_activated'))}};payload=(json.dumps(doc)+NL).encode('utf-8');tf=tempfile.NamedTemporaryFile(mode='wb',dir=str(tx_dir),prefix='.pending-',suffix='.tmp',delete=False);tmp_p=Path(tf.name)
+ bp=tx_dir/'pending.json';_a={os.path.abspath(str(k)):_encode_snap_json(v)for k,v in(journal.get('post_states')or{}).items()};doc={'ts':time.time(),'home':os.path.realpath(str(home())),'repo_real':os.path.realpath(str(REPO)),'ppid':os.getppid(),'tx_id':tx_id or 'rollback-recovery','rollback_incomplete':bool(rollback_incomplete),'install_in_progress':bool(install_in_progress),'snapshot':_serialize_inventory_json(snapshot),'post_snapshot':_serialize_inventory_json(post_snapshot)if isinstance(post_snapshot,dict)else None,'journal':{'seeded_files':{os.path.abspath(str(k)):v for k,v in(journal.get('seeded_files')or{}).items()},'post_states':_a,'preserved_repos':list(journal.get('preserved_repos')or[]),'displaced_backups':{os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(journal.get('displaced_backups')or{}).items()},'global_hookspath':list(journal.get('global_hookspath')or[]),'systemd_activated':bool(journal.get('systemd_activated'))}};_d=(json.dumps(doc)+NL).encode('utf-8');tf=tempfile.NamedTemporaryFile(mode='wb',dir=str(tx_dir),prefix='.pending-',suffix='.tmp',delete=False);_b=Path(tf.name)
  try:
-  tf.close();os.chmod(tmp_p,384);fd=os.open(str(tmp_p),os.O_WRONLY|os.O_TRUNC)
-  try:wbconf.write_all_bytes(fd,payload);os.fsync(fd)
+  tf.close();os.chmod(_b,384);fd=os.open(str(_b),os.O_WRONLY|os.O_TRUNC)
+  try:wbconf.write_all_bytes(fd,_d);os.fsync(fd)
   finally:os.close(fd)
-  os.replace(tmp_p,bp);wal_p=tx_dir/'journal.jsonl'
-  if wal_p.is_file()or wal_p.is_symlink():wal_p.unlink(missing_ok=True)
+  os.replace(_b,bp);_c=tx_dir/'journal.jsonl'
+  if _c.is_file()or _c.is_symlink():_c.unlink(missing_ok=True)
   wbconf.fsync_dir(tx_dir)
- except BaseException:tmp_p.unlink(missing_ok=True);raise
+ except BaseException:_b.unlink(missing_ok=True);raise
 
 def _peek_pending_rollback_unlocked(tx_dir:Path,req_tx_id:str='',read_only:bool=False,max_age_s:float=300.0,allow_any_tx:bool=False,allow_foreign_repo:bool=False):
  if read_only:return None
@@ -1656,47 +1711,47 @@ def _peek_pending_rollback_unlocked(tx_dir:Path,req_tx_id:str='',read_only:bool=
    if wal_p.is_file()or wal_p.is_symlink():wal_p.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
    bp.unlink(missing_ok=True);wbconf.fsync_dir(tx_dir)
   return None
- saved_tx=str(doc.get('tx_id')or '').strip()
- if not saved_tx or not isinstance(doc.get('snapshot'),dict):raise _CorruptRecoveryBundleError(f'incomplete recovery bundle metadata in {bp}')
- try:ts_val=float(doc.get('ts')or 0.0)
+ _f=str(doc.get('tx_id')or '').strip()
+ if not _f or not isinstance(doc.get('snapshot'),dict):raise _CorruptRecoveryBundleError(f'incomplete recovery bundle metadata in {bp}')
+ try:_q=float(doc.get('ts')or 0.0)
  except(TypeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'invalid timestamp in recovery bundle {bp}: {exc}')from exc
- is_in_prog=bool(doc.get('install_in_progress'));is_rb_inc=bool(doc.get('rollback_incomplete'))or is_in_prog
- if not is_rb_inc and(not os.path.lexists(wal_p))and(time.time() -ts_val>max_age_s):
+ _g=bool(doc.get('install_in_progress'));_e=bool(doc.get('rollback_incomplete'))or _g
+ if not _e and(not os.path.lexists(wal_p))and(time.time() -_q>max_age_s):
   if doc.get('home') ==os.path.realpath(str(home())):bp.unlink(missing_ok=True)
   return None
  if doc.get('home') !=os.path.realpath(str(home())):return None
  if not allow_foreign_repo and doc.get('repo_real')and(doc.get('repo_real') !=os.path.realpath(str(REPO))):return None
- if not allow_any_tx and saved_tx!=req_tx_id and(not(is_rb_inc and(not req_tx_id))):return None
+ if not allow_any_tx and _f!=req_tx_id and(not(_e and(not req_tx_id))):return None
  try:
   raw_j=doc.get('journal')or{}
   if not isinstance(raw_j,dict):raise ValueError('journal must be a dict')
-  dec_post_states= {k:_decode_snap_json(v)for k,v in(raw_j.get('post_states')or{}).items()};seeded_map=dict(raw_j.get('seeded_files')or{});pres_repos=list(raw_j.get('preserved_repos')or[]);displaced_map= {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(raw_j.get('displaced_backups')or{}).items()};gh_intent=list(raw_j.get('global_hookspath')or[]);sys_act=bool(raw_j.get('systemd_activated'));deser_snap=_deserialize_inventory_json(doc['snapshot']);raw_ps=doc.get('post_snapshot');deser_ps=_deserialize_inventory_json(raw_ps)if isinstance(raw_ps,dict)else None
+  _a= {k:_decode_snap_json(v)for k,v in(raw_j.get('post_states')or{}).items()};_h=dict(raw_j.get('seeded_files')or{});_d=list(raw_j.get('preserved_repos')or[]);_c= {os.path.abspath(str(k)):os.path.abspath(str(v))for k,v in(raw_j.get('displaced_backups')or{}).items()};_i=list(raw_j.get('global_hookspath')or[]);_m=bool(raw_j.get('systemd_activated'));_k=_deserialize_inventory_json(doc['snapshot']);_o=doc.get('post_snapshot');_p=_deserialize_inventory_json(_o)if isinstance(_o,dict)else None
  except(KeyError,TypeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'damaged recovery snapshot in {bp}: {exc}')from exc
  if os.path.lexists(wal_p):
   if not wal_p.is_file():raise _CorruptRecoveryBundleError(f'non-regular recovery journal: {wal_p}')
-  try:raw_wal_b=wal_p.read_bytes()
+  try:_n=wal_p.read_bytes()
   except OSError as exc:raise _CorruptRecoveryBundleError(f'unreadable recovery journal {wal_p}: {exc}')from exc
-  raw_lines=raw_wal_b.splitlines(keepends=True)
-  for idx_w,raw_ln in enumerate(raw_lines):
-   if not raw_ln.endswith(b'\n'):
-    if idx_w==len(raw_lines) -1:break
+  _j=_n.splitlines(keepends=True)
+  for idx_w,_l in enumerate(_j):
+   if not _l.endswith(b'\n'):
+    if idx_w==len(_j) -1:break
     raise _CorruptRecoveryBundleError(f'unterminated interior journal record at {wal_p}:{idx_w+1}')
-   if not raw_ln.strip():continue
-   try:wrec=json.loads(raw_ln.decode('utf-8'))
+   if not _l.strip():continue
+   try:_b=json.loads(_l.decode('utf-8'))
    except(UnicodeDecodeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'corrupt journal record at {wal_p}:{idx_w+1}: {exc}')from exc
-   if not isinstance(wrec,dict):raise _CorruptRecoveryBundleError(f'non-object journal record at {wal_p}:{idx_w+1}')
-   wop=wrec.get('op')
+   if not isinstance(_b,dict):raise _CorruptRecoveryBundleError(f'non-object journal record at {wal_p}:{idx_w+1}')
+   wop=_b.get('op')
    try:
-    if wop=='post' and isinstance(wrec.get('path'),str)and isinstance(wrec.get('snap'),dict):dec_post_states[os.path.abspath(wrec['path'])] =_decode_snap_json(wrec['snap'])
-    elif wop=='displace' and isinstance(wrec.get('path'),str)and isinstance(wrec.get('backup'),str)and isinstance(wrec.get('snap'),dict):ap_w=os.path.abspath(wrec['path']);displaced_map[ap_w] =os.path.abspath(wrec['backup']);dec_post_states[ap_w] =_decode_snap_json(wrec['snap'])
-    elif wop=='seed' and isinstance(wrec.get('path'),str)and isinstance(wrec.get('sha256'),str):seeded_map[os.path.abspath(wrec['path'])] =wrec['sha256']
-    elif wop=='repo' and isinstance(wrec.get('entry'),list)and(len(wrec['entry']) >=3):
-     if wrec['entry']not in pres_repos:pres_repos.append(wrec['entry'])
-    elif wop=='global_hookspath' and isinstance(wrec.get('gitconfig'),str)and isinstance(wrec.get('hooks_dir'),str):gh_intent= [os.path.abspath(wrec['gitconfig']),os.path.abspath(wrec['hooks_dir'])]
-    elif wop=='systemd_activate':sys_act=True
+    if wop=='post' and isinstance(_b.get('path'),str)and isinstance(_b.get('snap'),dict):_a[os.path.abspath(_b['path'])] =_decode_snap_json(_b['snap'])
+    elif wop=='displace' and isinstance(_b.get('path'),str)and isinstance(_b.get('backup'),str)and isinstance(_b.get('snap'),dict):_r=os.path.abspath(_b['path']);_c[_r] =os.path.abspath(_b['backup']);_a[_r] =_decode_snap_json(_b['snap'])
+    elif wop=='seed' and isinstance(_b.get('path'),str)and isinstance(_b.get('sha256'),str):_h[os.path.abspath(_b['path'])] =_b['sha256']
+    elif wop=='repo' and isinstance(_b.get('entry'),list)and(len(_b['entry']) >=3):
+     if _b['entry']not in _d:_d.append(_b['entry'])
+    elif wop=='global_hookspath' and isinstance(_b.get('gitconfig'),str)and isinstance(_b.get('hooks_dir'),str):_i= [os.path.abspath(_b['gitconfig']),os.path.abspath(_b['hooks_dir'])]
+    elif wop=='systemd_activate':_m=True
     else:raise ValueError(f'unrecognized or malformed op {wop!r}')
    except(KeyError,TypeError,ValueError)as exc:raise _CorruptRecoveryBundleError(f'invalid journal entry at {wal_p}:{idx_w+1}: {exc}')from exc
- return{'tx_id':saved_tx,'repo_real':str(doc.get('repo_real')or ''),'rollback_incomplete':is_rb_inc,'install_in_progress':is_in_prog,'snapshot':deser_snap,'post_snapshot':deser_ps,'journal': {'seeded_files':seeded_map,'post_states':dec_post_states,'preserved_repos':pres_repos,'displaced_backups':displaced_map,'global_hookspath':gh_intent,'systemd_activated':sys_act}}
+ return{'tx_id':_f,'repo_real':str(doc.get('repo_real')or ''),'rollback_incomplete':_e,'install_in_progress':_g,'snapshot':_k,'post_snapshot':_p,'journal': {'seeded_files':_h,'post_states':_a,'preserved_repos':_d,'displaced_backups':_c,'global_hookspath':_i,'systemd_activated':_m}}
 
 def _has_foreign_incomplete_recovery_unlocked(tx_dir:Path) ->Optional[str]:
  bp=tx_dir/'pending.json'

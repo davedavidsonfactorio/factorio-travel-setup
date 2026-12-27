@@ -22,7 +22,7 @@ def _load_wt_cards()->Dict[str,Dict[str,Any]]:
   with open(cards_file,encoding="utf-8")as f:doc=json.load(f)
   return doc if isinstance(doc,dict)else{}
  except(OSError,ValueError):return{}
-def _clean_git_env()->Dict[str,str]:env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env["GIT_NO_REPLACE_OBJECTS"]="1";return env
+def _clean_git_env()->Dict[str,str]:env=wbconf.scrub_git_context_env();env["GIT_NO_REPLACE_OBJECTS"]="1";return env
 def _checkout_identity_snapshot(wt_path:Path)->Optional[Tuple[int,int,str,str,str]]:
  try:
   st=wt_path.lstat()
@@ -114,11 +114,8 @@ def main(argv:List[str])->int:
  if recheck["unsafe"]:print(f"wb-rm-worktree: ABORTED: unsafe dist/release entry appeared before removal: {recheck['unsafe'][0]}",file=sys.stderr);return 2
  if recheck["unique"]:
   if not args.preserve_dist:print(f"wb-rm-worktree: ABORTED: new unique artifact appeared before removal: {recheck['unique'][0]['rel_path']}",file=sys.stderr);return 2
-  pres_root=Path(os.path.realpath(os.path.expanduser(args.preserve_dist)));wt_gitdir_real=pre_snap[2]
-  if(str(pres_root)==os.path.realpath(wt_path)or str(pres_root).startswith(os.path.realpath(wt_path)+os.sep)or(wt_gitdir_real and(str(pres_root)==wt_gitdir_real or str(pres_root).startswith(wt_gitdir_real+os.sep)))):print(f"wb-rm-worktree: ABORTED: --preserve-dist resolves inside worktree or its gitdir: {pres_root}",file=sys.stderr);return 2
-  for item in recheck["unique"]:
-   pfile=pres_root/str(item["rel_path"]);pfile_real=os.path.realpath(pfile)
-   if(not pfile.is_file()or pfile.is_symlink()or pfile_real==os.path.realpath(wt_path)or pfile_real.startswith(os.path.realpath(wt_path)+os.sep)or(wt_gitdir_real and(pfile_real==wt_gitdir_real or pfile_real.startswith(wt_gitdir_real+os.sep)))or wbclean._sha256_regular_file(pfile)!=item["sha256"]or bool(pfile.lstat().st_mode&0o111)!=bool(item.get("is_exec"))):print(f"wb-rm-worktree: ABORTED: unpreserved, mode-mismatched, or inside-worktree artifact detected before removal: {item['rel_path']}",file=sys.stderr);return 2
+  ver_errs=wbclean.verify_preserved_dist_destination(wt_path,recheck,args.preserve_dist)
+  if ver_errs:print(f"wb-rm-worktree: ABORTED: final --preserve-dist verification failed before removal: {ver_errs[0]}",file=sys.stderr);return 2
  post_snap=_checkout_identity_snapshot(wt_path)
  if post_snap!=pre_snap:print(f"wb-rm-worktree: ABORTED: worktree identity/HEAD commit changed concurrently during inspection: {wt_path}",file=sys.stderr);return 2
  if backend=="orca":

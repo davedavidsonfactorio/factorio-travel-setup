@@ -12,39 +12,39 @@ def _has_symlink_ancestor(path:Path)->bool:
   if cur.parent==cur:return False
   cur=cur.parent
 def _resolve_dest_real(raw_dest:Path)->Tuple[Optional[str],Optional[str]]:
- abs_d=Path(os.path.abspath(str(raw_dest)))
- if _has_symlink_ancestor(abs_d):return None,f"destination or ancestor traverses a symlink: {raw_dest}"
- cur=abs_d;tail:List[str]=[]
+ _c=Path(os.path.abspath(str(raw_dest)))
+ if _has_symlink_ancestor(_c):return None,f"destination or ancestor traverses a symlink: {raw_dest}"
+ cur=_c;tail:List[str]=[]
  while not cur.exists():
   if cur.parent==cur:break
   tail.append(cur.name);cur=cur.parent
- base_real=os.path.realpath(cur);projected=os.path.normpath(os.path.join(base_real,*reversed(tail)))if tail else base_real;return projected,None
+ _a=os.path.realpath(cur);_b=os.path.normpath(os.path.join(_a,*reversed(tail)))if tail else _a;return _b,None
 def _open_dir_nofollow(name:str,parent_fd:Optional[int]=None)->int:
- flags=os.O_RDONLY
- if hasattr(os,"O_DIRECTORY"):flags|=os.O_DIRECTORY
- if hasattr(os,"O_NOFOLLOW"):flags|=os.O_NOFOLLOW
- fd=os.open(name,flags,dir_fd=parent_fd)
+ _a=os.O_RDONLY
+ if hasattr(os,"O_DIRECTORY"):_a|=os.O_DIRECTORY
+ if hasattr(os,"O_NOFOLLOW"):_a|=os.O_NOFOLLOW
+ fd=os.open(name,_a,dir_fd=parent_fd)
  try:
   st=os.fstat(fd)
   if not stat.S_ISDIR(st.st_mode):raise OSError(f"not a directory: {name}")
   return fd
  except BaseException:os.close(fd);raise
 def _open_rel_regular_from_root_fd(root_fd:int,rel_path:str,expected_id:Tuple[int,int],)->int:
- parts=rel_path.split("/");cur_fd=root_fd;opened_dirs:List[int]=[];root_dev=os.fstat(root_fd).st_dev;root_mnt,_=_linux_statx_mnt_info(root_fd,"")
- if platform.system()=="Linux" and root_mnt is None:raise OSError("cannot verify source mount identity via statx")
+ _d=rel_path.split("/");_b=root_fd;opened_dirs:List[int]=[];_c=os.fstat(root_fd).st_dev;_a,_=_linux_statx_mnt_info(root_fd,"")
+ if platform.system()=="Linux" and _a is None:raise OSError("cannot verify source mount identity via statx")
  try:
-  for seg in parts[:-1]:
-   if _is_dirfd_mount_crossing(cur_fd,seg,root_dev,root_mnt):raise OSError(f"refused nested mountpoint while opening {rel_path}")
-   nxt=_open_dir_nofollow(seg,parent_fd=cur_fd);opened_dirs.append(nxt);cur_fd=nxt;n_mnt,n_root=_linux_statx_mnt_info(cur_fd,"")
-   if n_root or os.fstat(cur_fd).st_dev!=root_dev or(platform.system()=="Linux" and(n_mnt is None or n_mnt!=root_mnt)):raise OSError(f"refused nested mountpoint while opening {rel_path}")
-  if _is_dirfd_mount_crossing(cur_fd,parts[-1],root_dev,root_mnt):raise OSError(f"refused mounted file while opening {rel_path}")
-  flags=os.O_RDONLY|getattr(os,"O_NONBLOCK",0)
-  if hasattr(os,"O_NOFOLLOW"):flags|=os.O_NOFOLLOW
-  ffd=os.open(parts[-1],flags,dir_fd=cur_fd)
+  for seg in _d[:-1]:
+   if _is_dirfd_mount_crossing(_b,seg,_c,_a):raise OSError(f"refused nested mountpoint while opening {rel_path}")
+   nxt=_open_dir_nofollow(seg,parent_fd=_b);opened_dirs.append(nxt);_b=nxt;_e,_h=_linux_statx_mnt_info(_b,"")
+   if _h or os.fstat(_b).st_dev!=_c or(platform.system()=="Linux" and(_e is None or _e!=_a)):raise OSError(f"refused nested mountpoint while opening {rel_path}")
+  if _is_dirfd_mount_crossing(_b,_d[-1],_c,_a):raise OSError(f"refused mounted file while opening {rel_path}")
+  _f=os.O_RDONLY|getattr(os,"O_NONBLOCK",0)
+  if hasattr(os,"O_NOFOLLOW"):_f|=os.O_NOFOLLOW
+  ffd=os.open(_d[-1],_f,dir_fd=_b)
   try:
-   st=os.fstat(ffd);f_mnt,f_root=_linux_statx_mnt_info(ffd,"")
+   st=os.fstat(ffd);_g,_i=_linux_statx_mnt_info(ffd,"")
    if not stat.S_ISREG(st.st_mode):raise OSError(f"not a regular file: {rel_path}")
-   if f_root or st.st_dev!=root_dev or(platform.system()=="Linux" and(f_mnt is None or f_mnt!=root_mnt)):raise OSError(f"refused mounted source file: {rel_path}")
+   if _i or st.st_dev!=_c or(platform.system()=="Linux" and(_g is None or _g!=_a)):raise OSError(f"refused mounted source file: {rel_path}")
    if(st.st_dev,st.st_ino)!=expected_id:raise OSError(f"source file inode changed concurrently during archiving: {rel_path}")
    return ffd
   except BaseException:os.close(ffd);raise
@@ -53,48 +53,48 @@ def _open_rel_regular_from_root_fd(root_fd:int,rel_path:str,expected_id:Tuple[in
    try:os.close(dfd)
    except OSError:pass
 def _stream_scan_and_optional_copy(root_fd:int,rel_path:str,expected_id:Tuple[int,int],stage_root_fd:Optional[int]=None,)->Tuple[Optional[str],str,int,bool]:
- h=hashlib.sha256();total=0;carry=b"";rfd=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);src_exec=bool(os.fstat(rfd).st_mode&0o111);stage_mode=0o755 if src_exec else 0o644;wfd:Optional[int]=None;opened_stage_dirs:List[int]=[];cur_sfd:Optional[int]=None;parts=rel_path.split("/");leaf_seg=parts[-1]
+ h=hashlib.sha256();_g=0;_k=b"";rfd=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(rfd).st_mode&0o111);_b=0o755 if _a else 0o644;wfd:Optional[int]=None;opened_stage_dirs:List[int]=[];cur_sfd:Optional[int]=None;_l=rel_path.split("/");_c=_l[-1]
  try:
   if stage_root_fd is not None:
    cur_sfd=stage_root_fd
-   for seg in parts[:-1]:
+   for seg in _l[:-1]:
     try:os.mkdir(seg,0o755,dir_fd=cur_sfd)
     except FileExistsError:pass
-    nxt_sfd=_open_dir_nofollow(seg,parent_fd=cur_sfd);opened_stage_dirs.append(nxt_sfd);cur_sfd=nxt_sfd
-   wflags=os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0);wfd=os.open(leaf_seg,wflags,stage_mode,dir_fd=cur_sfd)
+    _e=_open_dir_nofollow(seg,parent_fd=cur_sfd);opened_stage_dirs.append(_e);cur_sfd=_e
+   _m=os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0);wfd=os.open(_c,_m,_b,dir_fd=cur_sfd)
   while True:
-   chunk=os.read(rfd,CHUNK_BYTES)
-   if not chunk:break
-   window=carry+chunk;sec_err,carry=wbconf.scan_stream_window_secrets(rel_path,window,default_overlap=SECRET_OVERLAP_BYTES,max_token_bytes=MAX_STREAM_TOKEN_BYTES,)
-   if sec_err:return sec_err,"",total,src_exec
-   h.update(chunk);total+=len(chunk)
-   if wfd is not None:wbconf.write_all_bytes(wfd,chunk)
-  if wfd is not None:os.fchmod(wfd,stage_mode);os.fsync(wfd);os.close(wfd);wfd=None
-  digest=h.hexdigest()
+   _d=os.read(rfd,CHUNK_BYTES)
+   if not _d:break
+   _n=_k+_d;_f,_k=wbconf.scan_stream_window_secrets(rel_path,_n,default_overlap=SECRET_OVERLAP_BYTES,max_token_bytes=MAX_STREAM_TOKEN_BYTES,)
+   if _f:return _f,"",_g,_a
+   h.update(_d);_g+=len(_d)
+   if wfd is not None:wbconf.write_all_bytes(wfd,_d)
+  if wfd is not None:os.fchmod(wfd,_b);os.fsync(wfd);os.close(wfd);wfd=None
+  _h=h.hexdigest()
   if cur_sfd is not None:
-   vfd=os.open(leaf_seg,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0),dir_fd=cur_sfd)
+   vfd=os.open(_c,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0),dir_fd=cur_sfd)
    try:
     if not stat.S_ISREG(os.fstat(vfd).st_mode):raise RuntimeError(f"staged entry is not a regular file: {rel_path}")
-    v_hash=hashlib.sha256()
+    _i=hashlib.sha256()
     while True:
-     vchunk=os.read(vfd,CHUNK_BYTES)
-     if not vchunk:break
-     v_hash.update(vchunk)
+     _j=os.read(vfd,CHUNK_BYTES)
+     if not _j:break
+     _i.update(_j)
    finally:os.close(vfd)
-   if v_hash.hexdigest()!=digest:raise RuntimeError(f"staged SHA-256 mismatch for {rel_path}")
+   if _i.hexdigest()!=_h:raise RuntimeError(f"staged SHA-256 mismatch for {rel_path}")
  finally:
   os.close(rfd)
   if wfd is not None:os.close(wfd)
-  for sdfd in reversed(opened_stage_dirs):
-   try:os.close(sdfd)
+  for _o in reversed(opened_stage_dirs):
+   try:os.close(_o)
    except OSError:pass
- return None,digest,total,src_exec
+ return None,_h,_g,_a
 def _linux_rename_exchange(path_a:Path|str,path_b:str|Path,dst_dir_fd:Optional[int]=None,src_dir_fd:Optional[int]=None,)->Tuple[bool,int]:
  if platform.system()!="Linux":return False,38
- mach=platform.machine();sys_nr=316 if mach in("x86_64","amd64")else(276 if mach in("aarch64","arm64")else 0)
- if sys_nr==0:return False,38
+ _d=platform.machine();_b=316 if _d in("x86_64","amd64")else(276 if _d in("aarch64","arm64")else 0)
+ if _b==0:return False,38
  try:
-  libc=ctypes.CDLL(None,use_errno=True);ctypes.set_errno(0);at_fdcwd=ctypes.c_int(-100);dfd_a=ctypes.c_int(src_dir_fd)if src_dir_fd is not None else at_fdcwd;name_a=os.path.basename(str(path_a))if src_dir_fd is not None else str(path_a);dfd_b=ctypes.c_int(dst_dir_fd)if dst_dir_fd is not None else at_fdcwd;rc=libc.syscall(ctypes.c_long(sys_nr),dfd_a,ctypes.c_char_p(os.fsencode(name_a)),dfd_b,ctypes.c_char_p(os.fsencode(str(path_b))),ctypes.c_uint(2),)
+  _g=ctypes.CDLL(None,use_errno=True);ctypes.set_errno(0);_a=ctypes.c_int(-100);_e=ctypes.c_int(src_dir_fd)if src_dir_fd is not None else _a;_c=os.path.basename(str(path_a))if src_dir_fd is not None else str(path_a);_f=ctypes.c_int(dst_dir_fd)if dst_dir_fd is not None else _a;rc=_g.syscall(ctypes.c_long(_b),_e,ctypes.c_char_p(os.fsencode(_c)),_f,ctypes.c_char_p(os.fsencode(str(path_b))),ctypes.c_uint(2),)
   if rc==0:return True,0
   return False,ctypes.get_errno()or 1
  except Exception:return False,1
@@ -111,35 +111,35 @@ class _Statx(ctypes.Structure):
 def _linux_statx_mnt_info(dir_fd:int,name:str='')->Tuple[Optional[int],bool]:
  if platform.system()!='Linux':return(None,False)
  try:
-  libc=ctypes.CDLL(None,use_errno=True)
-  if not hasattr(libc,'statx'):return(None,False)
-  stx=_Statx();flags=256|(4096 if not name else 0);rc=libc.statx(ctypes.c_int(dir_fd),os.fsencode(name),ctypes.c_int(flags),ctypes.c_uint(4096),ctypes.byref(stx))
+  _c=ctypes.CDLL(None,use_errno=True)
+  if not hasattr(_c,'statx'):return(None,False)
+  stx=_Statx();_d=256|(4096 if not name else 0);rc=_c.statx(ctypes.c_int(dir_fd),os.fsencode(name),ctypes.c_int(_d),ctypes.c_uint(4096),ctypes.byref(stx))
   if rc!=0:return(None,False)
-  mnt_id=int(stx.stx_mnt_id)if stx.stx_mask&4096 else None;is_root=bool(stx.stx_attributes_mask&8192 and stx.stx_attributes&8192);return(mnt_id,is_root)
+  _b=int(stx.stx_mnt_id)if stx.stx_mask&4096 else None;_a=bool(stx.stx_attributes_mask&8192 and stx.stx_attributes&8192);return(_b,_a)
  except Exception:return(None,False)
 def _is_dirfd_mount_crossing(parent_fd:int,child_name:str,parent_dev:Optional[int]=None,parent_mnt_id:Optional[int]=None)->bool:
  try:
-  p_dev=parent_dev if parent_dev is not None else os.fstat(parent_fd).st_dev;c_st=os.stat(child_name,dir_fd=parent_fd,follow_symlinks=False)
-  if c_st.st_dev!=p_dev:return True
+  _d=parent_dev if parent_dev is not None else os.fstat(parent_fd).st_dev;_e=os.stat(child_name,dir_fd=parent_fd,follow_symlinks=False)
+  if _e.st_dev!=_d:return True
  except OSError:return True
- p_mnt=parent_mnt_id if parent_mnt_id is not None else _linux_statx_mnt_info(parent_fd,"")[0];c_mnt,c_is_root=_linux_statx_mnt_info(parent_fd,child_name)
- if c_is_root:return True
- if platform.system()=="Linux" and(p_mnt is None or c_mnt is None):return True
- if p_mnt is not None and c_mnt is not None and p_mnt!=c_mnt:return True
+ _b=parent_mnt_id if parent_mnt_id is not None else _linux_statx_mnt_info(parent_fd,"")[0];_c,_a=_linux_statx_mnt_info(parent_fd,child_name)
+ if _a:return True
+ if platform.system()=="Linux" and(_b is None or _c is None):return True
+ if _b is not None and _c is not None and _b!=_c:return True
  return False
 def _snapshot_existing_dir_inventory(dir_fd:int,rel_prefix:str="")->Dict[str,Tuple[Any,...]]:
- snap:Dict[str,Tuple[Any,...]]={};p_dev=os.fstat(dir_fd).st_dev;p_mnt,p_is_root=_linux_statx_mnt_info(dir_fd,"")
- if platform.system()=="Linux" and p_mnt is None:raise OSError("cannot verify mount identity via statx")
- if not rel_prefix and p_is_root:raise OSError("refused mounted archive root directory")
+ snap:Dict[str,Tuple[Any,...]]={};_e=os.fstat(dir_fd).st_dev;_d,_c=_linux_statx_mnt_info(dir_fd,"")
+ if platform.system()=="Linux" and _d is None:raise OSError("cannot verify mount identity via statx")
+ if not rel_prefix and _c:raise OSError("refused mounted archive root directory")
  for name in sorted(os.listdir(dir_fd)):
   rel=f"{rel_prefix}/{name}" if rel_prefix else name;st=os.stat(name,dir_fd=dir_fd,follow_symlinks=False);fmt=stat.S_IFMT(st.st_mode)
   if stat.S_ISLNK(st.st_mode):snap[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,os.readlink(name,dir_fd=dir_fd))
   elif stat.S_ISDIR(st.st_mode):
-   if _is_dirfd_mount_crossing(dir_fd,name,p_dev,p_mnt):raise OSError(f"refused nested mountpoint inside archive: {rel}")
+   if _is_dirfd_mount_crossing(dir_fd,name,_e,_d):raise OSError(f"refused nested mountpoint inside archive: {rel}")
    snap[rel]=(fmt,st.st_dev,st.st_ino,0,"");cfd=_open_dir_nofollow(name,parent_fd=dir_fd)
    try:
-    c_mnt_sub,c_root_sub=_linux_statx_mnt_info(cfd,"")
-    if(platform.system()=="Linux" and(c_mnt_sub is None or c_mnt_sub!=p_mnt))or c_root_sub or os.fstat(cfd).st_dev!=p_dev:raise OSError(f"refused nested mountpoint inside archive: {rel}")
+    _a,_b=_linux_statx_mnt_info(cfd,"")
+    if(platform.system()=="Linux" and(_a is None or _a!=_d))or _b or os.fstat(cfd).st_dev!=_e:raise OSError(f"refused nested mountpoint inside archive: {rel}")
     snap.update(_snapshot_existing_dir_inventory(cfd,rel))
    finally:os.close(cfd)
   elif stat.S_ISREG(st.st_mode):
@@ -154,24 +154,24 @@ def _snapshot_existing_dir_inventory(dir_fd:int,rel_prefix:str="")->Dict[str,Tup
   else:snap[rel]=(fmt,st.st_dev,st.st_ino,st.st_size,str(st.st_mtime_ns))
  return snap
 def _open_or_create_nofollow_chain(base_real:str,rel_parts:List[str])->int:
- base_p=Path(base_real)
- if _has_symlink_ancestor(base_p):raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {base_real}")
- missing_base:List[str]=[];cur=base_p
+ _b=Path(base_real)
+ if _has_symlink_ancestor(_b):raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {base_real}")
+ missing_base:List[str]=[];cur=_b
  while not cur.exists():
   if cur.is_symlink():raise _ConcurrentMutationError(f"refused symlinked destination ancestor: {cur}")
   if cur.parent==cur:break
   missing_base.append(cur.name);cur=cur.parent
  if _has_symlink_ancestor(cur):raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {cur}")
- try:cur_fd=_open_dir_nofollow(str(cur))
+ try:_a=_open_dir_nofollow(str(cur))
  except OSError as exc:raise _ConcurrentMutationError(f"cannot open destination root {cur}: {exc}")from exc
  for seg in list(reversed(missing_base))+list(rel_parts):
   try:
-   try:os.mkdir(seg,0o755,dir_fd=cur_fd)
+   try:os.mkdir(seg,0o755,dir_fd=_a)
    except FileExistsError:pass
-   nxt_fd=_open_dir_nofollow(seg,parent_fd=cur_fd)
-  except OSError as exc:os.close(cur_fd);raise _ConcurrentMutationError(f"refused symlink or non-directory destination ancestor {seg!r}: {exc}")from exc
-  os.close(cur_fd);cur_fd=nxt_fd
- return cur_fd
+   _c=_open_dir_nofollow(seg,parent_fd=_a)
+  except OSError as exc:os.close(_a);raise _ConcurrentMutationError(f"refused symlink or non-directory destination ancestor {seg!r}: {exc}")from exc
+  os.close(_a);_a=_c
+ return _a
 def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,int],pinned_dir_fd:Optional[int]=None,expected_inv:Optional[Dict[str,Tuple[Any,...]]]=None,removed_counter:Optional[List[int]]=None,)->bool:
  def _bump_removed()->None:
   if removed_counter is not None:removed_counter[0]+=1
@@ -212,9 +212,9 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
    else:os.unlink(nm,dir_fd=dfd);_bump_removed()
   return True
  try:
-  st_entry=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
-  if stat.S_ISLNK(st_entry.st_mode)or not stat.S_ISDIR(st_entry.st_mode):return False
-  if(st_entry.st_dev,st_entry.st_ino)!=expected_id:return False
+  _a=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
+  if stat.S_ISLNK(_a.st_mode)or not stat.S_ISDIR(_a.st_mode):return False
+  if(_a.st_dev,_a.st_ino)!=expected_id:return False
   if _is_dirfd_mount_crossing(parent_fd,entry_name):return False
   if pinned_dir_fd is not None:
    pst=os.fstat(pinned_dir_fd)
@@ -225,8 +225,8 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
    if expected_inv is not None and _snapshot_existing_dir_inventory(dfd)!=expected_inv:return False
    if not _empty_verified_dir(dfd,expected_id,""):return False
   finally:os.close(dfd)
-  st_fin=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
-  if stat.S_ISLNK(st_fin.st_mode)or(st_fin.st_dev,st_fin.st_ino)!=expected_id:return False
+  _b=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
+  if stat.S_ISLNK(_b.st_mode)or(_b.st_dev,_b.st_ino)!=expected_id:return False
   os.rmdir(entry_name,dir_fd=parent_fd);return True
  except OSError:return False
 class _SecretRefusedError(Exception):pass
@@ -444,11 +444,33 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
      swapped_st=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False);pub_st=os.stat(leaf_name,dir_fd=dest_parent_fd,follow_symlinks=False)
      swapped_is_orig=not stat.S_ISLNK(swapped_st.st_mode)and stat.S_ISDIR(swapped_st.st_mode)and(swapped_st.st_dev,swapped_st.st_ino)==orig_leaf_id
      pub_is_stage=not stat.S_ISLNK(pub_st.st_mode)and stat.S_ISDIR(pub_st.st_mode)and(pub_st.st_dev,pub_st.st_ino)==orig_stage_id
-     if not swapped_is_orig or not pub_is_stage:
-      if swapped_is_orig and not pub_is_stage:_linux_rename_exchange(stage_dir,leaf_name,dst_dir_fd=dest_parent_fd,src_dir_fd=stage_parent_fd)
+     pub_inv_ok=False
+     if pub_is_stage:
+      pub_chk_fd=_open_dir_nofollow(leaf_name,parent_fd=dest_parent_fd)
+      try:pub_inv_ok=(_snapshot_existing_dir_inventory(pub_chk_fd)==expected_staged_inv)
+      except OSError:pub_inv_ok=False
+      finally:os.close(pub_chk_fd)
+     if not swapped_is_orig or not pub_is_stage or not pub_inv_ok:
+      restored_orig=False
+      if swapped_is_orig:
+       rev_ok,_=_linux_rename_exchange(stage_dir,leaf_name,dst_dir_fd=dest_parent_fd,src_dir_fd=stage_parent_fd)
+       if rev_ok:
+        try:
+         chk_orig=os.stat(leaf_name,dir_fd=dest_parent_fd,follow_symlinks=False)
+         restored_orig=not stat.S_ISLNK(chk_orig.st_mode)and stat.S_ISDIR(chk_orig.st_mode)and(chk_orig.st_dev,chk_orig.st_ino)==orig_leaf_id
+        except OSError:restored_orig=False
+      if not restored_orig:
+       q_leaf=f".{leaf_name}.wb-quarantine-{os.getpid()}-{int(time.time()*1000000)}"
+       try:os.rename(leaf_name,q_leaf,src_dir_fd=dest_parent_fd,dst_dir_fd=stage_parent_fd)
+       except FileNotFoundError:pass
+       if swapped_is_orig:
+        try:
+         st_rem=os.stat(stage_leaf,dir_fd=stage_parent_fd,follow_symlinks=False)
+         if(st_rem.st_dev,st_rem.st_ino)==orig_leaf_id:os.rename(stage_leaf,leaf_name,src_dir_fd=stage_parent_fd,dst_dir_fd=dest_parent_fd)
+        except OSError:pass
       try:os.fsync(dest_parent_fd);os.fsync(stage_parent_fd)
       except OSError:pass
-      raise _ConcurrentMutationError(f"directory replaced concurrently at RENAME_EXCHANGE boundary; quarantined mismatched directory outside destination ({stage_dir} vs {dest_p})")
+      raise _ConcurrentMutationError(f"directory or staged contents mutated concurrently at RENAME_EXCHANGE boundary; quarantined outside destination ({stage_dir} vs {dest_p})")
      if pre_overwrite_inv is not None:
       post_exch_inv=_snapshot_existing_dir_inventory(displaced_dir_fd)
       if post_exch_inv!=pre_overwrite_inv:os.fsync(dest_parent_fd);os.fsync(stage_parent_fd);raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during staging; " f"displaced archive preserved for recovery at {stage_dir}")

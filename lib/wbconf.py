@@ -76,12 +76,12 @@ def load(path: Optional[str] = None) -> Dict[str, Any]:
 
 
 def trusted_vault_dir()->str:
- raw_v=str(DEFAULTS['vault_dir']);cfg_p=os.path.expanduser(CONFIG_PATH)
+ _b=str(DEFAULTS['vault_dir']);_c=os.path.expanduser(CONFIG_PATH)
  try:
-  with open(cfg_p,encoding='utf-8')as f:user=json.load(f)
-  if isinstance(user,dict)and isinstance(user.get('vault_dir'),str)and user['vault_dir'].strip():raw_v=user['vault_dir'].strip()
+  with open(_c,encoding='utf-8')as f:_a=json.load(f)
+  if isinstance(_a,dict)and isinstance(_a.get('vault_dir'),str)and _a['vault_dir'].strip():_b=_a['vault_dir'].strip()
  except(OSError,ValueError):pass
- return os.path.expanduser(raw_v)
+ return os.path.expanduser(_b)
 
 
 def state_root() -> str:
@@ -95,23 +95,23 @@ def state_dir(name: str) -> str:
 
 
 def validate_private_memory_dir(mem_dir:str|os.PathLike,cfg:Optional[Dict[str,Any]]=None)->str:
- raw_m=os.path.abspath(os.path.expanduser(os.fspath(mem_dir)));m_real=os.path.realpath(raw_m);loaded=cfg if cfg is not None else load();vault_roots={os.path.realpath(os.path.abspath(os.path.expanduser(str(loaded.get('vault_dir')or DEFAULTS['vault_dir'])))),os.path.realpath(os.path.abspath(trusted_vault_dir()))}
- for v_real in vault_roots:
+ _b=os.path.abspath(os.path.expanduser(os.fspath(mem_dir)));m_real=os.path.realpath(_b);_c=cfg if cfg is not None else load();_a={os.path.realpath(os.path.abspath(os.path.expanduser(str(_c.get('vault_dir')or DEFAULTS['vault_dir'])))),os.path.realpath(os.path.abspath(trusted_vault_dir()))}
+ for v_real in _a:
   if not v_real:continue
   if m_real==v_real or m_real.startswith(v_real+os.sep)or v_real.startswith(m_real+os.sep):raise ValueError(f'refused memory store {mem_dir!r} (-> {m_real}): overlaps synchronized vault {v_real} (memories must remain private and unsynced)')
- return raw_m
+ return _b
 
 
 def ensure_private_dir_0700(dir_path:str|os.PathLike,cfg:Optional[Dict[str,Any]]=None)->str:
- raw_d=validate_private_memory_dir(dir_path,cfg)
- if os.path.islink(raw_d):raise ValueError(f'refused symlinked private directory: {dir_path!r}')
- os.makedirs(raw_d,mode=448,exist_ok=True);st=os.lstat(raw_d)
- if os.path.islink(raw_d)or not stat.S_ISDIR(st.st_mode):raise ValueError(f'private path is not a regular directory: {dir_path!r}')
+ _a=validate_private_memory_dir(dir_path,cfg)
+ if os.path.islink(_a):raise ValueError(f'refused symlinked private directory: {dir_path!r}')
+ os.makedirs(_a,mode=448,exist_ok=True);st=os.lstat(_a)
+ if os.path.islink(_a)or not stat.S_ISDIR(st.st_mode):raise ValueError(f'private path is not a regular directory: {dir_path!r}')
  if hasattr(os,'getuid')and st.st_uid!=os.getuid():raise ValueError(f'private directory {dir_path!r} is not owned by current user')
  if st.st_mode&63!=0:
-  os.chmod(raw_d,448)
-  if os.lstat(raw_d).st_mode&63!=0:raise ValueError(f'failed tightening permissions on private directory {dir_path!r} to 0700')
- return raw_d
+  os.chmod(_a,448)
+  if os.lstat(_a).st_mode&63!=0:raise ValueError(f'failed tightening permissions on private directory {dir_path!r} to 0700')
+ return _a
 
 
 def memory_dir(cfg: Optional[Dict[str, Any]] = None) -> str:
@@ -216,48 +216,48 @@ _STREAM_TOKEN_PREFIXES = (
 
 def scan_stream_window_secrets(label:str,window:bytes,default_overlap:int=16384,max_token_bytes:int=65536)->Tuple[Optional[str],bytes]:
  if not window:return(None,b'')
- sec_err=scan_text_secrets(label,window.decode('latin-1'))
- if sec_err:return(sec_err,b'')
- wlen=len(window);earliest_tail_start=wlen;pos=0
+ _e=scan_text_secrets(label,window.decode('latin-1'))
+ if _e:return(_e,b'')
+ _b=len(window);_a=_b;pos=0
  while True:
   eyj=window.find(b'eyJ',pos)
   if eyj<0:break
-  end=eyj+3;limit=min(wlen,eyj+max_token_bytes+2)
-  while end<limit and window[end]in _STREAM_TOKEN_BYTES:end+=1
+  end=eyj+3;_g=min(_b,eyj+max_token_bytes+2)
+  while end<_g and window[end]in _STREAM_TOKEN_BYTES:end+=1
   if end-eyj>max_token_bytes and b'.' in window[eyj:end]:return(f'refused: oversized JWT-like bearer candidate (> {max_token_bytes} bytes) in {label}',b'')
-  if end==wlen:earliest_tail_start=min(earliest_tail_start,max(0,eyj-2));break
+  if end==_b:_a=min(_a,max(0,eyj-2));break
   pos=end+1
- t_idx=wlen;t_limit=max(0,wlen-(max_token_bytes+2))
- while t_idx>t_limit and window[t_idx-1]in _STREAM_TOKEN_BYTES:t_idx-=1
- if t_idx<wlen:
-  tail_tok=window[t_idx:]
-  if wlen-t_idx>max_token_bytes:
+ _c=_b;_f=max(0,_b-(max_token_bytes+2))
+ while _c>_f and window[_c-1]in _STREAM_TOKEN_BYTES:_c-=1
+ if _c<_b:
+  tail_tok=window[_c:]
+  if _b-_c>max_token_bytes:
    if b'eyJ' in tail_tok and b'.' in tail_tok:return(f'refused: oversized JWT-like bearer candidate (> {max_token_bytes} bytes) in {label}',b'')
    if any((tail_tok.startswith(pfx)for pfx in _STREAM_TOKEN_PREFIXES)):return(f'refused: oversized secret token candidate (> {max_token_bytes} bytes) in {label}',b'')
-  elif b'eyJ' in tail_tok or any((pfx in tail_tok for pfx in _STREAM_TOKEN_PREFIXES)):earliest_tail_start=min(earliest_tail_start,max(0,t_idx-2))
- if earliest_tail_start<wlen:keep_n=min(wlen,max(default_overlap,wlen-earliest_tail_start+64))
- else:keep_n=min(wlen,default_overlap)
- return(None,window[-keep_n:]if keep_n>0 else b'')
+  elif b'eyJ' in tail_tok or any((pfx in tail_tok for pfx in _STREAM_TOKEN_PREFIXES)):_a=min(_a,max(0,_c-2))
+ if _a<_b:_d=min(_b,max(default_overlap,_b-_a+64))
+ else:_d=min(_b,default_overlap)
+ return(None,window[-_d:]if _d>0 else b'')
 
 
 def is_orca_ide_binary(cand:str)->bool:
  if not cand or not os.path.isfile(cand)or(not os.access(cand,os.X_OK)):return False
- try:r=subprocess.run([cand,'--help'],capture_output=True,text=True,timeout=3);out_low=((r.stdout or '')+(r.stderr or '')).lower();return 'worktree' in out_low or 'agent-context' in out_low
+ try:r=subprocess.run([cand,'--help'],capture_output=True,text=True,timeout=3);_a=((r.stdout or '')+(r.stderr or '')).lower();return 'worktree' in _a or 'agent-context' in _a
  except(OSError,subprocess.SubprocessError):return False
 
 
 def orca_path_status(home_dir:Optional[Path|str]=None)->Dict[str,Any]:
- h=Path(home_dir)if home_dir is not None else Path(os.path.expanduser('~'));which_orca=shutil.which('orca');saw_non_ide=False;shadowed=False
- if which_orca:
-  if is_orca_ide_binary(which_orca):return{'cli':which_orca,'which_orca':which_orca,'path_ok':True,'shadowed':False,'saw_non_ide':False}
-  saw_non_ide=True;shadowed=True
- shim_cand=str(h/'.config'/'orca'/'linux-orca-cli-shim'/'orca')
- for cand in(shutil.which('orca-ide'),shim_cand):
-  if not cand or cand==which_orca:continue
-  if os.path.isfile(cand)and os.access(cand,os.X_OK):
-   if is_orca_ide_binary(cand):return{'cli':cand,'which_orca':which_orca,'path_ok':not shadowed,'shadowed':shadowed,'saw_non_ide':saw_non_ide}
-   saw_non_ide=True
- return{'cli':None,'which_orca':which_orca,'path_ok':False,'shadowed':shadowed,'saw_non_ide':saw_non_ide}
+ h=Path(home_dir)if home_dir is not None else Path(os.path.expanduser('~'));_a=shutil.which('orca');_b=False;_c=False
+ if _a:
+  if is_orca_ide_binary(_a):return{'cli':_a,'which_orca':_a,'path_ok':True,'shadowed':False,'saw_non_ide':False}
+  _b=True;_c=True
+ _d=str(h/'.config'/'orca'/'linux-orca-cli-shim'/'orca')
+ for _e in(shutil.which('orca-ide'),_d):
+  if not _e or _e==_a:continue
+  if os.path.isfile(_e)and os.access(_e,os.X_OK):
+   if is_orca_ide_binary(_e):return{'cli':_e,'which_orca':_a,'path_ok':not _c,'shadowed':_c,'saw_non_ide':_b}
+   _b=True
+ return{'cli':None,'which_orca':_a,'path_ok':False,'shadowed':_c,'saw_non_ide':_b}
 
 
 def find_orca_cli() -> Tuple[Optional[str], bool]:
@@ -448,56 +448,68 @@ def fsync_dir(dir_path:str|Path,strict:bool=False)->None:
 
 
 def write_all_bytes(fd:int,data:bytes)->None:
- view=memoryview(data);total=0;length=len(view)
- while total<length:
-  written=os.write(fd,view[total:])
-  if written<=0:raise OSError('short write (0 bytes written)')
-  total+=written
+ _d=memoryview(data);_b=0;_c=len(_d)
+ while _b<_c:
+  _a=os.write(fd,_d[_b:])
+  if _a<=0:raise OSError('short write (0 bytes written)')
+  _b+=_a
 
 
 def atomic_write_json(path:str|Path,data:Any,fsync_parent:bool=True) ->None:
  import tempfile as _tf
 
  p=os.fspath(path)
- parent=os.path.dirname(p)
- if parent:os.makedirs(parent,exist_ok=True)
- payload= (json.dumps(data,indent=2,sort_keys=True) +"\n").encode("utf-8")
- fd,tmp=_tf.mkstemp(prefix=f".{os.path.basename(p)}.",suffix=".tmp",dir=parent or ".")
+ _a=os.path.dirname(p)
+ if _a:os.makedirs(_a,exist_ok=True)
+ _b= (json.dumps(data,indent=2,sort_keys=True) +"\n").encode("utf-8")
+ fd,tmp=_tf.mkstemp(prefix=f".{os.path.basename(p)}.",suffix=".tmp",dir=_a or ".")
  try:
   try:
    os.fchmod(fd,0o600)
-   write_all_bytes(fd,payload)
+   write_all_bytes(fd,_b)
    os.fsync(fd)
   finally:os.close(fd)
   os.replace(tmp,p)
-  if fsync_parent and parent:fsync_dir(parent)
+  if fsync_parent and _a:fsync_dir(_a)
  finally:
   if os.path.lexists(tmp):os.unlink(tmp)
 
 
-_GIT_CONTEXT_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES")
+_GIT_CONTEXT_ENV_KEYS = (
+ "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_SUPER_PREFIX",
+ "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES",
+ "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_GLOBAL",
+ "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_LITERAL_PATHSPECS",
+ "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+)
+_GIT_CONTEXT_ENV_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+
+
+def scrub_git_context_env(env:Optional[Dict[str,str]]=None)->Dict[str,str]:
+ src=os.environ if env is None else env
+ return{k:v for k,v in src.items()if k not in _GIT_CONTEXT_ENV_KEYS and not k.startswith(_GIT_CONTEXT_ENV_PREFIXES)}
 
 
 def git_common_dir(repo_path:str|Path,timeout:float=5.0)->Optional[str]:
  rp=os.path.expanduser(str(repo_path))
  if not os.path.exists(rp):return None
- clean_env={k:v for k,v in os.environ.items()if k not in _GIT_CONTEXT_ENV_KEYS}
+ _a=scrub_git_context_env()
  try:
-  r=subprocess.run(['git','-C',rp,'rev-parse','--path-format=absolute','--git-common-dir'],capture_output=True,text=True,env=clean_env,timeout=timeout)
+  r=subprocess.run(['git','-C',rp,'rev-parse','--path-format=absolute','--git-common-dir'],capture_output=True,text=True,env=_a,timeout=timeout)
   if r.returncode==0 and r.stdout.strip():return os.path.realpath(r.stdout.strip())
-  r2=subprocess.run(['git','-C',rp,'rev-parse','--git-common-dir'],capture_output=True,text=True,env=clean_env,timeout=timeout)
-  if r2.returncode==0 and r2.stdout.strip():raw=r2.stdout.strip();joined=raw if os.path.isabs(raw)else os.path.join(rp,raw);return os.path.realpath(joined)
+  r2=subprocess.run(['git','-C',rp,'rev-parse','--git-common-dir'],capture_output=True,text=True,env=_a,timeout=timeout)
+  if r2.returncode==0 and r2.stdout.strip():raw=r2.stdout.strip();_b=raw if os.path.isabs(raw)else os.path.join(rp,raw);return os.path.realpath(_b)
  except(OSError,subprocess.SubprocessError):pass
  return None
 
 
 def code_review_marker_path(common_dir:str,tree_oid:str,kind:str='code')->str:
- real_common=os.path.realpath(common_dir);digest=hashlib.sha256(f'{real_common}\x00{tree_oid}\x00{kind}'.encode('utf-8')).hexdigest();trees_dir=os.path.join(state_dir('cross-review'),'trees');os.makedirs(trees_dir,exist_ok=True);return os.path.join(trees_dir, f'{digest}.json')
+ real_common=os.path.realpath(common_dir);digest=hashlib.sha256(f'{real_common}\x00{tree_oid}\x00{kind}'.encode('utf-8')).hexdigest();_a=os.path.join(state_dir('cross-review'),'trees');os.makedirs(_a,exist_ok=True);return os.path.join(_a, f'{digest}.json')
 
 
 def write_code_review_marker(common_dir:str,tree_oid:str,target_commit_oid:str,base_oid:str,kind:str,verdict:str,authorizes_push:bool,has_blockers:bool,reviewer:str,round_num:int,now:Optional[float]=None)->Optional[str]:
  if not common_dir or not tree_oid or kind!='code':return None
- real_common=os.path.realpath(common_dir);marker=code_review_marker_path(real_common,tree_oid,kind='code');payload={'ts':now if now is not None else time.time(),'git_common_dir':real_common,'target_tree_oid':tree_oid,'target_commit_oid':target_commit_oid,'base_oid':base_oid,'kind':kind,'verdict':verdict,'authorizes_push':bool(authorizes_push),'has_blockers':bool(has_blockers),'reviewer':reviewer,'round':int(round_num)};atomic_write_json(marker,payload);return marker
+ _a=os.path.realpath(common_dir);_b=code_review_marker_path(_a,tree_oid,kind='code');_c={'ts':now if now is not None else time.time(),'git_common_dir':_a,'target_tree_oid':tree_oid,'target_commit_oid':target_commit_oid,'base_oid':base_oid,'kind':kind,'verdict':verdict,'authorizes_push':bool(authorizes_push),'has_blockers':bool(has_blockers),'reviewer':reviewer,'round':int(round_num)};atomic_write_json(_b,_c);return _b
 
 
 def load_authorizing_code_review(
@@ -514,7 +526,7 @@ def load_authorizing_code_review(
  else:common=git_common_dir(raw)
  if not common:return None
  ttl=float(ttl_minutes if ttl_minutes is not None else(load().get("review_ttl_minutes")or 45.0))
- now_s=now if now is not None else time.time()
+ _b=now if now is not None else time.time()
  path=os.path.join(
   state_root(),
   "cross-review",
@@ -523,17 +535,17 @@ def load_authorizing_code_review(
  )
  if not os.path.isfile(path):return None
  try:
-  with open(path,encoding="utf-8")as f:data=json.load(f)
+  with open(path,encoding="utf-8")as f:_a=json.load(f)
  except(OSError,ValueError):return None
- if not isinstance(data,dict):return None
- if data.get("git_common_dir") !=common or data.get("target_tree_oid") !=tree_oid:return None
- if data.get("kind") !="code" or data.get("authorizes_push")is not True:return None
- if data.get("has_blockers")is True or data.get("verdict")not in("ok","adjudicated_ok"):return None
- if target_commit_oid and str(data.get("target_commit_oid")or "") !=target_commit_oid:return None
- if base_oid and str(data.get("base_oid")or "") !=base_oid:return None
- ts=float(data.get("ts")or 0.0)
- if not(0.0<= (now_s-ts) <=ttl*60.0):return None
- return data
+ if not isinstance(_a,dict):return None
+ if _a.get("git_common_dir") !=common or _a.get("target_tree_oid") !=tree_oid:return None
+ if _a.get("kind") !="code" or _a.get("authorizes_push")is not True:return None
+ if _a.get("has_blockers")is True or _a.get("verdict")not in("ok","adjudicated_ok"):return None
+ if target_commit_oid and str(_a.get("target_commit_oid")or "") !=target_commit_oid:return None
+ if base_oid and str(_a.get("base_oid")or "") !=base_oid:return None
+ ts=float(_a.get("ts")or 0.0)
+ if not(0.0<= (_b-ts) <=ttl*60.0):return None
+ return _a
 
 
 def has_authorizing_code_review(repo_or_common_dir:str|Path,tree_oid:str,ttl_minutes:Optional[float]=None,now:Optional[float]=None,base_oid:Optional[str]=None,target_commit_oid:Optional[str]=None)->bool:
@@ -582,18 +594,18 @@ def _hold_quota_lock() ->Iterator[None]:
 
 
 def parse_quota_cooldown_seconds(detail:str,now:Optional[float]=None)->float:
- text=detail or '';now_s=now if now is not None else time.time()
- for m in _DURATION_RESET_RX.finditer(text):
+ _e=detail or '';_f=now if now is not None else time.time()
+ for m in _DURATION_RESET_RX.finditer(_e):
   gd=m.groupdict()
   if any((gd.get(k)for k in('d','h','m','s'))):
-   secs=float(gd['d']or 0)*86400.0+float(gd['h']or 0)*3600.0+float(gd['m']or 0)*60.0+float(gd['s']or 0)
-   if secs>0:return max(MIN_QUOTA_COOLDOWN_S,min(MAX_QUOTA_COOLDOWN_S,secs))
- m_iso=_UTC_ISO_RX.search(text)
- if m_iso:
-  raw_iso=m_iso.group(1)
+   _a=float(gd['d']or 0)*86400.0+float(gd['h']or 0)*3600.0+float(gd['m']or 0)*60.0+float(gd['s']or 0)
+   if _a>0:return max(MIN_QUOTA_COOLDOWN_S,min(MAX_QUOTA_COOLDOWN_S,_a))
+ _c=_UTC_ISO_RX.search(_e)
+ if _c:
+  _b=_c.group(1)
   try:
-   parsed=dt.datetime.fromisoformat(raw_iso.replace('Z','+00:00'));secs=parsed.timestamp()-now_s
-   if secs>0:return max(MIN_QUOTA_COOLDOWN_S,min(MAX_QUOTA_COOLDOWN_S,secs))
+   _d=dt.datetime.fromisoformat(_b.replace('Z','+00:00'));_a=_d.timestamp()-_f
+   if _a>0:return max(MIN_QUOTA_COOLDOWN_S,min(MAX_QUOTA_COOLDOWN_S,_a))
   except ValueError:pass
  return DEFAULT_QUOTA_COOLDOWN_S
 
@@ -606,39 +618,39 @@ def format_duration_short(seconds:float) ->str:
 
 
 def load_active_quota_cooldowns(now:Optional[float] =None) ->Dict[str,Dict[str,Any]]:
- now_s=now if now is not None else time.time()
+ _b=now if now is not None else time.time()
  path=quota_cooldowns_path()
  if not os.path.isfile(path):return{}
  try:
   with open(path,encoding="utf-8")as f:doc=json.load(f)
  except(OSError,ValueError):return{}
- pools=doc.get("pools")if isinstance(doc,dict)and isinstance(doc.get("pools"),dict)else doc
- if not isinstance(pools,dict):return{}
+ _a=doc.get("pools")if isinstance(doc,dict)and isinstance(doc.get("pools"),dict)else doc
+ if not isinstance(_a,dict):return{}
  active:Dict[str,Dict[str,Any]] = {}
- for key,val in pools.items():
+ for key,val in _a.items():
   if not isinstance(key,str)or not isinstance(val,dict):continue
   try:exp=float(val.get("expires_at")or 0.0)
   except(TypeError,ValueError):continue
-  if exp>now_s:active[key] =dict(val)
+  if exp>_b:active[key] =dict(val)
  return active
 
 
 def update_quota_cooldowns(updates:Dict[str,Optional[Dict[str,Any]]],now:Optional[float]=None)->Dict[str,Dict[str,Any]]:
- now_s=now if now is not None else time.time();path=quota_cooldowns_path()
+ _d=now if now is not None else time.time();path=quota_cooldowns_path()
  with _hold_quota_lock():
   pools:Dict[str,Dict[str,Any]]={}
   if os.path.isfile(path):
    try:
     with open(path,encoding='utf-8')as f:doc=json.load(f)
-    raw_pools=doc.get('pools')if isinstance(doc,dict)and isinstance(doc.get('pools'),dict)else doc
-    if isinstance(raw_pools,dict):
-     for k,v in raw_pools.items():
+    _a=doc.get('pools')if isinstance(doc,dict)and isinstance(doc.get('pools'),dict)else doc
+    if isinstance(_a,dict):
+     for k,v in _a.items():
       if isinstance(k,str)and isinstance(v,dict):
        try:
-        if float(v.get('expires_at')or 0.0)>now_s:pools[k]=dict(v)
+        if float(v.get('expires_at')or 0.0)>_d:pools[k]=dict(v)
        except(TypeError,ValueError):continue
    except(OSError,ValueError):pools={}
-  for pool_key,entry in updates.items():
-   if entry is None:pools.pop(pool_key,None)
-   else:pools[pool_key]=dict(entry)
+  for _b,_c in updates.items():
+   if _c is None:pools.pop(_b,None)
+   else:pools[_b]=dict(_c)
   atomic_write_json(path,{'pools':pools},fsync_parent=True);return pools

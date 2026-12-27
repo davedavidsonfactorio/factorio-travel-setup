@@ -85,20 +85,20 @@ def _tokenize_posix_shell(cmd:str) ->Dict[str,Any]:
  _flush_word();return{'tokens':tokens,'parse_error':parse_error,'has_cmd_subst':has_cmd_subst}
 
 def _analyze_gh_create_command(cmd:str) ->Dict[str,Any]:
- lex=_tokenize_posix_shell(cmd);tokens:List[Tuple[str,str,bool,bool]] =lex['tokens'];has_redirection=any((k=='REDIR' for k,_t,_qv,_uv in tokens));has_operator=any((k=='OP' and t!='\n' for k,t,_qv,_uv in tokens));segments:List[List[Tuple[str,bool,bool]]] = [];cur_seg:List[Tuple[str,bool,bool]] = [];skip_redir_target=False
- for kind,text,qvar,uvar in tokens:
-  if kind=='REDIR':skip_redir_target=True;continue
+ lex=_tokenize_posix_shell(cmd);tokens:List[Tuple[str,str,bool,bool]] =lex['tokens'];_v=any((k=='REDIR' for k,_t,_qv,_uv in tokens));_l=any((k=='OP' and t!='\n' for k,t,_qv,_uv in tokens));segments:List[List[Tuple[str,bool,bool]]] = [];cur_seg:List[Tuple[str,bool,bool]] = [];_e=False
+ for kind,ag,_w,_z in tokens:
+  if kind=='REDIR':_e=True;continue
   if kind=='OP':
-   skip_redir_target=False
+   _e=False
    if cur_seg:segments.append(cur_seg);cur_seg= []
-   if text in('(',')'):has_operator=True
+   if ag in('(',')'):_l=True
   elif kind=='WORD':
-   if skip_redir_target:skip_redir_target=False;continue
-   cur_seg.append((text,qvar,uvar))
+   if _e:_e=False;continue
+   cur_seg.append((ag,_w,_z))
  if cur_seg:segments.append(cur_seg)
  all_words:List[Tuple[str,bool,bool]] = [(txt,qv,uv)for kind,txt,qv,uv in tokens if kind=='WORD']
- if any((txt in('{','}','!')for txt,_qv,_uv in all_words)):has_operator=True
- gated_segments:List[Dict[str,Any]] = [];nested_shell_gated=False;wrapped_gated=False;dynamic_gh_subcmd=False
+ if any((txt in('{','}','!')for txt,_qv,_uv in all_words)):_l=True
+ gated_segments:List[Dict[str,Any]] = [];_f=False;_j=False;_g=False
 
  def _tokens_contain_gh_create(word_items:List[Tuple[str,bool,bool]],check_embedded:bool=True) ->bool:
   seen_gh=False;sub_topic='';skip_global_val=False
@@ -128,151 +128,151 @@ def _analyze_gh_create_command(cmd:str) ->Dict[str,Any]:
    if wtxt=='create':return True
    seen_gh=False
   return False
- any_token_gh_create=any((_tokens_contain_gh_create(seg,check_embedded=False)for seg in segments))
+ _q=any((_tokens_contain_gh_create(seg,check_embedded=False)for seg in segments))
  for seg in segments:
-  env_map:Dict[str,str] = {};env_vars_used=False;idx=0
+  env_map:Dict[str,str] = {};_r=False;idx=0
   while idx<len(seg):
-   m_env=ENV_ASSIGN_RX.match(seg[idx][0])
-   if not m_env:break
-   env_map[m_env.group(1)] =m_env.group(2)
-   if seg[idx][1]or seg[idx][2]:env_vars_used=True
+   aa=ENV_ASSIGN_RX.match(seg[idx][0])
+   if not aa:break
+   env_map[aa.group(1)] =aa.group(2)
+   if seg[idx][1]or seg[idx][2]:_r=True
    idx+=1
-  words=seg[idx:]
-  if not words:continue
-  if os.path.basename(words[0][0])in EXEC_WRAPPERS:
-   if _tokens_contain_gh_create(words[1:]):wrapped_gated=True
+  _b=seg[idx:]
+  if not _b:continue
+  if os.path.basename(_b[0][0])in EXEC_WRAPPERS:
+   if _tokens_contain_gh_create(_b[1:]):_j=True
    continue
-  exe_base=os.path.basename(words[0][0])
-  if exe_base in NESTED_SHELLS:
-   for arg_txt,_qv,_uv in words[1:]:
-    unquoted_probe=re.sub('[\'"\\\\]','',arg_txt)
-    if EMBEDDED_GH_CREATE_RX.search(arg_txt)or EMBEDDED_GH_CREATE_RX.search(unquoted_probe)or EMBEDDED_DYNAMIC_GH_RX.search(unquoted_probe):nested_shell_gated=True
+  _x=os.path.basename(_b[0][0])
+  if _x in NESTED_SHELLS:
+   for _y,_qv,_uv in _b[1:]:
+    _m=re.sub('[\'"\\\\]','',_y)
+    if EMBEDDED_GH_CREATE_RX.search(_y)or EMBEDDED_GH_CREATE_RX.search(_m)or EMBEDDED_DYNAMIC_GH_RX.search(_m):_f=True
    continue
-  if exe_base!='gh':continue
-  repo_override='';has_head_flag=False;base_ref='';flag_has_var=bool(words[0][1]or words[0][2]);sub_topic='';sub_topic_var=False;sub_action='';sub_action_var=False;i=1
-  while i<len(words):
-   w,qvar,uvar=words[i];any_var=qvar or uvar
+  if _x!='gh':continue
+  _c='';_k=False;_n='';_a=bool(_b[0][1]or _b[0][2]);sub_topic='';_s=False;_u='';_o=False;i=1
+  while i<len(_b):
+   w,_w,_z=_b[i];_h=_w or _z
    if not sub_topic:
     if w in GH_GLOBAL_VALUE_FLAGS:
-     if w in('-R','--repo'):repo_override=words[i+1][0]if i+1<len(words)else '<missing>'
+     if w in('-R','--repo'):_c=_b[i+1][0]if i+1<len(_b)else '<missing>'
      i+=2;continue
-    if w.startswith('--repo='):repo_override=w.split('=',1)[1]or '<empty>';i+=1;continue
-    if w.startswith('-R')and len(w) >2:repo_override=w[2:];i+=1;continue
+    if w.startswith('--repo='):_c=w.split('=',1)[1]or '<empty>';i+=1;continue
+    if w.startswith('-R')and len(w) >2:_c=w[2:];i+=1;continue
     if w.startswith('--hostname='):i+=1;continue
     if w.startswith('-'):
-     if any_var:flag_has_var=True
+     if _h:_a=True
      i+=1;continue
     sub_topic=w
-    if any_var:sub_topic_var=True;flag_has_var=True
+    if _h:_s=True;_a=True
     i+=1;continue
-   if not sub_action:
+   if not _u:
     if w in GH_GLOBAL_VALUE_FLAGS:
-     if any_var:flag_has_var=True
-     if i+1<len(words):
-      if words[i+1][1]or words[i+1][2]:flag_has_var=True
-      if w in('-R','--repo'):repo_override=words[i+1][0]
-     elif w in('-R','--repo'):repo_override='<missing>'
+     if _h:_a=True
+     if i+1<len(_b):
+      if _b[i+1][1]or _b[i+1][2]:_a=True
+      if w in('-R','--repo'):_c=_b[i+1][0]
+     elif w in('-R','--repo'):_c='<missing>'
      i+=2;continue
     if w.startswith('--repo='):
-     if any_var:flag_has_var=True
-     repo_override=w.split('=',1)[1]or '<empty>';i+=1;continue
+     if _h:_a=True
+     _c=w.split('=',1)[1]or '<empty>';i+=1;continue
     if w.startswith('-R')and len(w) >2:
-     if any_var:flag_has_var=True
-     repo_override=w[2:];i+=1;continue
+     if _h:_a=True
+     _c=w[2:];i+=1;continue
     if w.startswith('--hostname='):
-     if any_var:flag_has_var=True
+     if _h:_a=True
      i+=1;continue
     if w.startswith('-'):
-     if any_var:flag_has_var=True
+     if _h:_a=True
      i+=1;continue
-    sub_action=w
-    if any_var:sub_action_var=True;flag_has_var=True
+    _u=w
+    if _h:_o=True;_a=True
     i+=1;continue
    if w.startswith('-')and(not w.startswith('--'))and(len(w) >1):
-    if uvar:flag_has_var=True
-    consumed_next=False
-    for c_idx in range(1,len(w)):
-     ch=w[c_idx];rem=w[c_idx+1:]
+    if _z:_a=True
+    _d=False
+    for ac in range(1,len(w)):
+     ch=w[ac];rem=w[ac+1:]
      if ch in('d','f','w'):
-      if qvar:flag_has_var=True
+      if _w:_a=True
       continue
      if ch in('t','b'):
       if not rem:
-       consumed_next=True
-       if i+1<len(words):
-        if words[i+1][2]:flag_has_var=True
-       else:flag_has_var=True
+       _d=True
+       if i+1<len(_b):
+        if _b[i+1][2]:_a=True
+       else:_a=True
       break
      if ch=='H':
-      has_head_flag=True
-      if qvar:flag_has_var=True
+      _k=True
+      if _w:_a=True
       if not rem:
-       consumed_next=True
-       if i+1>=len(words)or words[i+1][1]or words[i+1][2]:flag_has_var=True
+       _d=True
+       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
       break
      if ch=='R':
-      if qvar:flag_has_var=True
-      if rem:repo_override=rem
+      if _w:_a=True
+      if rem:_c=rem
       else:
-       consumed_next=True;repo_override=words[i+1][0]if i+1<len(words)else '<missing>'
-       if i+1>=len(words)or words[i+1][1]or words[i+1][2]:flag_has_var=True
+       _d=True;_c=_b[i+1][0]if i+1<len(_b)else '<missing>'
+       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
       break
      if ch=='B':
-      if qvar:flag_has_var=True
-      if rem:base_ref=rem
+      if _w:_a=True
+      if rem:_n=rem
       else:
-       consumed_next=True
-       if i+1<len(words):
-        base_ref=words[i+1][0]
-        if words[i+1][1]or words[i+1][2]:flag_has_var=True
-       else:flag_has_var=True
+       _d=True
+       if i+1<len(_b):
+        _n=_b[i+1][0]
+        if _b[i+1][1]or _b[i+1][2]:_a=True
+       else:_a=True
       break
      if ch in('F','T','a','m','l','p','r'):
-      if qvar:flag_has_var=True
+      if _w:_a=True
       if not rem:
-       consumed_next=True
-       if i+1>=len(words)or words[i+1][1]or words[i+1][2]:flag_has_var=True
+       _d=True
+       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
       break
-     flag_has_var=True;break
-    i+=2 if consumed_next else 1;continue
+     _a=True;break
+    i+=2 if _d else 1;continue
    if w=='--':
-    for rem_w,rem_qv,rem_uv in words[i+1:]:
-     if rem_qv or rem_uv or '$' in rem_w:flag_has_var=True
+    for ah,ad,ae in _b[i+1:]:
+     if ad or ae or '$' in ah:_a=True
     break
    if w in('--title','--body'):
-    if any_var:flag_has_var=True
-    if i+1<len(words):
-     _val_txt,_val_qvar,val_uvar=words[i+1]
-     if val_uvar:flag_has_var=True
-    else:flag_has_var=True
+    if _h:_a=True
+    if i+1<len(_b):
+     ai,af,ab=_b[i+1]
+     if ab:_a=True
+    else:_a=True
     i+=2;continue
    if w.startswith(('--title=','--body=')):
-    if uvar:flag_has_var=True
+    if _z:_a=True
     i+=1;continue
-   if any_var:flag_has_var=True
+   if _h:_a=True
    if w=='--repo':
-    repo_override=words[i+1][0]if i+1<len(words)else '<missing>'
-    if i+1>=len(words)or words[i+1][1]or words[i+1][2]:flag_has_var=True
+    _c=_b[i+1][0]if i+1<len(_b)else '<missing>'
+    if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
     i+=2;continue
-   if w.startswith('--repo='):repo_override=w.split('=',1)[1]or '<empty>';i+=1;continue
-   if w=='--head' or w.startswith('--head='):has_head_flag=True;i+=2 if w=='--head' else 1;continue
+   if w.startswith('--repo='):_c=w.split('=',1)[1]or '<empty>';i+=1;continue
+   if w=='--head' or w.startswith('--head='):_k=True;i+=2 if w=='--head' else 1;continue
    if w=='--base':
-    if i+1<len(words):
-     base_ref=words[i+1][0]
-     if words[i+1][1]or words[i+1][2]:flag_has_var=True
-    else:flag_has_var=True
+    if i+1<len(_b):
+     _n=_b[i+1][0]
+     if _b[i+1][1]or _b[i+1][2]:_a=True
+    else:_a=True
     i+=2;continue
-   if w.startswith('--base='):base_ref=w.split('=',1)[1];i+=1;continue
+   if w.startswith('--base='):_n=w.split('=',1)[1];i+=1;continue
    if w in('--assignee','--body-file','--label','--milestone','--project','--recover','--reviewer','--template','--hostname'):
-    if i+1>=len(words)or words[i+1][1]or words[i+1][2]:flag_has_var=True
+    if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
     i+=2;continue
    if w.startswith(('--assignee=','--body-file=','--label=','--milestone=','--project=','--recover=','--reviewer=','--template=','--hostname=')):i+=1;continue
    if w in('--draft','--fill','--fill-first','--fill-verbose','--no-maintainer-edit','--web','--dry-run'):i+=1;continue
-   if w.startswith('--'):flag_has_var=True;i+=1;continue
+   if w.startswith('--'):_a=True;i+=1;continue
    i+=1
-  if sub_topic_var or(sub_topic in('pr','issue')and sub_action_var):dynamic_gh_subcmd=True
-  if sub_topic in('pr','issue')and sub_action=='create':gated_segments.append({'topic':sub_topic,'env_map':env_map,'env_vars_used':env_vars_used,'wrapped':False,'repo_override':repo_override,'has_head_flag':has_head_flag,'base_ref':base_ref,'flag_has_var':flag_has_var})
- raw_suspicious=bool((lex['parse_error']or lex['has_cmd_subst'])and EMBEDDED_GH_CREATE_RX.search(re.sub('[\'"\\\\]','',cmd)));ambiguous_gh_syntax=bool(any_token_gh_create and len(gated_segments) !=1);return{'gated':bool(gated_segments)or dynamic_gh_subcmd or ambiguous_gh_syntax or wrapped_gated or nested_shell_gated or raw_suspicious,'dynamic_gh_subcmd':dynamic_gh_subcmd,'ambiguous_gh_syntax':ambiguous_gh_syntax,'wrapped_gated':wrapped_gated,'nested_shell_gated':nested_shell_gated,'raw_suspicious':raw_suspicious,'parse_error':lex['parse_error'],'has_cmd_subst':lex['has_cmd_subst'],'has_redirection':has_redirection,'has_operator':has_operator,'total_segments':len(segments),'gated_segments':gated_segments}
+  if _s or(sub_topic in('pr','issue')and _o):_g=True
+  if sub_topic in('pr','issue')and _u=='create':gated_segments.append({'topic':sub_topic,'env_map':env_map,'env_vars_used':_r,'wrapped':False,'repo_override':_c,'has_head_flag':_k,'base_ref':_n,'flag_has_var':_a})
+ _p=bool((lex['parse_error']or lex['has_cmd_subst'])and EMBEDDED_GH_CREATE_RX.search(re.sub('[\'"\\\\]','',cmd)));_i=bool(_q and len(gated_segments) !=1);return{'gated':bool(gated_segments)or _g or _i or _j or _f or _p,'dynamic_gh_subcmd':_g,'ambiguous_gh_syntax':_i,'wrapped_gated':_j,'nested_shell_gated':_f,'raw_suspicious':_p,'parse_error':lex['parse_error'],'has_cmd_subst':lex['has_cmd_subst'],'has_redirection':_v,'has_operator':_l,'total_segments':len(segments),'gated_segments':gated_segments}
 
 def has_fresh_review(session_id: str, ttl_minutes: float) -> bool:
  state = wbconf.state_dir('cross-review');now = time.time();max_age = ttl_minutes * 60.0;sid = re.sub('[^A-Za-z0-9_-]', '', session_id or '')[:64];candidates = [f'{sid}.json'] if sid and sid != 'latest' else []
@@ -286,6 +286,9 @@ def has_fresh_review(session_id: str, ttl_minutes: float) -> bool:
   except (OSError, ValueError, TypeError):
    continue
  return False
+
+_PR_GATE_BUDGET_S = 5.0
+_MONOTONIC = time.monotonic
 
 def handle(event):
  if event.get('tool') !='shell':return None
@@ -306,15 +309,15 @@ def handle(event):
  if is_pr and(not cwd):return{'decision':'deny','reason':'Hook event did not provide a trusted working directory (`cwd`); cannot verify PR review coverage.'}
  if cwd and is_pr:
   if not os.path.isdir(cwd):return{'decision':'deny','reason':f'Working directory {cwd!r} does not exist; cannot verify PR review coverage.'}
-  common_dir=wbconf.git_common_dir(cwd)
-  if not common_dir:return{'decision':'deny','reason':f'Working directory {cwd!r} is not a Git repository; cannot verify PR review coverage.'}
-  git_env=dict(os.environ,GIT_NO_REPLACE_OBJECTS='1')
-  for k in wbconf._GIT_CONTEXT_ENV_KEYS:git_env.pop(k,None)
-  rem_deadline=time.monotonic()+5.0
+  rem_deadline=_MONOTONIC()+float(_PR_GATE_BUDGET_S)
   def _rem_to(cap:float=2.0)->float:
-   rem_s=rem_deadline-time.monotonic()
+   rem_s=rem_deadline-_MONOTONIC()
    if rem_s<=0:raise subprocess.TimeoutExpired('git',0)
    return min(cap,rem_s)
+  try:common_dir=wbconf.git_common_dir(cwd,timeout=_rem_to(2.0))
+  except subprocess.TimeoutExpired:return{'decision':'deny','reason':f"Timed out resolving Git repository metadata in {cwd!r} (PR gate budget); verify repository state or use `REVIEW_SKIP='<reason>'`."}
+  if not common_dir:return{'decision':'deny','reason':f'Working directory {cwd!r} is not a Git repository; cannot verify PR review coverage.'}
+  git_env=wbconf.scrub_git_context_env();git_env['GIT_NO_REPLACE_OBJECTS']='1'
   try:
    hr=subprocess.run(['git','--no-replace-objects','-C',cwd,'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));head_oid=hr.stdout.strip()if hr.returncode==0 else ''
   except(OSError,subprocess.SubprocessError):head_oid=''
@@ -340,7 +343,7 @@ def handle(event):
   elif len(remotes) ==1:base_remote=remotes[0]
   cur_br=''
   try:
-   cbr=subprocess.run(['git','--no-replace-objects','-C',cwd,'symbolic-ref','--quiet','--short','HEAD'],capture_output=True,text=True,env=git_env,timeout=2.0);cur_br=cbr.stdout.strip()if cbr.returncode==0 else ''
+   cbr=subprocess.run(['git','--no-replace-objects','-C',cwd,'symbolic-ref','--quiet','--short','HEAD'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));cur_br=cbr.stdout.strip()if cbr.returncode==0 else ''
   except(OSError,subprocess.SubprocessError):cur_br=''
   if not cur_br:return{'decision':'deny','reason':'Cannot verify remote PR head from a detached HEAD checkout; switch to your reviewed branch before running `gh pr create`.'}
 
@@ -402,7 +405,7 @@ def handle(event):
    gh_mb=''
    if cur_br:
     try:
-     mb_cfg=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get',f'branch.{cur_br}.gh-merge-base'],capture_output=True,text=True,env=git_env,timeout=2.0);gh_mb=mb_cfg.stdout.strip()if mb_cfg.returncode==0 else ''
+     mb_cfg=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get',f'branch.{cur_br}.gh-merge-base'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));gh_mb=mb_cfg.stdout.strip()if mb_cfg.returncode==0 else ''
     except(OSError,subprocess.SubprocessError):gh_mb=''
    if gh_mb:bshort=gh_mb[len('refs/heads/'):]if gh_mb.startswith('refs/heads/')else gh_mb;resolved_base_ref=f'{rem_prefix}{bshort}'
    else:
@@ -419,7 +422,7 @@ def handle(event):
     if live_def_br:
      live_cand=f'{rem_prefix}{live_def_br}';local_ohead=''
      try:
-      ohead=subprocess.run(['git','--no-replace-objects','-C',cwd,'symbolic-ref','--quiet',f'{rem_prefix}HEAD'],capture_output=True,text=True,env=git_env,timeout=2.0)
+      ohead=subprocess.run(['git','--no-replace-objects','-C',cwd,'symbolic-ref','--quiet',f'{rem_prefix}HEAD'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0))
       if ohead.returncode==0 and ohead.stdout.strip().startswith(rem_prefix):local_ohead=ohead.stdout.strip()
      except(OSError,subprocess.SubprocessError):local_ohead=''
      if local_ohead:
@@ -427,7 +430,7 @@ def handle(event):
       resolved_base_ref=live_cand
      else:
       try:
-       fer=subprocess.run(['git','--no-replace-objects','-C',cwd,'for-each-ref','--format=%(refname)',f'refs/remotes/{base_remote}'],capture_output=True,text=True,env=git_env,timeout=2.0);rem_refs= {ln.strip()for ln in fer.stdout.splitlines()if ln.strip()}if fer.returncode==0 else set()
+       fer=subprocess.run(['git','--no-replace-objects','-C',cwd,'for-each-ref','--format=%(refname)',f'refs/remotes/{base_remote}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));rem_refs= {ln.strip()for ln in fer.stdout.splitlines()if ln.strip()}if fer.returncode==0 else set()
       except(OSError,subprocess.SubprocessError):rem_refs=set()
       trunks= [r for r in(f'{rem_prefix}main',f'{rem_prefix}master',f'{rem_prefix}develop',f'{rem_prefix}trunk')if r in rem_refs]
       if len(trunks) ==1 and trunks[0] ==live_cand and(trunks[0]in(f'{rem_prefix}main',f'{rem_prefix}master')):resolved_base_ref=live_cand
@@ -451,12 +454,13 @@ def handle(event):
     if ref_lb==f'refs/heads/{base_br_short}':live_base_oid=oid_lb.strip();break
    if not live_base_oid:return{'decision':'deny','reason':f'Remote PR base branch `{base_remote}/{base_br_short}` does not exist on {base_remote!r}; pass an existing `--base <branch>`.'}
    try:
-    br=subprocess.run(['git','--no-replace-objects','-C',cwd,'rev-parse','--verify','--quiet',f'{resolved_base_ref}^{{commit}}'],capture_output=True,text=True,env=git_env,timeout=2.0);local_track_oid=br.stdout.strip()if br.returncode==0 else ''
+    br=subprocess.run(['git','--no-replace-objects','-C',cwd,'rev-parse','--verify','--quiet',f'{resolved_base_ref}^{{commit}}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));local_track_oid=br.stdout.strip()if br.returncode==0 else ''
     if not local_track_oid or local_track_oid!=live_base_oid:return{'decision':'deny','reason':f"Local tracking ref `{resolved_base_ref}` ({(local_track_oid or 'missing')[:12]}) is out of sync with live remote `{base_remote}/{base_br_short}` ({live_base_oid[:12]}). Run `git fetch {base_remote}` and re-verify `cross-review --kind code` against `{base_remote}/{base_br_short}...HEAD`."}
-    mbr=subprocess.run(['git','--no-replace-objects','-C',cwd,'merge-base',live_base_oid,head_oid],capture_output=True,text=True,env=git_env,timeout=2.0)
+    mbr=subprocess.run(['git','--no-replace-objects','-C',cwd,'merge-base',live_base_oid,head_oid],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0))
     if mbr.returncode==0 and mbr.stdout.strip():base_oid=mbr.stdout.strip()
    except(OSError,subprocess.SubprocessError):pass
-  tree_oid=wbverify.resolve_tree_oid(cwd,head_oid or 'HEAD',timeout=2.0)if head_oid else None
+  try:tree_oid=wbverify.resolve_tree_oid(cwd,head_oid or 'HEAD',timeout=_rem_to(2.0))if head_oid else None
+  except subprocess.TimeoutExpired:tree_oid=None
   if tree_oid and head_oid and base_oid and(base_oid!=head_oid)and wbconf.has_authorizing_code_review(common_dir,tree_oid,ttl_minutes=ttl,base_oid=base_oid,target_commit_oid=head_oid):return None
   suggest_base=resolved_base_ref[len('refs/remotes/'):]if resolved_base_ref.startswith('refs/remotes/')else resolved_base_ref or f'{base_remote}/main';return{'decision':'deny','reason':f"No authorizing `cross-review --kind code` marker covers HEAD ({(head_oid or '?')[:12]}) from merge-base ({(base_oid or '?')[:12]}) within {int(ttl)} minutes. Run `cross-review --kind code --goal '...' --repo . --diff {suggest_base}...HEAD` (Verdict: OK or Round-2 0-Blocker pass), or prefix with `REVIEW_SKIP='<reason>'`."}
  sid=event.get('session_id')or ''

@@ -3520,10 +3520,92 @@ def test_fast_r44_review_gate_get_url_shared_deadline(tmp_path:Path):
  _a=tp/'pr44';_g(real_git,tp,e,'init','-q','-b','main',str(_a));_setup_repo_cfg(_a,b,e);(_a/'a').write_text('1');_gac(_a,e,'c1','.');_g(real_git,_a,e,'push','-q','-u','origin','main')
  _g(real_git,_a,e,'checkout','-q','-b','feat44','main');(_a/'a').write_text('2');_gac(_a,e,'c2','a');_g(real_git,_a,e,'push','-q','-u','origin','feat44')
  for i in range(4):_g(real_git,_a,e,'remote','add',f'f{i}',str(b));_g(real_git,_a,e,'config',f'remote.f{i}.gh-resolved',f'u/r{i}')
- _g(real_git,_a,e,'config','remote.origin.gh-resolved','base')
- slow_git=tp/'sgit';slow_git.mkdir();_stub(slow_git/'git',f'#!/bin/sh\ncase "$*" in *"remote get-url"*) sleep 2;; esac\nexec {real_git!r} "$@"\n')
- old_p=os.environ.get('PATH');os.environ['PATH']=f"{slow_git}:{old_p}"
- t0=_tm.monotonic()
+ _g(real_git,_a,e,'config','remote.origin.gh-resolved','base');_b._PR_GATE_BUDGET_S=0.25
+ slow_git=tp/'sgit';slow_git.mkdir();_stub(slow_git/'git',f'#!/bin/sh\ncase "$*" in *"symbolic-ref"*|*"config"*|*"remote get-url"*) sleep 0.12;; esac\nexec {real_git!r} "$@"\n')
+ old_p=os.environ.get('PATH');os.environ['PATH']=f"{slow_git}:{old_p}";t0=_tm.monotonic()
  try:res=_b.handle({'tool':'shell','cwd':str(_a),'session_id':'s44','command':'gh pr create --title "t" --body "b"'})
  finally:os.environ['PATH']=old_p or ''
- assert res is not None and res.get('decision')=='deny' and(_tm.monotonic()-t0)<6.8
+ assert res is not None and res.get('decision')=='deny' and(_tm.monotonic()-t0)<0.85
+
+def test_fast_r45_archive_exchange_all_three_cases(tmp_path:Path):
+ tp=tmp_path;am=_load_script('arch_r45',REPO/'bin'/'wb-archive-lab')
+ for mode in('both_mismatch','rev_fail','inplace_mut'):
+  sub=tp/mode;v=sub/'vault';(v/'Plans').mkdir(parents=True);s=sub/'s';s.mkdir();(s/'ok.txt').write_text('NEW\n')
+  d=v/'Plans/d';d.mkdir();(d/'old.txt').write_text('PRECIOUS_OLD\n');rg1=sub/'rg1';rg1.mkdir();(rg1/'evil.txt').write_text('EVIL1\n');rg2=sub/'rg2';rg2.mkdir();(rg2/'evil2.txt').write_text('EVIL2\n');st=sub/'st'
+  orig_ex=am._linux_rename_exchange;calls=[0]
+  def _ex_wrap(*a,_m=mode,_ox=orig_ex,_c=calls,**kw):
+   _c[0]+=1
+   if _m=='rev_fail' and _c[0]>=2:return(False,5)
+   return _ox(*a,**kw)
+  def _hook(_m=mode,sr=st/'archive-stage',dd=d,r1=rg1,r2=rg2,pk=sub/'pk',pk2=sub/'pk2'):
+   stgs=[p for p in sr.iterdir()if '.wb-stage-' in p.name];assert len(stgs)==1
+   if _m=='inplace_mut':(stgs[0]/'ok.txt').write_text('MUTATED_AT_SYSCALL\n');(stgs[0]/'sneak.txt').write_text('UNSCANNED\n')
+   elif _m=='rev_fail':os.rename(stgs[0],pk);os.rename(r1,stgs[0])
+   else:os.rename(stgs[0],pk);os.rename(r1,stgs[0]);os.rename(dd,pk2);os.rename(r2,dd)
+  old_e={k:os.environ.get(k)for k in('HOME','VAULT_DIR','FACTORIO_WB_STATE')};os.environ.update({'HOME':str(sub),'VAULT_DIR':str(v),'FACTORIO_WB_STATE':str(st)});am._linux_rename_exchange=_ex_wrap
+  try:rc=am.main([str(s),str(d),'--overwrite'],_at_exchange_syscall_hook=_hook)
+  finally:
+   am._linux_rename_exchange=orig_ex
+   for k,val in old_e.items():
+    if val is None:os.environ.pop(k,None)
+    else:os.environ[k]=val
+  assert rc==2 and not list(v.rglob('evil*.txt'))and not list(v.rglob('sneak.txt'))and any(p.read_text()=='PRECIOUS_OLD\n' for p in sub.rglob('old.txt'))
+
+def test_fast_r45_install_unmanaged_dir_and_systemd_states(tmp_path:Path):
+ tp=tmp_path;import sys as _sys
+ for sp in(str(REPO),str(REPO/'lib')):
+  if sp not in _sys.path:_sys.path.insert(0,sp)
+ import install as _inst;h1=tp/'h1';e1=_ec(h1);skd=h1/'.agents/skills/cross-review';skd.mkdir(parents=True);(skd/'SKILL.md').write_text('# old\n');(skd/'custom_user.md').write_text('KEEP_ME\n')
+ assert _run_t([str(REPO/'install.sh')],e1).returncode!=0
+ assert(skd/'custom_user.md').read_text()=='KEEP_ME\n'
+ h2=tp/'h2';e2=_ec(h2);_a=tp/'emptyb';_a.mkdir()
+ for nm in('python3','git','sh'):
+  _b=__import__('shutil').which(nm)
+  if _b:(_a/nm).symlink_to(_b)
+ assert _run_t([str(REPO/'install.sh'),'--systemd'],dict(e2,PATH=str(_a))).returncode!=0
+ h3=tp/'h3';e3=_ec(h3);sc=tp/'sc';sc.mkdir();st=tp/'st';st.mkdir();(st/'vault-backup.timer.state').write_text('enabled-runtime')
+ _stub(sc/'systemctl',f"#!/usr/bin/env python3\nimport pathlib,sys\nst=pathlib.Path({str(st)!r});a=[x for x in sys.argv[1:]if x!='--user'];cmd=a[0]if a else '';rt='--runtime' in a;us=[x for x in a[1:]if not x.startswith('-')]\nif cmd=='is-enabled':\n sf=st/f'{{us[0]}}.state'\n v=sf.read_text().strip()if sf.exists()else 'disabled'\n print(v);sys.exit(0 if v.startswith('enabled')else 1)\nif cmd=='is-active':sys.exit(0 if(st/f'{{us[0]}}.act').exists()else 1)\nif cmd=='enable':\n for u in us:(st/f'{{u}}.state').write_text('enabled-runtime' if rt else 'enabled');('--now' in a)and(st/f'{{u}}.act').write_text('1')\nif cmd=='disable':\n for u in us:(st/f'{{u}}.state').unlink(missing_ok=True)\nif cmd=='stop':\n for u in us:(st/f'{{u}}.act').unlink(missing_ok=True)\nsys.exit(0)\n")
+ assert _run_t([str(REPO/'install.sh'),'--systemd','--check-after'],dict(e3,PATH=f"{sc}:{e3['PATH']}",WB_SIMULATE_CHECK_FAIL='1')).returncode!=0
+ assert(st/'vault-backup.timer.state').read_text()=='enabled-runtime'
+
+def test_fast_r45_visual_jpeg_gif_webp_sanitization(tmp_path:Path):
+ tp=tmp_path;import struct;cr=_load_script('cr_r45',REPO/'bin'/'cross-review')
+ sof=b'\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00';sos=b'\xff\xda\x00\x08\x01\x01\x00\x00?\x00\x7f';com=b'\xff\xfe\x00\x09SECRET1'
+ jpg=tp/'p.jpg';jpg.write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00'+sof+sos+com+sos+b'\xff\xd9')
+ _j,_=cr.prepare_visual_attachments([],[str(jpg)]);assert b'SECRET1' not in _j[0][1]
+ _b=tp/'bad.gif';_b.write_bytes(b'GIF89a'+struct.pack('<HHBBB',1,1,0,0,0)+b'\x21\xfe\x05HELLO\x00\x3b')
+ _e=False
+ try:cr.prepare_visual_attachments([],[str(_b)])
+ except ValueError:_e=True
+ assert _e
+ _c=tp/'ok.gif';_c.write_bytes(b'GIF89a'+struct.pack('<HHBBB',1,1,0,0,0)+b'\x21\xfe\x05STRIP\x00\x2c'+struct.pack('<HHHHB',0,0,1,1,0)+b'\x02\x02\x44\x01\x00\x3b')
+ _k,_=cr.prepare_visual_attachments([],[str(_c)]);assert b'STRIP' not in _k[0][1]
+ _a=b'VP8X'+struct.pack('<I',10)+b'\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00';_d=tp/'bad.webp';_d.write_bytes(b'RIFF'+struct.pack('<I',4+len(_a))+b'WEBP'+_a)
+ _f=False
+ try:cr.prepare_visual_attachments([],[str(_d)])
+ except ValueError:_f=True
+ assert _f
+ _l=b'VP8L'+struct.pack('<I',5)+b'\x2f\x00\x00\x00\x00';_m=b'EXIF'+struct.pack('<I',4)+b'META';_g=b'WEBP'+_a+_l+b'\x00'+_m;_h=tp/'ok.webp';_h.write_bytes(b'RIFF'+struct.pack('<I',len(_g))+_g)
+ _i,_=cr.prepare_visual_attachments([],[str(_h)]);assert b'META' not in _i[0][1]and(_i[0][1][20]&0x0c)==0
+
+def test_fast_r45_nested_and_bare_repo_hook_preservation(tmp_path:Path):
+ tp=tmp_path;h=tp/'h';e=_ec(h);rg=REAL_GIT;_a=h/'projects/org/app';_b=h/'git/srv.git';_a.parent.mkdir(parents=True);_b.parent.mkdir(parents=True)
+ _g(rg,tp,e,'init','-q','-b','main',str(_a));_stub(_a/'.git/hooks/push-to-checkout','#!/bin/sh\nexit 0\n')
+ _g(rg,tp,e,'init','-q','--bare','-b','main',str(_b));_stub(_b/'hooks/proc-receive','#!/bin/sh\nexit 0\n')
+ _inst_ok(e)
+ assert _run_t([rg,'-C',str(_a),'config','--local','--get','core.hooksPath'],e).stdout.strip()==str((_a/'.git/hooks').resolve())
+ assert _run_t([rg,'--git-dir',str(_b),'config','--local','--get','core.hooksPath'],e).stdout.strip()==str((_b/'hooks').resolve())
+
+def test_fast_r45_mountinfo_fail_closed_and_git_config_scrub(tmp_path:Path):
+ tp=tmp_path;import sys as _sys
+ if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
+ import wbclean as _wbc,wbconf as _wbcf;orig_open=open
+ def _deny_mi(f,*a,**kw):
+  if str(f)=='/proc/self/mountinfo':raise PermissionError('blocked')
+  return orig_open(f,*a,**kw)
+ import builtins as _bi;_bi.open=_deny_mi
+ try:err_m=_wbc._check_bind_mount_alias(str(tp),[str(tp/'wt')])
+ finally:_bi.open=orig_open
+ assert err_m is not None
+ scrubbed=_wbcf.scrub_git_context_env({'PATH':'/bin','GIT_DIR':'/x','GIT_NAMESPACE':'ns','GIT_CONFIG_COUNT':'1','GIT_CONFIG_KEY_0':'core.hooksPath','GIT_CONFIG_VALUE_0':'/evil'})
+ assert 'GIT_NAMESPACE' not in scrubbed and 'GIT_CONFIG_COUNT' not in scrubbed and 'GIT_CONFIG_KEY_0' not in scrubbed and scrubbed['PATH']=='/bin'
