@@ -377,9 +377,11 @@ def parse_archive_manifest_strict(text:str,ctx_label:str="ARCHIVE_MANIFEST.json"
  if "files" in doc and not isinstance(doc["files"],list):errs.append(f"{ctx_label}: 'files' must be a JSON array")
  assets=doc.get("assets")
  if not isinstance(assets,list)or len(assets)==0:errs.append(f"{ctx_label}: ARCHIVE_MANIFEST.json must contain a non-empty 'assets' array with sha256 digests");return None,[],errs
- if "file_count" in doc:
-  fc_v=doc["file_count"]
-  if not isinstance(fc_v,int)or isinstance(fc_v,bool)or fc_v!=len(assets):errs.append(f"{ctx_label}: 'file_count' ({fc_v!r}) does not match assets count ({len(assets)})")
+ if "file_count" in doc and "total_files" in doc and doc["file_count"]!=doc["total_files"]:errs.append(f"{ctx_label}: inconsistent 'file_count' ({doc['file_count']!r}) vs 'total_files' ({doc['total_files']!r})")
+ for fc_key in("total_files","file_count"):
+  if fc_key in doc:
+   fc_v=doc[fc_key]
+   if not isinstance(fc_v,int)or isinstance(fc_v,bool)or fc_v!=len(assets):errs.append(f"{ctx_label}: '{fc_key}' ({fc_v!r}) does not match assets count ({len(assets)})")
  tot_decl:Optional[int]=None
  if "total_bytes" in doc:
   tb_v=doc["total_bytes"]
@@ -640,27 +642,50 @@ def _git_config_get_strict(cmd,env):
  if r.returncode==0:return r.stdout.strip()
  if r.returncode==1 and(not(r.stderr or '').strip()):return ''
  raise RuntimeError(f"{' '.join(cmd)} failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()}")
-def uninstall_tracked_repo_hooks(cfg:Optional[Dict[str,Any]]=None)->None:
+def uninstall_tracked_repo_hooks(cfg:Optional[Dict[str,Any]]=None,state_entry:Optional[Dict[str,Any]]=None)->None:
  with _hold_repo_hooks_lock():
   reg_p=_repo_hooks_registry_path();reg_entries=_load_repo_hooks_registry_strict(reg_p);candidates=[]
   for e in reg_entries:
    rp_s=str(e.get('repo')or '');gd_s=str(e.get('git_dir')or '');hd_p=Path(str(e['hooks_dir']))
    if not gd_s and hd_p.name=='hooks' and(hd_p.parent/'HEAD').is_file():gd_s=str(hd_p.parent)
    candidates.append((rp_s,gd_s,hd_p,True,e))
-  loaded=cfg if cfg is not None else wbconf.load();code_root=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')))
-  if code_root.is_dir()and(not code_root.is_symlink()):
-   for child in sorted(code_root.iterdir()):
-    if child.is_dir()and(not child.is_symlink())and(child/'.git').is_dir()and(not(child/'.git').is_symlink()):
-     gd_path=(child/'.git').resolve();gd_c=str(gd_path)
-     for admin_sub in('hooks','wb-hooks'):
-      ch_hooks=gd_path/admin_sub
-      if not ch_hooks.is_symlink()and(_is_our_managed_hook(ch_hooks/'pre-push')or(ch_hooks/'.wb-preserved-hookspath.json').is_file()):candidates.append((str(child),gd_c,ch_hooks,False,{}))
-     wt_root=gd_path/'worktrees'
-     if wt_root.is_dir()and(not wt_root.is_symlink()):
-      for wt_adm in sorted(wt_root.iterdir()):
-       if wt_adm.is_dir()and(not wt_adm.is_symlink()):
-        wt_wbh=wt_adm/'wb-hooks'
-        if not wt_wbh.is_symlink()and(_is_our_managed_hook(wt_wbh/'pre-push')or(wt_wbh/'.wb-preserved-hookspath.json').is_file()):candidates.append((str(child),gd_c,wt_wbh,False,{'worktree_git_dir':str(wt_adm.resolve())}))
+  loaded=cfg if cfg is not None else wbconf.load();home_d=Path(os.path.expanduser('~'));code_root=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')));vault_root=Path(os.path.expanduser(str(loaded.get('vault_dir')or '~/vault')))
+  st_gh=state_entry
+  if st_gh is None:
+   st_p=Path(os.path.expanduser('~/.local/share/factorio-workbench/install-state.json'))
+   if st_p.is_file()and(not st_p.is_symlink()):
+    try:
+     st_doc=json.loads(st_p.read_text(encoding='utf-8'))
+     if isinstance(st_doc,dict)and isinstance(st_doc.get('git_hooks'),dict):st_gh=st_doc['git_hooks']
+    except(OSError,ValueError):pass
+  scan_roots=[code_root,home_d/'orca'/'workspaces',vault_root,*[Path(os.path.expanduser(str(r)))for r in(loaded.get('extra_repo_roots')or())if r]]
+  for env_r in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep):
+   if env_r.strip():scan_roots.append(Path(os.path.expanduser(env_r.strip())))
+  disc_repos,_=wbconf.discover_git_repos(scan_roots,include_bare=True)
+  extra_rps=[Path(os.path.expanduser(str(x)))for x in((st_gh or{}).get('repos')or[])if isinstance(x,str)and x]
+  admin_cands:List[Tuple[str,Path]]=[]
+  seen_adm:Set[str]=set()
+  for r_cand in[*disc_repos,*extra_rps]:
+   if not r_cand.exists():continue
+   cd_s=_fast_common_dir_local(str(r_cand),1.0)or wbconf.git_common_dir(str(r_cand),timeout=2.0)
+   if cd_s:
+    rcd=os.path.realpath(cd_s)
+    if rcd not in seen_adm:seen_adm.add(rcd);admin_cands.append((str(r_cand),Path(rcd)))
+  for adm_s in((st_gh or{}).get('admin_dirs')or[]):
+   if isinstance(adm_s,str)and adm_s and os.path.isdir(adm_s):
+    rcd=os.path.realpath(adm_s)
+    if rcd not in seen_adm:seen_adm.add(rcd);admin_cands.append((rcd,Path(rcd)))
+  for rp_hint,gd_path in admin_cands:
+   gd_c=str(gd_path)
+   for admin_sub in('hooks','wb-hooks'):
+    ch_hooks=gd_path/admin_sub
+    if not ch_hooks.is_symlink()and(_is_our_managed_hook(ch_hooks/'pre-push')or(ch_hooks/'.wb-preserved-hookspath.json').is_file()):candidates.append((rp_hint,gd_c,ch_hooks,False,{}))
+   wt_root=gd_path/'worktrees'
+   if wt_root.is_dir()and(not wt_root.is_symlink()):
+    for wt_adm in sorted(wt_root.iterdir()):
+     if wt_adm.is_dir()and(not wt_adm.is_symlink()):
+      wt_wbh=wt_adm/'wb-hooks'
+      if not wt_wbh.is_symlink()and(_is_our_managed_hook(wt_wbh/'pre-push')or(wt_wbh/'.wb-preserved-hookspath.json').is_file()):candidates.append((rp_hint,gd_c,wt_wbh,False,{'worktree_git_dir':str(wt_adm.resolve())}))
   def _build_complete_registry_record(rp_s:str,gd_s:str,hd_p:Path,wt_gd_s:str,raw_e:Dict[str,str])->Dict[str,str]:
    rec={'repo':os.path.realpath(rp_s or gd_s or wt_gd_s),'hooks_dir':os.path.realpath(str(hd_p)),'chained_backup':str(raw_e.get('chained_backup')or 'none')}
    if gd_s:rec['git_dir']=os.path.realpath(gd_s)
@@ -1801,10 +1826,9 @@ def _invoke_chained_hook_preserving_basename(ch,hook_cli_args,stdin_bytes,repo,e
   if b:d=os.path.basename(b[0]);a=[i,'-S',*b]if len(b)>1 else[i,b[0]]
  if d in('sh','dash','bash','zsh','ksh','ash'):return subprocess.run([*a,'-c',j,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  if d=='python' or d.startswith('python3'):
-  with tempfile.TemporaryDirectory(prefix='wb-pyhook-')as py_td:
-   py_lp=os.path.join(py_td,'pre-push');os.symlink(os.path.abspath(str(ch)),py_lp);f['WB_CHAINED_HOOK_LOGICAL']=py_lp
-   m='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");lp=os.environ.pop("WB_CHAINED_HOOK_LOGICAL",p);_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_c=compile(open(rp,"rb").read(),lp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":lp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())'
-   return subprocess.run([*a,'-c',m,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
+  f['WB_CHAINED_HOOK_LOGICAL']=e
+  m='def _wb():\n import multiprocessing.spawn as _mps,os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");lp=os.environ.pop("WB_CHAINED_HOOK_LOGICAL",p);_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_og=_mps.get_preparation_data\n def _gpd(n):\n  d=_og(n)\n  if d.get("init_main_from_path")==lp:d["init_main_from_path"]=rp\n  return d\n _mps.get_preparation_data=_gpd;_c=compile(open(rp,"rb").read(),lp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":lp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())'
+  return subprocess.run([*a,'-c',m,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  if d=='perl':n='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*a,'-e',n,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode
 def run_pre_push_with_chaining(repo:str,hook_cli_args:List[str],stdin_bytes:bytes,invoked_hook:Optional[str]=None,env:Optional[Dict[str,str]]=None,)->Tuple[int,List[str]]:

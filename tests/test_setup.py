@@ -3746,7 +3746,7 @@ def test_r50_round2_codex_findings(tmp_path):
   except ValueError:y=True
   assert y
 
-def test_fast_r51_component_guards(tmp_path):
+def test_fast_w1_w2_w3_w4_w6_r51_component_guards(tmp_path):
  tp=tmp_path;import struct,sys as _sys,time as _tm,zlib
  for sp in(str(REPO),str(REPO/'lib')):
   if sp not in _sys.path:_sys.path.insert(0,sp)
@@ -3797,7 +3797,7 @@ def test_r51_repo_migration_wrapped_global_and_ext_local_hooks(tmp_path):
   assert _inst.main([_C8])!=0 and os.readlink(c)==str(d)
   assert _inst.main([_S20])==0 and c.is_symlink()and os.readlink(c)==str(d)
 
-def test_fast_r52_round2_fixes(tmp_path):
+def test_fast_w1_w2_w3_w4_w7_r52_round2_fixes(tmp_path):
  tp=tmp_path;import struct,sys as _sys,zlib
  for sp in(str(REPO),str(REPO/'lib')):
   if sp not in _sys.path:_sys.path.insert(0,sp)
@@ -3900,24 +3900,42 @@ def test_r52_uninstall_global_crash_and_preserved_to_repo_migration(tmp_path):
 
 def test_fast_w3_adapter_device_loss_without_second_struct(tmp_path):
  wbr=_load_script('wbr_r53w3',REPO/'bin'/_S66)
- recs=wbr.extract_selected_adapter_records('INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan }\nWARN bevy_render::renderer: Device lost; falling back to software\n')
- assert wbr.verify_adapter_records(_S51,recs)[0]is False
+ for loss_ln in(
+  'WARN bevy_render::renderer: Device lost; falling back to software',
+  'ERROR wgpu_core::device: Device lost',
+  'WARN wgpu_hal::vulkan: Device lost; falling back',
+ ):
+  recs=wbr.extract_selected_adapter_records('INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan }\n'+loss_ln+'\n')
+  assert wbr.verify_adapter_records(_S51,recs)[0]is False
 
-def test_fast_r53_w1_w2_w4_w7_round1_codex_fixes(tmp_path):
- tp=tmp_path;import sys as _sys,time as _tm
+def test_fast_w2_r53_r54_archive_manifest_and_global_unmanaged_uninstall(tmp_path):
+ tp=tmp_path;import sys as _sys
  for sp in(str(REPO),str(REPO/'lib')):
   if sp not in _sys.path:_sys.path.insert(0,sp)
  import wbverify as _wbv
- arch=_load_script('arch_r53',REPO/'bin'/_S14);cr=_load_script('cr_r53',REPO/'bin'/_S6)
  sha_a='a'*64
  for bad_doc in(
   {'assets':[{'path':'dup.bin','sha256':sha_a,'bytes':1},{'path':'./dup.bin','sha256':sha_a,'bytes':1}]},
   {'assets':[{'path':'x.bin','sha256':sha_a,'bytes':-1}]},
   {'total_bytes':99,'assets':[{'path':'x.bin','sha256':sha_a,'bytes':1}]},
   {'file_count':2,'assets':[{'path':'x.bin','sha256':sha_a,'bytes':1}]},
+  {'total_files':2,'assets':[{'path':'x.bin','sha256':sha_a,'bytes':1}]},
+  {'total_files':1,'file_count':2,'assets':[{'path':'x.bin','sha256':sha_a,'bytes':1}]},
  ):
   doc_o,_,errs_o=_wbv.parse_archive_manifest_strict(json.dumps(bad_doc))
   assert doc_o is None and errs_o
+ h_un=tp/'hun53';e_un=_ec(h_un);gdir=_wbv.managed_git_hooks_dir(h_un/_S42);h_un.mkdir(parents=True,exist_ok=True)
+ _wbv.install_global_git_hooks(h_un,h_un/_S42,str(REPO/'bin/wb-git-pre-push'))
+ (gdir/'user_custom_note.txt').write_text('KEEP_USER_HOOK_NOTE\n')
+ _wbv.uninstall_global_git_hooks(h_un,h_un/_S42,{'mode':'global-hooks-path','hooks_dir':str(gdir)})
+ assert _run_t([REAL_GIT,_S31,_S92,str(h_un/_S45),_A3,_S2],e_un).returncode!=0
+ assert(gdir/'user_custom_note.txt').read_text()=='KEEP_USER_HOOK_NOTE\n'
+
+def test_fast_w1_r53_r54_single_annotate_heading_and_png_srgb_whitelist(tmp_path):
+ tp=tmp_path;import struct,sys as _sys,zlib
+ for sp in(str(REPO),str(REPO/'lib')):
+  if sp not in _sys.path:_sys.path.insert(0,sp)
+ cr=_load_script('cr_r54',REPO/'bin'/_S6)
  pf=tp/'p53.md';pf.write_text('# Plan\n')
  n_neg=tp/'nneg.md';n_neg.write_text('codex:F1: Not fixed. Still unresolved.\ncodex:F2: Fixed.\nopus:F1: Fixed.\n')
  n_good=tp/'ngood.md';n_good.write_text('codex:F1: Fixed.\ncodex:F2: Rejected with evidence.\nopus:F1: Accepted and resolved.\n')
@@ -3932,27 +3950,64 @@ def test_fast_r53_w1_w2_w4_w7_round1_codex_fixes(tmp_path):
   assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(n_neg),goal='g53',series_id='s53')is False
   assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(n_good),goal='g53',series_id='s53',notes_text='codex:F1: Not fixed.\ncodex:F2: Fixed.\nopus:F1: Fixed.\n')is False
   assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(n_good),goal='g53',series_id='s53',notes_text=n_good.read_text())is True
- d_root=tp/'rm53';(d_root/'victim').mkdir(parents=True);(d_root/'victim/a.txt').write_text('ORIG_A\n');(d_root/'victim/b.txt').write_text('ORIG_B\n')
- pfd=os.open(str(d_root),os.O_RDONLY|getattr(os,'O_DIRECTORY',0));vfd=os.open('victim',os.O_RDONLY|getattr(os,'O_DIRECTORY',0),dir_fd=pfd)
+ h_e2e=tp/'he2e';e_e2e=_ec(h_e2e)
+ _stub(h_e2e/_S57,'#!/bin/sh\ncat >/dev/null\nprintf "Verdict: ISSUES\\n### Major: inline heading check\\n- second bullet finding\\n"\n')
+ n_only1=tp/'nonly1.md';n_only1.write_text('codex:F1: Fixed inline heading only.\n')
+ n_both=tp/'nboth.md';n_both.write_text('codex:F1: Fixed inline heading.\ncodex:F2: Fixed second bullet.\n')
+ with _inproc_env(e_e2e,{_S0:str(tp/'crs_e2e')}):
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g-e2e','--file',str(pf),'--round','1'])==0
+  lat_doc=json.loads((tp/'crs_e2e/cross-review/latest.json').read_text())
+  assert lat_doc['finding_ids']==['codex:F1','codex:F2']
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g-e2e','--file',str(pf),'--round','2',_S84,str(n_only1)])==0
+  assert json.loads((tp/'crs_e2e/cross-review/latest.json').read_text())['verdict']=='issues'
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g-e2e','--file',str(pf),'--round','1'])==0
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g-e2e','--file',str(pf),'--round','2',_S84,str(n_both)])==0
+  assert json.loads((tp/'crs_e2e/cross-review/latest.json').read_text())['verdict']=='adjudicated_ok'
+ def _ch(t,d):return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+ ih=_ch(b'IHDR',struct.pack(_G9,1,1,8,2,0,0,0));id_ok=_ch(b'IDAT',zlib.compress(b'\x00\x01\x02\x03'));ie=_ch(b'IEND',b'')
+ hit_tr=False
+ try:cr._zlib_Bounded(zlib.compress(b'hello')+b'TRAILING_GARBAGE')
+ except ValueError:hit_tr=True
+ assert hit_tr
+ p_iccp=tp/'iccp.png';p_iccp.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'iCCP',b'P3\x00\x00'+zlib.compress(b'fake-icc-profile'))+id_ok+ie)
+ p_gama=tp/'gama.png';p_gama.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'gAMA',struct.pack('>I',100000))+id_ok+ie)
+ p_chrm=tp/'chrm.png';p_chrm.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'cHRM',struct.pack('>8I',1,2,3,4,5,6,7,8))+id_ok+ie)
+ for bad_p in(p_iccp,p_gama,p_chrm):
+  hit_bp=False
+  try:cr.prepare_visual_attachments([],[str(bad_p)])
+  except ValueError:hit_bp=True
+  assert hit_bp
+ p_anc=tp/'anc.png';p_anc.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'ruSt',b'CUSTOM_UNKNOWN_PAYLOAD')+id_ok+ie)
+ att_anc,_=cr.prepare_visual_attachments([],[str(p_anc)])
+ assert b'CUSTOM_UNKNOWN_PAYLOAD' not in att_anc[0][1]
+
+def test_fast_w4_r53_r54_skill_file_collision_and_quarantine_report(tmp_path):
+ tp=tmp_path;import io as _io,contextlib as _cl,sys as _sys
+ for sp in(str(REPO),str(REPO/'lib')):
+  if sp not in _sys.path:_sys.path.insert(0,sp)
+ import install as _inst
+ arch=_load_script('arch_r54',REPO/'bin'/_S14)
+ h_col=tp/'hcol';_fast_no_orca(h_col);e_col=dict(_ec(h_col),FACTORIO_BIN=_H0,WB_SKIP_VAULT_SEED='1')
+ f_sk=h_col/_S68;f_sk.parent.mkdir(parents=True,exist_ok=True);f_sk.write_text('PRECIOUS_USER_REGULAR_FILE\n')
+ with _inproc_env(e_col):
+  assert _inst.main([])!=0 and f_sk.is_file()and f_sk.read_text()=='PRECIOUS_USER_REGULAR_FILE\n'
+  assert _inst.main([_C8])!=0 and f_sk.is_file()and f_sk.read_text()=='PRECIOUS_USER_REGULAR_FILE\n'
+ s_lab=tp/'s54';s_lab.mkdir();(s_lab/'new.txt').write_text('NEW54\n')
+ v_dir=tp/'v54';d_out=v_dir/'Plans/out54';d_out.mkdir(parents=True);(d_out/'01_first.txt').write_text('FIRST54\n');(d_out/'02_second.txt').write_text('SECOND54\n')
+ st_dir=tp/'st54';orig_lex=arch._linux_rename_exchange;swapped=[False]
+ def _swap_first_before_qmove(pa,pb,*a,**kw):
+  if not swapped[0]and str(pa)=='01_first.txt':
+   swapped[0]=True;sfd=kw['src_dir_fd'];os.unlink('01_first.txt',dir_fd=sfd)
+   nfd=os.open('01_first.txt',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644,dir_fd=sfd);os.write(nfd,b'UNRELATED_FIRST_54\n');os.close(nfd)
+  return orig_lex(pa,pb,*a,**kw)
+ err_buf=_io.StringIO();arch._linux_rename_exchange=_swap_first_before_qmove
  try:
-  inv=arch._snapshot_existing_dir_inventory(vfd);vid=(os.fstat(vfd).st_dev,os.fstat(vfd).st_ino)
-  orig_lex=arch._linux_rename_exchange;swapped=[False]
-  def _swap_before_qmove(pa,pb,*a,**kw):
-   if not swapped[0]and str(pa)=='b.txt':
-    swapped[0]=True;(d_root/'victim/b.txt').unlink();(d_root/'victim/b.txt').write_text('UNRELATED_PRECIOUS_FILE\n')
-   return orig_lex(pa,pb,*a,**kw)
-  arch._linux_rename_exchange=_swap_before_qmove
-  try:ok_rm=arch._rmtree_dirfd_verified(pfd,'victim',vid,pinned_dir_fd=vfd,expected_inv=inv)
-  finally:arch._linux_rename_exchange=orig_lex
- finally:
-  os.close(vfd);os.close(pfd)
- assert ok_rm is False and any(p.read_text()=='UNRELATED_PRECIOUS_FILE\n' for p in d_root.rglob('b.txt'))
- h_un=tp/'hun53';e_un=_ec(h_un);gdir=_wbv.managed_git_hooks_dir(h_un/_S42);h_un.mkdir(parents=True,exist_ok=True)
- _wbv.install_global_git_hooks(h_un,h_un/_S42,str(REPO/'bin/wb-git-pre-push'))
- (gdir/'user_custom_note.txt').write_text('KEEP_USER_HOOK_NOTE\n')
- _wbv.uninstall_global_git_hooks(h_un,h_un/_S42,{'mode':'global-hooks-path','hooks_dir':str(gdir)})
- assert _run_t([REAL_GIT,_S31,_S92,str(h_un/_S45),_A3,_S2],e_un).returncode!=0
- assert(gdir/'user_custom_note.txt').read_text()=='KEEP_USER_HOOK_NOTE\n'
+  with _inproc_env(_ec(tp),{_S11:str(v_dir),_S0:str(st_dir)}),_cl.redirect_stderr(err_buf):
+   assert arch.main([str(s_lab),str(d_out),'--overwrite'])==0
+ finally:arch._linux_rename_exchange=orig_lex
+ err_txt=err_buf.getvalue()
+ assert 'untouched' not in err_txt.lower()and 'quarantine' in err_txt.lower()and '.wb-rmq-' in err_txt
+ assert any(p.read_text()=='UNRELATED_FIRST_54\n' for p in st_dir.rglob('01_first.txt'))
 
 def test_r53_repo_scope_documents_vault_and_python_chained_file(tmp_path):
  tp=tmp_path;import sys as _sys,time as _tm
@@ -3960,12 +4015,13 @@ def test_r53_repo_scope_documents_vault_and_python_chained_file(tmp_path):
   if sp not in _sys.path:_sys.path.insert(0,sp)
  import install as _inst,wbverify as _wbv;rg=REAL_GIT
  h=tp/'h53';_fast_no_orca(h);e=dict(_ec(h),FACTORIO_BIN=_H0)
- docs_r=h/'Documents/personal-notes';bare_r=h/'code/mirror.git';app_r=h/'code/app';v_r=h/'vault';v_bare=tp/'vbare53.git';app_bare=tp/'abare53.git'
+ docs_r=h/'Documents/personal-notes';bare_r=h/'code/mirror.git';app_r=h/'code/org/sub/app';v_r=h/'vault';v_bare=tp/'vbare53.git';app_bare=tp/'abare53.git'
  _init_bare(v_bare,e);_init_bare(app_bare,e);_init_bare(bare_r,e)
  _g(rg,tp,e,'init','-q','-b','main',str(docs_r));_stub(docs_r/_S40,'#!/bin/sh\necho DOCS_UNTOUCHED\n')
  _g(rg,tp,e,'init','-q','-b','main',str(app_r));_setup_repo_cfg(app_r,app_bare,e);(app_r/'x.rs').write_text('1\n');_gac(app_r,e,'c1','x.rs')
+ (app_r/'.git/hooks/config.json').write_text('{"ok": 54}\n')
  py_stamp=tp/'py_chained_mp.ok'
- _stub(app_r/_S40,f'#!/usr/bin/env python3\nimport multiprocessing as mp, os, pathlib, sys\ndef _w(x): return x + 1\nif __name__ == "__main__":\n assert pathlib.Path(__file__).name == "pre-push" and os.path.basename(sys.argv[0]) == "pre-push"\n ctx = mp.get_context("spawn")\n with ctx.Pool(1) as pool:\n  assert pool.map(_w, [41]) == [42]\n pathlib.Path({str(py_stamp)!r}).write_text("ok")\n')
+ _stub(app_r/_S40,f'#!/usr/bin/env python3\nimport json, multiprocessing as mp, os, pathlib, sys\ndef _w(x): return x + 1\nif __name__ == "__main__":\n hp = pathlib.Path(__file__)\n assert hp.name == "pre-push" and os.path.basename(sys.argv[0]) == "pre-push"\n assert json.loads((hp.parent / "config.json").read_text())["ok"] == 54\n ctx = mp.get_context("spawn")\n with ctx.Pool(1) as pool:\n  assert pool.map(_w, [41]) == [42]\n pathlib.Path({str(py_stamp)!r}).write_text("ok")\n')
  assert _rc0([str(REPO/'bin/wb-git-pre-push'),_S38,_S30,str(app_r),_S16],e)
  v_r.mkdir(parents=True,exist_ok=True);_g(rg,tp,e,'init','-q','-b','main',str(v_r));_setup_repo_cfg(v_r,v_bare,e)
  with _inproc_env(e):assert _inst.main([_C8,_G3,'repo'])==0
@@ -3982,3 +4038,8 @@ def test_r53_repo_scope_documents_vault_and_python_chained_file(tmp_path):
   t0=_tm.perf_counter();rw=_run_t([wbs_bin],e);samples.append((_tm.perf_counter()-t0)*1000.0);assert rw.returncode==0
  samples.sort();lim=600.0 if os.environ.get('WB_CI_RELAXED_PERF')=='1' else 150.0
  assert samples[2]<=lim
+ reg_f=h/_S10/'git-hooks/repo-installs.json'
+ if reg_f.exists():reg_f.unlink()
+ with _inproc_env(e):assert _inst.main([_S20])==0
+ assert not _wbv._is_our_managed_hook(app_r/_S40)and _run_t([rg,'-C',str(app_r),_S31,_S37,_A3,_S2],e).returncode!=0
+ assert not(v_r/_S79).exists()and _run_t([rg,'-C',str(v_r),_S31,_S37,_A3,_S2],e).returncode!=0

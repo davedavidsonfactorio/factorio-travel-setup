@@ -630,6 +630,7 @@ def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)-
   if os.path.realpath(dst)==os.path.realpath(src):return None
   if rec_l is not None and rec_l.get(str(dst))==cur_lnk:return None
   return f'pre-existing unmanaged symlink -> {cur_lnk!r}'
+ if os.path.lexists(dst)and not dst.is_dir():return 'pre-existing non-directory entry'
  unmgd=_check_unmanaged_dir_entries(src,dst)
  if unmgd is not None:return f'unmanaged entry {unmgd!r}'
  if not dst.is_dir():return None
@@ -673,9 +674,9 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
     if ldst.is_symlink():
      l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
      if l_err is not None:raise RuntimeError(f'refusing to overwrite external symlinked skill {ldst} ({l_err})')
-    elif ldst.exists():
+    elif os.path.lexists(ldst):
      l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
-     if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill directory {ldst}')
+     if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill {ldst}')
  if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
 
 def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=(),scan_all_home=True,include_bare=True,explicit_repos=()):
@@ -971,6 +972,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
     if gh_mode == "repo":
         managed_gh_dir = wbverify.managed_git_hooks_dir(p["share"])
         repo_installed: List[str] = []
+        repo_admin_dirs: List[str] = []
         clean_git_env = wbconf.scrub_git_context_env()
         for crepo in discovered_repos:
             c_gd_raw = wbconf.git_common_dir(str(crepo))
@@ -1033,6 +1035,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
                     ignore_global_dir=managed_gh_dir, force_admin_dispatcher=True,
                 )
             repo_installed.append(str(crepo))
+            if c_gd not in repo_admin_dirs:
+                repo_admin_dirs.append(c_gd)
         if not args.dry_run:
             prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
             wbverify.uninstall_global_git_hooks(
@@ -1040,8 +1044,9 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 on_mutated=_record_post_state,
                 on_before_mutate=_record_hook_before_mutate,
             )
-        git_hooks_state = {"mode": "repo-scoped", "repos": repo_installed}
+        git_hooks_state = {"mode": "repo-scoped", "repos": repo_installed, "admin_dirs": repo_admin_dirs}
     else:
+        preserved_admin_dirs: List[str] = []
         # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
         # (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`) BEFORE activating global `core.hooksPath`!
         for crepo in discovered_repos:
@@ -1075,6 +1080,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
                         preserved_list.append(p_rec)
                         _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
                     wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+                    if c_gd not in preserved_admin_dirs:
+                        preserved_admin_dirs.append(c_gd)
 
         def _on_before_global_hp(gc_p: Path, gd_p: Path) -> None:
             if gc_p.is_file() and not gc_p.is_symlink():
@@ -1099,6 +1106,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
             on_before_mutate=_record_hook_before_mutate,
             on_before_gitconfig_hookspath=_on_before_global_hp,
         )
+        if preserved_admin_dirs:
+            git_hooks_state["admin_dirs"] = preserved_admin_dirs
         for crepo in discovered_repos:
             c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
             h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
@@ -1204,7 +1213,7 @@ def cmd_uninstall(_args) -> int:
     cfg = wbconf.load(str(p["config"]))
 
     try:
-        wbverify.uninstall_tracked_repo_hooks(cfg=cfg)
+        wbverify.uninstall_tracked_repo_hooks(cfg=cfg, state_entry=manifest.get("git_hooks"))
         wbverify.uninstall_global_git_hooks(home(), p["share"], manifest.get("git_hooks"))
     except RuntimeError as exc:
         print(f"ERROR: uninstall aborted before removing hook binaries: {exc}", file=sys.stderr)

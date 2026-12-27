@@ -180,7 +180,8 @@ def _open_or_create_nofollow_chain(base_real,rel_parts):
   except OSError as exc:os.close(_a);raise _ConcurrentMutationError(f'refused symlink or non-directory destination ancestor {seg!r}: {exc}')from exc
   os.close(_a);_a=_c
  return _a
-def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,int],pinned_dir_fd:Optional[int]=None,expected_inv:Optional[Dict[str,Tuple[Any,...]]]=None,removed_counter:Optional[List[int]]=None,)->bool:
+def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,int],pinned_dir_fd:Optional[int]=None,expected_inv:Optional[Dict[str,Tuple[Any,...]]]=None,removed_counter:Optional[List[int]]=None,quarantine_info:Optional[Dict[str,Any]]=None,)->bool:
+ moved_total=[0]
  def _bump_removed()->None:
   if removed_counter is not None:removed_counter[0]+=1
  def _qmove_noreplace(src_dfd:int,dst_dfd:int,nm:str)->bool:
@@ -221,7 +222,8 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
   moved:List[Tuple[str,str]]=[]
   for nm,rel_c in non_dirs:
    if not _qmove_noreplace(dfd,q_dfd,nm):return False
-   moved.append((nm,rel_c))
+   moved.append((nm,rel_c));moved_total[0]+=1
+   if quarantine_info is not None:quarantine_info["moved"]=moved_total[0]
   for nm,rel_c in moved:
    qst=os.stat(nm,dir_fd=q_dfd,follow_symlinks=False);qfmt=stat.S_IFMT(qst.st_mode)
    if stat.S_ISDIR(qst.st_mode)and not stat.S_ISLNK(qst.st_mode):return False
@@ -270,6 +272,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
     if ok_all or q_empty:
      try:os.rmdir(q_name,dir_fd=parent_fd)
      except OSError:pass
+    elif quarantine_info is not None:quarantine_info["quarantine_path"]=q_name
   _b=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
   if stat.S_ISLNK(_b.st_mode)or(_b.st_dev,_b.st_ino)!=expected_id:return False
   os.rmdir(entry_name,dir_fd=parent_fd);return True
@@ -528,9 +531,11 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
        finally:os.close(pub_rm_fd)
      except OSError:pub_pre_rm_ok=False
      if not pub_pre_rm_ok:raise _ConcurrentMutationError(f"published archive at {dest_p} was modified or removed concurrently before cleanup; retained previous archive untouched at {stage_dir}")
-     rm_cnt=[0]
-     if(lstat_sw.st_dev,lstat_sw.st_ino)==orig_leaf_id and _rmtree_dirfd_verified(stage_parent_fd,stage_leaf,orig_leaf_id,pinned_dir_fd=displaced_dir_fd,expected_inv=pre_overwrite_inv,removed_counter=rm_cnt,):preserve_stage_on_err=False
-     elif rm_cnt[0]>0:print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but halted displaced-archive cleanup after partial deletion ({rm_cnt[0]} verified entry/entries removed before concurrent mutation); remaining recovery contents retained at {stage_dir}",file=sys.stderr,)
+     rm_cnt=[0];q_info:Dict[str,Any]={}
+     if(lstat_sw.st_dev,lstat_sw.st_ino)==orig_leaf_id and _rmtree_dirfd_verified(stage_parent_fd,stage_leaf,orig_leaf_id,pinned_dir_fd=displaced_dir_fd,expected_inv=pre_overwrite_inv,removed_counter=rm_cnt,quarantine_info=q_info):preserve_stage_on_err=False
+     elif rm_cnt[0]>0 or q_info.get("moved",0)>0:
+      q_rel=q_info.get("quarantine_path");q_sfx=(f" and quarantine {stage_base/q_rel}" if q_rel else "")
+      print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but halted displaced-archive cleanup after partial/quarantined verification ({rm_cnt[0]} deleted, {q_info.get('moved',0)} moved to quarantine); remaining recovery contents retained at {stage_dir}{q_sfx}",file=sys.stderr,)
      else:print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but retained displaced archive untouched at {stage_dir} (cleanup identity or inventory mismatch)",file=sys.stderr,)
    else:
     try:os.stat(leaf_name,dir_fd=dest_parent_fd,follow_symlinks=False);raise _ConcurrentMutationError(f"destination appeared concurrently during staging: {dest_p}")

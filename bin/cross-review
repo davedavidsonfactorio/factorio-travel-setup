@@ -201,7 +201,7 @@ def _zlib_Bounded(raw_z:bytes,cap:int=8388608)->bytes:
  d=_zl.decompressobj();a=d.decompress(raw_z,cap+1)
  if len(a)>cap or d.unconsumed_tail:raise ValueError('oversized compressed image chunk')
  b=d.flush(cap+1-len(a))
- if len(a)+len(b)>cap or not d.eof:raise ValueError('truncated or oversized compressed image stream')
+ if len(a)+len(b)>cap or not d.eof or d.unused_data:raise ValueError('truncated, trailing, or oversized compressed image stream')
  return a+b
 
 MAX_IMAGE_DIM = 16384
@@ -240,7 +240,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
  import struct as _st,zlib as _zl
  if ext=='.png':
   if len(img_bytes)<33 or not img_bytes.startswith(b'\x89PNG\r\n\x1a\n'):raise ValueError(f'malformed PNG header: {raw_path}')
-  a=8;y=False;z=False;_u=False;w=h=bd=i=an=0;av=[];ae=[img_bytes[:8]];_k={b'tEXt',b'zTXt',b'iTXt',b'eXIf',b'tIME'};ai={0:(1,2,4,8,16),2:(8,16),3:(1,2,4,8),4:(8,16),6:(8,16)}
+  a=8;y=False;z=False;_u=False;w=h=bd=i=an=0;av=[];ae=[img_bytes[:8]];_keep={b'IHDR',b'PLTE',b'tRNS',b'IDAT',b'IEND',b'sRGB',b'gAMA',b'cHRM',b'pHYs',b'bKGD'};ai={0:(1,2,4,8,16),2:(8,16),3:(1,2,4,8),4:(8,16),6:(8,16)}
   while a<len(img_bytes):
    if z or a+12>len(img_bytes):raise ValueError(f'truncated or trailing PNG chunk data: {raw_path}')
    e=_st.unpack('>I',img_bytes[a:a+4])[0];ctype=img_bytes[a+4:a+8]
@@ -253,6 +253,12 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
     if i not in ai or bd not in ai[i]or cm!=0 or(fm!=0)or(an not in(0,1)):raise ValueError(f'invalid PNG IHDR parameters: {raw_path}')
     y=True
    if ctype in(b'acTL',b'fcTL',b'fdAT'):raise ValueError(f'refused animated PNG (APNG) in static visual review: {raw_path}')
+   if ctype==b'cICP':raise ValueError(f'refused PNG with cICP color-space chunk ({raw_path}); convert to standard sRGB PNG first')
+   if ctype==b'sRGB' and(e!=1 or b[0]not in(0,1,2,3)):raise ValueError(f'invalid PNG sRGB rendering intent: {raw_path}')
+   if ctype==b'gAMA':
+    if e!=4 or not(45000<=_st.unpack('>I',b)[0]<=46000):raise ValueError(f'refused PNG with non-sRGB gAMA ({raw_path}); convert to standard sRGB PNG first')
+   if ctype==b'cHRM':
+    if e!=32 or any(abs(gv-sv)>250 for gv,sv in zip(_st.unpack('>8I',b),(31270,32900,64000,33000,30000,60000,15000,6000))):raise ValueError(f'refused PNG with non-sRGB cHRM primaries ({raw_path}); convert to standard sRGB PNG first')
    if ctype==b'PLTE':
     if e<3 or e>768 or e%3!=0:raise ValueError(f'invalid PNG PLTE chunk: {raw_path}')
     _u=True
@@ -261,6 +267,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
     if f<0 or f+2>len(b)or b[f+1]!=0:raise ValueError(f'malformed PNG {ctype!r} chunk: {raw_path}')
     af=_zlib_Bounded(b[f+2:]);j=check_secrets(f"{raw_path} ({ctype.decode('ascii','replace')})",af.decode('latin-1'))
     if j:raise _SecretDetectedError(j)
+    if ctype==b'iCCP':raise ValueError(f'refused PNG with embedded ICC color profile ({raw_path}); convert to standard sRGB PNG first')
    elif ctype==b'iTXt':
     f=b.find(b'\x00')
     if f<0 or f+3>len(b):raise ValueError(f'malformed PNG iTXt chunk: {raw_path}')
@@ -277,7 +284,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
    elif ctype==b'IEND':
     if e!=0:raise ValueError(f'non-empty PNG IEND: {raw_path}')
     z=True
-   if ctype not in _k:ae.append(img_bytes[a:a+12+e])
+   if ctype in _keep:ae.append(img_bytes[a:a+12+e])
    a+=12+e
   if not y or not av or(not z)or(i==3 and(not _u)):raise ValueError(f'incomplete PNG structure: {raw_path}')
   exp_raw,aq=_png_expected_raw_bytes(w,h,bd,i,an);raw_idat=_zlib_Bounded(b''.join(av),cap=max(exp_raw,65536))
@@ -1873,8 +1880,8 @@ _LEAD_DISP_RX = re.compile(r'^\s*\*{0,2}\[?(?:accept(?:ed)?|reject(?:ed)?|fix(?:
 _REV_SEC_RX = re.compile(r'^\s*##\s+Reviewer:\s*([A-Za-z0-9_-]+)\b', re.IGNORECASE)
 _ALREADY_FID_RX = re.compile(r'\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]')
 _R1_SEV_HEAD_RX = re.compile(
- r'^\s*(?:#{1,6}\s*[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
- r'[*_]{2}(?:blockers?|majors?)[*_]{2}\s*:?\s*(.*)|'
+ r'^\s*(?:#{1,6}\s*(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
+ r'(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?[*_]{2}(?:blockers?|majors?)[*_]{2}\s*:?\s*(.*)|'
  r'(?:blockers?|majors?)\s*:?\s*)$',
  re.IGNORECASE,
 )
@@ -1895,9 +1902,12 @@ def _annotate_r1_findings(review_text: str, default_reviewer: str = 'reviewer') 
   ln0 = out_lines[line_idx]
   if not _ALREADY_FID_RX.search(ln0):
    mb0 = _R1_BULLET_RX.match(ln0)
+   mh0 = re.match(r'^(\s*#{1,6}\s+)(.+)$', ln0)
    if mb0:
     lead_len = len(ln0) - len(mb0.group(2))
     out_lines[line_idx] = f'{ln0[:lead_len]}[{fid}] {mb0.group(2)}'
+   elif mh0:
+    out_lines[line_idx] = f'{mh0.group(1)}[{fid}] {mh0.group(2)}'
    else: out_lines[line_idx] = f'[{fid}] {ln0}'
  def _flush_prose() -> None:
   nonlocal prose_start
@@ -2073,6 +2083,7 @@ def write_marker(
     visual_items=None,
     goal: str = "",
     series_id: str = "",
+    r1_finding_ids: Optional[List[str]] = None,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2097,7 +2108,10 @@ def write_marker(
     )
     r1_fids: List[str] = []
     if int(round_num) == 1:
-        review_text, r1_fids = _annotate_r1_findings(review_text, default_reviewer=reviewer)
+        if r1_finding_ids is not None:
+            r1_fids = list(r1_finding_ids)
+        else:
+            review_text, r1_fids = _annotate_r1_findings(review_text, default_reviewer=reviewer)
     payload = {
         "ts": now_ts,
         "reviewer": reviewer,
@@ -2381,8 +2395,9 @@ def main(argv: List[str]) -> int:
     if quota_outcomes:
         skipped_clause = "skipped=" + ",".join(f"{o.label}(quota)" for o in quota_outcomes) + " "
 
+    main_r1_fids: Optional[List[str]] = None
     if args.round == 1:
-        combined_text, _ = _annotate_r1_findings(combined_text, default_reviewer=ok_label)
+        combined_text, main_r1_fids = _annotate_r1_findings(combined_text, default_reviewer=ok_label)
     ttl_cfg = float(cfg.get("review_ttl_minutes") or 45.0)
     repo_arg = os.path.expanduser(args.repo) if args.diff else ""
     all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
@@ -2449,6 +2464,7 @@ def main(argv: List[str]) -> int:
                 visual_items=visual_items_meta,
                 goal=args.goal or "",
                 series_id=args.series or "",
+                r1_finding_ids=main_r1_fids,
             )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
