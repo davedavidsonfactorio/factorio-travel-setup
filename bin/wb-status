@@ -120,8 +120,7 @@ def _run_daemon_tasks(tasks:Dict[Any,Callable[[],Any]],timeout_s:float,max_worke
    lingering= []
    if parent_group is not None:
     for anc_g in parent_group.chain():anc_g.entries.difference_update(group.entries)
- _terminate_probe_procs_batch(lingering)
- return(snap_res,snap_done)
+ _terminate_probe_procs_batch(lingering);return(snap_res,snap_done)
 
 def _fast_git_common_dir(path:str|Path) ->Optional[str]:
  cur=os.path.realpath(os.path.expanduser(str(path)))

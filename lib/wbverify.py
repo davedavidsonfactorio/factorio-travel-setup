@@ -1306,8 +1306,7 @@ def install_pre_push_hook_at(hooks_dir:Path,pre_push_bin:str,dry:bool=False,on_m
   chained_full=str(hooks_dir/selected_chained)if selected_chained else ""
   if dry:return{"hook":str(target),"chained":chained_full,"preserved":dest_bak is not None}
   if hooks_dir.is_symlink()or(os.path.lexists(hooks_dir)and not hooks_dir.is_dir()):raise RuntimeError(f"refused symlinked or non-directory Git hooks directory: {hooks_dir}")
-  hooks_dir.mkdir(parents=True,exist_ok=True)
-  hdir_fd=os.open(str(hooks_dir),os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0))
+  hooks_dir.mkdir(parents=True,exist_ok=True);hdir_fd=os.open(str(hooks_dir),os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0))
   try:
    if not os.path.samestat(os.fstat(hdir_fd),os.lstat(hooks_dir)):raise RuntimeError(f"concurrent replacement on Git hooks directory: {hooks_dir}")
   finally:os.close(hdir_fd)

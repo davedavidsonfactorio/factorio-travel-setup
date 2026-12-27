@@ -1,19 +1,19 @@
 # Factorio & Game Workbench Rules
 
-Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D games on Ubuntu (`Antigravity Carbon` + `Codex CLI`, $0 API).
+Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D games on Ubuntu (`Antigravity Carbon` + `Codex`, $0 API).
 
 ## Working style
 
 - Answer conversational questions in the first sentence.
 - Keep scope tied to what was asked; confirm before widening scope or changing architecture.
-- Report outcomes faithfully: cite actual test/adapter output, name skipped checks, never claim "fixed" without fresh verification.
+- Report outcomes faithfully: cite actual test/adapter output, name skipped checks, never claim "fixed" without verification.
 - Never commit secrets, API keys, or private host paths.
 
 ## Dual-model routing & tokenmaxxing
 
 - **Role split:** **Codex** leads procedural Blender/3D assets, Cycles look-dev, and visual critique; **Carbon** (`agy`) leads multi-crate Rust/Bevy/WGSL/Lua integration and orchestration, with mutual `cross-review`.
-- **Subagent slicing:** Default subagents to lighter models (`flash`/`flash_lite` in `agy`, `inherit` when needed; lighter default in Codex); never escalate to `pro`/`xhigh` unless asked. Split tracks touching `> 5` files or `> 1` subsystem into single-responsibility slices (`< 30` tool calls, `~15 min` max).
-- **Test cadence & quiet runners:** Inner loop: run `< 10s` targeted checks (`lua-check`, `cargo check`, or one test); run full suites/captures **once** pre-commit via `factorio-run lua-check|test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (verifies Lavapipe vs discrete Vulkan; logs in `/tmp`).
+- **Subagent slicing:** Default subagents to lighter models (`flash`/`flash_lite` in `agy`, `inherit` when needed; lighter default in Codex); never use `pro`/`xhigh` unless asked. Split tracks touching `> 5` files or `> 1` subsystem into single-responsibility slices (`< 30` calls, `~15m` max).
+- **Test cadence & quiet runners:** Inner loop: run `< 10s` targeted checks (`lua-check`, `cargo check`, or one test); run full suites/captures **once** pre-commit via `factorio-run lua-check|test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (verifies Lavapipe vs Vulkan; logs in `/tmp`).
 - **Surgical context:** Use targeted `grep`/line reads. After milestones, run `vault-log`, update `Next session (start here)` (`vault-compact <Topic>` when `> 25 KB`), and `/clear` before 150k tokens.
 
 ## Cross-family review rounds (personal subscriptions, $0 API)
@@ -34,11 +34,11 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 
 - Edit in a fresh worktree (`orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` or `wt create <repo> <task>`); update `orca worktree set --comment "..."`.
 - Plans live in `~/vault/Plans/` (`wb-archive-lab` archives `/tmp` labs safely).
-- Push straight to `main` once green. Remove merged worktrees via `wb-rm-worktree` (guards unique `dist/`/`release/` files before `orca worktree rm` / `wt rm`); run `wb-clean` for Cargo/cache hygiene.
+- Push straight to `main` once green. Remove merged worktrees via `wb-rm-worktree` (guards unique `dist/`/`release/` files before `orca worktree rm` / `wt rm`); run `wb-clean` for cache hygiene.
 
 ## Vault, memory & voice (`~/vault`)
 
 - Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/tmp labs).
 - Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
 - Save project-scoped local memories via `wb-memory add` (`memory-stale` checks drift).
-- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without explicit yes, and log edits to `## Corrections log`.
+- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits to `## Corrections log`.
