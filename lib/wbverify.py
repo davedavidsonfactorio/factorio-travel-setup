@@ -460,8 +460,7 @@ def _unescape_git_cfg_val(raw_v:str)->str:
   if ch=='\\' and i+1<n:
    nx=raw_v[i+1];c.append({'n':'\n','t':'\t','b':'\b','\\':'\\','"':'"'}.get(nx,nx));a=len(c);i+=2;continue
   c.append(ch);i+=1
- d=''.join(c)
- return d[:a]+d[a:].rstrip()
+ d=''.join(c);return d[:a]+d[a:].rstrip()
 def _parse_local_git_config_hooks_path(config_file):
  if not os.path.isfile(config_file):return(None,False)
  b='';d=False;c=None
@@ -680,8 +679,7 @@ def uninstall_tracked_repo_hooks(cfg:Optional[Dict[str,Any]]=None,state_entry:Op
    rp_s=str(e.get('repo')or '');gd_s=str(e.get('git_dir')or '');hd_p=Path(str(e['hooks_dir']))
    if not gd_s and hd_p.name=='hooks' and(hd_p.parent/'HEAD').is_file():gd_s=str(hd_p.parent)
    f.append((rp_s,gd_s,hd_p,True,e))
-  loaded=cfg if cfg is not None else wbconf.load();ad=Path(os.path.expanduser('~'));a5=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')));a0=Path(os.path.expanduser(str(loaded.get('vault_dir')or '~/vault')))
-  st_gh=state_entry
+  loaded=cfg if cfg is not None else wbconf.load();ad=Path(os.path.expanduser('~'));a5=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')));a0=Path(os.path.expanduser(str(loaded.get('vault_dir')or '~/vault')));st_gh=state_entry
   if st_gh is None:
    ab=Path(os.path.expanduser('~/.local/share/factorio-workbench/install-state.json'))
    if ab.is_file()and(not ab.is_symlink()):

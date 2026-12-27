@@ -214,8 +214,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
      if(platform.system()=="Linux" and o is None)or j or os.fstat(t).st_dev!=l.st_dev:return False
      if not _empty_verified_dir(t,v,n,b):return False
     finally:os.close(t);os.close(n)
-    os.rmdir(nm,dir_fd=q_dfd)
-    c=os.stat(nm,dir_fd=dfd,follow_symlinks=False)
+    os.rmdir(nm,dir_fd=q_dfd);c=os.stat(nm,dir_fd=dfd,follow_symlinks=False)
     if stat.S_ISLNK(c.st_mode)or(c.st_dev,c.st_ino)!=v:return False
     os.rmdir(nm,dir_fd=dfd);_bump_removed()
    else:e.append((nm,b))
@@ -260,8 +259,7 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
   a=f".{entry_name}.wb-rmq-{os.getpid()}-{os.urandom(6).hex()}";c=None;b=False
   try:
    if expected_inv is not None and _snapshot_existing_dir_inventory(dfd)!=expected_inv:return False
-   os.mkdir(a,0o700,dir_fd=parent_fd);c=_open_dir_nofollow(a,parent_fd=parent_fd)
-   b=_empty_verified_dir(dfd,expected_id,c,"")
+   os.mkdir(a,0o700,dir_fd=parent_fd);c=_open_dir_nofollow(a,parent_fd=parent_fd);b=_empty_verified_dir(dfd,expected_id,c,"")
    if not b:return False
   finally:
    os.close(dfd)
