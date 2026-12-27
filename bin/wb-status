@@ -4,17 +4,17 @@
 Usage:
   wb-status [--deep]
 """
-from __future__ import annotations;import glob;import hashlib;import json;import os;import platform;import re;import shlex;import shutil;import subprocess;import sys;import threading;import time;from pathlib import Path;from typing import Any,Callable,Dict,List,Optional,Set,Tuple;NL=chr(10);_BOOT_T0=time.perf_counter()
+from __future__ import annotations;import time;NL=chr(10);_BOOT_T0=time.perf_counter();import glob;import hashlib;import json;import os;import platform;import re;import shlex;import shutil;import subprocess;import sys;import threading;from pathlib import Path;from typing import Any,Callable,Dict,List,Optional,Set,Tuple
 for p in(os.path.expanduser('~/.local/share/factorio-workbench/lib'),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'lib')):
  if os.path.isdir(p):
   if p in sys.path:sys.path.remove(p)
   sys.path.insert(0,p)
-import wbclean;import wbconf;import wbhook;import wbvault;import wbverify;DEFAULT_BUDGET_MS=145.0;COLD_BOOTSTRAP_BUDGET_MS=580.0;DEFAULT_REPO_TIMEOUT_S=0.085;DEFAULT_TOOL_TIMEOUT_S=0.055;COLD_TOOL_TIMEOUT_S=0.22;DEEP_REPO_TIMEOUT_S=20.0;DEEP_LAB_MIN_BYTES=10*1024*1024
+import wbclean;import wbconf;import wbhook;import wbvault;import wbverify;DEFAULT_BUDGET_MS=115.0;COLD_BOOTSTRAP_BUDGET_MS=580.0;DEFAULT_REPO_TIMEOUT_S=0.075;DEFAULT_TOOL_TIMEOUT_S=0.05;COLD_TOOL_TIMEOUT_S=0.22;DEEP_REPO_TIMEOUT_S=20.0;DEEP_LAB_MIN_BYTES=10*1024*1024
 
 class _Deadline:
 
  def __init__(self,started:float,budget_ms:float,deep:bool,cold_bootstrap:bool=False) ->None:
-  self.started=started;self.deep=deep;self.cold_bootstrap=cold_bootstrap;self.deadline=started+60.0 if deep else started+max(0.0,budget_ms) /1000.0
+  self.started=started;self.deep=deep;self.cold_bootstrap=cold_bootstrap;self.deadline=started+60.0 if deep else started+max(0.0,budget_ms) /1000.0;self.hard_deadline=self.deadline+(0.0 if deep else 0.025)
 
  def tool_cap(self,deep_cap:float=2.5) ->float:
   if self.deep:return deep_cap
@@ -53,10 +53,10 @@ def _terminate_probe_proc(proc,pgid=None):
  try:proc.wait(timeout=0.03)
  except subprocess.SubprocessError:pass
 
-def _terminate_probe_procs_batch(entries,reap_budget_s=0.03):
+def _terminate_probe_procs_batch(entries,reap_budget_s=0.012):
  if not entries:return
  for a,c in entries:_kill_probe_proc_now(a,c)
- d=time.perf_counter()+max(0.005,reap_budget_s)
+ d=time.perf_counter()+max(0.002,reap_budget_s)
  for a,e in entries:
   if a.poll()is not None:continue
   b=d-time.perf_counter()
@@ -809,6 +809,7 @@ def section_deep_tmp_labs(cfg:dict)->List[str]:
     try:
      l,m,u=wbverify.parse_archive_manifest_strict(mf.read_text(encoding='utf-8'),str(mf))
      if l is None or u or(not m):continue
+     decl_b={wbverify.normalize_manifest_relpath(it.get('path')or it.get('file')or it.get('rel_path')or ''):it.get('bytes')for it in(l.get('assets')or[])if isinstance(it,dict)and isinstance(it.get('bytes'),int)}
      amap={};h=True
      for z,b,c,n in m:
       i=e;o=False
@@ -818,7 +819,7 @@ def section_deep_tmp_labs(cfg:dict)->List[str]:
       j=e/b
       if o or not j.is_file()or wbclean._sha256_regular_file(j)!=c:h=False;break
       p=j.lstat();q=bool(p.st_mode&73)
-      if n is not None and n!=q:h=False;break
+      if(n is not None and n!=q)or(b in decl_b and p.st_size!=decl_b[b]):h=False;break
       amap[b]=(p.st_size,c,q)
      if h and amap:sb=str(l.get('source_basename')or '').strip().lower();valid_archives.append((e.name.lower(),sb,amap))
     except(OSError,ValueError)as exc:audit_errors.append(f'cannot inspect archive manifest {mf}: {type(exc).__name__}');continue
@@ -926,7 +927,7 @@ def main(argv:Optional[List[str]]=None) ->int:
  cfg=wbconf.load();probe_file=_probe_cache_path();probes=_load_json_dict(probe_file);dirty_flag= [False];env_budget=os.environ.get('WB_STATUS_BUDGET_MS');cold_bootstrap=not deep and env_budget is None and(not probes);budget_ms=float(env_budget)if env_budget is not None else COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS;dl=_Deadline(cmd_t0,budget_ms,deep=deep,cold_bootstrap=cold_bootstrap);orca_st,timers,pf,orca_items,orca_def=_prefetch_probes_parallel(cfg,probes,dirty_flag,dl);mode_tag=' [DEEP]' if deep else '';print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})");blocks= [section_tools(cfg,probes,dirty_flag,orca_st,dl,prefetched=pf),section_disk(cfg,timers),section_vault(cfg,timers,dl),section_triage_and_worktrees(cfg,orca_st['cli'],probes,dirty_flag,dl,prefetched_orca_items=orca_items,orca_deferred=orca_def)]
  if deep:blocks.append(section_deep_tmp_labs(cfg))
  blocks.append(section_runtime(cfg,dl=dl))
- if dirty_flag[0]:_save_json_dict(probe_file,probes)
+ if dirty_flag[0]and(deep or cold_bootstrap or time.perf_counter()<dl.hard_deadline):_save_json_dict(probe_file,probes)
  for block in blocks:print('');print(NL.join(block))
  return 0
 if __name__=='__main__':sys.exit(main())

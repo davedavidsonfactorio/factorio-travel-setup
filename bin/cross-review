@@ -211,26 +211,6 @@ MAX_TOTAL_VISUAL_PIXELS = 67108864
 def _check_img_dims(w,h,raw_path):
  if not(1<=w<=MAX_IMAGE_DIM and 1<=h<=MAX_IMAGE_DIM)or w*h>MAX_SINGLE_IMAGE_PIXELS:raise ValueError(f'invalid or excessive image dimensions ({w}x{h}): {raw_path}')
 
-def _verify_gif_lzw_pixels(lzw_min,payload,expected_px,raw_path):
- e=1<<lzw_min;g=e+1;a=lzw_min+1;c=g+1;d=0;j=[1]*e+[0,0]+[0]*(4096-e-2);h=0;f=0;px=0;k=False
- for b in payload:
-  h|=b<<f;f+=8
-  while f>=a:
-   code=h&(1<<a)-1;h>>=a;f-=a
-   if code==e:a=lzw_min+1;c=g+1;d=0;continue
-   if code==g:k=True;break
-   if code<c:i=1 if code<e else j[code]
-   elif code==c and d>0:i=d+1
-   else:raise ValueError(f'corrupt GIF LZW code {code}: {raw_path}')
-   px+=i
-   if px>expected_px:raise ValueError(f'GIF LZW pixel count overflow: {raw_path}')
-   if d>0 and c<4096:
-    j[c]=d+1;c+=1
-    if c==1<<a and a<12:a+=1
-   d=i
-  if k:break
- if px!=expected_px:raise ValueError(f'GIF LZW decoded {px} pixels (expected {expected_px}): {raw_path}')
-
 def _png_expected_raw_bytes(w,h,bd,ct,interlace):
  d={0:1,2:3,3:1,4:2,6:4}[ct]
  if interlace==0:a=(w*d*bd+7)//8;return(h*(1+a),[(h,1+a)])
@@ -308,124 +288,7 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
     if raw_idat[ar]>4:raise ValueError(f'invalid PNG scanline filter byte: {raw_path}')
     ar+=ao
   return(b''.join(ae),w,h)
- if ext=='.jpg':
-  if len(img_bytes)<12 or not img_bytes.startswith(b'\xff\xd8\xff')or(not img_bytes.endswith(b'\xff\xd9')):raise ValueError(f'malformed JPEG framing: {raw_path}')
-  a=2;_i=False;_n=False;_o=False;aj=False;al=False;w=h=u=0;m=[b'\xff\xd8']
-  while a<len(img_bytes):
-   if img_bytes[a]!=255:raise ValueError(f'invalid JPEG marker alignment: {raw_path}')
-   while a<len(img_bytes)and img_bytes[a]==255:a+=1
-   if a>=len(img_bytes):raise ValueError(f'truncated JPEG marker: {raw_path}')
-   mk=img_bytes[a];a+=1
-   if mk==217:
-    if a!=len(img_bytes):raise ValueError(f'trailing bytes after JPEG EOI: {raw_path}')
-    _o=True;m.append(b'\xff\xd9');break
-   if mk in(1,*range(208,216)):m.append(bytes([255,mk]));continue
-   if a+2>len(img_bytes):raise ValueError(f'truncated JPEG segment length: {raw_path}')
-   g=_st.unpack('>H',img_bytes[a:a+2])[0]
-   if g<2 or a+g>len(img_bytes):raise ValueError(f'truncated JPEG segment 0xff{mk:02x}: {raw_path}')
-   n=img_bytes[a:a+g];a+=g
-   if mk==219:aj=True
-   elif mk in(196,204):al=True
-   elif mk in(192,193,194,195,197,198,199,201,202,203,205,206,207):
-    if g<8:raise ValueError(f'malformed JPEG SOF: {raw_path}')
-    au=n[2];h,w,u=_st.unpack('>HHB',n[3:8]);_check_img_dims(w,h,raw_path)
-    if au not in(8,12)or u not in(1,3,4)or g!=8+3*u:raise ValueError(f'invalid JPEG SOF components: {raw_path}')
-    _i=True
-   if mk==225 and n[2:8]==b'Exif\x00\x00':_check_exif_upright(n[8:],raw_path)
-   if mk==226 and n[2:].startswith(b'ICC_PROFILE\x00'):raise ValueError(f'refused JPEG with embedded ICC color profile ({raw_path}); convert to sRGB PNG first so color management is preserved')
-   if mk==238 and n[2:].startswith(b'Adobe'):
-    if g!=14 or n[2:8]!=b'Adobe\x00':raise ValueError(f'malformed JPEG Adobe APP14 color-transform segment: {raw_path}')
-    m.append(bytes([255,mk])+n);continue
-   if mk==254 or 225<=mk<=239:continue
-   m.append(bytes([255,mk])+n)
-   if mk==218:
-    if not _i or not aj or(not al):raise ValueError(f'JPEG SOS missing SOF/DQT/DHT tables: {raw_path}')
-    if g<6 or not 1<=n[2]<=u or g!=6+2*n[2]:raise ValueError(f'invalid JPEG SOS header: {raw_path}')
-    _n=True;_p=a
-    while True:
-     o=img_bytes.find(b'\xff',a)
-     if o<0:raise ValueError(f'unterminated JPEG entropy scan: {raw_path}')
-     q=o+1
-     while q<len(img_bytes)and img_bytes[q]==255:q+=1
-     if q>=len(img_bytes):raise ValueError(f'truncated JPEG marker after scan: {raw_path}')
-     p=img_bytes[q]
-     if p==0 or 208<=p<=215:a=q+1;continue
-     if o<=_p:raise ValueError(f'empty JPEG entropy scan: {raw_path}')
-     m.append(img_bytes[_p:o]);a=o;break
-  if not _i or not _n or(not _o):raise ValueError(f'incomplete JPEG stream: {raw_path}')
-  return(b''.join(m),w,h)
- if ext=='.gif':
-  if len(img_bytes)<14:raise ValueError(f'truncated GIF header: {raw_path}')
-  w,h,ab=_st.unpack('<HHB',img_bytes[6:11]);_check_img_dims(w,h,raw_path);a=13+(3*(2<<(ab&7))if ab&128 else 0)
-  if a>len(img_bytes):raise ValueError(f'truncated GIF global color table: {raw_path}')
-  v=[img_bytes[:a]];_t=0;_d=False
-  while a<len(img_bytes):
-   intro=img_bytes[a]
-   if intro==59:
-    if a+1!=len(img_bytes):raise ValueError(f'trailing bytes after GIF trailer: {raw_path}')
-    _d=True;v.append(b';');a+=1;break
-   if intro==33:
-    if a+2>len(img_bytes):raise ValueError(f'truncated GIF extension: {raw_path}')
-    _x=img_bytes[a+1];es=a;a+=2
-    while True:
-     if a>=len(img_bytes):raise ValueError(f'unterminated GIF extension sub-blocks: {raw_path}')
-     d=img_bytes[a];a+=1
-     if d==0:break
-     if a+d>len(img_bytes):raise ValueError(f'truncated GIF extension sub-block: {raw_path}')
-     a+=d
-    if _x not in(254,255):v.append(img_bytes[es:a])
-    continue
-   if intro==44:
-    if a+10>len(img_bytes):raise ValueError(f'truncated GIF image descriptor: {raw_path}')
-    fs=a;ix,iy,iw,ih,ac=_st.unpack('<HHHHB',img_bytes[a+1:a+10]);_check_img_dims(iw,ih,raw_path)
-    if ix+iw>w or iy+ih>h:raise ValueError(f'GIF frame exceeds logical screen bounds: {raw_path}')
-    a+=10+(3*(2<<(ac&7))if ac&128 else 0)
-    if a+1>len(img_bytes):raise ValueError(f'truncated GIF LZW header: {raw_path}')
-    _y=img_bytes[a];a+=1
-    if not 2<=_y<=8:raise ValueError(f'invalid GIF LZW minimum code size: {raw_path}')
-    aw=[]
-    while True:
-     if a>=len(img_bytes):raise ValueError(f'unterminated GIF frame data: {raw_path}')
-     d=img_bytes[a];a+=1
-     if d==0:break
-     if a+d>len(img_bytes):raise ValueError(f'truncated GIF frame sub-block: {raw_path}')
-     aw.append(img_bytes[a:a+d]);a+=d
-    if not aw:raise ValueError(f'empty GIF frame LZW payload: {raw_path}')
-    _verify_gif_lzw_pixels(_y,b''.join(aw),iw*ih,raw_path);_t+=1
-    if _t>1:raise ValueError(f'refused multi-frame animated GIF in static visual review: {raw_path}')
-    v.append(img_bytes[fs:a]);continue
-   raise ValueError(f'unknown GIF block introducer 0x{intro:02x}: {raw_path}')
-  if not _d or _t<1:raise ValueError(f'GIF missing valid image frame or trailer: {raw_path}')
-  return(b''.join(v),w,h)
- if ext=='.webp':
-  if len(img_bytes)<20:raise ValueError(f'truncated WebP header: {raw_path}')
-  ah=_st.unpack('<I',img_bytes[4:8])[0]
-  if ah+8!=len(img_bytes):raise ValueError(f'WebP RIFF size mismatch: {raw_path}')
-  a=12;bs_n=0;_m=[];w=h=0;x=None
-  while a<len(img_bytes):
-   if a+8>len(img_bytes):raise ValueError(f'truncated WebP chunk header: {raw_path}')
-   cid=img_bytes[a:a+4];c=_st.unpack('<I',img_bytes[a+4:a+8])[0];a9=c+(c&1)
-   if a+8+c>len(img_bytes):raise ValueError(f'truncated WebP chunk {cid!r}: {raw_path}')
-   b=img_bytes[a+8:a+8+c]
-   if cid in(b'ANIM',b'ANMF'):raise ValueError(f'refused animated WebP chunk {cid!r}: {raw_path}')
-   if cid==b'VP8 ':
-    if c<11 or b[0]&1!=0 or b[3:6]!=b'\x9d\x01*':raise ValueError(f'malformed WebP VP8 keyframe header: {raw_path}')
-    s=_st.unpack('<H',b[6:8])[0]&16383;t=_st.unpack('<H',b[8:10])[0]&16383;_check_img_dims(s,t,raw_path);w,h=(s,t);bs_n+=1
-   elif cid==b'VP8L':
-    if c<8 or b[0]!=47:raise ValueError(f'malformed WebP VP8L header or missing bitstream: {raw_path}')
-    ap=int.from_bytes(b[1:5],'little');s=(ap&16383)+1;t=(ap>>14&16383)+1;bb=ap>>29&7
-    if bb!=0:raise ValueError(f'unsupported WebP VP8L version: {raw_path}')
-    _check_img_dims(s,t,raw_path);w,h=(s,t);bs_n+=1
-   if cid==b'VP8X':
-    if c!=10:raise ValueError(f'malformed WebP VP8X chunk size: {raw_path}')
-    if b[0]&2:raise ValueError(f'refused animated WebP VP8X flag: {raw_path}')
-    cw=int.from_bytes(b[4:7],'little')+1;ch=int.from_bytes(b[7:10],'little')+1;_check_img_dims(cw,ch,raw_path);x=(cw,ch);_z=bytes([b[0]&~12])+b[1:];_m.append(b'VP8X'+_st.pack('<I',10)+_z)
-   elif cid==b'EXIF':_check_exif_upright(b[6:]if b.startswith(b'Exif\x00\x00')else b,raw_path,require_tiff=False)
-   elif cid not in(b'EXIF',b'XMP '):_m.append(cid+_st.pack('<I',c)+b+(b'\x00' if c&1 else b''))
-   a+=8+a9
-  if bs_n!=1 or(x is not None and(w!=x[0]or h!=x[1])):raise ValueError(f'WebP requires exactly one static bitstream matching VP8X canvas: {raw_path}')
-  _v=b'WEBP'+b''.join(_m);return(b'RIFF'+_st.pack('<I',len(_v))+_v,w,h)
- raise ValueError(f'unsupported image extension {ext!r}: {raw_path}')
+ raise ValueError(f'refused non-PNG image {raw_path!r} ({ext!r}); --kind visual accepts static sRGB .png files only for deterministic lossless raster verification')
 
 def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[VisualAttachment],str]:
  if not images:raise ValueError('--kind visual requires at least one --image <candidate.png>')
@@ -457,11 +320,12 @@ def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[Vis
   finally:os.close(g)
   if not b:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
   d=_detect_image_format(b[:16])
-  if not d:raise ValueError(f'refused non-image file {raw_path!r} (expected PNG, JPEG, WebP, or GIF magic bytes)')
+  if not d:raise ValueError(f'refused non-image file {raw_path!r} (expected static PNG magic bytes)')
   k=os.path.basename(f)
   for o,p in((f'{role.lower()} image path',raw_path), (f'{role.lower()} image filename',k), (f'{role.lower()} image metadata',b.decode('latin-1'))):
    l=check_secrets(o,p)
    if l:raise _SecretDetectedError(l)
+  if d!='.png':raise ValueError(f'refused non-PNG {role.lower()} image {raw_path!r} ({d}); --kind visual accepts static sRGB .png files only for deterministic lossless raster verification')
   b,q,s=_validate_and_strip_image_bytes(b,d,raw_path);h+=q*s;tot_ret_b+=len(b)
   if h>MAX_TOTAL_VISUAL_PIXELS or tot_ret_b>MAX_TOTAL_VISUAL_BYTES:raise ValueError(f'aggregate visual attachments exceed pixel ({MAX_TOTAL_VISUAL_PIXELS}) or byte ({MAX_TOTAL_VISUAL_BYTES}) limit')
   u,t=os.path.splitext(k);m=t.lower()
@@ -631,22 +495,25 @@ def _read_bounded_regular_file_checked(raw_path,label,max_chars=MAX_CHARS):
   try:os.close(g)
   except OSError:pass
 
-def build_prompt_checked(args:argparse.Namespace,parts:List[Tuple[str,str]])->Tuple[str,bool]:
+def build_prompt_checked_with_notes(args:argparse.Namespace,parts:List[Tuple[str,str]])->Tuple[str,bool,str]:
  c=check_secrets('--goal',str(args.goal or ''))
  if c:raise ValueError(c)
- b=[SYSTEM_PROMPT,NL+'---'+NL+f'Review kind: {args.kind} (round {args.round})',f'Goal: {args.goal}'];d=False
+ b=[SYSTEM_PROMPT,NL+'---'+NL+f'Review kind: {args.kind} (round {args.round})',f'Goal: {args.goal}'];d=False;notes_val=''
  if args.notes:
   e=check_secrets('--notes path',str(args.notes))
   if e:raise ValueError(e)
-  notes,d=_read_bounded_regular_file_checked(args.notes,'--notes',max_chars=MAX_CHARS//4);b.append(NL+f'## Notes from previous round ({args.notes})'+NL+notes)
+  notes_val,d=_read_bounded_regular_file_checked(args.notes,'--notes',max_chars=MAX_CHARS//4);b.append(NL+f'## Notes from previous round ({args.notes})'+NL+notes_val)
  for label,h in parts:
   f=check_secrets('prompt section header',str(label))
   if f:raise ValueError(f)
   b.append(NL+f'## {label}'+NL+h)
  a=NL.join(b);g=check_secrets('assembled review prompt',a)
  if g:raise ValueError(g)
- if len(a)>MAX_CHARS:return(a[:MAX_CHARS]+NL+NL+f'... [truncated at {MAX_CHARS//1000}k chars]',True)
- return(a,d)
+ if len(a)>MAX_CHARS:return(a[:MAX_CHARS]+NL+NL+f'... [truncated at {MAX_CHARS//1000}k chars]',True,notes_val)
+ return(a,d,notes_val)
+
+def build_prompt_checked(args:argparse.Namespace,parts:List[Tuple[str,str]])->Tuple[str,bool]:
+ a,d,_=build_prompt_checked_with_notes(args,parts);return(a,d)
 
 
 def build_prompt(args: argparse.Namespace, parts: List[Tuple[str, str]]) -> str:
@@ -2002,6 +1869,9 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='',
 
 
 _DISPOSITION_RX = re.compile(r'\b(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\b', re.IGNORECASE)
+_LEAD_DISP_RX = re.compile(r'^\s*\*{0,2}\[?(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\]?\*{0,2}(?:\b|[:\-—.,;])', re.IGNORECASE)
+_REV_SEC_RX = re.compile(r'^\s*##\s+Reviewer:\s*([A-Za-z0-9_-]+)\b', re.IGNORECASE)
+_ALREADY_FID_RX = re.compile(r'\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]')
 _R1_SEV_HEAD_RX = re.compile(
  r'^\s*(?:#{1,6}\s*[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
  r'[*_]{2}(?:blockers?|majors?)[*_]{2}\s*:?\s*(.*)|'
@@ -2009,76 +1879,96 @@ _R1_SEV_HEAD_RX = re.compile(
  re.IGNORECASE,
 )
 _R1_INLINE_SEV_RX = re.compile(
- r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\[?(?:blockers?|majors?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$',
+ r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?(?:\*\*|__|`)*\[?(?:blockers?|majors?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$',
  re.IGNORECASE,
 )
 _R1_BULLET_RX = re.compile(r'^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$')
-_NOTES_FID_RX = re.compile(r'(?im)(?:^|[\n;])\s*(?:[-*+]|\d+[.)])?\s*\*{0,2}\[?(F[1-9]\d*)\]?\*{0,2}(?:\s*[:\-—.)]|\s+)')
+_NOTES_FID_RX = re.compile(r'(?im)(?:^|[\n;])\s*(?:[-*+]|\d+[.)])?\s*\*{0,2}\[?((?:[A-Za-z0-9_-]+:)?F[1-9]\d*)\]?\*{0,2}(?:\s*[:\-—.)]|\s+)')
 
-def _extract_r1_finding_ids(review_text: str) -> List[str]:
- in_sev = False; sec_items: List[str] = []; cur_prose: List[str] = []; total = 0
- def _flush_sec():
-  nonlocal total
-  if cur_prose:
-   joined = ' '.join(cur_prose).strip(); cur_prose.clear()
-   if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
-  total += len(sec_items); sec_items.clear()
- for raw_ln in (review_text or '').splitlines():
-  s = raw_ln.strip()
+def _annotate_r1_findings(review_text: str, default_reviewer: str = 'reviewer') -> Tuple[str, List[str]]:
+ base_rev = re.sub(r'[^A-Za-z0-9_-]', '', (default_reviewer or 'reviewer').split('+')[0]) or 'reviewer'
+ cur_rev = base_rev; counts: Dict[str, int] = {}; fids: List[str] = []
+ lines = (review_text or '').splitlines(); out_lines = list(lines)
+ in_sev = False; after_blank = True; has_bullet = False; prose_start: Optional[int] = None; prose_buf: List[str] = []
+ def _mint(line_idx: int) -> None:
+  n_i = counts.get(cur_rev, 0) + 1; counts[cur_rev] = n_i; fid = f'{cur_rev}:F{n_i}'; fids.append(fid)
+  ln0 = out_lines[line_idx]
+  if not _ALREADY_FID_RX.search(ln0):
+   mb0 = _R1_BULLET_RX.match(ln0)
+   if mb0:
+    lead_len = len(ln0) - len(mb0.group(2))
+    out_lines[line_idx] = f'{ln0[:lead_len]}[{fid}] {mb0.group(2)}'
+   else: out_lines[line_idx] = f'[{fid}] {ln0}'
+ def _flush_prose() -> None:
+  nonlocal prose_start
+  if prose_buf and prose_start is not None:
+   joined = ' '.join(prose_buf).strip()
+   if joined and not _NONE_TEXT_RX.match(joined): _mint(prose_start)
+  prose_buf.clear(); prose_start = None
+ for idx, raw_ln in enumerate(lines):
+  s = raw_ln.strip(); mr = _REV_SEC_RX.match(raw_ln)
+  if mr:
+   _flush_prose(); in_sev = False; after_blank = True; has_bullet = False; cur_rev = mr.group(1).lower(); continue
   mh = _R1_SEV_HEAD_RX.match(raw_ln)
   if mh:
-   if in_sev: _flush_sec()
-   in_sev = True
+   _flush_prose(); in_sev = True; after_blank = True; has_bullet = False
    inl = (mh.group(1) or mh.group(2) or '').strip()
-   if inl and not _NONE_TEXT_RX.match(inl): sec_items.append(inl)
+   if inl and not _NONE_TEXT_RX.match(inl): _mint(idx); after_blank = False
    continue
   if not in_sev:
    mi = _R1_INLINE_SEV_RX.match(raw_ln)
-   if mi and not _NONE_TEXT_RX.match(mi.group(1)): total += 1
+   if mi and not _NONE_TEXT_RX.match(mi.group(1)): _mint(idx)
    continue
   if not s:
-   if cur_prose:
-    joined = ' '.join(cur_prose).strip(); cur_prose.clear()
-    if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
-   continue
+   _flush_prose(); after_blank = True; continue
   if _OTHER_HEADING_RX.match(raw_ln) or _NON_BLOCKER_HEADING_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln) or VERDICT_OK_RX.match(s) or s.lower().startswith('verdict:'):
-   _flush_sec(); in_sev = False
+   _flush_prose(); in_sev = False; after_blank = True; has_bullet = False
    mi2 = _R1_INLINE_SEV_RX.match(raw_ln)
-   if mi2 and not _NONE_TEXT_RX.match(mi2.group(1)): total += 1
+   if mi2 and not _NONE_TEXT_RX.match(mi2.group(1)): _mint(idx)
    continue
   mb = _R1_BULLET_RX.match(raw_ln)
   if mb:
-   if cur_prose:
-    joined = ' '.join(cur_prose).strip(); cur_prose.clear()
-    if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
+   _flush_prose()
    indent = len(mb.group(1).expandtabs(2)); btxt = mb.group(2).strip()
-   if indent >= 2 and sec_items: continue
-   if btxt and not _NONE_TEXT_RX.match(btxt): sec_items.append(btxt)
+   if indent >= 2 and has_bullet: after_blank = False; continue
+   if btxt and not _NONE_TEXT_RX.match(btxt): _mint(idx); has_bullet = True; after_blank = False
    continue
-  if not sec_items: cur_prose.append(s)
- if in_sev: _flush_sec()
- return [f'F{i}' for i in range(1, total + 1)]
+  if after_blank:
+   if prose_start is None: prose_start = idx
+   prose_buf.append(s)
+ _flush_prose()
+ return NL.join(out_lines), fids
+
+def _extract_r1_finding_ids(review_text: str, default_reviewer: str = 'reviewer') -> List[str]:
+ _, fids = _annotate_r1_findings(review_text, default_reviewer=default_reviewer); return fids
 
 def _notes_adjudicate_findings(notes_txt: str, finding_ids: List[str]) -> bool:
- if not finding_ids: return bool(_DISPOSITION_RX.search(notes_txt))
+ if not finding_ids:
+  return any(
+   _LEAD_DISP_RX.match(re.sub(r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\*{0,2}\[?(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]?\*{0,2}\s*[:\-—.)]\s*)?', '', ln))
+   for ln in notes_txt.splitlines() if ln.strip()
+  )
  matches = list(_NOTES_FID_RX.finditer(notes_txt)); per_id: Dict[str, bool] = {}
  for ix, m_f in enumerate(matches):
-  fid = m_f.group(1).upper(); end_p = matches[ix + 1].start() if ix + 1 < len(matches) else len(notes_txt)
+  fid = m_f.group(1).lower(); end_p = matches[ix + 1].start() if ix + 1 < len(matches) else len(notes_txt)
   body = notes_txt[m_f.end():end_p]
-  if _DISPOSITION_RX.search(body): per_id[fid] = True
- return all(per_id.get(req_f.upper(), False) for req_f in finding_ids)
+  per_id[fid] = bool(_LEAD_DISP_RX.match(body))
+ return all(per_id.get(req_f.lower(), False) for req_f in finding_ids)
 
-def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None,goal='',series_id=''):
- if was_truncated or not notes_path:return False
+def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None,goal='',series_id='',notes_text=None):
+ if was_truncated or(not notes_path and notes_text is None):return False
  if kind=='code' and(not common_dir or not base_oid or(not target_commit_oid)or(base_oid==target_commit_oid)or(not target_tree_oid)):return False
- b=os.path.expanduser(notes_path)
- if os.path.islink(b)or not os.path.isfile(b):return False
- try:
-  with open(b,encoding='utf-8',errors='replace')as l:
-   notes_txt=l.read(65536)
-   if not notes_txt.strip():return False
- except OSError:return False
- if not _DISPOSITION_RX.search(notes_txt):return False
+ if notes_text is not None:
+  notes_txt=str(notes_text)
+  if not notes_txt.strip():return False
+ else:
+  b=os.path.expanduser(notes_path)
+  if os.path.islink(b)or not os.path.isfile(b):return False
+  try:
+   with open(b,encoding='utf-8',errors='replace')as l:
+    notes_txt=l.read(65536)
+    if not notes_txt.strip():return False
+  except OSError:return False
  m=now if now is not None else time.time()
  try:n=wbconf.state_dir('cross-review')
  except OSError:return False
@@ -2205,6 +2095,9 @@ def write_marker(
         and not has_blockers
         and verdict in ("ok", "adjudicated_ok")
     )
+    r1_fids: List[str] = []
+    if int(round_num) == 1:
+        review_text, r1_fids = _annotate_r1_findings(review_text, default_reviewer=reviewer)
     payload = {
         "ts": now_ts,
         "reviewer": reviewer,
@@ -2227,7 +2120,7 @@ def write_marker(
         "visual_attachments": _norm_visual_items(visual_items),
         "goal": str(goal or "").strip(),
         "series_id": str(series_id or "").strip(),
-        "finding_ids": _extract_r1_finding_ids(review_text) if int(round_num) == 1 else [],
+        "finding_ids": r1_fids,
     }
     payload["finding_count"] = len(payload["finding_ids"])
     try:
@@ -2435,7 +2328,7 @@ def main(argv: List[str]) -> int:
     if note:
         print(note, file=sys.stderr)
     try:
-        prompt, was_truncated = build_prompt_checked(args, parts)
+        prompt, was_truncated, prompt_notes_txt = build_prompt_checked_with_notes(args, parts)
     except _InputFileError as e:
         print(f"cross-review: {e}", file=sys.stderr)
         return 2
@@ -2488,6 +2381,8 @@ def main(argv: List[str]) -> int:
     if quota_outcomes:
         skipped_clause = "skipped=" + ",".join(f"{o.label}(quota)" for o in quota_outcomes) + " "
 
+    if args.round == 1:
+        combined_text, _ = _annotate_r1_findings(combined_text, default_reviewer=ok_label)
     ttl_cfg = float(cfg.get("review_ttl_minutes") or 45.0)
     repo_arg = os.path.expanduser(args.repo) if args.diff else ""
     all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
@@ -2512,6 +2407,7 @@ def main(argv: List[str]) -> int:
                 visual_items=visual_items_meta,
                 goal=args.goal or "",
                 series_id=args.series or "",
+                notes_text=prompt_notes_txt if args.notes else None,
             )
         )
         verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(

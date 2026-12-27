@@ -678,9 +678,9 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
      if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill directory {ldst}')
  if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
 
-def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=()):
+def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=(),scan_all_home=True,include_bare=True,explicit_repos=()):
  g=[code_root,home_dir/'orca'/'workspaces',vault_dir,*[Path(os.path.expanduser(str(r)))for r in(extra_roots or())if r]]
- if home_dir.is_dir()and(not home_dir.is_symlink()):
+ if scan_all_home and home_dir.is_dir()and(not home_dir.is_symlink()):
   try:
    for ch in sorted(home_dir.iterdir()):
     if not ch.name.startswith('.')and ch.name not in wbconf.REPO_SCAN_SKIP_NAMES and ch.name!='orca' and ch.is_dir()and(not ch.is_symlink()):g.append(ch)
@@ -688,7 +688,11 @@ def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=()):
  l=os.environ.get('WB_EXTRA_REPO_ROOTS')or ''
  for h in l.split(os.pathsep):
   if h.strip():g.append(Path(os.path.expanduser(h.strip())))
- repos,_=wbconf.discover_git_repos(g,include_bare=True,on_error=lambda e:print(f'WARN: incomplete repository hook scan under {e.filename or home_dir}: {e.strerror or e}',file=sys.stderr))
+ repos,_=wbconf.discover_git_repos(g,include_bare=include_bare,on_error=lambda e:print(f'WARN: incomplete repository hook scan under {e.filename or home_dir}: {e.strerror or e}',file=sys.stderr))
+ for ex_r in(explicit_repos or()):
+  if not ex_r:continue
+  ep=Path(os.path.abspath(os.path.expanduser(str(ex_r))))
+  if ep not in repos:repos.append(ep)
  return repos
 
 
@@ -931,12 +935,18 @@ def cmd_install(args, journal: dict | None = None) -> int:
         for shared_cfg in (home() / ".gitconfig", xdg_root / "git" / "config", home() / ".cargo" / "config.toml"):
             _assert_shared_config_unchanged(shared_cfg)
     code_root = Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code")))
+    gh_mode = str(cfg.get("git_hooks_mode") or "global").strip().lower()
     discovered_repos: List[Path] = []
     seen_common: Set[Tuple[str, str]] = set()
-    for crepo in _discover_existing_git_repos(home(), code_root, vault_dir, cfg.get("extra_repo_roots") or ()):
+    for crepo in _discover_existing_git_repos(
+        home(), code_root, vault_dir, cfg.get("extra_repo_roots") or (),
+        scan_all_home=(gh_mode != "repo"),
+        include_bare=(gh_mode != "repo"),
+        explicit_repos=getattr(args, "repo", None) or (),
+    ):
         c_gd = wbconf.git_common_dir(str(crepo))
         if not c_gd:
-            raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
+            raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before hook activation")
         rc_gd = os.path.realpath(c_gd)
         wt_key = ""
         dot_g = crepo / ".git"
@@ -957,7 +967,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
         if d_key not in seen_common:
             seen_common.add(d_key)
             discovered_repos.append(crepo)
-    gh_mode = str(cfg.get("git_hooks_mode") or "global").strip().lower()
     preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
     if gh_mode == "repo":
         managed_gh_dir = wbverify.managed_git_hooks_dir(p["share"])
@@ -968,8 +977,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
             if not c_gd_raw:
                 raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}")
             c_gd = os.path.realpath(c_gd_raw)
-            if wbverify.is_vault_common_dir(c_gd, cfg):
-                continue
             eff_before = wbverify.resolve_effective_hooks_dir(crepo, ignore_dir=managed_gh_dir)
             if eff_before is None:
                 raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}")
@@ -2052,7 +2059,7 @@ def run_install_with_rollback(args,_before_replace_hook=None)->int:
    return 1
 def main(argv:List[str])->int:
  ap=argparse.ArgumentParser(description='Install, check, or uninstall factorio-travel-setup.');ap.add_argument('action',nargs='?',default='install',choices=('install','check','uninstall'));ap.add_argument('--symlink',action='store_true',help='Symlink files into repo instead of copying');ap.add_argument('--systemd',action='store_true',help='Enable systemd --user vault-backup.timer on Linux');ap.add_argument('--harnesses',default=None,help='Comma-separated harnesses to save in config.json (e.g. antigravity,codex)');ap.add_argument('--dry-run',action='store_true',help='Print actions without changing anything')
- ap.add_argument('--check-after',action='store_true',help='Run `check` immediately after install and roll back full inventory on failure');ap.add_argument('--tx-id',default='',help='Optional transaction identifier pairing install and check');ap.add_argument('--read-only',action='store_true',help='Run diagnostic check without consuming or rolling back any pending install transaction');ap.add_argument('--git-hooks',choices=('global','repo'),default=None,help='Git pre-push hook scope: global core.hooksPath (default) or repo-scoped');args=ap.parse_args(argv)
+ ap.add_argument('--check-after',action='store_true',help='Run `check` immediately after install and roll back full inventory on failure');ap.add_argument('--tx-id',default='',help='Optional transaction identifier pairing install and check');ap.add_argument('--read-only',action='store_true',help='Run diagnostic check without consuming or rolling back any pending install transaction');ap.add_argument('--git-hooks',choices=('global','repo'),default=None,help='Git pre-push hook scope: global core.hooksPath (default) or repo-scoped');ap.add_argument('--repo',action='append',default=[],help='Explicit repository path to include in --git-hooks repo installation (repeatable)');args=ap.parse_args(argv)
  if args.dry_run and args.action!='install':
   print(f"ERROR: --dry-run is only supported for 'install' (got action {args.action!r}).",file=sys.stderr);return 2
  if args.action=='check':

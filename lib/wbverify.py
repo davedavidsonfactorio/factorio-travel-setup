@@ -55,7 +55,7 @@ def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0)->Optional[Dict[str,Tup
   if len(e)!=3:continue
   i,j,k=e;a[h]=(i,j,k)
  return a
-def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,)->Optional[Dict[str,str]]:
+def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None)->Optional[Dict[str,str]]:
  b=list(dict.fromkeys(m for m in blob_oids if m))
  if not b:return{}
  a=time.perf_counter()+max(0.01,timeout)
@@ -77,13 +77,14 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    if not f or timed_out_flag[0]:return None
    j=f.decode("ascii",errors="replace").strip().split()
    if len(j)<3 or j[1]!="blob" or not j[2].isdigit():return None
-   m=j[0];n=int(j[2]);h=hashlib.sha256()
+   m=j[0];n=int(j[2]);orig_sz=n;h=hashlib.sha256()
    while n>0:
     if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
     k=proc.stdout.read(min(1024*1024,n))
     if not k:return None
     h.update(k);n-=len(k)
    proc.stdout.read(1);g[m]=h.hexdigest()
+   if sizes_out is not None:sizes_out[m]=orig_sz
   proc.stdin.close();proc.stdin=None;e=max(0.01,a-time.perf_counter());proc.wait(timeout=e);return g if(not timed_out_flag[0]and proc.returncode==0)else None
  except(OSError,subprocess.SubprocessError):return None
  finally:
@@ -210,6 +211,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
     aj,aa,_v=parse_archive_manifest_strict(z,tree_path,deadline_mono=deadline_mono)
     if _v==['__WB_DEADLINE_EXPIRED__']:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing ARCHIVE_MANIFEST.json']}
     if _v:a.extend(_v);continue
+    decl_b_map={normalize_manifest_relpath(it.get('path')or it.get('file')or it.get('rel_path')or ''):it.get('bytes')for it in((aj or{}).get('assets')or[])if isinstance(it,dict)and isinstance(it.get('bytes'),int)}
     for idx_a,(slot_label,clean_rel,c,expected_exec)in enumerate(aa):
      if deadline_mono is not None and(idx_a&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while checking ARCHIVE_MANIFEST.json assets']}
      target_path=f'{manifest_dir}/{clean_rel}'if manifest_dir else clean_rel;n+=1;ctx_lbl=f'{tree_path} ({slot_label})';h=_check_regular_blob_entry(j,target_path,ctx_lbl,a)
@@ -224,7 +226,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
          if os.path.islink(p):w=True;break
         i=os.path.join(o,*target_path.split('/'))
         if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=expected_exec):a.append(f"{ctx_lbl}: working-tree executable bit for '{target_path}' does not match manifest executable={expected_exec}");continue
-      if verify_hashes or check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,c))
+      if verify_hashes or check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,c,decl_b_map.get(clean_rel)))
       else:k+=1
     continue
    try:s=json.loads(z,object_pairs_hook=_no_dup_json_pairs)
@@ -276,20 +278,22 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
      if c and(verify_hashes or check_disk_hashes):pending_hash_checks.append((ctx_lbl,target_path,h,c))
      elif check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,''))
      else:k+=1
- e={};_q=bool(pending_hash_checks and(verify_hashes or any((not e_hex for _c,_t,_b,e_hex in pending_hash_checks))))
+ e={};bsz_map:Dict[str,int]={};_q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
  if _q:
   ah=_rem_timeout(timeout,deadline_mono)
   if ah is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired before verifying committed asset blob hashes']}
-  _z=_hash_blobs_streaming(repo,[b_oid for _c,_t,b_oid,e_hex in pending_hash_checks if verify_hashes or not e_hex],timeout=ah,deadline_mono=deadline_mono)
+  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=bsz_map)
   if _z is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':[f'streaming git cat-file --batch failed hashing referenced asset blobs in {repo}']}
   e=_z
- for ctx_lbl,target_path,h,expected_hex in pending_hash_checks:
+ for ph_item in pending_hash_checks:
+  ctx_lbl,target_path,h,expected_hex=ph_item[:4];exp_b=ph_item[4]if len(ph_item)>4 else None
   if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while hashing asset files']}
   u=True
   if expected_hex and verify_hashes:
    actual_hex=e.get(h)
    if actual_hex is None:a.append(f"{ctx_lbl}: failed reading committed blob '{target_path}'");u=False
    elif actual_hex!=expected_hex:a.append(f"{ctx_lbl}: committed blob SHA-256 mismatch for '{target_path}' (expected {expected_hex[:12]}..., got {actual_hex[:12]}...)");u=False
+   elif exp_b is not None and bsz_map.get(h)!=exp_b:a.append(f"{ctx_lbl}: committed blob byte count {bsz_map.get(h)} for '{target_path}' does not match manifest bytes={exp_b}");u=False
   if check_disk_hashes:
    ref_hex=expected_hex if expected_hex else e.get(h)or '';_s=o;_o=False
    for ao in target_path.split('/'):
@@ -301,6 +305,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
    else:
     disk_hex=_sha256_file(_w)
     if disk_hex!=ref_hex:a.append(f"{ctx_lbl}: working-tree SHA-256 mismatch for '{target_path}' (expected {ref_hex[:12]}..., got {(disk_hex or 'unreadable')[:12]}...)");u=False
+    elif exp_b is not None and os.lstat(_w).st_size!=exp_b:a.append(f"{ctx_lbl}: working-tree byte count for '{target_path}' does not match manifest bytes={exp_b}");u=False
   if u:
    if expected_hex:t+=1
    else:k+=1
@@ -372,10 +377,18 @@ def parse_archive_manifest_strict(text:str,ctx_label:str="ARCHIVE_MANIFEST.json"
  if "files" in doc and not isinstance(doc["files"],list):errs.append(f"{ctx_label}: 'files' must be a JSON array")
  assets=doc.get("assets")
  if not isinstance(assets,list)or len(assets)==0:errs.append(f"{ctx_label}: ARCHIVE_MANIFEST.json must contain a non-empty 'assets' array with sha256 digests");return None,[],errs
+ if "file_count" in doc:
+  fc_v=doc["file_count"]
+  if not isinstance(fc_v,int)or isinstance(fc_v,bool)or fc_v!=len(assets):errs.append(f"{ctx_label}: 'file_count' ({fc_v!r}) does not match assets count ({len(assets)})")
+ tot_decl:Optional[int]=None
+ if "total_bytes" in doc:
+  tb_v=doc["total_bytes"]
+  if not isinstance(tb_v,int)or isinstance(tb_v,bool)or tb_v<0:errs.append(f"{ctx_label}: invalid 'total_bytes' ({tb_v!r})")
+  else:tot_decl=tb_v
  if "files" in doc and isinstance(doc["files"],list):
   norm_files=[normalize_manifest_relpath(x)if isinstance(x,str)else None for x in doc["files"]];d=[normalize_manifest_relpath(a.get("path")if isinstance(a,dict)and isinstance(a.get("path"),str)else "")for a in assets]
   if any(nf is None for nf in norm_files)or norm_files!=d:return None,[],[f"{ctx_label}: ARCHIVE_MANIFEST.json 'files' list does not match 'assets' paths"]
- parsed_items:List[Tuple[str,str,str,Optional[bool]]]=[]
+ parsed_items:List[Tuple[str,str,str,Optional[bool]]]=[];seen_rel:Set[str]=set();sum_b=0;all_have_b=True
  for idx,b in enumerate(assets):
   if deadline_mono is not None and(idx&31)==0 and time.perf_counter()>=deadline_mono:return None,[],['__WB_DEADLINE_EXPIRED__']
   slot=f"assets[{idx}]"
@@ -385,12 +398,19 @@ def parse_archive_manifest_strict(text:str,ctx_label:str="ARCHIVE_MANIFEST.json"
    raw_ex=b["executable"]
    if not isinstance(raw_ex,bool):errs.append(f"{ctx_label} ({slot}): malformed executable value {raw_ex!r} (expected JSON boolean)");continue
    expected_exec=raw_ex
+  if "bytes" in b:
+   nb_v=b["bytes"]
+   if not isinstance(nb_v,int)or isinstance(nb_v,bool)or nb_v<0:errs.append(f"{ctx_label} ({slot}): malformed bytes value {nb_v!r} (expected non-negative integer)");continue
+   sum_b+=nb_v
+  else:all_have_b=False
   if "sha256" not in b:errs.append(f"{ctx_label} ({slot}): ARCHIVE_MANIFEST.json asset entry missing required sha256");continue
   raw_sha=b["sha256"]
   if not(isinstance(raw_sha,str)and re.fullmatch(r"[0-9a-fA-F]{64}",raw_sha)):errs.append(f"{ctx_label} ({slot}): malformed sha256 value {raw_sha!r} (expected 64 hex chars)");continue
   c=normalize_manifest_relpath(raw_rel)if isinstance(raw_rel,str)else None
   if not c:errs.append(f"{ctx_label} ({slot}): invalid or traversal asset path {raw_rel!r}");continue
-  parsed_items.append((slot,c,raw_sha.lower(),expected_exec))
+  if c in seen_rel:errs.append(f"{ctx_label} ({slot}): duplicate asset path {c!r}");continue
+  seen_rel.add(c);parsed_items.append((slot,c,raw_sha.lower(),expected_exec))
+ if tot_decl is not None and all_have_b and not errs and sum_b!=tot_decl:errs.append(f"{ctx_label}: 'total_bytes' ({tot_decl}) does not match sum of asset bytes ({sum_b})")
  return(doc if not errs else None),parsed_items,errs
 NON_PASSTHROUGH_SPECIAL_HOOKS=("push-to-checkout","proc-receive","fsmonitor-watchman")
 def _reject_control_chars_in_hook_spec(val,field_name):
@@ -1635,9 +1655,7 @@ def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional
  if gitconfig.exists()or gitconfig.is_symlink():
   q=_git_config_get_strict(['git','config','--file',str(gitconfig),'--get','core.hooksPath'],j);h=os.path.expanduser(q)if q else ''
   if h and os.path.realpath(h)==os.path.realpath(gdir):n=True
- o=False
- if gdir.is_dir():o=any((not _is_our_managed_hook(child)for child in gdir.iterdir()))
- if n and(not o):
+ if n:
   if gitconfig.is_symlink():raise RuntimeError(f'refused modifying symlinked Git config {gitconfig}')
   if os.path.lexists(str(gitconfig)+'.lock'):raise RuntimeError(f'Git config lockfile exists: {gitconfig}.lock')
   if on_before_mutate is not None:
@@ -1660,19 +1678,22 @@ def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional
   if on_mutated is not None:on_mutated(gitconfig)
  if gdir.is_dir():
   uninstall_pre_push_hook_at(gdir,on_mutated=on_mutated,on_before_mutate=on_before_mutate)
-  if not(o and n):
-   for child in list(gdir.iterdir()):
-    if _is_our_managed_hook(child):
-     try:
-      if on_before_mutate is not None:on_before_mutate(child,None)
-      child.unlink()
-      if on_mutated is not None:on_mutated(child)
-     except OSError:pass
+  for child in list(gdir.iterdir()):
+   if _is_our_managed_hook(child):
+    try:
+     if on_before_mutate is not None:on_before_mutate(child,None)
+     child.unlink()
+     if on_mutated is not None:on_mutated(child)
+    except OSError:pass
+  rem_unmgd=sorted(x.name for x in gdir.iterdir())
+  if rem_unmgd:
+   print(f"Note: preserved unmanaged file(s) in {gdir}: {', '.join(rem_unmgd)}",file=sys.stderr)
+   if on_mutated is not None:on_mutated(gdir)
+  else:
    try:
-    if not any(gdir.iterdir()):
-     if on_before_mutate is not None:on_before_mutate(gdir,None)
-     gdir.rmdir()
-     if on_mutated is not None:on_mutated(gdir)
+    if on_before_mutate is not None:on_before_mutate(gdir,None)
+    gdir.rmdir()
+    if on_mutated is not None:on_mutated(gdir)
    except OSError:
     if on_mutated is not None and gdir.exists():on_mutated(gdir)
 def uninstall_global_pre_push_cli(hooks_dir:Path,dry:bool=False)->bool:
@@ -1779,7 +1800,11 @@ def _invoke_chained_hook_preserving_basename(ch,hook_cli_args,stdin_bytes,repo,e
   while b and b[0]in('-S','--split-string'):b=b[1:]
   if b:d=os.path.basename(b[0]);a=[i,'-S',*b]if len(b)>1 else[i,b[0]]
  if d in('sh','dash','bash','zsh','ksh','ash'):return subprocess.run([*a,'-c',j,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
- if d=='python' or d.startswith('python3'):m='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_c=compile(open(rp,"rb").read(),rp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":rp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())';return subprocess.run([*a,'-c',m,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
+ if d=='python' or d.startswith('python3'):
+  with tempfile.TemporaryDirectory(prefix='wb-pyhook-')as py_td:
+   py_lp=os.path.join(py_td,'pre-push');os.symlink(os.path.abspath(str(ch)),py_lp);f['WB_CHAINED_HOOK_LOGICAL']=py_lp
+   m='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");lp=os.environ.pop("WB_CHAINED_HOOK_LOGICAL",p);_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_c=compile(open(rp,"rb").read(),lp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":lp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())'
+   return subprocess.run([*a,'-c',m,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  if d=='perl':n='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*a,'-e',n,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode
 def run_pre_push_with_chaining(repo:str,hook_cli_args:List[str],stdin_bytes:bytes,invoked_hook:Optional[str]=None,env:Optional[Dict[str,str]]=None,)->Tuple[int,List[str]]:

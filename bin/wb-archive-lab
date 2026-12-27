@@ -183,41 +183,67 @@ def _open_or_create_nofollow_chain(base_real,rel_parts):
 def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,int],pinned_dir_fd:Optional[int]=None,expected_inv:Optional[Dict[str,Tuple[Any,...]]]=None,removed_counter:Optional[List[int]]=None,)->bool:
  def _bump_removed()->None:
   if removed_counter is not None:removed_counter[0]+=1
- def _empty_verified_dir(dfd:int,dir_id:Tuple[int,int],rel_prefix:str="")->bool:
+ def _qmove_noreplace(src_dfd:int,dst_dfd:int,nm:str)->bool:
+  ok_mv,err_mv=_linux_rename_exchange(nm,nm,dst_dir_fd=dst_dfd,src_dir_fd=src_dfd,flags=1)
+  if ok_mv:return True
+  if err_mv==38:
+   try:os.stat(nm,dir_fd=dst_dfd,follow_symlinks=False);return False
+   except FileNotFoundError:
+    try:os.replace(nm,nm,src_dir_fd=src_dfd,dst_dir_fd=dst_dfd);return True
+    except OSError:return False
+  return False
+ def _empty_verified_dir(dfd:int,dir_id:Tuple[int,int],q_dfd:int,rel_prefix:str="")->bool:
   fst=os.fstat(dfd)
   if not stat.S_ISDIR(fst.st_mode)or(fst.st_dev,fst.st_ino)!=dir_id:return False
   names=sorted(os.listdir(dfd))
   if expected_inv is not None:
    want_direct=sorted(k[len(rel_prefix)+1:]if rel_prefix else k for k in expected_inv if((k.startswith(rel_prefix+"/")and "/" not in k[len(rel_prefix)+1:])if rel_prefix else("/" not in k)))
    if names!=want_direct:return False
+  non_dirs:List[Tuple[str,str]]=[]
   for nm in names:
-   rel_c=f"{rel_prefix}/{nm}" if rel_prefix else nm;cst=os.stat(nm,dir_fd=dfd,follow_symlinks=False);cfmt=stat.S_IFMT(cst.st_mode)
-   if expected_inv is not None:
-    exp_rec=expected_inv.get(rel_c)
-    if exp_rec is None or exp_rec[0]!=cfmt or exp_rec[1]!=cst.st_dev or exp_rec[2]!=cst.st_ino:return False
-    if stat.S_ISREG(cst.st_mode):
-     if exp_rec[3]!=cst.st_size or(len(exp_rec)>=6 and exp_rec[5]!=bool(cst.st_mode&0o111)):return False
-     rfd_c=os.open(nm,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0),dir_fd=dfd);hc=hashlib.sha256()
-     try:
-      while True:
-       bc=os.read(rfd_c,CHUNK_BYTES)
-       if not bc:break
-       hc.update(bc)
-     finally:os.close(rfd_c)
-     if hc.hexdigest()!=exp_rec[4]:return False
-    elif stat.S_ISLNK(cst.st_mode)and os.readlink(nm,dir_fd=dfd)!=exp_rec[4]:return False
+   rel_c=f"{rel_prefix}/{nm}" if rel_prefix else nm;cst=os.stat(nm,dir_fd=dfd,follow_symlinks=False)
    if stat.S_ISDIR(cst.st_mode)and not stat.S_ISLNK(cst.st_mode):
+    if expected_inv is not None:
+     exp_d=expected_inv.get(rel_c)
+     if exp_d is None or exp_d[0]!=stat.S_IFMT(cst.st_mode)or exp_d[1]!=cst.st_dev or exp_d[2]!=cst.st_ino:return False
     if _is_dirfd_mount_crossing(dfd,nm,fst.st_dev):return False
-    cid=(cst.st_dev,cst.st_ino);cfd=_open_dir_nofollow(nm,parent_fd=dfd)
+    cid=(cst.st_dev,cst.st_ino);os.mkdir(nm,0o700,dir_fd=q_dfd);q_cfd=_open_dir_nofollow(nm,parent_fd=q_dfd);cfd=_open_dir_nofollow(nm,parent_fd=dfd)
     try:
      c_mnt_r,c_root_r=_linux_statx_mnt_info(cfd,"")
      if(platform.system()=="Linux" and c_mnt_r is None)or c_root_r or os.fstat(cfd).st_dev!=fst.st_dev:return False
-     if not _empty_verified_dir(cfd,cid,rel_c):return False
-    finally:os.close(cfd)
+     if not _empty_verified_dir(cfd,cid,q_cfd,rel_c):return False
+    finally:os.close(cfd);os.close(q_cfd)
+    os.rmdir(nm,dir_fd=q_dfd)
     cst_after=os.stat(nm,dir_fd=dfd,follow_symlinks=False)
     if stat.S_ISLNK(cst_after.st_mode)or(cst_after.st_dev,cst_after.st_ino)!=cid:return False
     os.rmdir(nm,dir_fd=dfd);_bump_removed()
-   else:os.unlink(nm,dir_fd=dfd);_bump_removed()
+   else:non_dirs.append((nm,rel_c))
+  moved:List[Tuple[str,str]]=[]
+  for nm,rel_c in non_dirs:
+   if not _qmove_noreplace(dfd,q_dfd,nm):return False
+   moved.append((nm,rel_c))
+  for nm,rel_c in moved:
+   qst=os.stat(nm,dir_fd=q_dfd,follow_symlinks=False);qfmt=stat.S_IFMT(qst.st_mode)
+   if stat.S_ISDIR(qst.st_mode)and not stat.S_ISLNK(qst.st_mode):return False
+   if expected_inv is not None:
+    exp_rec=expected_inv.get(rel_c)
+    if exp_rec is None or exp_rec[0]!=qfmt or exp_rec[1]!=qst.st_dev or exp_rec[2]!=qst.st_ino:return False
+    if stat.S_ISREG(qst.st_mode):
+     if exp_rec[3]!=qst.st_size or(len(exp_rec)>=6 and exp_rec[5]!=bool(qst.st_mode&0o111)):return False
+     rfd_c=os.open(nm,os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0),dir_fd=q_dfd);hc=hashlib.sha256();tot_q=0
+     try:
+      rfst=os.fstat(rfd_c)
+      if not stat.S_ISREG(rfst.st_mode)or(rfst.st_dev,rfst.st_ino)!=(qst.st_dev,qst.st_ino):return False
+      while True:
+       bc=os.read(rfd_c,CHUNK_BYTES)
+       if not bc:break
+       hc.update(bc);tot_q+=len(bc)
+     finally:os.close(rfd_c)
+     if tot_q!=exp_rec[3]or hc.hexdigest()!=exp_rec[4]:return False
+    elif stat.S_ISLNK(qst.st_mode)and os.readlink(nm,dir_fd=q_dfd)!=exp_rec[4]:return False
+   qst2=os.stat(nm,dir_fd=q_dfd,follow_symlinks=False)
+   if(qst2.st_dev,qst2.st_ino)!=(qst.st_dev,qst.st_ino)or stat.S_IFMT(qst2.st_mode)!=qfmt:return False
+   os.unlink(nm,dir_fd=q_dfd);_bump_removed()
   return True
  try:
   _a=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
@@ -229,10 +255,21 @@ def _rmtree_dirfd_verified(parent_fd:int,entry_name:str,expected_id:Tuple[int,in
    if(pst.st_dev,pst.st_ino)!=expected_id:return False
    dfd=os.dup(pinned_dir_fd)
   else:dfd=_open_dir_nofollow(entry_name,parent_fd=parent_fd)
+  q_name=f".{entry_name}.wb-rmq-{os.getpid()}-{os.urandom(6).hex()}";q_fd:Optional[int]=None;ok_all=False
   try:
    if expected_inv is not None and _snapshot_existing_dir_inventory(dfd)!=expected_inv:return False
-   if not _empty_verified_dir(dfd,expected_id,""):return False
-  finally:os.close(dfd)
+   os.mkdir(q_name,0o700,dir_fd=parent_fd);q_fd=_open_dir_nofollow(q_name,parent_fd=parent_fd)
+   ok_all=_empty_verified_dir(dfd,expected_id,q_fd,"")
+   if not ok_all:return False
+  finally:
+   os.close(dfd)
+   if q_fd is not None:
+    try:q_empty=(len(os.listdir(q_fd))==0)
+    except OSError:q_empty=False
+    os.close(q_fd)
+    if ok_all or q_empty:
+     try:os.rmdir(q_name,dir_fd=parent_fd)
+     except OSError:pass
   _b=os.stat(entry_name,dir_fd=parent_fd,follow_symlinks=False)
   if stat.S_ISLNK(_b.st_mode)or(_b.st_dev,_b.st_ino)!=expected_id:return False
   os.rmdir(entry_name,dir_fd=parent_fd);return True
