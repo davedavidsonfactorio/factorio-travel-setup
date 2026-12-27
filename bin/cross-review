@@ -2036,19 +2036,60 @@ def _has_unresolved_blocker(review_text: str) -> bool:
     return False
 
 
-_NON_BLOCKER_SEVERITY_RX = re.compile(
-    r"(?:#{1,6}\s*[*_`\s]*(?:majors?|minors?|questions?|notes?)\b|"
-    r"^\s*(?:[-*+]|\d+[.)])?\s*[*_`]*\[?(?:majors?|minors?|questions?|notes?)\]?[*_`]*\s*[:\-—])",
-    re.IGNORECASE | re.MULTILINE,
+_NON_BLOCKER_HEADING_RX = re.compile(
+    r"^\s*(?:#{1,6}\s*[*_`\s]*(?:majors?|minors?|questions?)\b(?:\s*[:\-—]\s*(.*))?|"
+    r"[*_]{2}(?:majors?|minors?|questions?)[*_]{2}\s*:?\s*(.*))$",
+    re.IGNORECASE,
 )
-_FINDING_ITEM_RX = re.compile(r"^\s*(?:[-*+]\s+\S|\d+[.)]\s+\S)", re.MULTILINE)
+_BARE_NON_BLOCKER_HEADER_RX = re.compile(r"^\s*(?:majors?|minors?|questions?)\s*:?\s*$", re.IGNORECASE)
+_INLINE_NON_BLOCKER_RX = re.compile(
+    r"^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\[?(?:majors?|minors?|questions?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _has_non_blocker_findings(review_text: str) -> bool:
+    in_sec = False
+    sec_lines: List[str] = []
+    for raw_ln in (review_text or "").splitlines():
+        ln = raw_ln.strip()
+        m_head = _NON_BLOCKER_HEADING_RX.match(raw_ln)
+        if m_head:
+            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+                return True
+            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
+            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
+                return True
+            in_sec = True
+            sec_lines = [inline_tail] if inline_tail else []
+            continue
+        if _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln):
+            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+                return True
+            in_sec = True
+            sec_lines = []
+            continue
+        if in_sec:
+            if _OTHER_HEADING_RX.match(raw_ln) or _BLOCKER_HEADING_RX.match(raw_ln) or _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+                if not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                    return True
+                in_sec = False
+                sec_lines = []
+            elif ln:
+                sec_lines.append(ln)
+        m_in = _INLINE_NON_BLOCKER_RX.match(raw_ln)
+        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
+            return True
+    if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+        return True
+    return False
 
 
 def _is_consistent_ok(review_text: str) -> bool:
     return (
         _is_verdict_ok(review_text)
         and not _has_unresolved_blocker(review_text)
-        and not _has_substantive_issues_body(review_text)
+        and not _has_non_blocker_findings(review_text)
     )
 
 
@@ -2058,7 +2099,7 @@ def _has_substantive_issues_body(review_text: str) -> bool:
     if len(non_empty) < 2:
         return False
     body_after_verdict = NL.join(non_empty[1:])
-    return bool(_NON_BLOCKER_SEVERITY_RX.search(body_after_verdict) and _FINDING_ITEM_RX.search(body_after_verdict))
+    return _has_unresolved_blocker(body_after_verdict) or _has_non_blocker_findings(body_after_verdict)
 
 
 def _resolve_checkout_series(repo: str) -> Tuple[str, str]:
@@ -2106,25 +2147,36 @@ def _is_commit_ancestor(repo: str, anc_oid: str, desc_oid: str) -> bool:
         return False
 
 
-def _changed_paths_for_range(repo: str, base_oid: str, target_oid: str) -> Set[str]:
-    if not repo or not target_oid or base_oid == target_oid:
+def _changed_paths_for_range(repo: str, base_oid: str, target_oid: str) -> Optional[Set[str]]:
+    if not repo or not target_oid:
+        return None
+    if base_oid == target_oid:
         return set()
     nr_env = _git_no_replace_env()
-    if not base_oid or re.fullmatch(r"0+", base_oid):
-        empty_tr, _z = _repo_empty_tree_and_zero_oid(repo, sample_oid=target_oid)
-        dargs = [empty_tr, target_oid]
-    else:
-        dargs = [f"{base_oid}..{target_oid}"]
     try:
+        tr = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, env=nr_env, timeout=5,
+        )
+        diff_root = tr.stdout.strip() if tr.returncode == 0 and tr.stdout.strip() else repo
+        if not base_oid or re.fullmatch(r"0+", base_oid):
+            empty_tr, _z = _repo_empty_tree_and_zero_oid(diff_root, sample_oid=target_oid)
+            dargs = [empty_tr, target_oid]
+        else:
+            dargs = [f"{base_oid}..{target_oid}"]
         r = subprocess.run(
-            ["git", "--no-replace-objects", "-C", repo, "--no-pager", "diff", "--no-renames", "--name-only", "-z"] + dargs,
+            [
+                "git", "--literal-pathspecs", "--no-replace-objects", "-C", diff_root, "--no-pager", "diff",
+                "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-renames",
+                "--ignore-submodules=none", "--name-only", "-z", "--end-of-options",
+            ] + dargs,
             capture_output=True, env=nr_env, timeout=10,
         )
         if r.returncode != 0:
-            return set()
+            return None
         return {os.fsdecode(b) for b in r.stdout.split(b"\0") if b}
-    except (OSError, subprocess.SubprocessError):
-        return set()
+    except Exception:
+        return None
 
 
 def _is_test_only_relpath(rel_path: str) -> bool:
@@ -2239,6 +2291,8 @@ def _has_prior_round1_evidence(
         if r1_target_oid != target_commit_oid:
             r1_paths = _changed_paths_for_range(repo, base_oid, r1_target_oid)
             delta_paths = _changed_paths_for_range(repo, r1_target_oid, target_commit_oid)
+            if r1_paths is None or delta_paths is None:
+                return False
             if any((dp not in r1_paths and not _is_test_only_relpath(dp)) for dp in delta_paths):
                 return False
     elif files:

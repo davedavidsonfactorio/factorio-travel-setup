@@ -196,6 +196,8 @@ def _is_dirfd_mount_crossing(parent_fd: int, child_name: str, parent_dev: Option
   c_mnt, c_is_root = _linux_statx_mnt_info(parent_fd, child_name)
   if c_is_root:
     return True
+  if platform.system() == "Linux" and (p_mnt is None or c_mnt is None):
+    return True
   if p_mnt is not None and c_mnt is not None and p_mnt != c_mnt:
     return True
   return False
@@ -203,6 +205,8 @@ def _snapshot_existing_dir_inventory(dir_fd: int, rel_prefix: str = "") -> Dict[
   """Snapshot every entry's `(mode_fmt, dev, ino, size, digest_or_target)` under pinned `dir_fd` via `O_NOFOLLOW`, rejecting mount crossings."""
   snap: Dict[str, Tuple[Any, ...]] = {}
   p_dev = os.fstat(dir_fd).st_dev; p_mnt, p_is_root = _linux_statx_mnt_info(dir_fd, "")
+  if platform.system() == "Linux" and p_mnt is None:
+    raise OSError("cannot verify mount identity via statx")
   if not rel_prefix and p_is_root:
     raise OSError("refused mounted archive root directory")
   for name in sorted(os.listdir(dir_fd)):
@@ -214,7 +218,8 @@ def _snapshot_existing_dir_inventory(dir_fd: int, rel_prefix: str = "") -> Dict[
         raise OSError(f"refused nested mountpoint inside archive: {rel}")
       snap[rel] = (fmt, st.st_dev, st.st_ino, 0, ""); cfd = _open_dir_nofollow(name, parent_fd=dir_fd)
       try:
-        if _linux_statx_mnt_info(cfd, "")[1] or os.fstat(cfd).st_dev != p_dev:
+        c_mnt_sub, c_root_sub = _linux_statx_mnt_info(cfd, "")
+        if (platform.system() == "Linux" and (c_mnt_sub is None or c_mnt_sub != p_mnt)) or c_root_sub or os.fstat(cfd).st_dev != p_dev:
           raise OSError(f"refused nested mountpoint inside archive: {rel}")
         snap.update(_snapshot_existing_dir_inventory(cfd, rel))
       finally:
@@ -299,7 +304,8 @@ def _rmtree_dirfd_verified(parent_fd: int, entry_name: str, expected_id: Tuple[i
           return False
         cid = (cst.st_dev, cst.st_ino); cfd = _open_dir_nofollow(nm, parent_fd=dfd)
         try:
-          if _linux_statx_mnt_info(cfd, "")[1] or os.fstat(cfd).st_dev != fst.st_dev:
+          c_mnt_r, c_root_r = _linux_statx_mnt_info(cfd, "")
+          if (platform.system() == "Linux" and c_mnt_r is None) or c_root_r or os.fstat(cfd).st_dev != fst.st_dev:
             return False
           if not _empty_verified_dir(cfd, cid, rel_c):
             return False

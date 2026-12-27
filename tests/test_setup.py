@@ -2350,43 +2350,49 @@ def test_cross_review_parallel_codex_opus_quota_skip_and_fail_closed(tmp_path: P
     assert r10.returncode == 0 and r10.stdout.startswith("Verdict: OK")
     gem_args = json.loads(agy_args_f.read_text(encoding="utf-8"))
     assert gem_args[gem_args.index("--model") + 1] == "gemini-4-carbon-high"
-
-
-
-
-
-
-
 import shutil as _shutil_g
 REAL_GIT = _shutil_g.which("git") or "git"
+
 def _g(git_bin, repo_p, env_d, *gargs):
     return subprocess.run([git_bin, "-C", str(repo_p), *gargs], env=env_d, check=True)
+
 def _gac(repo_p, env_d, msg, *paths):
     _g(REAL_GIT, repo_p, env_d, "add", *(paths or (".",)))
     _g(REAL_GIT, repo_p, env_d, "commit", "-q", "-m", msg)
+
 def _stub_cdx_ok(h):
     _stub(h / ".local" / "bin" / "codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: OK\\n### Blocker\\nNone\\n'\n")
+
 def _run_ok(cmd, env_d, **kw):
     return subprocess.run(cmd, env=env_d, check=True, **kw)
+
 def _run_t(cmd, env_d, **kw):
     return subprocess.run(cmd, env=env_d, capture_output=True, text=True, **kw)
+
 def _ec(h):
     e = _env(h); e["CODEX_HOME"] = str(h / ".codex"); return e
+
 def _inst_ok(env_d):
     return subprocess.run([str(REPO / "install.sh")], env=env_d, check=True, capture_output=True)
+
 def _init_bare(b_p, env_d):
     return subprocess.run([REAL_GIT, "init", "--bare", "-q", "-b", "main", str(b_p)], env=env_d, check=True)
+
 def _setup_repo_cfg(r_p, b_p, env_d):
     _g(REAL_GIT, r_p, env_d, "config", "user.email", "t@example.com")
     _g(REAL_GIT, r_p, env_d, "config", "user.name", "T")
     _g(REAL_GIT, r_p, env_d, "remote", "add", "origin", str(b_p))
+
 def _rc0(cmd, env_d, **kw):
     kw.setdefault("capture_output", True)
     return subprocess.run(cmd, env=env_d, **kw).returncode == 0
+
 def _lbin(h, name):
     return str(h / ".local" / "bin" / name)
+
 def _push_seed(r_p, env_d, br="main"):
  _run_ok([REAL_GIT, "-C", str(r_p), "push", "-q", "-u", "origin", br], dict(env_d, REVIEW_SKIP="seed"))
+
 def test_w1_visual_cross_review_markers_cooldowns_and_agents_budget(tmp_path: Path):
  import time; agents_path = REPO / "AGENTS.md"; agents_text = agents_path.read_text(); agents_lines = agents_text.splitlines(); agents_bytes = len(agents_text.encode("utf-8")); assert len(agents_lines) <= 65, f"AGENTS.md has {len(agents_lines)} lines (> 65)"; assert agents_bytes <= 4096, f"AGENTS.md is {agents_bytes} bytes (> 4096)"; assert "Codex" in agents_text and "Carbon" in agents_text; assert "--kind visual" in agents_text; env = _env(tmp_path); _inst_ok(env); cr = _lbin(tmp_path, "cross-review"); wbs = _lbin(tmp_path, "wb-status"); import struct; import zlib
  def _png_chunk(tag: bytes, data: bytes) -> bytes:
@@ -2422,6 +2428,7 @@ def test_w1_visual_cross_review_markers_cooldowns_and_agents_budget(tmp_path: Pa
  r_q1 = subprocess.run([cr, "--kind", "doc", "--goal", "trigger opus 95h cap", "--file", str(notes_f)], env=dict(base_env, W1_CODEX_MODE="ok", W1_OPUS_MODE="quota_95h"), capture_output=True, text=True,); assert r_q1.returncode == 0; state_root = tmp_path / ".local/share/factorio-workbench" / "state"; cd_file = state_root / "quota-cooldowns.json"; cd_lock = state_root / "quota-cooldowns.json.lock"; assert cd_file.is_file() and cd_lock.is_file(); cd_doc = json.loads(cd_file.read_text()); pools = cd_doc.get("pools", cd_doc); assert "agy:claude_gpt" in pools; exp_95h = float(pools["agy:claude_gpt"]["expires_at"]); assert (95 * 3600) < (exp_95h - time.time()) <= (96 * 3600); agy_log.unlink(); r_q2 = subprocess.run([cr, "--kind", "doc", "--goal", "cached skip opus", "--file", str(notes_f)], env=dict(base_env, W1_CODEX_MODE="ok", W1_OPUS_MODE="quota_95h"), capture_output=True, text=True,); assert r_q2.returncode == 0; assert not agy_log.exists(), "opus should have been skipped from quota-cooldowns.json without spawning agy"
  r_q3 = subprocess.run([cr, "--kind", "doc", "--goal", "codex author uses agy gemini", "--file", str(notes_f)], env=dict(base_env, CODEX_THREAD_ID="t-cdx", W1_GEMINI_MODE="ok", W1_OPUS_MODE="quota_95h"), capture_output=True, text=True,); assert r_q3.returncode == 0, r_q3.stdout + r_q3.stderr; agy_calls = [json.loads(ln) for ln in agy_log.read_text().splitlines() if ln.strip()]; assert len(agy_calls) == 1 and "gemini" in agy_calls[0]["model"]; r_q4 = subprocess.run([cr, "--kind", "doc", "--goal", "codex clock cap", "--file", str(notes_f), "--reviewer", "codex"], env=dict(base_env, W1_CODEX_MODE="quota_clock"), capture_output=True, text=True,); assert r_q4.returncode == 4; pools2 = json.loads(cd_file.read_text()).get("pools", {}); assert "codex:chatgpt" in pools2; assert 60 < (float(pools2["codex:chatgpt"]["expires_at"]) - time.time()) <= 905; r_st = _run_t([wbs], base_env); assert r_st.returncode == 0; assert "agy:claude_gpt" in r_st.stdout and "codex:chatgpt" in r_st.stdout; r_probe = subprocess.run([cr, "--probe-quota", "--kind", "doc", "--goal", "clear pools", "--file", str(notes_f)], env=dict(base_env, W1_CODEX_MODE="ok", W1_OPUS_MODE="ok"), capture_output=True, text=True,)
  assert r_probe.returncode == 0, r_probe.stdout + r_probe.stderr; pools_cleared = json.loads(cd_file.read_text()).get("pools", {}); assert "agy:claude_gpt" not in pools_cleared and "codex:chatgpt" not in pools_cleared
+
 def test_w2_pre_push_hook_chaining_review_gate_and_committed_tree_manifests(tmp_path: Path):
  import hashlib; env = _env(tmp_path); _inst_ok(env); cr = _lbin(tmp_path, "cross-review"); pre_push_bin = _lbin(tmp_path, "wb-git-pre-push"); verify_bin = _lbin(tmp_path, "wb-verify"); assert Path(pre_push_bin).is_file(), "bin/wb-git-pre-push not installed"; assert Path(verify_bin).is_file(), "bin/wb-verify not installed"; _stub(tmp_path / ".local/bin" / "codex", "#!/bin/sh\ncat >/dev/null\necho 'Verdict: OK\nClean.'\n",); _stub(tmp_path / ".local/bin" / "agy", AGY_STUB)
  def _init_repo_pair(name: str, custom_hooks_dir: Path | None = None):
@@ -2439,6 +2446,7 @@ def test_w2_pre_push_hook_chaining_review_gate_and_committed_tree_manifests(tmp_
  _run_ok(["git", "-C", str(sub_repo), "config", "user.email", "t@example.com"], env); _run_ok(["git", "-C", str(sub_repo), "config", "user.name", "T"], env); (sub_repo / "x").write_text("x"); _run_ok(["git", "-C", str(sub_repo), "add", "x"], env); _run_ok(["git", "-C", str(sub_repo), "commit", "-q", "-m", "sub"], env); sub_oid = subprocess.run(["git", "-C", str(sub_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip(); ignored_glb.unlink(); ignored_glb.write_bytes(glb_bytes); _run_ok(["git", "-C", str(repo2), "rm", "-q", "--cached", "assets/glb/r29_step_ramp_belt.glb"], env); _run_ok(["git", "-C", str(repo2), "add", "-f", "assets/glb/r29_step_ramp_belt.glb"], env); subprocess.run(["git", "-C", str(repo2), "update-index", "--add", "--cacheinfo", f"160000,{sub_oid},assets/glb/gitlink_mod.glb"], env=env, check=True,); (repo2 / "assets" / "r33_glb_manifest.json").write_text(json.dumps({"assets": [{"path": "glb/gitlink_mod.glb"}]})); _run_ok(["git", "-C", str(repo2), "add", "assets/r33_glb_manifest.json"], env); _run_ok(["git", "-C", str(repo2), "commit", "-q", "-m", "add gitlink manifest"], env); p_gitlink = subprocess.run(["git", "-C", str(repo2), "push", "origin", "main"], env=dict(env, REVIEW_SKIP="hotfix"), capture_output=True, text=True,)
  assert p_gitlink.returncode != 0 and "gitlink" in (p_gitlink.stderr + p_gitlink.stdout).lower(); _run_ok(["git", "-C", str(repo2), "update-index", "--force-remove", "assets/glb/gitlink_mod.glb"], env); (repo2 / "assets" / "SHA256SUMS.pinned").write_text(f"{glb_hash}  ../lib.rs\n"); (repo2 / "assets" / "r33_glb_manifest.json").write_text(json.dumps({"files": ["glb/r29_step_ramp_belt.glb"]})); _run_ok(["git", "-C", str(repo2), "add", "assets/SHA256SUMS.pinned", "assets/r33_glb_manifest.json"], env); _run_ok(["git", "-C", str(repo2), "commit", "-q", "-m", "traversal sums"], env); p_trav = subprocess.run(["git", "-C", str(repo2), "push", "origin", "main"], env=dict(env, REVIEW_SKIP="hotfix"), capture_output=True, text=True,); assert p_trav.returncode != 0; spaced_glb = repo2 / "assets" / "glb" / "step ramp belt v2.glb"; spaced_glb.write_bytes(glb_bytes); (repo2 / "assets" / "SHA256SUMS.pinned").write_text(f"{glb_hash}  glb/r29_step_ramp_belt.glb\n{glb_hash} *glb/step ramp belt v2.glb\n", encoding="utf-8",); (repo2 / "assets" / "r33_glb_manifest.json").write_text(json.dumps({"assets": [{"path": "glb/r29_step_ramp_belt.glb"}, {"path": "glb/step ramp belt v2.glb"}]}), encoding="utf-8",)
  subprocess.run(["git", "-C", str(repo2), "add", "-f", "assets/glb/step ramp belt v2.glb", "assets/SHA256SUMS.pinned", "assets/r33_glb_manifest.json"], env=env, check=True,); _run_ok(["git", "-C", str(repo2), "commit", "-q", "-m", "commit regular glbs"], env); rv = _run_t([verify_bin, "--repo", str(repo2)], env); assert rv.returncode == 0, rv.stdout + rv.stderr; p_ok = subprocess.run(["git", "-C", str(repo2), "push", "origin", "HEAD:main"], env=dict(env, REVIEW_SKIP="verified asset commit"), capture_output=True, text=True,); assert p_ok.returncode == 0, p_ok.stderr + p_ok.stdout
+
 def test_w3_wb_run_cargo_clippy_and_verified_bevy_adapters(tmp_path: Path):
  import time; env = _env(tmp_path); log_dir = tmp_path / "wb-logs"; env["WB_LOG_DIR"] = str(log_dir); _inst_ok(env); wbrun = _lbin(tmp_path, "wb-run"); hh = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "helper-hint.sh"); assert Path(wbrun).is_file(), "bin/wb-run not installed"; cargo_stub = NL.join(["#!/usr/bin/env python3", "import os, sys", "sub = sys.argv[1] if len(sys.argv) > 1 else ''", "mode = os.environ.get('W3_CARGO_MODE', 'fail_one')", "for i in range(120):", "    print(f'   Compiling crate_{i} v0.1.0')", "if sub == 'clippy':", "    print('warning: needless borrow\\n  --> crates/sim/src/lib.rs:42:9\\n   |\\n42 |     foo(&x);\\n   |         ^^')", "    sys.exit(0)", "for i in range(80):", "    print(f'test sim::case_{i} ... ok')", "if mode == 'green':", "    print('\\ntest result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\\n')",
   "    sys.exit(0)", "print('test sim::panics ... FAILED')", "print('\\nfailures:\\n\\n---- sim::panics stdout ----')", "print(\"thread 'sim::panics' panicked at crates/sim/src/lib.rs:99:5:\\nassertion `left == right` failed: 7 != 8\")", "print('\\nfailures:\\n    sim::panics\\n')", "print('test result: FAILED. 80 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s')", "sys.exit(101)", "",])
@@ -2458,6 +2466,7 @@ def test_w3_wb_run_cargo_clippy_and_verified_bevy_adapters(tmp_path: Path):
  for cleared_k in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE"):
   assert cleared_k not in seen_vk_env, f"{cleared_k} leaked into bevy-vulkan"
  r_vk_fb = subprocess.run([wbrun, "bevy-vulkan", "--", str(bevy_stub)], env=dict(polluted_env, W3_BEVY_ADAPTER="multi_enum_fallback"), capture_output=True, text=True,); assert r_vk_fb.returncode == 2; assert "[UNVERIFIED-ADAPTER]" in (r_vk_fb.stdout + r_vk_fb.stderr); r_vk_silent = subprocess.run([wbrun, "bevy-vulkan", "--", str(bevy_stub)], env=dict(polluted_env, W3_BEVY_ADAPTER="silent"), capture_output=True, text=True,); assert r_vk_silent.returncode == 2; assert "[UNVERIFIED-ADAPTER]" in (r_vk_silent.stdout + r_vk_silent.stderr); h_raw = subprocess.run([hh], input=json.dumps({"session_id": "w3-h1", "tool_name": "Bash", "tool_input": {"command": "cargo test --workspace"}}), env=env, capture_output=True, text=True,); assert "wb-run" in json.loads(h_raw.stdout)["hookSpecificOutput"]["additionalContext"]; h_wrapped = subprocess.run([hh], input=json.dumps({"session_id": "w3-h2", "tool_name": "Bash", "tool_input": {"command": "wb-run cargo-test --workspace"}}), env=env, capture_output=True, text=True,); assert h_wrapped.stdout == ""
+
 def test_w4_orca_path_guard_wb_rm_worktree_and_wb_archive_lab(tmp_path: Path):
  import hashlib; env = _env(tmp_path); _inst_ok(env); rm_wt_bin = _lbin(tmp_path, "wb-rm-worktree"); arch_bin = _lbin(tmp_path, "wb-archive-lab"); wt_bin = _lbin(tmp_path, "wt"); wbs_bin = _lbin(tmp_path, "wb-status"); hh = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "helper-hint.sh"); assert Path(rm_wt_bin).is_file(), "bin/wb-rm-worktree not installed"; assert Path(arch_bin).is_file(), "bin/wb-archive-lab not installed"; early_bin = tmp_path / "early-bin"; late_bin = tmp_path / "late-bin"; early_bin.mkdir(); late_bin.mkdir(); _stub(early_bin / "orca", "#!/bin/sh\necho 'GNOME Orca screen reader 46.0'\n"); _stub(late_bin / "orca-ide", "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; " "elif [ \"$1\" = --version ]; then echo '1.4.312'; " "else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",); shadow_env = dict(env, PATH=f"{early_bin}:{late_bin}:{env['PATH']}"); r_chk = _run_t([str(REPO / "install.sh"), "check"], shadow_env); assert "[WARN] orca" in r_chk.stdout and "screen reader" in r_chk.stdout.lower(), r_chk.stdout; r_wbs = _run_t([wbs_bin], shadow_env); assert "screen reader" in r_wbs.stdout.lower() or "orca:WARN" in r_wbs.stdout, r_wbs.stdout
  h_rm = subprocess.run([hh], input=json.dumps({"session_id": "w4-h1", "tool_name": "Bash", "tool_input": {"command": "orca worktree rm --worktree id:abc --delete-branch"}}), env=env, capture_output=True, text=True,); assert "wb-rm-worktree" in json.loads(h_rm.stdout)["hookSpecificOutput"]["additionalContext"]; primary = tmp_path / "code" / "skyfoundry"; primary.mkdir(parents=True); _run_ok(["git", "-C", str(primary), "init", "-q", "-b", "main"], env); _run_ok(["git", "-C", str(primary), "config", "user.email", "t@example.com"], env); _run_ok(["git", "-C", str(primary), "config", "user.name", "T"], env); (primary / ".gitignore").write_text("/dist/\n/release/\n"); (primary / "main.rs").write_text("fn main() {}\n"); _run_ok(["git", "-C", str(primary), "add", "."], env); _run_ok(["git", "-C", str(primary), "commit", "-q", "-m", "init"], env); r_wtc = subprocess.run([wt_bin, "create", str(primary), "pkg-build"], env=env, capture_output=True, text=True, check=True); wt_path = Path(r_wtc.stdout.strip()); assert wt_path.is_dir(); pkg_bytes = b"LINUX64_RELEASE_TAR_GZ_PAYLOAD_V1"
@@ -2467,6 +2476,7 @@ def test_w4_orca_path_guard_wb_rm_worktree_and_wb_archive_lab(tmp_path: Path):
  outside_dst = tmp_path / "outside-vault"; vault_dst = vault_plans / "2026-12-26-ashbreak-lab"; r_out = _run_t([arch_bin, str(lab_src), str(outside_dst)], env); assert r_out.returncode != 0 and not outside_dst.exists(); dot_env = lab_src / ".env"; dot_env.write_text("FOO=bar\n"); r_dot = _run_t([arch_bin, str(lab_src), str(vault_dst)], env); assert r_dot.returncode != 0 and not vault_dst.exists(); dot_env.unlink(); bad_sym = lab_src / "boards" / "escape.png"; bad_sym.symlink_to(lab_src / "ProductionSpec.md"); r_sym_lab = _run_t([arch_bin, str(lab_src), str(vault_dst)], env); assert r_sym_lab.returncode != 0 and not vault_dst.exists(); bad_sym.unlink(); fifo_p = lab_src / "pipe.fifo"; os.mkfifo(fifo_p); r_fifo = _run_t([arch_bin, str(lab_src), str(vault_dst)], env); assert r_fifo.returncode != 0 and not vault_dst.exists(); fifo_p.unlink(); cfg_secret = lab_src / "lab_config.json"; cfg_secret.write_text(json.dumps({"token": "ghp_" + "Z" * 30})); r_sec = _run_t([arch_bin, str(lab_src), str(vault_dst)], env)
  assert r_sec.returncode == 3 and not vault_dst.exists(); cfg_secret.unlink(); r_dry = _run_t([arch_bin, str(lab_src), str(vault_dst), "--dry-run"], env); assert r_dry.returncode == 0 and not vault_dst.exists(); r_arch = _run_t([arch_bin, str(lab_src), str(vault_dst)], env); assert r_arch.returncode == 0, r_arch.stdout + r_arch.stderr; assert (vault_dst / "ProductionSpec.md").is_file(); assert (vault_dst / "boards" / "07-crossing.png").is_file(); assert not (vault_dst / "target").exists(); assert not (vault_dst / ".venv").exists(); assert not (vault_dst / "raw.exr").exists(); assert not (vault_dst / "depth.npy").exists(); manifest_doc = json.loads((vault_dst / "ARCHIVE_MANIFEST.json").read_text()); assert "ProductionSpec.md" in manifest_doc["files"]; assert "boards/07-crossing.png" in manifest_doc["files"]; r_no_ow = _run_t([arch_bin, str(lab_src), str(vault_dst)], env); assert r_no_ow.returncode != 0; (lab_src / "Measurements.md").write_text("Mean error 2.01/255\n"); r_ow = _run_t([arch_bin, str(lab_src), str(vault_dst), "--overwrite"], env); assert r_ow.returncode == 0, r_ow.stdout + r_ow.stderr
  assert (vault_dst / "Measurements.md").is_file()
+
 def test_w5_canonical_project_scoped_memory_import_and_dual_harness_hooks(tmp_path: Path):
  import datetime; import statistics; import time; env = _env(tmp_path); iso_codex = tmp_path / ".codex"; env["CODEX_HOME"] = str(iso_codex); _inst_ok(env); wbmem_bin = _lbin(tmp_path, "wb-memory"); wbs_bin = _lbin(tmp_path, "wb-status"); stale_bin = _lbin(tmp_path, "memory-stale"); hook_py = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "memory-inject.py"); assert Path(wbmem_bin).is_file(), "bin/wb-memory not installed"; canonical_mem = tmp_path / ".local/share/factorio-workbench" / "memory"; r_st0 = _run_t([wbs_bin], env); assert r_st0.returncode == 0; assert ".claude" not in r_st0.stdout; assert str(canonical_mem) in r_st0.stdout or "memory" in r_st0.stdout; agy_hooks = json.loads((tmp_path / ".gemini" / "config" / "hooks.json").read_text()); assert agy_hooks["factorio-workbench-memory-prompt"]["PreInvocation"][0]["command"].endswith("memory-inject.py"); assert agy_hooks["factorio-workbench-memory-shell"]["PreToolUse"][0]["matcher"] == "run_command"; cdx_hooks = json.loads((iso_codex / "hooks.json").read_text()); assert any("WB_HOOK_ADAPTER=codex" in h["command"] and h["command"].endswith("memory-inject.py") for g in cdx_hooks["hooks"]["UserPromptSubmit"] for h in g["hooks"])
  assert any(g.get("matcher") == "Bash" and any("memory-inject.py" in h["command"] for h in g["hooks"]) for g in cdx_hooks["hooks"]["PreToolUse"]); repo_a = tmp_path / "code" / "skyfoundry"; repo_b = tmp_path / "code" / "factorio-mod"; unrecognized_dir = tmp_path / "unrecognized-scratch"; unrecognized_dir.mkdir(parents=True)
@@ -2494,6 +2504,7 @@ def test_w5_canonical_project_scoped_memory_import_and_dual_harness_hooks(tmp_pa
    os.environ.pop("FACTORIO_WB_MEMORY_DIR", None)
   else:
    os.environ["FACTORIO_WB_MEMORY_DIR"] = old_mem_env
+
 def test_w6_vault_compact_fences_ambiguity_crash_safety_and_bloat_warnings(tmp_path: Path):
  env = _env(tmp_path); _inst_ok(env); vc_bin = _lbin(tmp_path, "vault-compact"); vr_bin = _lbin(tmp_path, "vault-recall"); wbs_bin = _lbin(tmp_path, "wb-status"); assert Path(vc_bin).is_file(), "bin/vault-compact not installed"; projects_dir = tmp_path / "vault/Projects"; projects_dir.mkdir(parents=True, exist_ok=True); newest_b1 = NL.join(["- **2026-12-26 | START HERE - ROUND 33 ASH BREAK SLICE:**", "  - Verify one-bay parity gate.", "  ```markdown", "  ## Fake Heading Inside Backtick Fence", "  - **2020-01-01 | Fake older bullet inside fence**", "  ```",]); newest_b2 = NL.join(["- **2026-12-26 | PLAYTEST #6 CHECKPOINTS:**", "  - Exported cp1..cp5 checkpoints.", "  ~~~md", "  ## Next session (start here)", "  ### 2019-05-05 Fake subheading inside tilde fence", "  ~~~",]); older_blocks = []
  for day in ("2026-12-25", "2026-12-24", "2026-12-23", "2026-12-22", "2026-12-21", "2026-12-20"):
@@ -2518,6 +2529,7 @@ def test_w6_vault_compact_fences_ambiguity_crash_safety_and_bloat_warnings(tmp_p
  except RuntimeError:
   pass
  assert crash_hist.is_file() and "Archive me once" in crash_hist.read_text(); assert crash_topic.read_text() == crash_orig; rc_rec, _ = wbvault.compact_project(str(tmp_path / "vault"), "CrashTest", dry_run=False); assert rc_rec == 0; assert crash_hist.read_text().count("Archive me once") == 1; assert "Archive me once" not in crash_topic.read_text(); assert "Keep me" in crash_topic.read_text()
+
 def test_w7_fast_bounded_wb_status_tree_cache_and_deep_mode(tmp_path: Path):
  import hashlib; import statistics; import time; env = _env(tmp_path); fake_tmp = tmp_path / "host-tmp"; fake_tmp.mkdir(); env["WB_TMP_DIR"] = str(fake_tmp); _inst_ok(env); wbs_bin = _lbin(tmp_path, "wb-status"); wt_bin = _lbin(tmp_path, "wt")
  def _mk_repo_with_origin(name: str) -> tuple[Path, Path]:
@@ -2538,6 +2550,7 @@ def test_w7_fast_bounded_wb_status_tree_cache_and_deep_mode(tmp_path: Path):
  with open(unarchived_lab / "bake.png", "wb") as f:
   f.write(b"\x89PNG\r\n\x1a\n" + (b"\x00" * (11 * 1024 * 1024)))
  sym_lab = fake_tmp / "symlink-evil-lab"; sym_lab.symlink_to(unarchived_lab); r_no_deep = _run_t([wbs_bin], env); assert "skyfoundry-ash-lab-v3" not in r_no_deep.stdout; r_deep = _run_t([wbs_bin, "--deep"], env); assert r_deep.returncode == 0, r_deep.stderr; assert "mesh.bin" in r_deep.stdout and "sha-256" in r_deep.stdout.lower(); assert "skyfoundry-ash-lab-v3" in r_deep.stdout; assert "symlink-evil-lab" not in r_deep.stdout
+
 def test_hook_fastpath_latency_budgets_and_full_inventory_install_rollback(tmp_path: Path):
  import statistics; import time; sh_exe = "/bin/dash" if os.path.isfile("/bin/dash") else "/bin/sh"; payloads = [json.dumps({"tool_name": "Bash", "tool_input": {"command": "git status --short && ls -la src"}}), json.dumps({"tool_name": "Bash", "tool_input": {"command": "pytest -q tests/test_sim.py"}}), json.dumps({"tool_name": "Bash", "tool_input": {"command": "rg -n 'AdapterInfo' crates/ && git diff --stat"}}), json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m unittest && echo ok"}}}),]
  for hook_name in ("wait-guard.sh", "review-gate.sh", "helper-hint.sh"):
@@ -2550,6 +2563,7 @@ def test_hook_fastpath_latency_budgets_and_full_inventory_install_rollback(tmp_p
  def _assert_pre_install_state_intact():
   assert old_cr.read_text() == "#!/bin/sh\necho 'OLD_V0_CROSS_REVIEW'\n"; assert not absent_before.exists(), "newly installed binary was not rolled back"; assert skill_link.is_symlink() and os.readlink(skill_link) == str(ext_skill_target); assert (tmp_path / ".gemini" / "GEMINI.md").read_text() == "# Pre-existing Gemini notes\n"; assert json.loads((tmp_path / ".gemini" / "config" / "hooks.json").read_text()) == {"user-hook": {"Stop": [{"command": "echo keep"}]}}; assert (iso_codex / "AGENTS.md").read_text() == "# Pre-existing Codex notes\n"; assert not (iso_codex / "hooks.json").exists()
  r_mid = subprocess.run([str(REPO / "install.sh"), "--check-after"], env=dict(env, WB_SIMULATE_INSTALL_FAIL="mid"), capture_output=True, text=True,); assert r_mid.returncode != 0 and "rolling back" in r_mid.stderr.lower(); _assert_pre_install_state_intact(); r_chk_fail = subprocess.run([str(REPO / "install.sh"), "--check-after"], env=dict(env, WB_SIMULATE_CHECK_FAIL="1"), capture_output=True, text=True,); assert r_chk_fail.returncode != 0 and "rolling back" in r_chk_fail.stderr.lower(); _assert_pre_install_state_intact(); r_good = subprocess.run([str(REPO / "install.sh"), "--check-after"], env=env, capture_output=True, text=True,); assert r_good.returncode == 0, r_good.stdout + r_good.stderr; assert absent_before.is_file()
+
 def test_round1_codex_review_regressions(tmp_path: Path):
  import hashlib; import shutil; env = _ec(tmp_path); mem_dir = tmp_path / ".local/share/factorio-workbench" / "memory"; mem_dir.mkdir(parents=True); user_note = mem_dir / "keep_user_note.md"; user_note.write_text("---\nname: Keep me\n---\nDO_NOT_DELETE\n"); r_fail = subprocess.run([str(REPO / "install.sh"), "--check-after"], env=dict(env, WB_SIMULATE_INSTALL_FAIL="mid"), capture_output=True, text=True,); assert r_fail.returncode != 0; assert user_note.is_file() and "DO_NOT_DELETE" in user_note.read_text(); assert not (tmp_path / "vault" / "Open Threads.md").exists(); _inst_ok(env); cr = _lbin(tmp_path, "cross-review"); pre_push_bin = _lbin(tmp_path, "wb-git-pre-push"); verify_bin = _lbin(tmp_path, "wb-verify"); wbrun = _lbin(tmp_path, "wb-run"); rm_wt_bin = _lbin(tmp_path, "wb-rm-worktree"); wt_bin = _lbin(tmp_path, "wt"); arch_bin = _lbin(tmp_path, "wb-archive-lab"); wbmem_bin = _lbin(tmp_path, "wb-memory"); vc_bin = _lbin(tmp_path, "vault-compact"); vr_bin = _lbin(tmp_path, "vault-recall"); hh = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "helper-hint.sh")
  g_hooks = tmp_path / ".local/share/factorio-workbench" / "git-hooks"; assert not (g_hooks / "push-to-checkout").exists(); assert not (g_hooks / "proc-receive").exists(); _stub(tmp_path / ".local/bin" / "codex", NL.join(["#!/usr/bin/env python3", "import os, sys", "sys.stdin.read()", "m = os.environ.get('R1_CDX_MODE', 'ok')", "if m == 'heading_blocker':", "    print('Verdict: ISSUES\\n### Blocker: broken invariant at lib.rs:10')", "elif m == 'bare_blocker':", "    print('Verdict: ISSUES\\nBlocker\\n- unguarded unwrap at lib.rs:20')", "else:", "    print('Verdict: OK\\nClean.')", "",]),); _stub(tmp_path / ".local/bin" / "agy", AGY_STUB); bare = tmp_path / "r1-origin.git"; repo = tmp_path / "code" / "r1repo"; repo.mkdir(parents=True); _run_ok(["git", "init", "-q", "--bare", "-b", "main", str(bare)], env); _run_ok(["git", "-C", str(repo), "init", "-q", "-b", "main"], env); _run_ok(["git", "-C", str(repo), "config", "user.email", "t@example.com"], env)
@@ -2569,6 +2583,7 @@ def test_round1_codex_review_regressions(tmp_path: Path):
  for amb in ("foo-bar", "foo_bar"):
   ap = tmp_path / "code" / amb; ap.mkdir(parents=True); _run_ok(["git", "-C", str(ap), "init", "-q", "-b", "main"], env)
  import re as _re; amb_slug = _re.sub(r"[^A-Za-z0-9]", "-", str((tmp_path / "code" / "foo-bar").resolve())); amb_leg = tmp_path / ".claude" / "projects" / amb_slug / "memory"; amb_leg.mkdir(parents=True); (amb_leg / "ambig.md").write_text("---\nname: Ambig\n---\nAMBIG_SECRET\n"); r_amb = _run_t([wbmem_bin, "import", "--apply"], env); assert r_amb.returncode == 0 and "ambiguous" in r_amb.stderr.lower(); assert not any("AMBIG_SECRET" in p.read_text() for p in mem_dir.glob("*.md"))
+
 def test_round2_codex_review_regressions(tmp_path: Path):
  import importlib; import time; repo_install = _load_script("repo_install_r2", REPO / "install.py")
  for forbidden in ("Bash(wb-run *)", "Bash(wb-rm-worktree *)", "Bash(wb-archive-lab *)"):
@@ -2604,6 +2619,7 @@ def test_round2_codex_review_regressions(tmp_path: Path):
  g_hooks_dir = str(tmp_path / ".local/share/factorio-workbench" / "git-hooks"); _g(real_git, repo, env, "config", "--local", "core.hooksPath", g_hooks_dir); r_same_glob = _run_t([pre_push_bin, "uninstall", "--repo", str(repo)], env); assert r_same_glob.returncode == 2 and "globally inherited" in r_same_glob.stderr; _g(real_git, repo, env, "config", "--local", "--unset", "core.hooksPath"); wbmemory_mod = _load_script("wbmemory_r3", REPO / "lib" / "wbmemory.py"); spoof_dir = tmp_path / "spoof-wt"; spoof_dir.mkdir(); real_common = subprocess.run([real_git, "-C", str(repo), "rev-parse", "--git-common-dir"], env=env, check=True, capture_output=True, text=True).stdout.strip(); fake_admin = Path(os.path.realpath(os.path.join(str(repo), real_common))) / "worktrees" / "nonexistent-spoof"; fake_admin.mkdir(parents=True, exist_ok=True); (spoof_dir / ".git").write_text(f"gitdir: {fake_admin}\n"); assert wbmemory_mod.fast_git_common_dir(spoof_dir) == ""; import re; wbmem_bin = _lbin(tmp_path, "wb-memory"); code_root = tmp_path / "code"; code_root.mkdir(exist_ok=True); claude_p = tmp_path / ".claude" / "projects"
  root_slug = re.sub(r"[^A-Za-z0-9]", "-", str(code_root.resolve())); (claude_p / root_slug / "memory").mkdir(parents=True, exist_ok=True); (claude_p / root_slug / "s.jsonl").write_text(json.dumps({"cwd": str(code_root.resolve())}) + "\n"); (claude_p / root_slug / "memory" / "feedback_root_style.md").write_text("---\nname: Root workbench note\ndescription: Global style note\ntype: feedback\n---\nKeep answers terse.\n", encoding="utf-8",); r_no_root = subprocess.run([wbmem_bin, "import", "--preview", "--claude-dir", str(claude_p), "--code-dir", str(code_root)], env=env, capture_output=True, text=True,); assert r_no_root.returncode == 0 and "--include-legacy-root-global" in r_no_root.stdout; r_with_root = subprocess.run([wbmem_bin, "import", "--apply", "--include-legacy-root-global", "--claude-dir", str(claude_p), "--code-dir", str(code_root)], env=env, capture_output=True, text=True,); assert r_with_root.returncode == 0, r_with_root.stdout + r_with_root.stderr; imp_root_md = (tmp_path / ".local/share/factorio-workbench" / "memory" / "feedback_root_style.md").read_text(); assert "scope: global" in imp_root_md; wbrun_mod = _load_script("wbrun_r3", REPO / "bin" / "wb-run"); noisy_cargo = NL.join([f"warning: unused variable `x_{i}`\n  --> src/lib.rs:{i}:9" for i in range(1, 180)] + ["error[E0425]: cannot find value `missing_sym` in this scope", "  --> src/main.rs:42:5"])
  kept_lines, _ = wbrun_mod.filter_cargo_output(noisy_cargo); assert any("missing_sym" in ln for ln in kept_lines)
+
 def test_round3_codex_final_hardening(tmp_path: Path):
  import hashlib; import re; env = _ec(tmp_path); real_git = REAL_GIT; (tmp_path / ".local/bin").mkdir(parents=True, exist_ok=True); (tmp_path / ".claude").mkdir(parents=True, exist_ok=True); (tmp_path / ".claude" / "CLAUDE.md").write_text("# Original Claude Notes\n"); fake_cb = tmp_path / "r3-check-bin"; fake_cb.mkdir()
  _stub(fake_cb / "orca", NL.join(["#!/usr/bin/env python3", "import os, sys", "from pathlib import Path", "if '--help' in sys.argv or '--version' in sys.argv:", "    print('orca worktree skills terminal 1.0.0')", "    sys.exit(0)", "if len(sys.argv) > 1 and sys.argv[1] == 'skills':", "    h = Path(os.environ['HOME'])", "    (h / '.local' / 'bin' / 'user-concurrent-tool').write_text('#!/bin/sh\\necho hi\\n', encoding='utf-8')", "    (h / '.claude' / 'CLAUDE.md').write_text('# Concurrent Claude Edit Mid-Install!\\n', encoding='utf-8')",
@@ -2634,6 +2650,7 @@ def test_round3_codex_final_hardening(tmp_path: Path):
    assert wbs_mod._read_refs_pure_python(str((repo / ".git").resolve()), {}) is None
   finally:
    os.chmod(unreadable_sub, 0o755); import shutil as _sh; _sh.rmtree(unreadable_sub)
+
 def test_round4_codex_final_polish(tmp_path: Path):
  import base64; import hashlib; import shutil as _sh; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2653,6 +2670,7 @@ def test_round4_codex_final_polish(tmp_path: Path):
  _g(real_git, repo, env, "checkout", "-q", "main"); orig_main_oid = subprocess.run([real_git, "-C", str(repo), "rev-parse", "origin/main"], env=env, check=True, capture_output=True, text=True).stdout.strip(); (repo / "lib.rs").write_text("pub fn v() -> i32 { 5 }\n"); _g(real_git, repo, env, "commit", "-am", "ahead commit", "-q"); ahead_oid = subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], env=env, check=True, capture_output=True, text=True).stdout.strip(); _g(real_git, repo, env, "replace", ahead_oid, orig_main_oid); tcache_p = tmp_path / ".local/share/factorio-workbench" / "state" / "tree-manifests" / "cache.json"; tcache_p.parent.mkdir(parents=True, exist_ok=True); tcache_p.write_text(json.dumps({"ahead_counts": {f"{orig_main_oid}..{ahead_oid}": 0}})); r_st_rep = _run_t([wbs_bin], env); assert "main +1 ahead of origin/main" in r_st_rep.stdout, r_st_rep.stdout; jwt_lab = tmp_path / "jwt-boundary-lab"; jwt_lab.mkdir(); jwt_hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
  jwt_pay = base64.urlsafe_b64encode(b'{"sub":"user","pad":"' + (b"A" * 18000) + b'"}').decode().rstrip("="); jwt_sig = "S" * 43; jwt_tok = f"{jwt_hdr}.{jwt_pay}.{jwt_sig}".encode("ascii"); prefix_pad = b"x" * (1024 * 1024 - 80) + b" "; (jwt_lab / "dump.bin").write_bytes(prefix_pad + jwt_tok + b" trailing\n"); r_jwt = _run_t([arch_bin, str(jwt_lab), str(tmp_path / "vault/Plans" / "jwt-out")], env); assert r_jwt.returncode == 3 and "jwt" in r_jwt.stderr.lower(), (r_jwt.returncode, r_jwt.stderr); huge_jwt_lab = tmp_path / "huge-jwt-lab"; huge_jwt_lab.mkdir(); (huge_jwt_lab / "huge.bin").write_bytes(b"eyJhbGciOiJIUzI1NiJ9." + (b"A" * 300_000) + (b"B" * (1024 * 1024))); r_hjwt = _run_t([arch_bin, str(huge_jwt_lab), str(tmp_path / "vault/Plans" / "hjwt-out")], env); assert r_hjwt.returncode == 3 and "jwt" in r_hjwt.stderr.lower(), (r_hjwt.returncode, r_hjwt.stderr); _stub(repo / ".git/hooks" / "push-to-checkout", "#!/bin/sh\necho CUSTOM_PTC\n"); r_st_ptc = _run_t([wbs_bin], env); assert "push-to-checkout" in r_st_ptc.stdout and "--preserve-local-hooks" in r_st_ptc.stdout, r_st_ptc.stdout; r_pres = _run_t([pre_push_bin, "install", "--repo", str(repo), "--preserve-local-hooks"], env)
  assert r_pres.returncode == 0, r_pres.stderr; assert (repo / ".git/hooks" / "push-to-checkout").is_file(); r_st_ptc_fixed = _run_t([wbs_bin], env); assert "SHADOWED HOOK" not in r_st_ptc_fixed.stdout; wbrun_mod = _load_script("wbrun_r4", REPO / "bin" / "wb-run"); recs = wbrun_mod.extract_selected_adapter_records('SELECTED_ADAPTER: name="llvmpipe (LLVM 19)" device_type=Cpu backend=Vulkan driver=""'); assert len(recs) == 1 and recs[0]["driver"] == "" and wbrun_mod.verify_adapter_records("bevy-lavapipe", recs)[0]; tmp_scan_dir = tmp_path / "deep-tmp"; nested_src_lab = tmp_scan_dir / "sky-art-lab"; nested_src_lab.mkdir(parents=True); (nested_src_lab / "sprite.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 2048); nested_dst = tmp_path / "vault/Plans" / "art" / "sky-art-lab"; assert _rc0([arch_bin, str(nested_src_lab), str(nested_dst)], env); r_deep_nested = subprocess.run([wbs_bin, "--deep"], env=dict(env, WB_TMP_DIR=str(tmp_scan_dir), WB_DEEP_LAB_MIN_BYTES="100"), capture_output=True, text=True,); assert "sky-art-lab" not in r_deep_nested.stdout, r_deep_nested.stdout
+
 def test_round5_codex_convergence(tmp_path: Path):
  import sys as _sys; import time
  if str(REPO / "lib") not in _sys.path:
@@ -2666,6 +2684,7 @@ def test_round5_codex_convergence(tmp_path: Path):
  _stub_cdx_ok(tmp_path); _run_ok([cr, "--reviewer", "codex", "--kind", "code", "--goal", "r5-ok", "--repo", str(repo), "--diff", "origin/main...HEAD"], env, capture_output=True); rg_unq = subprocess.run([rg_sh], input=json.dumps({"session_id": "r5-ok", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --title $TITLE --body ok"}}), env=env, capture_output=True, text=True,); assert "deny" in (rg_unq.stdout + rg_unq.stderr).lower() or rg_unq.returncode == 2; rg_quo = subprocess.run([rg_sh], input=json.dumps({"session_id": "r5-ok", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": 'gh pr create --title "$TITLE" --body "ok"'}}), env=env, capture_output=True, text=True,); assert rg_quo.returncode == 0 and rg_quo.stdout == ""; bt_lab = tmp_path / "bt-linear-lab"; bt_lab.mkdir(); (bt_lab / "blob.bin").write_bytes(b"prefix eyJ" + (b"A" * 220_000) + b" \n"); r_bt = subprocess.run([arch_bin, "--dry-run", str(bt_lab), str(tmp_path / "vault/Plans" / "bt-out")], env=env, capture_output=True, text=True, timeout=3); assert r_bt.returncode == 0, r_bt.stderr; enc_code = tmp_path / "enc-code"
  (enc_code / "plain-notes").mkdir(parents=True); _run_ok([real_git, "init", "-q", "-b", "main", str(enc_code)], env); enc_claude = tmp_path / "enc-claude"; plain_slug = "".join(ch if ch.isalnum() else "-" for ch in str((enc_code / "plain-notes").resolve())); (enc_claude / plain_slug / "memory").mkdir(parents=True); (enc_claude / plain_slug / "memory" / "n.md").write_text("---\nname: N\ntype: feedback\n---\nb\n"); r_imp_ng = _run_t([wbmem_bin, "import", "--preview", "--claude-dir", str(enc_claude), "--code-dir", str(enc_code)], env); assert r_imp_ng.returncode == 0 and "no matching legacy memory files found" in r_imp_ng.stdout, r_imp_ng.stdout; assert "--diff main...HEAD" not in (REPO / "skills" / "cross-review" / "SKILL.md").read_text(); panic_app = tmp_path / "panic-bevy"; _stub(panic_app, NL.join(["#!/usr/bin/env python3", "import sys", "print('INFO bevy_render::renderer: AdapterInfo { name: \"llvmpipe\", device_type: Cpu, driver: \"llvmpipe\", backend: Vulkan }')", "for i in range(180): print(f'FRAME_{i} 1.25 ms')", "print(\"thread 'main' panicked at crates/app/src/main.rs:88:5:\\nindex out of bounds\")", "sys.exit(101)", "",]),)
  r_bp = _run_t([wbrun_bin, "bevy-lavapipe", "--", str(panic_app)], env); assert r_bp.returncode == 101 and "panicked at crates/app/src/main.rs:88:5" in r_bp.stdout, r_bp.stdout
+
 def test_round6_codex_final_gate(tmp_path: Path):
  import hashlib; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2681,6 +2700,7 @@ def test_round6_codex_final_gate(tmp_path: Path):
  rg_amb = subprocess.run([rg_sh], input=json.dumps({"session_id": "s6", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --title t"}}), env=env, capture_output=True, text=True); assert "deny" in (rg_amb.stdout + rg_amb.stderr).lower() or rg_amb.returncode == 2; rg_exp = subprocess.run([rg_sh], input=json.dumps({"session_id": "s6", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}}), env=env, capture_output=True, text=True); assert rg_exp.returncode == 0 and rg_exp.stdout == "", rg_exp.stdout; eff_before = wbverify_mod.resolve_effective_hooks_dir(repo); r_pf = _run_t([pre_push_bin, "install", "--repo", str(repo), "--preserve-local-hooks"], dict(env, WB_SIMULATE_HOOK_WRITE_FAIL="1")); assert r_pf.returncode != 0 and wbverify_mod.resolve_effective_hooks_dir(repo) == eff_before; inc_hd = tmp_path / "inc-hooks"; inc_hd.mkdir(); _stub(inc_hd / "pre-push", "# factorio-workbench-managed-pre-push-v1\nexit 0\n"); os.chmod(inc_hd / "pre-push", 0o644); inc_cfg = tmp_path / "extra.gitconfig"; inc_cfg.write_text(f"[core]\n\thooksPath = {inc_hd}\n"); _g(real_git, repo, env, "config", "--local", "include.path", str(inc_cfg))
  r_st_nx = _run_t([wbs_bin], env); assert "UNGATED HOOKS" in r_st_nx.stdout, r_st_nx.stdout; _g(real_git, repo, env, "config", "--local", "--unset", "include.path"); sha256_bare = tmp_path / "sha256-origin.git"; sha256_repo = tmp_path / "sha256-repo"; _run_ok([real_git, "init", "--bare", "-q", "--object-format=sha256", "-b", "main", str(sha256_bare)], env); _run_ok([real_git, "init", "-q", "--object-format=sha256", "-b", "main", str(sha256_repo)], env); _setup_repo_cfg(sha256_repo, sha256_bare, env); (sha256_repo / "main.rs").write_text("fn main() {}\n"); _gac(sha256_repo, env, "sha256 root", "."); assert _rc0([cr, "--reviewer", "codex", "--kind", "code", "--goal", "s256", "--repo", str(sha256_repo), "--diff", "auto"], env); assert _rc0([real_git, "-C", str(sha256_repo), "push", "-q", "-u", "origin", "main"], env); hb_lab = tmp_path / "highbit-lab"; hb_lab.mkdir(); (hb_lab / "tex.bin").write_bytes(b"\xffghp_" + (b"A" * 36) + b"\xff"); assert subprocess.run([arch_bin, str(hb_lab), str(tmp_path / "vault/Plans" / "hb")], env=env, capture_output=True).returncode == 3
  _g(real_git, repo, env, "checkout", "-q", "main"); (repo / ".gitignore").write_text("release/\n"); _gac(repo, env, "ignore release", ".gitignore"); _run_ok([real_git, "-C", str(repo), "push", "-q", "origin", "main"], dict(env, REVIEW_SKIP="seed")); wt_exec = tmp_path / "wt-exec"; _g(real_git, repo, env, "worktree", "add", "-q", "-b", "exec-br", str(wt_exec), "main"); (wt_exec / "release").mkdir(); (wt_exec / "release" / "game-bin").write_bytes(b"\x7fELF_FAKE_BIN"); os.chmod(wt_exec / "release" / "game-bin", 0o755); pres_out = tmp_path / "pres-exec-out"; assert _rc0([rm_wt_bin, str(wt_exec), "--preserve-dist", str(pres_out)], env); assert ((pres_out / "release" / "game-bin").stat().st_mode & 0o777) == 0o755; early_crash = tmp_path / "early-crash"; _stub(early_crash, "#!/bin/sh\necho 'startup panic before wgpu init' >&2\nexit 101\n"); r_ec = _run_t([wbrun_bin, "bevy-lavapipe", "--", str(early_crash)], env); assert r_ec.returncode == 101
+
 def test_round7_codex_zero_gaps(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2697,6 +2717,7 @@ def test_round7_codex_zero_gaps(tmp_path: Path):
   (other_co / fn).write_bytes((REPO / fn).read_bytes())
  os.chmod(other_co / "install.sh", 0o755); (other_co / "lib").symlink_to(REPO / "lib"); r_other_chk = _run_t([str(other_co / "install.sh"), "check"], dict(tx_env, WB_SIMULATE_CHECK_FAIL="1")); assert r_other_chk.returncode != 0; assert (tx_home / ".local/bin" / "wb-run").is_file(), "check from another checkout rolled back install!"; r_same_chk = _run_t([str(REPO / "install.sh"), "check"], dict(tx_env, WB_SIMULATE_CHECK_FAIL="1")); assert r_same_chk.returncode != 0; assert not (tx_home / ".local/bin" / "wb-run").exists(); wbrun_mod = _load_script("wbrun_r7", REPO / "bin" / "wb-run"); big_log = tmp_path / "big-line.log"; big_log.write_text(("X" * 50_000) + "\n"); read_lns = list(wbrun_mod._iter_log_lines(str(big_log))); assert len(read_lns) == 1 and len(read_lns[0]) <= 9000; many_recs = wbrun_mod.extract_selected_adapter_records_from_lines(['SELECTED_ADAPTER: name="llvmpipe" device_type=Cpu backend=Vulkan'] * 200); assert len(many_recs) == 1; slow_orca_d = tmp_path / "slow-orca"; slow_orca_d.mkdir(); _stub(slow_orca_d / "orca", "#!/bin/sh\nif [ \"$1\" = \"--help\" ] || [ \"$1\" = \"--version\" ]; then echo 'orca worktree 1.0'; exit 0; fi\nsleep 2\n",)
  r_st_orca = _run_t([wbs_bin], dict(env, PATH=f"{slow_orca_d}:{env['PATH']}")); assert r_st_orca.returncode == 0 and "deferred" in r_st_orca.stdout.lower(), r_st_orca.stdout
+
 def test_round8_codex_final_convergence(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2716,6 +2737,7 @@ def test_round8_codex_final_convergence(tmp_path: Path):
    os.environ["VAULT_DIR"] = old_va
  assert rc_mut == 2 and not mut_dst.exists(); _g(real_git, repo, env, "checkout", "-q", "main"); _run_ok([wt_bin, "create", str(repo), "wt-merged-r8"], env, capture_output=True); bad_orca_d = tmp_path / "bad-orca"; bad_orca_d.mkdir(); _stub(bad_orca_d / "orca", "#!/bin/sh\nif [ \"$1\" = \"--help\" ] || [ \"$1\" = \"--version\" ]; then echo 'orca worktree 1.0'; exit 0; fi\necho 'NOT_JSON' ; exit 1\n",); r_st_bo = _run_t([wbs_bin], dict(env, PATH=f"{bad_orca_d}:{env['PATH']}")); assert r_st_bo.returncode == 0 and "1 merged" in r_st_bo.stdout and "orca query" in r_st_bo.stdout.lower(), r_st_bo.stdout; sec_tok = "ghp_" + ("D" * 36); imp_claude = tmp_path / "sec-fn-claude"; slug_r8 = "".join(c if c.isalnum() else "-" for c in str(repo.resolve())); (imp_claude / slug_r8 / "memory").mkdir(parents=True); (imp_claude / slug_r8 / "s.jsonl").write_text(json.dumps({"cwd": str(repo.resolve())}) + "\n"); (imp_claude / slug_r8 / "memory" / f"note_{sec_tok}.md").write_text("Clean body\n"); r_imp_s = _run_t([wbmem_bin, "import", "--preview", "--claude-dir", str(imp_claude)], env)
  assert r_imp_s.returncode == 0 and "skip-secret" in r_imp_s.stdout and sec_tok not in r_imp_s.stdout, r_imp_s.stdout
+
 def test_round9_codex_zero_issues(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2735,6 +2757,7 @@ def test_round9_codex_zero_issues(tmp_path: Path):
  finally:
   wbverify_mod.resolve_tree_oid = orig_resolve_toid
  assert m_imm["ok"] and m_imm["tree_oid"] == good_toid; head9 = subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD~1"], env=env, check=True, capture_output=True, text=True).stdout.strip(); _rc_i, msgs_i = wbverify_mod.evaluate_workbench_pre_push(str(repo), f"refs/heads/m {head9} refs/heads/master {'0'*40}\n".encode(), env=env); assert any("EMPTY.." in m for m in msgs_i), msgs_i
+
 def test_round10_codex_final_signoff(tmp_path: Path):
  import shutil as _sh; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2779,6 +2802,7 @@ def test_round10_codex_final_signoff(tmp_path: Path):
   else:
    os.environ["VAULT_DIR"] = old_va
  assert rc_anc == 2 and not (outside_target / "arch").exists(); b_env = wbrun_mod.prepare_bevy_env("bevy-lavapipe", {"RUST_LOG": "warn,bevy_render=warn"}); assert "bevy_render::renderer=info" in b_env["RUST_LOG"], b_env["RUST_LOG"]; orca_stub = tmp_path / "orca-cooldown-stub"; called_marker = tmp_path / "orca-retried"; _stub(orca_stub, f"#!/bin/sh\necho 1 > {str(called_marker)!r}\necho '[]'\n"); now_t = wbs_mod.time.time(); fp_o = wbs_mod._exe_fingerprint(str(orca_stub)); probes_o = {"orca_wt_list": {"fp": fp_o, "ow_sig": "", "ts": now_t - 70.0, "deferred_ts": now_t - 65.0, "items": []}}; dl_o = wbs_mod._Deadline(wbs_mod.time.perf_counter(), 500.0, deep=False); _items_o, is_def_o = wbs_mod._orca_worktree_items(str(orca_stub), probes_o, [False], dl_o); assert is_def_o is True and called_marker.is_file()
+
 def test_round11_codex_convergence(tmp_path: Path):
  import shutil as _sh; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2832,6 +2856,7 @@ def test_round11_codex_convergence(tmp_path: Path):
  for bad_mdir in (direct_vmem, sym_vmem):
   r_mem = subprocess.run([mem_bin, "add", "Leak test", "--global", "--body", "x"], env=dict(env, FACTORIO_WB_MEMORY_DIR=str(bad_mdir)), capture_output=True, text=True); assert r_mem.returncode != 0 and not direct_vmem.exists()
  bad_logd = tmp_path / "world-writable-logs"; bad_logd.mkdir(); os.chmod(bad_logd, 0o777); r_badlog = subprocess.run([wbrun_bin, "bevy-lavapipe", "--", "true"], env=dict(env, WB_LOG_DIR=str(bad_logd)), capture_output=True, text=True); assert r_badlog.returncode != 0; norm_env = wbrun_mod.prepare_bevy_env("bevy-lavapipe", {"RUST_LOG": "bevy_render::renderer=info,bevy_render::renderer=off"}); assert norm_env["RUST_LOG"].endswith("bevy_render::renderer=info"); assert wbs_mod._resolve_merge_base("/nonexistent-git-dir", "a" * 40, "b" * 40, 0.05) == ""; sk_txt = (REPO / "skills" / "cross-review" / "SKILL.md").read_text(); assert "01_REFERENCE.png" in sk_txt and "02_CANDIDATE.png" in sk_txt and "01_REFERENCE_*" not in sk_txt
+
 def test_round12_codex_final_gate(tmp_path: Path):
  import datetime as _dt; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2891,6 +2916,7 @@ def test_round12_codex_final_gate(tmp_path: Path):
   res_mi = mi_mod.decide({"event": "prompt", "session_id": "s12", "cwd": str(repo), "prompt": "lavapipe shader test"}, cfg12, str(bad_st), _dt.datetime.now()); assert res_mi is None and not v_state.exists()
  weird_home = tmp_path / 'sp $dollar "dbl\'sng home'; weird_home.mkdir(); w_env = dict(_env(weird_home), CODEX_HOME=str(weird_home / ".codex")); assert _rc0([str(REPO / "install.sh")], w_env); w_bare = tmp_path / "wbare.git"; w_repo = weird_home / "code" / "wrepo"; w_repo.parent.mkdir(parents=True, exist_ok=True); _init_bare(w_bare, w_env); _run_ok([real_git, "init", "-q", "-b", "main", str(w_repo)], w_env); _setup_repo_cfg(w_repo, w_bare, w_env); (w_repo / "f.rs").write_text("fn main() {}\n"); _gac(w_repo, w_env, "init", "."); r_wpush_blk = _run_t([real_git, "-C", str(w_repo), "push", "-u", "origin", "main"], w_env); assert r_wpush_blk.returncode != 0 and "[wb-pre-push]" in r_wpush_blk.stderr; assert _rc0([real_git, "-C", str(w_repo), "push", "-u", "origin", "main"], dict(w_env, REVIEW_SKIP="ok")); (repo / "untracked_new.rs").write_text("pub fn u() {}\n"); fake_tmp12 = tmp_path / "tmp12"; fake_tmp12.mkdir(); spaced_lab = fake_tmp12 / "my space $lab"; spaced_lab.mkdir(); (spaced_lab / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n" + (b"\x00" * (11 * 1024 * 1024)))
  r_wbs_def = _run_t([wbs_bin], env); assert any("p12" in ln and "dirty" in ln for ln in r_wbs_def.stdout.splitlines()), r_wbs_def.stdout; r_wbs_dp = subprocess.run([wbs_bin, "--deep"], env=dict(env, WB_TMP_DIR=str(fake_tmp12)), capture_output=True, text=True); assert "'my space $lab'" in r_wbs_dp.stdout or "my space $lab'" in r_wbs_dp.stdout, r_wbs_dp.stdout
+
 def test_round13_codex_final_signoff(tmp_path: Path):
  import datetime as _dt; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2926,6 +2952,7 @@ def test_round13_codex_final_signoff(tmp_path: Path):
  finally:
   os.umask(old_um)
  assert out_mi is not None; assert (perm_st.lstat().st_mode & 0o077) == 0; assert ((perm_st / "fts-cache.sqlite").lstat().st_mode & 0o077) == 0; r_qst = _run_t([wbs_bin], env); assert "no active cached cooldowns" in r_qst.stdout and "all pools ready" not in r_qst.stdout
+
 def test_round14_codex_final_signoff(tmp_path: Path):
  import re as _re; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2955,6 +2982,7 @@ def test_round14_codex_final_signoff(tmp_path: Path):
  if fh_p.exists():
   fh_p.unlink()
  assert wbs_mod._fetch_age_label(str((repo / ".git").resolve()), 1_700_000_000.0) == "fetch age unknown"
+
 def test_round15_codex_final_signoff(tmp_path: Path):
  import hashlib as _hl; import re as _re; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -2987,6 +3015,7 @@ def test_round15_codex_final_signoff(tmp_path: Path):
  finally:
   wbs_mod._collect_common_refs = orig_ccr
  v_git_ln = next((ln for ln in v_lines if "git" in ln), ""); assert "[deferred: use --deep]" in v_git_ln and "no upstream" not in v_git_ln, v_git_ln
+
 def test_round16_codex_final_signoff(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3014,6 +3043,7 @@ def test_round16_codex_final_signoff(tmp_path: Path):
  finally:
   os.umask(old_um)
  assert victim_f.read_text() == "UNTOUCHED\n"
+
 def test_round17_codex_final_signoff(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3027,6 +3057,7 @@ def test_round17_codex_final_signoff(tmp_path: Path):
  oh17 = tmp_path / "orca-fail-home"; custom_orca_sk = oh17 / ".agents" / "skills" / "orca-cli" / "SKILL.md"; custom_orca_sk.parent.mkdir(parents=True); custom_orca_sk.write_text("ORIG_USER_ORCA_SKILL\n"); obin_d = tmp_path / "obin17"; obin_d.mkdir(); _stub(obin_d / "orca", NL.join(["#!/usr/bin/env python3", "import os, sys", "from pathlib import Path", "if '--help' in sys.argv or '--version' in sys.argv:", "    print('orca worktree skills 1.0'); sys.exit(0)", "if len(sys.argv) > 1 and sys.argv[1] == 'skills':", "    p = Path(os.environ['HOME']) / '.agents' / 'skills' / 'orca-cli' / 'SKILL.md'", "    p.parent.mkdir(parents=True, exist_ok=True)", "    p.write_text('PARTIAL_BROKEN_ORCA_WRITE\\n', encoding='utf-8')", "    sys.exit(1)", "sys.exit(0)",
    "",]),)
  oh_env = dict(_env(oh17), CODEX_HOME=str(oh17 / ".codex"), PATH=f"{obin_d}:{env['PATH']}"); assert _rc0([str(REPO / "install.sh")], oh_env); assert subprocess.run([str(REPO / "install.sh"), "check"], env=dict(oh_env, WB_SIMULATE_CHECK_FAIL="1"), capture_output=True).returncode != 0; assert custom_orca_sk.read_text() == "ORIG_USER_ORCA_SKILL\n"; ok_di, _ = wbrun_mod.verify_adapter_records("bevy-vulkan", [{"name": "GenericAdapter", "device_type": "DiscreteGpu", "backend": "Vulkan", "driver": "Mesa", "driver_info": "Mesa 24.2.0 (llvmpipe, LLVM 18)",}]); assert not ok_di
+
 def test_round18_codex_final_signoff(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3061,6 +3092,7 @@ def test_round18_codex_final_signoff(tmp_path: Path):
  for idx_r in range(2000):
   (heads_d / f"b{idx_r}").write_text(("a" * 40) + "\n")
  exp_dl18 = wbs_mod._Deadline(wbs_mod.time.perf_counter() - 10.0, 1.0, deep=False); t_lr0 = wbs_mod.time.perf_counter(); assert wbs_mod._read_refs_pure_python(str(many_gd), {}, dl=exp_dl18) is None; assert (wbs_mod.time.perf_counter() - t_lr0) < 0.05
+
 def test_round19_codex_final_signoff(tmp_path: Path):
  env = _env(tmp_path); assert env["XDG_DATA_HOME"] == str(tmp_path / ".local" / "share"); env["CODEX_HOME"] = str(tmp_path / ".codex"); real_git = REAL_GIT; _inst_ok(env); cr_bin = _lbin(tmp_path, "cross-review"); pp_bin = _lbin(tmp_path, "wb-git-pre-push"); rg_sh = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "review-gate.sh"); cr_mod = _load_script("cr_r19", REPO / "bin" / "cross-review"); arch_mod = _load_script("arch_r19", REPO / "bin" / "wb-archive-lab"); wbs_mod = _load_script("wbs_r19", REPO / "bin" / "wb-status"); wbrun_mod = _load_script("wbrun_r19", REPO / "bin" / "wb-run"); bare = tmp_path / "b19.git"; repo = tmp_path / "code" / "p19"; repo.parent.mkdir(parents=True, exist_ok=True); _init_bare(bare, env); _run_ok([real_git, "init", "-q", "-b", "main", str(repo)], env); _setup_repo_cfg(repo, bare, env); (repo / ".gitattributes").write_text("vendor/custom_builder -diff\n"); (repo / "vendor").mkdir(); (repo / "vendor" / "custom_builder").write_text("print('BUILDER_V1')\n"); os.chmod(repo / "vendor" / "custom_builder", 0o644)
  _gac(repo, env, "init", "."); _push_seed(repo, env, "main"); stale_hd = repo / ".git/hooks"; assert not (stale_hd / "pre-push").exists(); _stub(stale_hd / "pre-push.wb-chained", "#!/bin/sh\necho 'STALE_BACKUP_EXECUTED' >&2\nexit 1\n"); assert _rc0([pp_bin, "install", "--repo", str(repo), "--preserve-local-hooks"], env); (repo / "vendor" / "custom_builder").write_text("print('BUILDER_V2_EXPOSED')\n"); os.chmod(repo / "vendor" / "custom_builder", 0o644); _gac(repo, env, "update custom_builder", "vendor/custom_builder"); _l19, db19 = cr_mod.read_diff(str(repo), "origin/main...HEAD"); assert "+print('BUILDER_V2_EXPOSED')" in db19, db19; _stub_cdx_ok(tmp_path); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env); r_p19 = _run_t([real_git, "-C", str(repo), "push", "origin", "main"], env); assert r_p19.returncode == 0 and "STALE_BACKUP_EXECUTED" not in r_p19.stderr, r_p19.stderr; assert _rc0([pp_bin, "uninstall", "--repo", str(repo)], env); assert not (stale_hd / "pre-push").exists() and (stale_hd / "pre-push.wb-chained").is_file(); wt_over_hd = tmp_path / "wt-override-hooks"
@@ -3090,6 +3122,7 @@ def test_round19_codex_final_signoff(tmp_path: Path):
  for idx_r in range(2000):
   (hd19 / f"b{idx_r}").write_text(("b" * 40) + "\n")
  exp_dl19 = wbs_mod._Deadline(wbs_mod.time.perf_counter() - 10.0, 1.0, deep=False); t_cr0 = wbs_mod.time.perf_counter(); assert wbs_mod._collect_common_refs(str(many_gd19), 0.05, {}, None, dl=exp_dl19, skip_pure_python=True) is None; assert (wbs_mod.time.perf_counter() - t_cr0) < 0.02; no_nl_log = tmp_path / "no-newline-adapter.log"; no_nl_json = '{"event":"selected_adapter","name":"llvmpipe","device_type":"Cpu","backend":"Vulkan","driver":"llvmpipe","driver_info":"Mesa"}'; no_nl_log.write_text("starting renderer...\n" + no_nl_json); streamed_lns = list(wbrun_mod._iter_log_lines(str(no_nl_log))); assert streamed_lns == ["starting renderer...", no_nl_json]; recs_nonl = wbrun_mod.extract_selected_adapter_records_from_lines(streamed_lns); ok_nonl, _ = wbrun_mod.verify_adapter_records("bevy-lavapipe", recs_nonl); assert ok_nonl
+
 def test_round20_codex_final_signoff(tmp_path: Path):
  env = _ec(tmp_path); real_git = REAL_GIT; _inst_ok(env); cr_bin = _lbin(tmp_path, "cross-review"); pp_bin = _lbin(tmp_path, "wb-git-pre-push"); rg_sh = str(tmp_path / ".local/share/factorio-workbench" / "hooks" / "review-gate.sh"); wbs_bin = _lbin(tmp_path, "wb-status"); cr_mod = _load_script("cr_r20", REPO / "bin" / "cross-review"); arch_mod = _load_script("arch_r20", REPO / "bin" / "wb-archive-lab"); wbrun_mod = _load_script("wbrun_r20", REPO / "bin" / "wb-run"); inst_mod = _load_script("inst_r20", REPO / "install.py"); bare = tmp_path / "b20.git"; repo = tmp_path / "code" / "p20"; repo.parent.mkdir(parents=True, exist_ok=True); _init_bare(bare, env); _run_ok([real_git, "init", "-q", "-b", "main", str(repo)], env); _setup_repo_cfg(repo, bare, env); (repo / "build.so").write_text("# non-exec sh build.so v1\necho v1\n"); os.chmod(repo / "build.so", 0o644); _gac(repo, env, "init", "."); _push_seed(repo, env, "main"); (repo / "build.so").write_text("# non-exec sh build.so v2\necho NON_EXEC_SO_SCRIPT_V2\n"); os.chmod(repo / "build.so", 0o644)
  _gac(repo, env, "update 100644 build.so", "build.so"); _l20, db20 = cr_mod.read_diff(str(repo), "origin/main...HEAD"); assert "+echo NON_EXEC_SO_SCRIPT_V2" in db20, db20; u20_h = tmp_path / "u20-h"; u20_e = dict(_env(u20_h), CODEX_HOME=str(u20_h / ".codex")); assert _rc0([str(REPO / "install.sh")], u20_e); u20_pp = str(u20_h / ".local/bin" / "wb-git-pre-push"); r_none = u20_h / "code" / "registered-none-repo"; r_none.parent.mkdir(parents=True, exist_ok=True); _run_ok([real_git, "init", "-q", "-b", "main", str(r_none)], u20_e); cust_hd = tmp_path / "cust-none-hd"; cust_hd.mkdir(); _stub(cust_hd / "pre-push.wb-chained", "#!/bin/sh\necho STALE\nexit 1\n"); _g(real_git, r_none, u20_e, "config", "--local", "core.hooksPath", str(cust_hd)); assert _rc0([u20_pp, "install", "--repo", str(r_none)], u20_e); (cust_hd / "pre-push").unlink(); assert _rc0([str(REPO / "install.sh"), "uninstall"], u20_e); assert not (cust_hd / "pre-push").exists() and (cust_hd / "pre-push.wb-chained").is_file(); nbsp_br = "feat\u00a0nbsp"; _run_ok([real_git, "-C", str(repo), "push", "-q", "origin", "main"], dict(env, REVIEW_SKIP="seed"))
@@ -3125,6 +3158,7 @@ def test_round20_codex_final_signoff(tmp_path: Path):
   else:
    os.environ["XDG_DATA_HOME"] = old_xd20
  assert rc_c20 != 0; assert "CONCURRENT_USER_EDIT_DURING_STAGE" in c20_ag.read_text(); same_line_recs = wbrun_mod.extract_selected_adapter_records_from_lines(['INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan } -> fallback AdapterInfo { name: "llvmpipe", device_type: Cpu, backend: Vulkan }',]); ok_sl, _ = wbrun_mod.verify_adapter_records("bevy-vulkan", same_line_recs); assert not ok_sl; det_wt = tmp_path / "det-dirty-wt"; _g(real_git, repo, env, "worktree", "add", "-q", "--detach", str(det_wt), "HEAD"); (det_wt / "untracked_dirty.rs").write_text("fn u() {}\n"); cards_f = tmp_path / ".local/share/factorio-workbench" / "state" / "wt" / "cards.json"; cards_f.parent.mkdir(parents=True, exist_ok=True); cards_f.write_text(json.dumps({"det-dirty": {"path": str(det_wt)}})); r_wbs_det = _run_t([wbs_bin], env); det_ln = next((ln for ln in r_wbs_det.stdout.splitlines() if "det-dirty" in ln), ""); assert "[detached]" in det_ln and "1 dirty" in det_ln, det_ln
+
 def test_round21_codex_final_signoff(tmp_path: Path):
  import re as _re; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3160,6 +3194,7 @@ def test_round21_codex_final_signoff(tmp_path: Path):
    os.environ["WB_SIMULATE_WRITE_FAIL"] = old_wf
  assert sym_dst_dir.is_dir() and not sym_dst_dir.is_symlink(); assert (sym_dst_dir / "user_file.md").read_text() == "PRESERVED_DIR_CHILD\n"; long_log = tmp_path / "long-adapter-line.log"; long_line = ('INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan } ' + ("x" * 12000) + ' fallback AdapterInfo { name: "llvmpipe", device_type: Cpu, backend: Vulkan }\n'); long_log.write_text(long_line); long_recs = wbrun_mod.extract_selected_adapter_records_from_lines(wbrun_mod._iter_log_lines_for_adapter(str(long_log))); ok_long, _ = wbrun_mod.verify_adapter_records("bevy-vulkan", long_recs); assert not ok_long; c21 = tmp_path / "claude21"; p21_slug = _re.sub(r"[^A-Za-z0-9]", "-", str(repo.resolve())); (c21 / p21_slug / "memory").mkdir(parents=True); (c21 / p21_slug / "memory" / "no_prov.md").write_text("---\nname: NoProv\ntype: user\n---\nNO_PROVENANCE_LEAK\n"); r_np = _run_t([mem_bin, "import", "--apply", "--claude-dir", str(c21)], env); assert r_np.returncode == 0; mem_d21 = tmp_path / ".local/share/factorio-workbench" / "memory"
  all_m21 = "\n".join(p.read_text() for p in mem_d21.glob("*.md")) if mem_d21.is_dir() else ""; assert "NO_PROVENANCE_LEAK" not in all_m21; lines_55 = ['{"type":"meta"}' for _ in range(54)] + [json.dumps({"cwd": str(tmp_path / "deleted-other-dir")})]; (c21 / p21_slug / "late.jsonl").write_text("\n".join(lines_55) + "\n"); r_l55 = _run_t([mem_bin, "import", "--apply", "--claude-dir", str(c21)], env); assert r_l55.returncode == 0; all_m21_b = "\n".join(p.read_text() for p in mem_d21.glob("*.md")) if mem_d21.is_dir() else ""; assert "NO_PROVENANCE_LEAK" not in all_m21_b; readme_txt = (REPO / "README.md").read_text(); assert "wt rm my-feature" not in readme_txt and "wb-rm-worktree my-feature" in readme_txt; huge_page = p_dir21 / "OversizedFast.md"; huge_page.write_text("# OversizedFast\n" + ("- line\n" * 60000)); b_fast = _wbvault.project_bloat_info(huge_page, max_sync_parse_bytes=262144); assert b_fast is not None and b_fast.get("lines_deferred") is True
+
 def test_round22_codex_final_signoff(tmp_path: Path):
  import re as _re; env = _ec(tmp_path); real_git = REAL_GIT; _inst_ok(env); cr_bin = _lbin(tmp_path, "cross-review"); pp_bin = _lbin(tmp_path, "wb-git-pre-push"); mem_bin = _lbin(tmp_path, "wb-memory"); ver_bin = _lbin(tmp_path, "wb-verify"); cr_mod = _load_script("cr_r22", REPO / "bin" / "cross-review"); rg_mod = _load_script("rg_r22", REPO / "hooks" / "review-gate.py"); wbrun_mod = _load_script("wbrun_r22", REPO / "bin" / "wb-run"); bare = tmp_path / "b22.git"; repo = tmp_path / "code" / "p22"; repo.parent.mkdir(parents=True, exist_ok=True); _init_bare(bare, env); _run_ok([real_git, "init", "-q", "-b", "main", str(repo)], env); _setup_repo_cfg(repo, bare, env); (repo / "a.rs").write_text("pub fn a() {}\n"); _gac(repo, env, "init", "."); _push_seed(repo, env, "main"); _g(real_git, repo, env, "checkout", "-q", "-b", "side-m"); (repo / "side.rs").write_text("pub fn side() {}\n"); _gac(repo, env, "side", "side.rs"); _g(real_git, repo, env, "checkout", "-q", "main"); (repo / "main_c.rs").write_text("pub fn mc() {}\n")
  _gac(repo, env, "main c", "main_c.rs"); _g(real_git, repo, env, "merge", "--no-ff", "--no-commit", "-q", "side-m"); merge_sec = "ghp_" + ("M" * 36); (repo / "merge_only_secret.txt").write_text(f"k={merge_sec}\n"); _gac(repo, env, "evil merge 1", "merge_only_secret.txt"); _g(real_git, repo, env, "checkout", "-q", "-b", "side-m2", "origin/main"); (repo / "side2.rs").write_text("pub fn side2() {}\n"); _gac(repo, env, "side 2", "side2.rs"); _g(real_git, repo, env, "checkout", "-q", "main"); _g(real_git, repo, env, "merge", "--no-ff", "--no-commit", "-q", "side-m2"); _g(real_git, repo, env, "rm", "-q", "merge_only_secret.txt"); _g(real_git, repo, env, "commit", "-q", "-m", "clean merge 2 removing secret"); _stub_cdx_ok(tmp_path); r_msec = _run_t([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env); assert r_msec.returncode == 3, (r_msec.returncode, r_msec.stderr)
@@ -3190,12 +3225,14 @@ def test_round22_codex_final_signoff(tmp_path: Path):
   assert r_unr.returncode == 0; mem_d22 = tmp_path / ".local/share/factorio-workbench" / "memory"; all_m22 = "\n".join(p.read_text() for p in mem_d22.glob("*.md")) if mem_d22.is_dir() else ""; assert "UNREADABLE_SIBLING_LEAK" not in all_m22
  fmtc_recs = wbrun_mod.extract_selected_adapter_records_from_lines(['SELECTED_ADAPTER: name="RTX 4080" device_type=DiscreteGpu backend=Vulkan SELECTED_ADAPTER: name="llvmpipe" device_type=Cpu backend=Vulkan',]); ok_fc, _ = wbrun_mod.verify_adapter_records("bevy-vulkan", fmtc_recs); assert not ok_fc; ro22_h = tmp_path / "ro22-h"; ro22_h.mkdir(); subprocess.run([str(REPO / "install.py"), "check", "--read-only"], env=_env(ro22_h), capture_output=True); assert not (ro22_h / ".cache" / "factorio-workbench" / "install-tx").exists(); import hashlib as _hl; blob_bytes = b"ASSET_V1"; (repo / "asset.bin").write_bytes(blob_bytes); (repo / "SHA256SUMS").write_text(f"{_hl.sha256(blob_bytes).hexdigest()}  asset.bin\n"); _gac(repo, env, "add asset", "asset.bin", "SHA256SUMS"); head_oid22 = subprocess.run([real_git, "-C", str(repo), "rev-parse", "HEAD"], env=env, capture_output=True, text=True, check=True).stdout.strip(); (repo / "asset.bin").write_bytes(b"CORRUPTED_ON_DISK"); r_vhead = _run_t([ver_bin, "--repo", str(repo), "--deep", "--rev", head_oid22], env)
  assert r_vhead.returncode != 0 and "asset.bin" in r_vhead.stderr
+
 def test_round23_codex_final_signoff(tmp_path: Path):
  import re as _re; env = _ec(tmp_path); real_git = REAL_GIT; _inst_ok(env); cr_bin = _lbin(tmp_path, "cross-review"); pp_bin = _lbin(tmp_path, "wb-git-pre-push"); mem_bin = _lbin(tmp_path, "wb-memory"); wbrun_mod = _load_script("wbrun_r23", REPO / "bin" / "wb-run"); bare = tmp_path / "b23.git"; repo = tmp_path / "code" / "p23"; repo.parent.mkdir(parents=True, exist_ok=True); _init_bare(bare, env); _run_ok([real_git, "init", "-q", "-b", "main", str(repo)], env); _setup_repo_cfg(repo, bare, env); (repo / "a.rs").write_text("pub fn a() {}\n"); _gac(repo, env, "init", "."); _push_seed(repo, env, "main"); tok_tail = "ghp_" + ("T" * 36); huge_single_line = '{"pad":"' + ("x" * (2_300_000)) + f'","tok":"{tok_tail}"}}\n'; (repo / "blob.json").write_text(huge_single_line); _gac(repo, env, "add 2.3MB single-line json with secret", "blob.json"); _g(real_git, repo, env, "rm", "-q", "blob.json"); (repo / "clean.rs").write_text("pub fn ok() {}\n"); _gac(repo, env, "remove blob.json", "clean.rs"); _stub_cdx_ok(tmp_path); r_2m = _run_t([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env)
  assert r_2m.returncode == 3, (r_2m.returncode, r_2m.stderr); _g(real_git, repo, env, "reset", "-q", "--hard", "origin/main"); wbh_dir = repo / ".git/wb-hooks"; wbh_dir.mkdir(parents=True, exist_ok=True); sym_target = tmp_path / "external-hook-target.sh"; _stub(sym_target, "#!/bin/sh\nexit 0\n"); (wbh_dir / "pre-push").symlink_to(sym_target); (repo / ".githooks").mkdir(); _stub(repo / ".githooks" / "pre-push", "#!/bin/sh\nexit 0\n"); _g(real_git, repo, env, "config", "--local", "core.hooksPath", ".githooks"); lck23 = repo / ".git" / "config.lock"; lck23.write_text("locked\n"); r_sym_rb = _run_t([pp_bin, "install", "--repo", str(repo)], env); lck23.unlink(); assert r_sym_rb.returncode != 0; assert (wbh_dir / "pre-push").is_symlink() and os.readlink(wbh_dir / "pre-push") == str(sym_target); assert not list(wbh_dir.glob("pre-push.wb-chained*")); _stub(repo / ".githooks" / "push-to-checkout", "#!/bin/sh\nexit 0\n"); r_spec = _run_t([pp_bin, "install", "--repo", str(repo)], env); assert r_spec.returncode != 0 and "push-to-checkout" in r_spec.stderr
  (repo / ".githooks" / "push-to-checkout").unlink(); _g(real_git, repo, env, "config", "--local", "--unset", "core.hooksPath"); u23_h = tmp_path / "u23-h"; u23_e = dict(_env(u23_h), CODEX_HOME=str(u23_h / ".codex")); assert _rc0([str(REPO / "install.sh")], u23_e); u23_pp = str(u23_h / ".local/bin" / "wb-git-pre-push"); r_rmwt = u23_h / "code" / "rmwt-p"; r_rmwt.parent.mkdir(parents=True, exist_ok=True); _run_ok([real_git, "init", "-q", "-b", "main", str(r_rmwt)], u23_e); _g(real_git, r_rmwt, u23_e, "config", "user.email", "t@example.com"); _g(real_git, r_rmwt, u23_e, "config", "user.name", "T"); (r_rmwt / ".githooks").mkdir(); _stub(r_rmwt / ".githooks" / "pre-push", "#!/bin/sh\nexit 0\n"); _gac(r_rmwt, u23_e, "init", "."); _g(real_git, r_rmwt, u23_e, "config", "extensions.worktreeConfig", "true"); gone_wt = tmp_path / "gone-linked-wt23"; _g(real_git, r_rmwt, u23_e, "worktree", "add", "-q", "-b", "g23", str(gone_wt), "main"); _g(real_git, gone_wt, u23_e, "config", "--worktree", "core.hooksPath", ".githooks"); assert _rc0([u23_pp, "install", "--repo", str(gone_wt)], u23_e)
  _g(real_git, r_rmwt, u23_e, "worktree", "remove", "--force", str(gone_wt)); r_un23 = _run_t([str(REPO / "install.sh"), "uninstall"], u23_e); assert r_un23.returncode == 0, r_un23.stderr; c23 = tmp_path / "claude23"; p23_slug = _re.sub(r"[^A-Za-z0-9]", "-", str(repo.resolve())); (c23 / p23_slug / "memory").mkdir(parents=True); (c23 / p23_slug / "sessions-index.json").write_text(json.dumps({"originalPath": str(repo.resolve())})); (c23 / p23_slug / "corrupt.jsonl").write_text('{"cwd":"/other", BROKEN_JSON\n'); (c23 / p23_slug / "memory" / "m.md").write_text("---\nname: M\ntype: user\n---\nCORRUPT_JSONL_LEAK\n"); r_cj = _run_t([mem_bin, "import", "--apply", "--claude-dir", str(c23)], env); assert r_cj.returncode == 0; mem_d23 = tmp_path / ".local/share/factorio-workbench" / "memory"; all_m23 = "\n".join(p.read_text() for p in mem_d23.glob("*.md")) if mem_d23.is_dir() else ""; assert "CORRUPT_JSONL_LEAK" not in all_m23; mixed_fmt_recs = wbrun_mod.extract_selected_adapter_records_from_lines(['INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan } fallback SELECTED_ADAPTER: name="llvmpipe" device_type=Cpu backend=Vulkan',])
  ok_mf, _ = wbrun_mod.verify_adapter_records("bevy-vulkan", mixed_fmt_recs); assert not ok_mf
+
 def test_round24_codex_final_signoff(tmp_path: Path):
  import re as _re; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3212,6 +3249,7 @@ def test_round24_codex_final_signoff(tmp_path: Path):
     os.chmod(unread_pp, 0o700); unread_pp.unlink()
  assert _rc0([pp_bin, "install", "--repo", str(repo)], env); assert _run_t([real_git, "-C", str(repo), "status", "--porcelain", "--untracked-files=all"], env).stdout == ""; assert _rc0([pp_bin, "uninstall", "--repo", str(repo)], env); ptc_target = tmp_path / "ext-ptc.sh"; _stub(ptc_target, "#!/bin/sh\nexit 0\n"); (repo / ".git/hooks" / "push-to-checkout").symlink_to(ptc_target); hfast = _wbv24.inspect_repo_local_hooks_fast(repo); assert "push-to-checkout" in hfast["shadowed_special_hooks"]; nested_sub = repo / "nested-independent-repo"; _run_ok([real_git, "init", "-q", "-b", "main", str(nested_sub)], env); c24 = tmp_path / "claude24"; p24_slug = _re.sub(r"[^A-Za-z0-9]", "-", str(repo.resolve())); (c24 / p24_slug / "memory").mkdir(parents=True); (c24 / p24_slug / "s.jsonl").write_text(json.dumps({"cwd": str(nested_sub.resolve())}) + "\n"); (c24 / p24_slug / "memory" / "nested.md").write_text("---\nname: Nested\ntype: project\n---\nNESTED_SUBREPO_LEAK\n"); r_nsub = _run_t([mem_bin, "import", "--apply", "--claude-dir", str(c24)], env); assert r_nsub.returncode == 0
  mem_d24 = tmp_path / ".local/share/factorio-workbench" / "memory"; all_m24 = "\n".join(p.read_text() for p in mem_d24.glob("*.md")) if mem_d24.is_dir() else ""; assert "NESTED_SUBREPO_LEAK" not in all_m24
+
 def test_round25_codex_final_signoff(tmp_path: Path):
  import base64 as _b64; import re as _re; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3245,6 +3283,7 @@ def test_round25_codex_final_signoff(tmp_path: Path):
    r_inc_deep = subprocess.run([wbs_bin, "--deep"], env=dict(env, WB_TMP_DIR=str(bad_tmp)), capture_output=True, text=True); assert "none unarchived" not in r_inc_deep.stdout.lower() and "incomplete" in r_inc_deep.stdout.lower(), r_inc_deep.stdout
   finally:
    os.chmod(bad_tmp, 0o700)
+
 def test_round26_codex_final_signoff(tmp_path: Path):
  import sys as _sys; import time as _time
  if str(REPO / "lib") not in _sys.path:
@@ -3316,6 +3355,7 @@ def test_round26_codex_final_signoff(tmp_path: Path):
  if v_plans.is_dir():
   _shutil26.rmtree(v_plans)
  v_plans.write_text("NOT_A_DIRECTORY\n"); r_vp_file = _run_t([wbs_bin, "--deep"], env); assert "incomplete" in r_vp_file.stdout.lower() and "none unarchived" not in r_vp_file.stdout.lower(), r_vp_file.stdout
+
 def test_round27_codex_final_signoff(tmp_path: Path):
  import fcntl as _fcntl; import sys as _sys; import time as _time
  if str(REPO / "lib") not in _sys.path:
@@ -3370,6 +3410,7 @@ def test_round27_codex_final_signoff(tmp_path: Path):
  finally:
   _fcntl.flock(lock_fd, _fcntl.LOCK_UN); os.close(lock_fd)
  _wbc27.clean_dev_caches(home_dir=tmp_path, tmp_dir=tmp_path / "empty-t27", dry_run=False); assert tx_p27.is_file(); tx_p27.write_text(json.dumps({"ts": _time.time() - 400.0, "tx_id": "expired-tx", "home": str(tmp_path)})); _wbc27.clean_dev_caches(home_dir=tmp_path, tmp_dir=tmp_path / "empty-t27", dry_run=False); assert not tx_p27.exists()
+
 def test_round28_codex_final_signoff(tmp_path: Path):
  import shutil as _shutil28; import sys as _sys; import threading as _threading
  if str(REPO / "lib") not in _sys.path:
@@ -3421,6 +3462,7 @@ def test_round28_codex_final_signoff(tmp_path: Path):
    "",]),)
  _g(real_git, repo, env, "config", "--local", "--unset", "core.hooksPath"); (repo / "secret28.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00token=ghp_" + (b"Z" * 36) + b"\x00"); _gac(repo, env, "add intermediate binary secret", "secret28.bin"); _g(real_git, repo, env, "rm", "-q", "secret28.bin"); (repo / "ok28.rs").write_text("pub fn ok28() {}\n"); _gac(repo, env, "remove binary secret", "-A"); _stub_cdx_ok(tmp_path); loc_env = dict(env, LC_ALL="fr_FR.UTF-8", LANG="fr_FR.UTF-8", PATH=f"{loc_bin_dir}:{env['PATH']}"); r_loc_sec = _run_t([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], loc_env); assert r_loc_sec.returncode == 3, (r_loc_sec.returncode, r_loc_sec.stderr); bare_wt28 = tmp_path / "bare-wt28"; _run_ok([real_git, "--git-dir", str(bare), "worktree", "add", "-q", "-b", "bare-feat28", str(bare_wt28), "main"], env); (bare_wt28 / "dist").mkdir(); (bare_wt28 / "dist" / "mod.zip").write_bytes(b"BARE_WT_ARTIFACT_28"); pres_bare_out = tmp_path / "preserved-bare-dist28"; r_bare_ok = _run_t([rmwt_bin, str(bare_wt28), "--preserve-dist", str(pres_bare_out), "--force", "--delete-branch"], env)
  assert r_bare_ok.returncode == 0, r_bare_ok.stderr; assert not bare_wt28.exists(); assert (pres_bare_out / "dist" / "mod.zip").read_bytes() == b"BARE_WT_ARTIFACT_28"
+
 def test_round29_codex_final_signoff(tmp_path: Path):
  import shutil as _shutil29; import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3471,6 +3513,7 @@ def test_round29_codex_final_signoff(tmp_path: Path):
  assert rc_st_swap == 2 and not d29.exists(); surviving_unscanned = list(tmp_path.rglob("unscanned_secret.txt")); assert surviving_unscanned and surviving_unscanned[0].read_text() == "UNSCANNED_PAYLOAD\n"; _shutil29.rmtree(tmp_path / "vault/Plans" / "rogue-unscanned-stage", ignore_errors=True); _g(real_git, repo, env, "config", "--local", "--unset", "core.hooksPath"); (repo / "r29.rs").write_text("pub fn r29() {}\n"); _gac(repo, env, "r29 change", "r29.rs"); notes29 = tmp_path / "notes29.md"; notes29.write_text("Claimed notes without round 1.\n"); _stub(tmp_path / ".local/bin" / "codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n### Major\\n- Unadjudicated first-run major\\n'\n"); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD", "--round", "2", "--notes", str(notes29)], env); assert subprocess.run([real_git, "-C", str(repo), "push", "origin", "main"], env=env, capture_output=True).returncode != 0, ("First-run --round 2 without prior Round-1 record improperly authorized push!")
  assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD", "--round", "2", "--notes", str(notes29)], env); assert subprocess.run([real_git, "-C", str(repo), "push", "origin", "main"], env=env, capture_output=True).returncode != 0, ("Repeated ineligible --round 2 self-bootstrapped authorization without Round 1!"); noisy_git_dir = tmp_path / "noisy-git-bin"; noisy_git_dir.mkdir(); _stub(noisy_git_dir / "git", NL.join(["#!/usr/bin/env python3", "import os, sys", "if 'log' in sys.argv or 'cat-file' in sys.argv:", "    os.write(2, b'warning: simulated verbose git stderr\\n' * 8000)", f"os.execv({real_git!r}, [{real_git!r}] + sys.argv[1:])", "",]),); _stub_cdx_ok(tmp_path); r_noisy = subprocess.run([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "origin/main...HEAD"], env=dict(env, PATH=f"{noisy_git_dir}:{env['PATH']}"), capture_output=True, text=True, timeout=15,); assert r_noisy.returncode == 0, r_noisy.stderr; exp_dl29 = wbs_mod._Deadline(wbs_mod.time.perf_counter(), 0.0, deep=False)
  exp_dl29.deadline = 0.0; triage_lns = wbs_mod.section_triage_and_worktrees({"code_dir": str(tmp_path / "code"), "review_ttl_minutes": 45}, None, {}, [False], exp_dl29); assert any("deferred" in ln.lower() for ln in triage_lns), triage_lns
+
 def test_round30_codex_final_signoff(tmp_path: Path):
  import sys as _sys
  if str(REPO / "lib") not in _sys.path:
@@ -3514,6 +3557,7 @@ def test_round30_codex_final_signoff(tmp_path: Path):
   else:
    os.environ["FACTORIO_WB_STATE"] = old_st30
  assert probe_calls[0] == 0, f"Expired deadline still called _fast_git_common_dir {probe_calls[0]} times!"; assert any("50 worktree(s) deferred" in ln for ln in lns30), lns30
+
 def test_round31_codex_final_signoff(tmp_path: Path):
  import sys as _sys; import time as _time31
  for sp31 in (str(REPO), str(REPO / "lib")):
@@ -3583,7 +3627,6 @@ def test_round31_codex_final_signoff(tmp_path: Path):
   cr_mod.MAX_CHARS = orig_max_c
  assert tr_oid2 == "" and "INCOMPLETE PATCH COVERAGE" in bd2, (tr_oid2, bd2[:300])
 
-
 def test_round32_codex_final_signoff(tmp_path: Path):
  import sys as _sys
  for sp32 in (str(REPO), str(REPO / "lib")):
@@ -3622,7 +3665,6 @@ def test_round32_codex_final_signoff(tmp_path: Path):
   os.environ["PATH"] = old_p32
  assert tr32 and len(cf32.read_text().splitlines()) == 1; up_bare = tmp_path / "up32.git"; _init_bare(up_bare, env); _g(real_git, repo, env, "remote", "add", "upstream", str(up_bare)); _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", "main"], dict(env, REVIEW_SKIP="seed")); _g(real_git, repo, env, "config", "remote.upstream.gh-resolved", "base"); _g(real_git, repo, env, "checkout", "-q", "-b", "fork-feat", "upstream/main"); (repo / "fork.rs").write_text("pub fn fk() {}\n"); _gac(repo, env, "fk", "fork.rs"); _stub_cdx_ok(tmp_path); assert _rc0([cr_bin, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(repo), "--diff", "upstream/main...HEAD"], env); _g(real_git, repo, env, "config", "branch.fork-feat.merge", "refs/heads/custom-other"); rg_custom_m = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}})); assert "deny" in rg_custom_m.stdout, rg_custom_m.stdout; _g(real_git, repo, env, "config", "branch.fork-feat.merge", "refs/heads/main"); _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", "upstream/main:refs/heads/fork-feat"], dict(env, REVIEW_SKIP="seed")); rg_div_up = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}})); assert "deny" in rg_div_up.stdout, rg_div_up.stdout; _run_ok([real_git, "-C", str(repo), "push", "-q", "upstream", ":refs/heads/fork-feat"], dict(env, REVIEW_SKIP="seed")); _push_seed(repo, env, "fork-feat"); rg_pub_fork = _run_t([rg_sh], env, input=json.dumps({"session_id": "s32", "cwd": str(repo), "tool_name": "Bash", "tool_input": {"command": "gh pr create --base main --title t"}}))
  assert rg_pub_fork.stdout == "", rg_pub_fork.stdout; vp32 = tmp_path / "vault32"; (vp32 / "Projects").mkdir(parents=True); (vp32 / "Projects/T32.md").write_text("# T32\n\n## Next session (start here)\n\n### 2026-12-26\n- keep\n\n### 2026-12-20\n- arch\n"); (vp32 / "Projects/T32 - History.md").write_text("# T32 - History\n\n## Archived Next-Session Blocks\n\nUnparsed stray line\n```md\n### 2026-12-20\n- arch\n```\n"); rc_vc32, msg_vc32 = _wbvault32.compact_project(vp32, "T32"); assert rc_vc32 == 2 and "ambig" in msg_vc32.lower(), (rc_vc32, msg_vc32)
-
 
 def test_round33_codex_final_signoff(tmp_path: Path):
  import sys as _sys
@@ -3666,3 +3708,80 @@ def test_round33_codex_final_signoff(tmp_path: Path):
  for rev_n, ver_s in (("rev1", "4.3.0"), ("rev2", "4.4.0")):
   (snap_root33 / "blender" / rev_n / "meta").mkdir(parents=True); (snap_root33 / "blender" / rev_n / "meta/snap.yaml").write_text(f"name: blender\nversion: {ver_s}\n")
  cur_lnk = snap_root33 / "blender/current"; cur_lnk.symlink_to(snap_root33 / "blender/rev1"); fp_rev1 = wbs_mod._exe_fingerprint(str(launcher33), snap_root=str(snap_root33)); cur_lnk.unlink(); cur_lnk.symlink_to(snap_root33 / "blender/rev2"); fp_rev2 = wbs_mod._exe_fingerprint(str(launcher33), snap_root=str(snap_root33)); assert fp_rev1 != fp_rev2
+
+def test_round34_codex_final_signoff(tmp_path: Path):
+ import sys as _sys, time as _t34
+ for sp34 in (str(REPO), str(REPO / "lib")):
+  if sp34 not in _sys.path:
+   _sys.path.insert(0, sp34)
+ import wbclean as _wbclean34; import wbvault as _wbvault34; import wbverify as _wbv34
+ arch_mod = _load_script("arch_r34", REPO / "bin" / "wb-archive-lab")
+ cr_mod = _load_script("cr_r34", REPO / "bin" / "cross-review")
+ mdir = tmp_path / "m34"; (mdir / "sub").mkdir(parents=True); (mdir / "sub/f.txt").write_text("MNT\n")
+ orig_stx = arch_mod._linux_statx_mnt_info
+ mfd = os.open(str(mdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+ try:
+  arch_mod._linux_statx_mnt_info = lambda *a, **kw: (None, False)
+  assert arch_mod._is_dirfd_mount_crossing(mfd, "sub") is True
+ finally:
+  arch_mod._linux_statx_mnt_info = orig_stx
+  os.close(mfd)
+ h_rb = tmp_path / "h-rb34"; env_rb = _ec(h_rb); real_git = REAL_GIT
+ p_rb = h_rb / "code/p-rb"; p_rb.parent.mkdir(parents=True, exist_ok=True)
+ _g(real_git, tmp_path, env_rb, "init", "-q", "-b", "main", str(p_rb))
+ _stub(p_rb / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
+ r_chk_rb = _run_t([str(REPO / "install.sh"), "--check-after"], dict(env_rb, WB_SIMULATE_CHECK_FAIL="1"))
+ assert r_chk_rb.returncode != 0
+ assert not (h_rb / ".local/bin/wb-git-pre-push").exists()
+ assert not (p_rb / ".git/hooks/pre-push").exists()
+ assert not (p_rb / ".git/hooks/.wb-preserved-hookspath.json").exists()
+ assert _run_t([real_git, "-C", str(p_rb), "config", "--local", "--get", "core.hooksPath"], env_rb).returncode != 0
+ assert (p_rb / ".git/hooks/push-to-checkout").is_file()
+ h_lk = tmp_path / "h-lk34"; env_lk = _ec(h_lk)
+ p_ok1 = h_lk / "code/01-ok"; p_lk2 = h_lk / "code/02-locked"
+ for pr in (p_ok1, p_lk2):
+  pr.parent.mkdir(parents=True, exist_ok=True)
+  _g(real_git, tmp_path, env_lk, "init", "-q", "-b", "main", str(pr))
+  _stub(pr / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
+ (p_lk2 / ".git/config.lock").write_text("locked\n")
+ r_lk_inst = _run_t([str(REPO / "install.sh")], env_lk)
+ (p_lk2 / ".git/config.lock").unlink()
+ assert r_lk_inst.returncode != 0
+ assert not (h_lk / ".gitconfig").exists() or "hooksPath" not in (h_lk / ".gitconfig").read_text()
+ assert not (p_ok1 / ".git/hooks/pre-push").exists()
+ assert _run_t([real_git, "-C", str(p_ok1), "config", "--local", "--get", "core.hooksPath"], env_lk).returncode != 0
+ for contra_txt in (
+  "Verdict: OK\n### Major\nThe installer deletes existing hooks.\n",
+  "Verdict: OK\nMajor: broken check at a.py:1\n",
+  "Verdict: OK\n**Major**\nProse finding without bullet.\n",
+ ):
+  assert not cr_mod._is_consistent_ok(contra_txt), contra_txt
+  vt, hb, _ = cr_mod.evaluate_review_verdict([cr_mod.ReviewerOutcome("codex", "codex", None, "ok", contra_txt, "", 0.1)], 1, "gemini")
+  assert vt == "issues" and hb is True, contra_txt
+ assert cr_mod._changed_paths_for_range(str(p_rb), "bad_rev_1", "bad_rev_2") is None
+ vp34 = tmp_path / "vault34"; (vp34 / "Projects").mkdir(parents=True)
+ orig_t34 = "# MixRev\n\n## Next session (start here)\n\n- **2026-12-26 | Keep bullet**\n- **2026-12-20 | Older bullet**\n"
+ orig_h34 = "# MixRev - History\n\n## Archived Next-Session Blocks\n\n### 2026-12-28 Newer subheading\n- body\n"
+ (vp34 / "Projects/MixRev.md").write_text(orig_t34); (vp34 / "Projects/MixRev - History.md").write_text(orig_h34)
+ rc_mr, _ = _wbvault34.compact_project(vp34, "MixRev")
+ assert rc_mr == 2
+ assert (vp34 / "Projects/MixRev.md").read_text() == orig_t34 and (vp34 / "Projects/MixRev - History.md").read_text() == orig_h34
+ env34 = _ec(tmp_path / "h34"); _inst_ok(env34); pp34 = _lbin(tmp_path / "h34", "wb-git-pre-push")
+ hd34 = tmp_path / "hd34"; hd34.mkdir()
+ huge_rel = "/".join(["seg_" + ("x" * 180)] * 12) + "/pre-push-real"
+ (hd34 / "pre-push").symlink_to(huge_rel)
+ raised_ov = False
+ try:
+  _wbv34.install_pre_push_hook_at(hd34, pp34)
+ except (RuntimeError, ValueError):
+  raised_ov = True
+ assert raised_ov
+ assert (hd34 / "pre-push").is_symlink() and os.readlink(hd34 / "pre-push") == huge_rel
+ assert not list(hd34.glob("pre-push.wb-chained*"))
+ ch34 = tmp_path / "clean-h34"; txd34 = ch34 / ".cache/factorio-workbench/install-tx"; txd34.mkdir(parents=True)
+ (txd34 / "pending.json").write_text(json.dumps({"ts": _t34.time() - 500.0, "tx_id": "old", "home": str(ch34)}))
+ _wbclean34.clean_dev_caches(home_dir=ch34, tmp_dir=tmp_path / "empty-t34", dry_run=True)
+ assert not (txd34 / ".tx.lock").exists()
+ rg_mod34 = _load_script("rg_r34", REPO / "hooks" / "review-gate.py")
+ assert rg_mod34.handle({"tool": "shell", "command": 'GIT_CONFIG_COUNT=1 REVIEW_SKIP="x" gh pr create --title t'}) is not None
+ assert rg_mod34.handle({"tool": "shell", "command": 'REVIEW_SKIP="one-line fix" gh pr create --title t'}) is None

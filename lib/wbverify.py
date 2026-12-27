@@ -770,7 +770,10 @@ def _external_dir_passthrough_script(ext_hooks_spec: str, hook_name: str) -> str
     hook_expr = f"ext_hook={shlex.quote(os.path.join(exp_spec, hook_name))}"
   else:
     rel_target = shlex.quote(os.path.join(ext_hooks_spec, hook_name)); hook_expr = NL.join(['top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)', f'ext_hook="$top"/{rel_target}',])
-  return NL.join(["#!/bin/sh", PASSTHROUGH_MARKER, hook_expr, 'if [ -f "$ext_hook" ] && [ -x "$ext_hook" ] && [ "$ext_hook" != "$0" ]; then', '  exec "$ext_hook" "$@"', 'fi', 'exit 0', "",])
+  out = NL.join(["#!/bin/sh", PASSTHROUGH_MARKER, hook_expr, 'if [ -f "$ext_hook" ] && [ -x "$ext_hook" ] && [ "$ext_hook" != "$0" ]; then', '  exec "$ext_hook" "$@"', 'fi', 'exit 0', "",])
+  if len(out.encode("utf-8", errors="surrogateescape")) > 4096:
+    raise ValueError("generated external hooks passthrough script exceeds 4096-byte budget")
+  return out
 def _resolve_repo_worktree_gitdir(rp: str, clean_env: Dict[str, str]) -> str:
   try:
     r_gd = subprocess.run(["git", "-C", rp, "rev-parse", "--git-dir"], capture_output=True, text=True, env=clean_env, timeout=5,)
@@ -822,7 +825,7 @@ def _atomic_write_at_dirfd(dir_fd: int, name: str, data: bytes, mode: int, check
         pass
 def _is_valid_managed_hook_text(text: str) -> bool:
   """Compare hook text byte-for-byte against complete generated workbench wrapper/passthrough templates."""; norm = text.replace("\r\n", "\n")
-  if not norm.endswith("\n"):
+  if len(norm.encode("utf-8", errors="surrogateescape")) > 4096 or not norm.endswith("\n"):
     return False
   lns = norm.split("\n")
   if len(lns) < 4 or lns[0] != "#!/bin/sh" or lns[-1] != "":
@@ -1571,7 +1574,10 @@ def _wrapper_script(pre_push_bin: str, chained_name: str = "", external_hooks_di
       hex_t = chained_target.encode("utf-8", errors="surrogateescape").hex(); lines.append(f"# wb-chained-target-hex: {hex_t}")
   if external_hooks_dir:
     lines.append(f"# wb-chained-external-dir: {external_hooks_dir}")
-  lines.append(f'exec {shlex.quote(pre_push_bin)} run --invoked-hook "$0" -- "$@"'); lines.append(""); return NL.join(lines)
+  lines.append(f'exec {shlex.quote(pre_push_bin)} run --invoked-hook "$0" -- "$@"'); lines.append(""); out = NL.join(lines)
+  if len(out.encode("utf-8", errors="surrogateescape")) > 4096:
+    raise ValueError("generated pre-push wrapper exceeds 4096-byte budget")
+  return out
 def _parse_managed_pre_push_wrapper_meta(path: Path) -> Optional[Dict[str, Any]]:
   if not _is_our_managed_hook(path):
     return None

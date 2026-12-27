@@ -235,7 +235,7 @@ def _existing_history_block_digests(existing_hist_text: Optional[str]) -> Tuple[
       for _d, btxt in parsed_blocks:
         digests.add(hashlib.sha256(btxt.strip().encode("utf-8")).hexdigest())
   return digests, None
-def _build_updated_history(topic_name: str, existing_hist_text: Optional[str], archived_blocks: List[Tuple[str, str]],) -> Tuple[Optional[str], Optional[str]]:
+def _build_updated_history(topic_name: str, existing_hist_text: Optional[str], archived_blocks: List[Tuple[str, str]], source_style: Optional[str] = None,) -> Tuple[Optional[str], Optional[str]]:
   """Return `(updated_history_markdown, ambiguity_error_or_none)` using fence-aware H2 parsing, chronological merge, and combined validation."""
   header = f"# {topic_name} - History{NL}{NL}## Archived Next-Session Blocks{NL}"
   base_text = existing_hist_text if (existing_hist_text and existing_hist_text.strip()) else header
@@ -249,9 +249,11 @@ def _build_updated_history(topic_name: str, existing_hist_text: Optional[str], a
   if len(arch_indices) == 1:
     ex_lno, _ex_head, ex_body = h_sections[arch_indices[0]]
     if any(ln.strip() for ln in ex_body):
-      _ex_st, parsed_ex, ex_err = _parse_start_here_blocks(ex_body, ex_lno)
+      ex_style, parsed_ex, ex_err = _parse_start_here_blocks(ex_body, ex_lno)
       if ex_err:
         return None, f"existing '## Archived Next-Session Blocks' is structurally ambiguous ({ex_err})"
+      if parsed_ex and source_style and ex_style and ex_style != source_style:
+        return None, f"incompatible block styles between project page ({source_style}) and History.md ({ex_style})"
       existing_blocks = parsed_ex
   seen_digests = set()
   merged_blocks: List[Tuple[str, str]] = []
@@ -290,9 +292,11 @@ def _build_updated_history(topic_name: str, existing_hist_text: Optional[str], a
     return None, "unclosed Markdown code fence in proposed History.md"
   for c_lno, c_head, c_body in c_secs:
     if c_head.rstrip("\r\n").strip() == "## Archived Next-Session Blocks":
-      _cst, _cblks, c_err = _parse_start_here_blocks(c_body, c_lno)
+      _cst, reparsed_blocks, c_err = _parse_start_here_blocks(c_body, c_lno)
       if c_err:
         return None, f"combined '## Archived Next-Session Blocks' would be ambiguous ({c_err})"
+      if len(reparsed_blocks) != len(merged_blocks) or [d for d, _b in reparsed_blocks] != [d for d, _b in merged_blocks]:
+        return None, "combined '## Archived Next-Session Blocks' failed block-boundary round-trip check"
   return cand_hist, None
 def compact_project(vault_dir: str | Path, topic: str, dry_run: bool = False, keep: int = 1, _before_write_hook: Optional[Callable[[], None]] = None, _after_history_write_hook: Optional[Callable[[], None]] = None, _mid_history_stage_hook: Optional[Callable[[], None]] = None, _mid_source_stage_hook: Optional[Callable[[], None]] = None,) -> Tuple[int, str]:
   """Lockfile-serialized, fence-aware, directory-fsynced project compaction."""; projects_dir = Path(os.path.expanduser(str(vault_dir))) / "Projects"
@@ -343,7 +347,7 @@ def compact_project(vault_dir: str | Path, topic: str, dry_run: bool = False, ke
         rebuilt_parts.append(new_sh_body_text)
       else:
         rebuilt_parts.append("".join(body))
-    new_src_text = "".join(rebuilt_parts); new_src_bytes = new_src_text.encode("utf-8"); new_hist_text, hist_err = _build_updated_history(topic_name, existing_hist_text, archived_blocks)
+    new_src_text = "".join(rebuilt_parts); new_src_bytes = new_src_text.encode("utf-8"); new_hist_text, hist_err = _build_updated_history(topic_name, existing_hist_text, archived_blocks, source_style=_style)
     if hist_err or new_hist_text is None:
       return 2, f"vault-compact: ambiguity in {history_path.name}: {hist_err}; aborting without changes"
     new_hist_bytes = new_hist_text.encode("utf-8"); summary = (f"vault-compact: {topic_path.name}: {len(src_bytes)}B -> {len(new_src_bytes)}B " f"(kept {len(kept_blocks)} newest block(s) @ {newest_date}, archived {len(archived_blocks)} older block(s) -> " f"'{history_path.name}')")

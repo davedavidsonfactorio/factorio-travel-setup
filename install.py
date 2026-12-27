@@ -834,14 +834,17 @@ def cmd_install(args, journal: dict | None = None) -> int:
                     discovered_repos.append(crepo)
     # Preserve repositories with active local special hooks (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`)
     # BEFORE activating global `core.hooksPath` so their existing behavior is never disabled!
+    preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
     for crepo in discovered_repos:
         c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
         h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
+        if h_pre_diag["indeterminate"]:
+            raise RuntimeError(f"indeterminate local Git hooks inspection in {crepo}; aborting before global core.hooksPath activation")
         if h_pre_diag["shadowed_special_hooks"] and not h_pre_diag["ungated_hooks_dir"]:
-            try:
-                wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
-            except RuntimeError as exc:
-                print(f"WARN: could not auto-preserve local special hooks in {crepo}: {exc}", file=sys.stderr)
+            was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
+            wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+            if not args.dry_run:
+                preserved_list.append([str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)])
 
     git_hooks_state = wbverify.install_global_git_hooks(
         home(), p["share"], str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, on_mutated=_record_post_state,
@@ -1488,6 +1491,15 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
             _restore_single_path(Path(path), snap)
         return
 
+    for p_entry in reversed(((journal or {}).get("preserved_repos") or []) if isinstance(journal, dict) else []):
+        if isinstance(p_entry, (list, tuple)) and len(p_entry) >= 3:
+            crepo_s, hdir_s, was_mgd = str(p_entry[0]), str(p_entry[1]), bool(p_entry[2])
+            if not was_mgd:
+                try:
+                    wbverify.uninstall_repo_pre_push_hook(crepo_s, Path(hdir_s), dry=False)
+                except RuntimeError as exc:
+                    print(f"WARN: rollback failed restoring repo hooks in {crepo_s}: {exc}", file=sys.stderr)
+
     journal_states = (journal or {}).get("post_states") if isinstance(journal, dict) else None
     post_map: Optional[Dict[str, dict]] = None
     if isinstance(journal_states, dict):
@@ -1667,6 +1679,7 @@ def _save_pending_rollback_bundle(
         "journal": {
             "seeded_files": {os.path.abspath(str(k)): v for k, v in (journal.get("seeded_files") or {}).items()},
             "post_states": enc_post_states,
+            "preserved_repos": list(journal.get("preserved_repos") or []),
         },
     }
     payload = (json.dumps(doc) + NL).encode("utf-8")
@@ -1733,6 +1746,7 @@ def _peek_pending_rollback_unlocked(
             "journal": {
                 "seeded_files": raw_j.get("seeded_files") or {},
                 "post_states": dec_post_states,
+                "preserved_repos": list(raw_j.get("preserved_repos") or []),
             },
         }
     except Exception:

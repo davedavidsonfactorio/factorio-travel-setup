@@ -1214,7 +1214,20 @@ def clean_dev_caches(
         locked_tx = False
         try:
             lock_p = tx_dir / ".tx.lock"
-            if not lock_p.is_symlink():
+            if dry_run:
+                if lock_p.is_file() and not lock_p.is_symlink():
+                    lock_fd = os.open(str(lock_p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            locked_tx = True
+                        except BlockingIOError:
+                            locked_tx = False
+                    else:
+                        locked_tx = True
+                elif not lock_p.is_symlink():
+                    locked_tx = True
+            elif not lock_p.is_symlink():
                 lock_fd = os.open(str(lock_p), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 if fcntl is not None:
                     try:

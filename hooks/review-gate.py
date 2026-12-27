@@ -661,10 +661,6 @@ def handle(event):
             "reason": "Refusing wrapped or variable-expanded `gh pr/issue create` invocation; pass literal flags directly to `gh`.",
         }
 
-    skip_val = gseg["env_map"].get("REVIEW_SKIP", "").strip()
-    if skip_val:
-        return None
-
     disallowed_inline = [k for k in gseg["env_map"] if k not in ALLOWED_INLINE_ENV_KEYS]
     if disallowed_inline:
         return {
@@ -674,6 +670,10 @@ def handle(event):
                 "run `gh` directly without inline Git/GitHub configuration overrides, or use `REVIEW_SKIP='<reason>'`."
             ),
         }
+
+    skip_val = gseg["env_map"].get("REVIEW_SKIP", "").strip()
+    if skip_val:
+        return None
 
     forbidden_env = [
         k for k in os.environ
