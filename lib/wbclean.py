@@ -196,7 +196,7 @@ def desired_cargo_block(include_mold: bool) -> str:
     return NL.join(lines) + NL
 
 
-def _write_preserving_mode(path: Path, text: str) -> None:
+def _write_preserving_mode(path: Path, text: str, on_before_mutate=None) -> None:
     mode: Optional[int] = None
     if path.exists():
         try:
@@ -204,17 +204,27 @@ def _write_preserving_mode(path: Path, text: str) -> None:
         except OSError:
             mode = None
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    if mode is not None:
+    fd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_s)
+    payload = text.encode("utf-8")
+    try:
         try:
-            os.chmod(tmp, mode)
-        except OSError:
-            pass
-    os.replace(tmp, path)
+            os.fchmod(fd, 0o600)
+            wbconf.write_all_bytes(fd, payload)
+            os.fsync(fd)
+            os.fchmod(fd, mode if mode is not None else 0o644)
+        finally:
+            os.close(fd)
+        if on_before_mutate is not None:
+            on_before_mutate(path, tmp)
+        os.replace(tmp, path)
+        wbconf.fsync_dir(path.parent)
+    finally:
+        if os.path.lexists(tmp):
+            tmp.unlink(missing_ok=True)
 
 
-def upsert_cargo_config(home_dir: Optional[Path | str] = None, dry: bool = False) -> Tuple[str, Path]:
+def upsert_cargo_config(home_dir: Optional[Path | str] = None, dry: bool = False, on_before_mutate=None) -> Tuple[str, Path]:
     """Upsert managed Cargo profile block without clobbering user [profile.dev], symlinks, or TOML.
 
     Returns (action, path) where action is one of:
@@ -258,7 +268,7 @@ def upsert_cargo_config(home_dir: Optional[Path | str] = None, dry: bool = False
 
     if dry:
         return "dry-run", cfg_path
-    _write_preserving_mode(cfg_path, updated)
+    _write_preserving_mode(cfg_path, updated, on_before_mutate=on_before_mutate)
     return "updated", cfg_path
 
 
@@ -1315,30 +1325,27 @@ def load_last_run() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _sha256_regular_file(path: Path) -> Optional[str]:
- h = hashlib.sha256()
+def _sha256_regular_file(path:Path) ->Optional[str]:
+ h=hashlib.sha256()
  try:
-  st = path.lstat()
-  if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-   return None
-  with open(path, "rb") as f:
+  st=path.lstat()
+  if stat.S_ISLNK(st.st_mode)or not stat.S_ISREG(st.st_mode):return None
+  with open(path,"rb")as f:
    while True:
-    chunk = f.read(1024 * 1024)
-    if not chunk:
-     break
+    chunk=f.read(1024*1024)
+    if not chunk:break
     h.update(chunk)
   return h.hexdigest()
- except OSError:
-  return None
+ except OSError:return None
 
 
 def resolve_primary_repo_root(wt_path:str|Path) ->Optional[Path]:
  """Resolve independent non-bare primary checkout root for a linked worktree (returns None for bare repos)."""
- wp=Path(wt_path)
+ wp=Path(wt_path);clean_env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS}
  try:
   r=subprocess.run(
    ["git","-C",str(wp),"worktree","list","--porcelain"],
-   capture_output=True,text=True,timeout=10,
+   capture_output=True,text=True,env=clean_env,timeout=10,
   )
   if r.returncode==0:
    seen_first_entry=False
@@ -1349,27 +1356,20 @@ def resolve_primary_repo_root(wt_path:str|Path) ->Optional[Path]:
      if cur_wt is not None:
       if not seen_first_entry:
        seen_first_entry=True
-       if cur_bare:
-        return None
-       if(cur_wt/".git").is_dir():
-        return Path(os.path.realpath(cur_wt))
-      elif not cur_bare and(cur_wt/".git").is_dir():
-       return Path(os.path.realpath(cur_wt))
+       if cur_bare:return None
+       if(cur_wt/".git").is_dir():return Path(os.path.realpath(cur_wt))
+      elif not cur_bare and(cur_wt/".git").is_dir():return Path(os.path.realpath(cur_wt))
      cur_wt=None
      cur_bare=False
      continue
-    if ln.startswith("worktree "):
-     cur_wt=Path(ln[len("worktree "):].strip())
-    elif ln.strip() =="bare":
-     cur_bare=True
+    if ln.startswith("worktree "):cur_wt=Path(ln[len("worktree "):].strip())
+    elif ln.strip() =="bare":cur_bare=True
    return None
- except(OSError,subprocess.SubprocessError):
-  pass
+ except(OSError,subprocess.SubprocessError):pass
  common=wbconf.git_common_dir(wp)
  if common and os.path.basename(common) ==".git":
   cand=Path(os.path.realpath(os.path.dirname(common)))
-  if(cand/".git").is_dir():
-   return cand
+  if(cand/".git").is_dir():return cand
  return None
 
 
@@ -1489,45 +1489,40 @@ def inspect_unique_dist_artifacts(
  }
 
 
-def _resolve_projected_realpath(raw_dest: Path) -> Tuple[str, bool]:
+def _resolve_projected_realpath(raw_dest:Path) ->Tuple[str,bool]:
  """Resolve `realpath` of `raw_dest` even before leaf directories exist, detecting symlinked leaf/ancestors."""
- abs_p = Path(os.path.abspath(str(raw_dest)))
- has_symlink_component = False
- cur = abs_p
- tail_parts: List[str] = []
- while not cur.exists() and not cur.is_symlink():
-  if cur.parent == cur:
-   break
+ abs_p=Path(os.path.abspath(str(raw_dest)))
+ has_symlink_component=False
+ cur=abs_p
+ tail_parts:List[str] = []
+ while not cur.exists()and not cur.is_symlink():
+  if cur.parent==cur:break
   tail_parts.append(cur.name)
-  cur = cur.parent
- check = cur
+  cur=cur.parent
+ check=cur
  while True:
   if check.is_symlink():
-   has_symlink_component = True
+   has_symlink_component=True
    break
-  if check.parent == check:
-   break
-  check = check.parent
- base_real = os.path.realpath(cur)
- if tail_parts:
-  projected = os.path.join(base_real, *reversed(tail_parts))
- else:
-  projected = base_real
- return os.path.normpath(projected), has_symlink_component
+  if check.parent==check:break
+  check=check.parent
+ base_real=os.path.realpath(cur)
+ if tail_parts:projected=os.path.join(base_real, *reversed(tail_parts))
+ else:projected=base_real
+ return os.path.normpath(projected),has_symlink_component
 
 
-def _resolve_worktree_gitdir_real(wt_path: str | Path) -> str:
+def _resolve_worktree_gitdir_real(wt_path:str|Path) ->str:
  """Resolve the administrative `<common_dir>/worktrees/<id>` directory for a linked worktree (if any)."""
- dot_git = Path(wt_path) / ".git"
+ dot_git=Path(wt_path) /".git"
  try:
-  if dot_git.is_file() and not dot_git.is_symlink():
-   first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+  if dot_git.is_file()and not dot_git.is_symlink():
+   first=dot_git.read_text(encoding="utf-8",errors="replace").splitlines()[0].strip()
    if first.startswith("gitdir:"):
-    raw = first[len("gitdir:"):].strip()
-    joined = raw if os.path.isabs(raw) else os.path.join(str(wt_path), raw)
+    raw=first[len("gitdir:"):].strip()
+    joined=raw if os.path.isabs(raw)else os.path.join(str(wt_path),raw)
     return os.path.realpath(joined)
- except (OSError, IndexError):
-  pass
+ except(OSError,IndexError):pass
  return ""
 
 
@@ -1543,20 +1538,16 @@ def preserve_dist_artifacts(
  raw_dest=Path(os.path.expanduser(str(preserve_dir)))
  dest_real,has_sym=_resolve_projected_realpath(raw_dest)
 
- if has_sym or raw_dest.is_symlink():
-  return False, [], [f"--preserve-dist target or ancestor traverses a symlink: {preserve_dir}"]
- if dest_real==wt_real or dest_real.startswith(wt_real+os.sep):
-  return False, [], [f"--preserve-dist target resolves inside removed worktree ({dest_real} inside {wt_real})"]
+ if has_sym or raw_dest.is_symlink():return False, [], [f"--preserve-dist target or ancestor traverses a symlink: {preserve_dir}"]
+ if dest_real==wt_real or dest_real.startswith(wt_real+os.sep):return False, [], [f"--preserve-dist target resolves inside removed worktree ({dest_real} inside {wt_real})"]
  if wt_gitdir_real and(dest_real==wt_gitdir_real or dest_real.startswith(wt_gitdir_real+os.sep)):
   return False, [], [
    f"--preserve-dist target resolves inside worktree administrative gitdir removed with worktree ({dest_real} inside {wt_gitdir_real})"
   ]
- if inspection.get("unsafe"):
-  return False, [], [f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"]
+ if inspection.get("unsafe"):return False, [], [f"unsafe entries in worktree dist/release: {'; '.join(inspection['unsafe'])}"]
 
  unique_items:List[Dict[str,Any]] =list(inspection.get("unique")or[])
- if not unique_items:
-  return True, [], []
+ if not unique_items:return True, [], []
 
  copied:List[str] = []
  errors:List[str] = []
@@ -1564,8 +1555,7 @@ def preserve_dist_artifacts(
  if not dry_run:
   try:
    Path(dest_real).mkdir(parents=True,exist_ok=True)
-  except OSError as exc:
-   return False, [], [f"cannot create --preserve-dist directory {dest_real}: {exc}"]
+  except OSError as exc:return False, [], [f"cannot create --preserve-dist directory {dest_real}: {exc}"]
   recheck_real=os.path.realpath(dest_real)
   if(
    recheck_real!=dest_real
@@ -1601,8 +1591,7 @@ def preserve_dist_artifacts(
     errors.append(f"refusing symlinked subdirectory inside --preserve-dist: {cur_sub}")
     bad_sub=True
     break
-  if bad_sub:
-   continue
+  if bad_sub:continue
 
   try:
    src_st=src_p.lstat()
@@ -1651,14 +1640,12 @@ def preserve_dist_artifacts(
      with open(src_p,"rb")as rf:
       while True:
        chunk=rf.read(1024*1024)
-       if not chunk:
-        break
+       if not chunk:break
        h.update(chunk)
        wbconf.write_all_bytes(fd,chunk)
      os.fchmod(fd,src_mode)
      os.fsync(fd)
-    finally:
-     os.close(fd)
+    finally:os.close(fd)
     if h.hexdigest() !=expected_sha:
      errors.append(f"source file changed during copy: {src_p}")
      continue
@@ -1676,16 +1663,14 @@ def preserve_dist_artifacts(
      copied.append(str(dst_p))
      continue
    finally:
-    if os.path.lexists(tmp_p):
-     tmp_p.unlink(missing_ok=True)
+    if os.path.lexists(tmp_p):tmp_p.unlink(missing_ok=True)
    wbconf.fsync_dir(dst_p.parent)
    verified_sha=_sha256_regular_file(dst_p)
    if verified_sha!=expected_sha or(dst_p.lstat().st_mode&0o111) != (src_mode&0o111):
     errors.append(f"copied SHA-256 or executable permission verification failed for {dst_p}")
     continue
    copied.append(str(dst_p))
-  except OSError as exc:
-   errors.append(f"failed preserving {rel} -> {dst_p}: {exc}")
+  except OSError as exc:errors.append(f"failed preserving {rel} -> {dst_p}: {exc}")
 
  return len(errors) ==0,copied,errors
 

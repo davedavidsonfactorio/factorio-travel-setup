@@ -283,16 +283,18 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    try:
     obj=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
     if isinstance(obj,dict):
-     rec_obj=None
-     if obj.get("event")in("selected_adapter","adapter_selected"):rec_obj=obj
-     elif "selected_adapter" in obj:
-      if not isinstance(obj["selected_adapter"],dict):raise ValueError("non-object selected_adapter")
-      rec_obj=obj["selected_adapter"]
-     if isinstance(rec_obj,dict):
-      for fld in("name","device_type","driver","driver_info","backend"):
-       fv=rec_obj.get(fld)
-       if fv is not None and not isinstance(fv,str):raise ValueError(f"non-string {fld}")
-      if _remember({"name":str(rec_obj.get("name")or "").strip(),"device_type":str(rec_obj.get("device_type")or "").strip(),"driver":str(rec_obj.get("driver")or "").strip(),"driver_info":str(rec_obj.get("driver_info")or "").strip(),"backend":str(rec_obj.get("backend")or "").strip(),}):break
+     top_sel=obj.get("event")in("selected_adapter","adapter_selected");has_nst="selected_adapter" in obj
+     if has_nst and not isinstance(obj["selected_adapter"],dict):raise ValueError("non-object selected_adapter")
+     cands_j=([obj]if top_sel else[])+([obj["selected_adapter"]]if has_nst else[])
+     if cands_j:
+      parsed_j:List[Dict[str,str]]=[]
+      for ro in cands_j:
+       for fld in("name","device_type","driver","driver_info","backend"):
+        fv=ro.get(fld)
+        if fv is not None and not isinstance(fv,str):raise ValueError(f"non-string {fld}")
+       parsed_j.append({"name":str(ro.get("name")or "").strip(),"device_type":str(ro.get("device_type")or "").strip(),"driver":str(ro.get("driver")or "").strip(),"driver_info":str(ro.get("driver_info")or "").strip(),"backend":str(ro.get("backend")or "").strip()})
+      if len({_adapter_identity_key(r)for r in parsed_j})>1:raise ValueError("contradictory top-level and nested selected_adapter")
+      if _remember(parsed_j[0]):break
       continue
    except ValueError:
     if any(tok in clean for tok in("selected_adapter","adapter_selected")):

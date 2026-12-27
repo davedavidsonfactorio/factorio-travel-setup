@@ -18,7 +18,7 @@ def normalize_manifest_relpath(raw_rel:str)->Optional[str]:
  segs=s.split("/")
  if any(seg in("",".","..")for seg in segs):return None
  return "/".join(segs)
-def _no_replace_env()->Dict[str,str]:env=dict(os.environ);env["GIT_NO_REPLACE_OBJECTS"]="1";return env
+def _no_replace_env()->Dict[str,str]:env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env["GIT_NO_REPLACE_OBJECTS"]="1";return env
 def resolve_worktree_toplevel(repo:str,timeout:float=5.0)->Optional[str]:
  try:
   r=subprocess.run(["git","--no-replace-objects","-C",repo,"rev-parse","--show-toplevel"],capture_output=True,text=True,env=_no_replace_env(),timeout=timeout,)
@@ -1145,7 +1145,7 @@ def is_inherited_global_hooks_dir(repo:str|Path,hooks_dir:Path)->bool:
  except RuntimeError:pass
  rp=str(repo);common=wbconf.git_common_dir(rp)
  if common and real_hd==os.path.realpath(Path(common)/"hooks"):return False
- clean_env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS}
+ clean_env=_no_replace_env()
  try:
   r=subprocess.run(["git","-C",rp,"config","--includes","--show-scope","--get-all","core.hooksPath"],capture_output=True,text=True,env=clean_env,timeout=5,)
   if r.returncode==0 and r.stdout.strip():
@@ -1160,7 +1160,7 @@ def resolve_effective_hooks_dir(repo:str|Path,ignore_dir:Optional[Path]=None)->O
  if not common:return None
  toplevel=resolve_worktree_toplevel(rp);base_for_rel=Path(toplevel)if toplevel else Path(common)
  try:
-  r=subprocess.run(["git","-C",rp,"config","-z","--path","--get","core.hooksPath"],capture_output=True,text=False,timeout=5,)
+  r=subprocess.run(["git","-C",rp,"config","-z","--path","--get","core.hooksPath"],capture_output=True,text=False,env=_no_replace_env(),timeout=5,)
   if r.returncode not in(0,1):return None
   if r.returncode==1 and(r.stderr or b"").strip():return None
   if r.returncode==0 and r.stdout:
@@ -1305,7 +1305,13 @@ def install_pre_push_hook_at(hooks_dir:Path,pre_push_bin:str,dry:bool=False,on_m
   if not _is_valid_managed_hook_text(wrapper_txt):raise RuntimeError(f"generated pre-push wrapper for {target} failed template validation")
   chained_full=str(hooks_dir/selected_chained)if selected_chained else ""
   if dry:return{"hook":str(target),"chained":chained_full,"preserved":dest_bak is not None}
-  hooks_dir.mkdir(parents=True,exist_ok=True);fd,tmp_s=tempfile.mkstemp(prefix=".pre-push.",suffix=".tmp",dir=str(hooks_dir));tmp=Path(tmp_s);payload=wrapper_txt.encode("utf-8")
+  if hooks_dir.is_symlink()or(os.path.lexists(hooks_dir)and not hooks_dir.is_dir()):raise RuntimeError(f"refused symlinked or non-directory Git hooks directory: {hooks_dir}")
+  hooks_dir.mkdir(parents=True,exist_ok=True)
+  hdir_fd=os.open(str(hooks_dir),os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0))
+  try:
+   if not os.path.samestat(os.fstat(hdir_fd),os.lstat(hooks_dir)):raise RuntimeError(f"concurrent replacement on Git hooks directory: {hooks_dir}")
+  finally:os.close(hdir_fd)
+  fd,tmp_s=tempfile.mkstemp(prefix=".pre-push.",suffix=".tmp",dir=str(hooks_dir));tmp=Path(tmp_s);payload=wrapper_txt.encode("utf-8")
   try:
    try:os.fchmod(fd,0o600);wbconf.write_all_bytes(fd,payload);os.fsync(fd);os.fchmod(fd,0o755)
    finally:os.close(fd)
@@ -1464,7 +1470,9 @@ def _record_global_wrapped_dir(share_dir:Path,hooks_dir:Path,chained_backup:str=
   if on_mutated is not None:on_mutated(reg_p)
  return[e["hooks_dir"]for e in entries]
 def install_global_git_hooks(home_dir:Path,share_dir:Path,pre_push_bin:str,dry:bool=False,on_mutated:Optional[Callable[[Path],None]]=None,on_before_mutate:Optional[Callable[[Path,Optional[Path]],None]]=None,on_before_gitconfig_hookspath:Optional[Callable[[Path,Path],None]]=None,)->Dict[str,Any]:
- gitconfig=home_dir/".gitconfig";gdir=managed_git_hooks_dir(share_dir);git_env=_git_env_for_home(home_dir);xdg_root=Path(os.path.expanduser(git_env.get("XDG_CONFIG_HOME")or str(home_dir/".config")));xdg_gitconfig=xdg_root/"git"/"config";existing_raw,existing_abs=resolve_global_configured_hooks_dir(home_dir)
+ gitconfig=home_dir/".gitconfig";gdir=managed_git_hooks_dir(share_dir);git_env=_git_env_for_home(home_dir);xdg_root=Path(os.path.expanduser(git_env.get("XDG_CONFIG_HOME")or str(home_dir/".config")));xdg_gitconfig=xdg_root/"git"/"config"
+ if share_dir.is_symlink()or gdir.is_symlink()or(os.path.lexists(gdir)and not gdir.is_dir()):raise RuntimeError(f"refused symlinked or non-directory managed Git hooks directory: {gdir}")
+ existing_raw,existing_abs=resolve_global_configured_hooks_dir(home_dir)
  if existing_raw:
   if existing_abs is None:raise RuntimeError(f"global core.hooksPath is relative ({existing_raw!r}); set an absolute core.hooksPath " "or unset it so workbench pre-push enforcement applies deterministically across repositories")
   if os.path.realpath(existing_abs)!=os.path.realpath(gdir):info=install_pre_push_hook_at(existing_abs,pre_push_bin,dry=dry,on_mutated=on_mutated,on_before_mutate=on_before_mutate);rec_cb=Path(info["chained"]).name if info.get("chained")else "none";tracked_w=(load_tracked_global_wrapped_dirs(share_dir)if dry else _record_global_wrapped_dir(share_dir,existing_abs,chained_backup=rec_cb,on_mutated=on_mutated,on_before_mutate=on_before_mutate));return{"mode":"wrapped-existing","hooks_dir":str(existing_abs),"wrapped_dirs":tracked_w,"chained_backup":rec_cb,"gitconfig":str(gitconfig),"detail":info,}

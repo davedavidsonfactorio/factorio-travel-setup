@@ -16,32 +16,30 @@ import os
 import sys
 from typing import List
 
-for p in (
+for p in(
     os.path.expanduser("~/.local/share/factorio-workbench/lib"),
-    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),
 ):
-    if os.path.isdir(p) and p not in sys.path:
-        sys.path.insert(0, p)
+    if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)
 
 import wbconf
 import wbvault
 
 
-def main(argv: List[str]) -> int:
-    ap = argparse.ArgumentParser(description="Archive older dated Next-session blocks into Projects/<Topic> - History.md.")
-    ap.add_argument("topic", help="Project name (e.g. 'Skyblock')")
-    ap.add_argument("--dry-run", action="store_true", help="Preview size reduction and block counts without modifying files")
-    ap.add_argument("--keep", type=int, default=1, help="Minimum newest blocks to keep (all blocks sharing newest date are always kept)")
-    ap.add_argument("--vault", default=None, help="Override vault directory")
-    args = ap.parse_args(argv)
+def main(argv:List[str]) ->int:
+    ap=argparse.ArgumentParser(description="Archive older dated Next-session blocks into Projects/<Topic> - History.md.")
+    ap.add_argument("topic",help="Project name (e.g. 'Skyblock')")
+    ap.add_argument("--dry-run",action="store_true",help="Preview size reduction and block counts without modifying files")
+    ap.add_argument("--keep",type=int,default=1,help="Minimum newest blocks to keep (all blocks sharing newest date are always kept)")
+    ap.add_argument("--vault",default=None,help="Override vault directory")
+    args=ap.parse_args(argv)
 
-    cfg = wbconf.load()
-    vault_dir = os.path.expanduser(args.vault or os.environ.get("VAULT_DIR") or cfg["vault_dir"])
-    rc, msg = wbvault.compact_project(vault_dir, args.topic, dry_run=args.dry_run, keep=args.keep)
-    stream = sys.stdout if rc == 0 else sys.stderr
-    print(msg, file=stream)
+    cfg=wbconf.load()
+    vault_dir=os.path.expanduser(args.vault or os.environ.get("VAULT_DIR")or cfg["vault_dir"])
+    rc,msg=wbvault.compact_project(vault_dir,args.topic,dry_run=args.dry_run,keep=args.keep)
+    stream=sys.stdout if rc==0 else sys.stderr
+    print(msg,file=stream)
     return rc
 
 
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+if __name__=="__main__":sys.exit(main(sys.argv[1:]))

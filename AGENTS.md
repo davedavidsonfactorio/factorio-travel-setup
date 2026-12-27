@@ -12,8 +12,8 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 ## Dual-model routing & tokenmaxxing
 
 - **Role split:** **Codex** leads procedural Blender/3D assets, Cycles look-dev, and visual critique; **Carbon** (`agy`) leads multi-crate Rust/Bevy/WGSL/Lua integration and orchestration, with mutual `cross-review` both ways.
-- **Subagent discipline:** Default subagents to lighter models (`flash` / `flash_lite` in Antigravity, `inherit` when full capability is needed; default/lighter model in Codex). Never escalate to `pro` or `xhigh` unless asked; keep subagents < 30 tool calls.
-- **Quiet runners:** Use `factorio-run lua-check|test-load|bench|factorio|blender` for Lua/Cycles and `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` for Rust/Bevy (verifies CPU Lavapipe vs discrete Vulkan GPU; logs stay in `/tmp`).
+- **Subagent discipline & slicing:** Default subagents to lighter models (`flash`/`flash_lite` in Antigravity, `inherit` when needed; lighter default in Codex); never escalate to `pro`/`xhigh` unless asked. Split tracks touching `> 5` files or `> 1` subsystem into single-responsibility slices (`< 30` tool calls, `~15 min` max).
+- **Test cadence & quiet runners:** Inner loop: run `< 10s` targeted checks (`lua-check`, `cargo check`, or one test); run full suites/captures **once** before commit/push via `factorio-run lua-check|test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (verifies Lavapipe vs discrete Vulkan; logs in `/tmp`).
 - **Surgical context:** Use targeted `grep`/line reads. After milestones, run `vault-log`, update `Next session (start here)` (`vault-compact <Topic>` when `> 25 KB`), and `/clear` before 150k tokens.
 
 ## Cross-family review rounds (personal subscriptions, $0 API)

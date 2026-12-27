@@ -22,6 +22,7 @@ def _load_wt_cards()->Dict[str,Dict[str,Any]]:
   with open(cards_file,encoding="utf-8")as f:doc=json.load(f)
   return doc if isinstance(doc,dict)else{}
  except(OSError,ValueError):return{}
+def _clean_git_env()->Dict[str,str]:env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env["GIT_NO_REPLACE_OBJECTS"]="1";return env
 def _checkout_identity_snapshot(wt_path:Path)->Optional[Tuple[int,int,str,str,str]]:
  try:
   st=wt_path.lstat()
@@ -30,7 +31,21 @@ def _checkout_identity_snapshot(wt_path:Path)->Optional[Tuple[int,int,str,str,st
   if dot_git.is_symlink()or not dot_git.is_file():return None
   first=dot_git.read_text(encoding="utf-8",errors="replace").splitlines()[0].strip()
   if not first.startswith("gitdir:"):return None
-  raw_gd=first[len("gitdir:"):].strip();gitdir=os.path.realpath(raw_gd if os.path.isabs(raw_gd)else os.path.join(str(wt_path),raw_gd));head_f=os.path.join(gitdir,"HEAD");head_raw=open(head_f,encoding="utf-8",errors="replace").readline().strip()if os.path.isfile(head_f)else "";hr=subprocess.run(["git","-C",str(wt_path),"rev-parse","--verify","--quiet","HEAD^{commit}"],capture_output=True,text=True,timeout=5,);head_oid=hr.stdout.strip()if hr.returncode==0 else "";return(st.st_dev,st.st_ino,gitdir,head_raw,head_oid)
+  raw_gd=first[len("gitdir:"):].strip();gitdir=os.path.realpath(raw_gd if os.path.isabs(raw_gd)else os.path.join(str(wt_path),raw_gd))
+  if not os.path.isdir(gitdir):return None
+  back_f=os.path.join(gitdir,"gitdir")
+  if os.path.isfile(back_f):
+   back_raw=open(back_f,encoding="utf-8",errors="replace").readline().strip()
+   if back_raw:
+    back_abs=back_raw if os.path.isabs(back_raw)else os.path.join(gitdir,back_raw)
+    if os.path.realpath(os.path.dirname(back_abs))!=os.path.realpath(wt_path):return None
+  cenv=_clean_git_env();gd_r=subprocess.run(["git","-C",str(wt_path),"rev-parse","--git-dir"],capture_output=True,text=True,env=cenv,timeout=5)
+  if gd_r.returncode!=0 or not gd_r.stdout.strip():return None
+  gd_res=gd_r.stdout.strip();gd_real=os.path.realpath(gd_res if os.path.isabs(gd_res)else os.path.join(str(wt_path),gd_res))
+  if gd_real!=gitdir:return None
+  head_f=os.path.join(gitdir,"HEAD");head_raw=open(head_f,encoding="utf-8",errors="replace").readline().strip()if os.path.isfile(head_f)else "";hr=subprocess.run(["git","-C",str(wt_path),"rev-parse","--verify","--quiet","HEAD^{commit}"],capture_output=True,text=True,env=cenv,timeout=5,);head_oid=hr.stdout.strip()if hr.returncode==0 else ""
+  if not head_oid:return None
+  return(st.st_dev,st.st_ino,gitdir,head_raw,head_oid)
  except(OSError,subprocess.SubprocessError,IndexError):return None
 def _resolve_target(selector:str)->Tuple[Optional[Path],str,str,Optional[str]]:
  sel=selector.strip()
@@ -129,12 +144,12 @@ def main(argv:List[str])->int:
   sys.stdout.write(r.stdout);return 0
  primary=wbclean.resolve_primary_repo_root(wt_path);common_dir=wbconf.git_common_dir(wt_path)if not primary else ""
  if not primary and not(common_dir and os.path.isdir(common_dir)and os.path.isfile(os.path.join(common_dir,"HEAD"))):print(f"wb-rm-worktree: cannot locate primary or common Git repository for {wt_path}",file=sys.stderr);return 1
- git_target=["-C",str(primary)]if primary else["--git-dir",common_dir];branch=""
- if args.delete_branch:br=subprocess.run(["git","-C",str(wt_path),"symbolic-ref","--short","-q","HEAD"],capture_output=True,text=True);branch=br.stdout.strip()if br.returncode==0 else ""
- cmd=["git"]+git_target+["worktree","remove"]+(["--force"]if args.force else[])+[str(wt_path)];r=subprocess.run(cmd,capture_output=True,text=True)
+ git_target=["-C",str(primary)]if primary else["--git-dir",common_dir];branch="";cenv_rm=_clean_git_env()
+ if args.delete_branch:br=subprocess.run(["git","-C",str(wt_path),"symbolic-ref","--short","-q","HEAD"],capture_output=True,text=True,env=cenv_rm);branch=br.stdout.strip()if br.returncode==0 else ""
+ cmd=["git"]+git_target+["worktree","remove"]+(["--force"]if args.force else[])+[str(wt_path)];r=subprocess.run(cmd,capture_output=True,text=True,env=cenv_rm)
  if r.returncode!=0:sys.stderr.write(r.stderr or r.stdout);return r.returncode
  if branch:
-  br_del=subprocess.run(["git"]+git_target+["branch","-D" if args.force else "-d",branch],capture_output=True,text=True,)
+  br_del=subprocess.run(["git"]+git_target+["branch","-D" if args.force else "-d",branch],capture_output=True,text=True,env=cenv_rm)
   if br_del.returncode!=0:print(f"wb-rm-worktree: removed worktree {wt_path}, but failed deleting branch {branch!r}: " f"{(br_del.stderr or br_del.stdout).strip()}",file=sys.stderr,);return br_del.returncode
  print(f"wb-rm-worktree: removed git worktree {wt_path}");return 0
 if __name__=="__main__":sys.exit(main(sys.argv[1:]))
