@@ -3816,8 +3816,7 @@ def test_r52_uninstall_global_crash_and_preserved_to_repo_migration(tmp_path):
  h=tp/'hc52';_fast_no_orca(h);e=dict(_ec(h),FACTORIO_BIN=_H0,WB_SKIP_VAULT_SEED='1')
  ug=tp/'ug52';ug.mkdir();_stub(ug/_S3,'#!/bin/sh\necho USER_GLOB_52 >&2\nexit 1\n');h.mkdir(parents=True,exist_ok=True);_g(rg,tp,e,_S31,_S92,str(h/_S45),_S2,str(ug));c=tp/'b52.git';_init_bare(c,e);r1=h/'code/r52';r1.parent.mkdir(parents=True,exist_ok=True);_g(rg,tp,e,'init','-q','-b','main',str(r1));_setup_repo_cfg(r1,c,e);(r1/'f.txt').write_text('1\n');_gac(r1,e,'c1','f.txt');_stub(r1/_S40,'#!/bin/sh\necho PRESERVED_LOCAL_ENFORCED_52 >&2\nexit 1\n')
  with _inproc_env(e):assert _inst.main([_C8])==0
- assert _rc0([_lbin(h,_S7),_S38,_S30,str(r1),_S16],e);assert _wbv._is_active_managed_pre_push(ug/_S3)and(ug/_S8).is_file()
- a=(
+ assert _rc0([_lbin(h,_S7),_S38,_S30,str(r1),_S16],e);assert _wbv._is_active_managed_pre_push(ug/_S3)and(ug/_S8).is_file();a=(
   f"import os,sys;sys.path.insert(0,{str(REPO)!r});sys.path.insert(0,{str(REPO/'lib')!r});import install,wbverify;orig=wbverify.uninstall_pre_push_hook_at\n"
   "def _cr(*a,**kw):\n r=orig(*a,**kw)\n if str(a[0]).endswith('ug52'): os._exit(96)\n return r\n"
   "wbverify.uninstall_pre_push_hook_at=_cr\n"
@@ -3863,8 +3862,7 @@ def test_fast_w1_r53_r54_single_annotate_heading_and_png_srgb_whitelist(tmp_path
  for sp in(str(REPO),str(REPO/'lib')):
   if sp not in _sys.path:_sys.path.insert(0,sp)
  cr=_load_script('cr_r54',REPO/'bin'/_S6)
- pf=tp/'p53.md';pf.write_text('# Plan\n');n_neg=tp/'nneg.md';n_neg.write_text('codex:F1: Not fixed. Still unresolved.\ncodex:F2: Fixed.\nopus:F1: Fixed.\n');n_good=tp/'ngood.md';n_good.write_text('codex:F1: Fixed.\ncodex:F2: Rejected with evidence.\nopus:F1: Accepted and resolved.\n')
- comb=(
+ pf=tp/'p53.md';pf.write_text('# Plan\n');n_neg=tp/'nneg.md';n_neg.write_text('codex:F1: Not fixed. Still unresolved.\ncodex:F2: Fixed.\nopus:F1: Fixed.\n');n_good=tp/'ngood.md';n_good.write_text('codex:F1: Fixed.\ncodex:F2: Rejected with evidence.\nopus:F1: Accepted and resolved.\n');comb=(
   'Verdict: ISSUES\n\n## Reviewer: codex (1.0s)\nVerdict: ISSUES\n### Major\n- First bullet finding\n\nUnbulleted prose major after bullet.\n\n'
   '## Reviewer: opus [antigravity: claude-opus-5-5-high] (1.2s)\nVerdict: ISSUES\n### Blocker\n- Opus blocker item\n'
  )
