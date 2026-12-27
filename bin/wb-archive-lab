@@ -1,705 +1,670 @@
 #!/usr/bin/env python3
-"""wb-archive-lab: safely archive `/tmp` art/research labs into `~/vault/Plans/` with full-stream
-secret scrubbing, symlink/dotfile/special-file rejection, bloat exclusion, staged SHA-256 verification,
-and atomic `ARCHIVE_MANIFEST.json` publication.
-
-Usage:
-  wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite] [--allow-dest]
-"""
-from __future__ import annotations
-import argparse
-import ctypes
-import hashlib
-import json
-import os
-import platform
-import re
-import shutil
-import stat
-import sys
-import tempfile
-import time
-from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from __future__ import annotations; import argparse; import ctypes; import hashlib; import json; import os; import platform; import re; import shutil; import stat; import sys; import tempfile; import time; from pathlib import Path; from typing import Any, Callable, Dict, List, Optional, Tuple
 for p in (os.path.expanduser("~/.local/share/factorio-workbench/lib"), os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),):
-  if os.path.isdir(p) and p not in sys.path:
-    sys.path.insert(0, p)
-import wbclean
-import wbconf
-import wbverify
-EXCLUDED_DIRS = {"target", "node_modules", "__pycache__", ".venv"}
-EXCLUDED_SUFFIXES = (".exr", ".npy", ".blend1", ".tmp")
-SECRET_OVERLAP_BYTES = 16384
-MAX_STREAM_TOKEN_BYTES = 262144
-CHUNK_BYTES = 1024 * 1024
-_B64_DOT_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+ if os.path.isdir(p) and p not in sys.path:
+  sys.path.insert(0, p)
+import wbclean; import wbconf; import wbverify; EXCLUDED_DIRS = {"target", "node_modules", "__pycache__", ".venv"}; EXCLUDED_SUFFIXES = (".exr", ".npy", ".blend1", ".tmp"); SECRET_OVERLAP_BYTES = 16384; MAX_STREAM_TOKEN_BYTES = 262144; CHUNK_BYTES = 1024 * 1024; _B64_DOT_BYTES = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
 def _has_symlink_ancestor(path: Path) -> bool:
-  cur = Path(os.path.abspath(str(path)))
-  while True:
-    if cur.is_symlink():
-      return True
-    if cur.parent == cur:
-      return False
-    cur = cur.parent
+ cur = Path(os.path.abspath(str(path)))
+ while True:
+  if cur.is_symlink():
+   return True
+  if cur.parent == cur:
+   return False
+  cur = cur.parent
 def _resolve_dest_real(raw_dest: Path) -> Tuple[Optional[str], Optional[str]]:
-  abs_d = Path(os.path.abspath(str(raw_dest)))
-  if _has_symlink_ancestor(abs_d):
-    return None, f"destination or ancestor traverses a symlink: {raw_dest}"
-  cur = abs_d; tail: List[str] = []
-  while not cur.exists():
-    if cur.parent == cur:
-      break
-    tail.append(cur.name); cur = cur.parent
-  base_real = os.path.realpath(cur); projected = os.path.normpath(os.path.join(base_real, *reversed(tail))) if tail else base_real; return projected, None
+ abs_d = Path(os.path.abspath(str(raw_dest)))
+ if _has_symlink_ancestor(abs_d):
+  return None, f"destination or ancestor traverses a symlink: {raw_dest}"
+ cur = abs_d; tail: List[str] = []
+ while not cur.exists():
+  if cur.parent == cur:
+   break
+  tail.append(cur.name); cur = cur.parent
+ base_real = os.path.realpath(cur); projected = os.path.normpath(os.path.join(base_real, *reversed(tail))) if tail else base_real; return projected, None
 def _open_dir_nofollow(name: str, parent_fd: Optional[int] = None) -> int:
-  flags = os.O_RDONLY
-  if hasattr(os, "O_DIRECTORY"):
-    flags |= os.O_DIRECTORY
-  if hasattr(os, "O_NOFOLLOW"):
-    flags |= os.O_NOFOLLOW
-  fd = os.open(name, flags, dir_fd=parent_fd)
-  try:
-    st = os.fstat(fd)
-    if not stat.S_ISDIR(st.st_mode):
-      raise OSError(f"not a directory: {name}")
-    return fd
-  except BaseException:
-    os.close(fd); raise
+ flags = os.O_RDONLY
+ if hasattr(os, "O_DIRECTORY"):
+  flags |= os.O_DIRECTORY
+ if hasattr(os, "O_NOFOLLOW"):
+  flags |= os.O_NOFOLLOW
+ fd = os.open(name, flags, dir_fd=parent_fd)
+ try:
+  st = os.fstat(fd)
+  if not stat.S_ISDIR(st.st_mode):
+   raise OSError(f"not a directory: {name}")
+  return fd
+ except BaseException:
+  os.close(fd); raise
 def _open_rel_regular_from_root_fd(root_fd: int, rel_path: str, expected_id: Tuple[int, int],) -> int:
-  """Step each component of `rel_path` from pinned `root_fd` using `O_DIRECTORY | O_NOFOLLOW` and verify `(st_dev, st_ino)`."""; parts = rel_path.split("/"); cur_fd = root_fd; opened_dirs: List[int] = []
+ parts = rel_path.split("/"); cur_fd = root_fd; opened_dirs: List[int] = []
+ try:
+  for seg in parts[:-1]:
+   nxt = _open_dir_nofollow(seg, parent_fd=cur_fd); opened_dirs.append(nxt); cur_fd = nxt
+  flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+  if hasattr(os, "O_NOFOLLOW"):
+   flags |= os.O_NOFOLLOW
+  ffd = os.open(parts[-1], flags, dir_fd=cur_fd)
   try:
-    for seg in parts[:-1]:
-      nxt = _open_dir_nofollow(seg, parent_fd=cur_fd); opened_dirs.append(nxt); cur_fd = nxt
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-      flags |= os.O_NOFOLLOW
-    ffd = os.open(parts[-1], flags, dir_fd=cur_fd)
-    try:
-      st = os.fstat(ffd)
-      if not stat.S_ISREG(st.st_mode):
-        raise OSError(f"not a regular file: {rel_path}")
-      if (st.st_dev, st.st_ino) != expected_id:
-        raise OSError(f"source file inode changed concurrently during archiving: {rel_path}")
-      return ffd
-    except BaseException:
-      os.close(ffd); raise
-  finally:
-    for dfd in reversed(opened_dirs):
-      try:
-        os.close(dfd)
-      except OSError:
-        pass
+   st = os.fstat(ffd)
+   if not stat.S_ISREG(st.st_mode):
+    raise OSError(f"not a regular file: {rel_path}")
+   if (st.st_dev, st.st_ino) != expected_id:
+    raise OSError(f"source file inode changed concurrently during archiving: {rel_path}")
+   return ffd
+  except BaseException:
+   os.close(ffd); raise
+ finally:
+  for dfd in reversed(opened_dirs):
+   try:
+    os.close(dfd)
+   except OSError:
+    pass
 def _stream_scan_and_optional_copy(root_fd: int, rel_path: str, expected_id: Tuple[int, int], stage_root_fd: Optional[int] = None,) -> Tuple[Optional[str], str, int]:
-  """Read `rel_path` from pinned `root_fd` via `dir_fd` + `O_NOFOLLOW`, scrub 100% of bytes, and optionally stage via `stage_root_fd`."""; h = hashlib.sha256(); total = 0; carry = b""; rfd = _open_rel_regular_from_root_fd(root_fd, rel_path, expected_id); wfd: Optional[int] = None; opened_stage_dirs: List[int] = []; cur_sfd: Optional[int] = None; parts = rel_path.split("/"); leaf_seg = parts[-1]
-  try:
-    if stage_root_fd is not None:
-      cur_sfd = stage_root_fd
-      for seg in parts[:-1]:
-        try:
-          os.mkdir(seg, 0o755, dir_fd=cur_sfd)
-        except FileExistsError:
-          pass
-        nxt_sfd = _open_dir_nofollow(seg, parent_fd=cur_sfd); opened_stage_dirs.append(nxt_sfd); cur_sfd = nxt_sfd
-      wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0); wfd = os.open(leaf_seg, wflags, 0o644, dir_fd=cur_sfd)
+ h = hashlib.sha256(); total = 0; carry = b""; rfd = _open_rel_regular_from_root_fd(root_fd, rel_path, expected_id); wfd: Optional[int] = None; opened_stage_dirs: List[int] = []; cur_sfd: Optional[int] = None; parts = rel_path.split("/"); leaf_seg = parts[-1]
+ try:
+  if stage_root_fd is not None:
+   cur_sfd = stage_root_fd
+   for seg in parts[:-1]:
+    try:
+     os.mkdir(seg, 0o755, dir_fd=cur_sfd)
+    except FileExistsError:
+     pass
+    nxt_sfd = _open_dir_nofollow(seg, parent_fd=cur_sfd); opened_stage_dirs.append(nxt_sfd); cur_sfd = nxt_sfd
+   wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0); wfd = os.open(leaf_seg, wflags, 0o644, dir_fd=cur_sfd)
+  while True:
+   chunk = os.read(rfd, CHUNK_BYTES)
+   if not chunk:
+    break
+   window = carry + chunk; sec_err, carry = wbconf.scan_stream_window_secrets(rel_path, window, default_overlap=SECRET_OVERLAP_BYTES, max_token_bytes=MAX_STREAM_TOKEN_BYTES,)
+   if sec_err:
+    return sec_err, "", total
+   h.update(chunk); total += len(chunk)
+   if wfd is not None:
+    wbconf.write_all_bytes(wfd, chunk)
+  if wfd is not None:
+   os.fsync(wfd); os.close(wfd); wfd = None
+  digest = h.hexdigest()
+  if cur_sfd is not None:
+   vfd = os.open(leaf_seg, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=cur_sfd)
+   try:
+    if not stat.S_ISREG(os.fstat(vfd).st_mode):
+     raise RuntimeError(f"staged entry is not a regular file: {rel_path}")
+    v_hash = hashlib.sha256()
     while True:
-      chunk = os.read(rfd, CHUNK_BYTES)
-      if not chunk:
-        break
-      window = carry + chunk; sec_err, carry = wbconf.scan_stream_window_secrets(rel_path, window, default_overlap=SECRET_OVERLAP_BYTES, max_token_bytes=MAX_STREAM_TOKEN_BYTES,)
-      if sec_err:
-        return sec_err, "", total
-      h.update(chunk); total += len(chunk)
-      if wfd is not None:
-        wbconf.write_all_bytes(wfd, chunk)
-    if wfd is not None:
-      os.fsync(wfd); os.close(wfd); wfd = None
-    digest = h.hexdigest()
-    if cur_sfd is not None:
-      vfd = os.open(leaf_seg, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=cur_sfd)
-      try:
-        if not stat.S_ISREG(os.fstat(vfd).st_mode):
-          raise RuntimeError(f"staged entry is not a regular file: {rel_path}")
-        v_hash = hashlib.sha256()
-        while True:
-          vchunk = os.read(vfd, CHUNK_BYTES)
-          if not vchunk:
-            break
-          v_hash.update(vchunk)
-      finally:
-        os.close(vfd)
-      if v_hash.hexdigest() != digest:
-        raise RuntimeError(f"staged SHA-256 mismatch for {rel_path}")
-  finally:
-    os.close(rfd)
-    if wfd is not None:
-      os.close(wfd)
-    for sdfd in reversed(opened_stage_dirs):
-      try:
-        os.close(sdfd)
-      except OSError:
-        pass
-  return None, digest, total
-def _linux_rename_exchange(path_a: Path | str, path_b: str | Path, dst_dir_fd: Optional[int] = None, src_dir_fd: Optional[int] = None,) -> Tuple[bool, int]:
-  """Atomically exchange two same-filesystem directories on Linux via `renameat2(..., RENAME_EXCHANGE)`.
-
-    Returns `(ok, errno)`.
-    """
-  if platform.system() != "Linux":
-    return False, 38
-  mach = platform.machine(); sys_nr = 316 if mach in ("x86_64", "amd64") else (276 if mach in ("aarch64", "arm64") else 0)
-  if sys_nr == 0:
-    return False, 38
-  try:
-    libc = ctypes.CDLL(None, use_errno=True); ctypes.set_errno(0); at_fdcwd = ctypes.c_int(-100); dfd_a = ctypes.c_int(src_dir_fd) if src_dir_fd is not None else at_fdcwd; name_a = os.path.basename(str(path_a)) if src_dir_fd is not None else str(path_a); dfd_b = ctypes.c_int(dst_dir_fd) if dst_dir_fd is not None else at_fdcwd; rc = libc.syscall(ctypes.c_long(sys_nr), dfd_a, ctypes.c_char_p(os.fsencode(name_a)), dfd_b, ctypes.c_char_p(os.fsencode(str(path_b))), ctypes.c_uint(2),)
-    if rc == 0:
-      return True, 0
-    return False, ctypes.get_errno() or 1
-  except Exception:
-    return False, 1
-class _StatxTimestamp(ctypes.Structure):
-  _fields_ = [("tv_sec", ctypes.c_int64), ("tv_nsec", ctypes.c_uint32), ("__reserved", ctypes.c_int32)]
-class _Statx(ctypes.Structure):
-  _fields_ = [
-    ("stx_mask", ctypes.c_uint32), ("stx_blksize", ctypes.c_uint32), ("stx_attributes", ctypes.c_uint64), ("stx_nlink", ctypes.c_uint32),
-    ("stx_uid", ctypes.c_uint32), ("stx_gid", ctypes.c_uint32), ("stx_mode", ctypes.c_uint16), ("__spare0", ctypes.c_uint16 * 1),
-    ("stx_ino", ctypes.c_uint64), ("stx_size", ctypes.c_uint64), ("stx_blocks", ctypes.c_uint64), ("stx_attributes_mask", ctypes.c_uint64),
-    ("stx_atime", _StatxTimestamp), ("stx_btime", _StatxTimestamp), ("stx_ctime", _StatxTimestamp), ("stx_mtime", _StatxTimestamp),
-    ("stx_rdev_major", ctypes.c_uint32), ("stx_rdev_minor", ctypes.c_uint32), ("stx_dev_major", ctypes.c_uint32), ("stx_dev_minor", ctypes.c_uint32),
-    ("stx_mnt_id", ctypes.c_uint64), ("stx_dio_mem_align", ctypes.c_uint32), ("stx_dio_offset_align", ctypes.c_uint32), ("__spare3", ctypes.c_uint64 * 12),
-  ]
-def _linux_statx_mnt_info(dir_fd: int, name: str = "") -> Tuple[Optional[int], bool]:
-  if platform.system() != "Linux":
-    return None, False
-  try:
-    libc = ctypes.CDLL(None, use_errno=True)
-    if not hasattr(libc, "statx"):
-      return None, False
-    stx = _Statx()
-    flags = 0x100 | (0x1000 if not name else 0)  # AT_SYMLINK_NOFOLLOW | (AT_EMPTY_PATH if !name)
-    rc = libc.statx(ctypes.c_int(dir_fd), os.fsencode(name), ctypes.c_int(flags), ctypes.c_uint(0x1000), ctypes.byref(stx))
-    if rc != 0:
-      return None, False
-    mnt_id = int(stx.stx_mnt_id) if (stx.stx_mask & 0x1000) else None
-    is_root = bool((stx.stx_attributes_mask & 0x2000) and (stx.stx_attributes & 0x2000))
-    return mnt_id, is_root
-  except Exception:
-    return None, False
-def _is_dirfd_mount_crossing(parent_fd: int, child_name: str, parent_dev: Optional[int] = None, parent_mnt_id: Optional[int] = None) -> bool:
-  try:
-    p_dev = parent_dev if parent_dev is not None else os.fstat(parent_fd).st_dev
-    c_st = os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
-    if c_st.st_dev != p_dev:
-      return True
-  except OSError:
-    return True
-  p_mnt = parent_mnt_id if parent_mnt_id is not None else _linux_statx_mnt_info(parent_fd, "")[0]
-  c_mnt, c_is_root = _linux_statx_mnt_info(parent_fd, child_name)
-  if c_is_root:
-    return True
-  if platform.system() == "Linux" and (p_mnt is None or c_mnt is None):
-    return True
-  if p_mnt is not None and c_mnt is not None and p_mnt != c_mnt:
-    return True
-  return False
-def _snapshot_existing_dir_inventory(dir_fd: int, rel_prefix: str = "") -> Dict[str, Tuple[Any, ...]]:
-  """Snapshot every entry's `(mode_fmt, dev, ino, size, digest_or_target)` under pinned `dir_fd` via `O_NOFOLLOW`, rejecting mount crossings."""
-  snap: Dict[str, Tuple[Any, ...]] = {}
-  p_dev = os.fstat(dir_fd).st_dev; p_mnt, p_is_root = _linux_statx_mnt_info(dir_fd, "")
-  if platform.system() == "Linux" and p_mnt is None:
-    raise OSError("cannot verify mount identity via statx")
-  if not rel_prefix and p_is_root:
-    raise OSError("refused mounted archive root directory")
-  for name in sorted(os.listdir(dir_fd)):
-    rel = f"{rel_prefix}/{name}" if rel_prefix else name; st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False); fmt = stat.S_IFMT(st.st_mode)
-    if stat.S_ISLNK(st.st_mode):
-      snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, os.readlink(name, dir_fd=dir_fd))
-    elif stat.S_ISDIR(st.st_mode):
-      if _is_dirfd_mount_crossing(dir_fd, name, p_dev, p_mnt):
-        raise OSError(f"refused nested mountpoint inside archive: {rel}")
-      snap[rel] = (fmt, st.st_dev, st.st_ino, 0, ""); cfd = _open_dir_nofollow(name, parent_fd=dir_fd)
-      try:
-        c_mnt_sub, c_root_sub = _linux_statx_mnt_info(cfd, "")
-        if (platform.system() == "Linux" and (c_mnt_sub is None or c_mnt_sub != p_mnt)) or c_root_sub or os.fstat(cfd).st_dev != p_dev:
-          raise OSError(f"refused nested mountpoint inside archive: {rel}")
-        snap.update(_snapshot_existing_dir_inventory(cfd, rel))
-      finally:
-        os.close(cfd)
-    elif stat.S_ISREG(st.st_mode):
-      ffd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd); h = hashlib.sha256()
-      try:
-        while True:
-          b = os.read(ffd, CHUNK_BYTES)
-          if not b:
-            break
-          h.update(b)
-      finally:
-        os.close(ffd)
-      snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, h.hexdigest())
-    else:
-      snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, str(st.st_mtime_ns))
-  return snap
-def _open_or_create_nofollow_chain(base_real: str, rel_parts: List[str]) -> int:
-  """Create missing directories and step every component from `base_real` via `O_DIRECTORY | O_NOFOLLOW`."""; base_p = Path(base_real)
-  if _has_symlink_ancestor(base_p):
-    raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {base_real}")
-  missing_base: List[str] = []; cur = base_p
-  while not cur.exists():
-    if cur.is_symlink():
-      raise _ConcurrentMutationError(f"refused symlinked destination ancestor: {cur}")
-    if cur.parent == cur:
+     vchunk = os.read(vfd, CHUNK_BYTES)
+     if not vchunk:
       break
-    missing_base.append(cur.name); cur = cur.parent
-  if _has_symlink_ancestor(cur):
-    raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {cur}")
-  try:
-    cur_fd = _open_dir_nofollow(str(cur))
-  except OSError as exc:
-    raise _ConcurrentMutationError(f"cannot open destination root {cur}: {exc}") from exc
-  for seg in list(reversed(missing_base)) + list(rel_parts):
-    try:
-      try:
-        os.mkdir(seg, 0o755, dir_fd=cur_fd)
-      except FileExistsError:
-        pass
-      nxt_fd = _open_dir_nofollow(seg, parent_fd=cur_fd)
-    except OSError as exc:
-      os.close(cur_fd); raise _ConcurrentMutationError(f"refused symlink or non-directory destination ancestor {seg!r}: {exc}") from exc
-    os.close(cur_fd); cur_fd = nxt_fd
-  return cur_fd
-def _rmtree_dirfd_verified(parent_fd: int, entry_name: str, expected_id: Tuple[int, int], pinned_dir_fd: Optional[int] = None, expected_inv: Optional[Dict[str, Tuple[Any, ...]]] = None,) -> bool:
-  """Recursively remove `entry_name` under `parent_fd` ONLY if its `(st_dev, st_ino)` AND full child inventory match."""
-  def _empty_verified_dir(dfd: int, dir_id: Tuple[int, int], rel_prefix: str = "") -> bool:
-    fst = os.fstat(dfd)
-    if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != dir_id:
-      return False
-    names = sorted(os.listdir(dfd))
-    if expected_inv is not None:
-      want_direct = sorted(k[len(rel_prefix) + 1:] if rel_prefix else k for k in expected_inv if ((k.startswith(rel_prefix + "/") and "/" not in k[len(rel_prefix) + 1:]) if rel_prefix else ("/" not in k)))
-      if names != want_direct:
-        return False
-    for nm in names:
-      rel_c = f"{rel_prefix}/{nm}" if rel_prefix else nm; cst = os.stat(nm, dir_fd=dfd, follow_symlinks=False); cfmt = stat.S_IFMT(cst.st_mode)
-      if expected_inv is not None:
-        exp_rec = expected_inv.get(rel_c)
-        if exp_rec is None or exp_rec[0] != cfmt or exp_rec[1] != cst.st_dev or exp_rec[2] != cst.st_ino:
-          return False
-        if stat.S_ISREG(cst.st_mode):
-          if exp_rec[3] != cst.st_size:
-            return False
-          rfd_c = os.open(nm, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd); hc = hashlib.sha256()
-          try:
-            while True:
-              bc = os.read(rfd_c, CHUNK_BYTES)
-              if not bc:
-                break
-              hc.update(bc)
-          finally:
-            os.close(rfd_c)
-          if hc.hexdigest() != exp_rec[4]:
-            return False
-        elif stat.S_ISLNK(cst.st_mode) and os.readlink(nm, dir_fd=dfd) != exp_rec[4]:
-          return False
-      if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
-        if _is_dirfd_mount_crossing(dfd, nm, fst.st_dev):
-          return False
-        cid = (cst.st_dev, cst.st_ino); cfd = _open_dir_nofollow(nm, parent_fd=dfd)
-        try:
-          c_mnt_r, c_root_r = _linux_statx_mnt_info(cfd, "")
-          if (platform.system() == "Linux" and c_mnt_r is None) or c_root_r or os.fstat(cfd).st_dev != fst.st_dev:
-            return False
-          if not _empty_verified_dir(cfd, cid, rel_c):
-            return False
-        finally:
-          os.close(cfd)
-        cst_after = os.stat(nm, dir_fd=dfd, follow_symlinks=False)
-        if stat.S_ISLNK(cst_after.st_mode) or (cst_after.st_dev, cst_after.st_ino) != cid:
-          return False
-        os.rmdir(nm, dir_fd=dfd)
-      else:
-        os.unlink(nm, dir_fd=dfd)
-    return True
-  try:
-    st_entry = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(st_entry.st_mode) or not stat.S_ISDIR(st_entry.st_mode):
-      return False
-    if (st_entry.st_dev, st_entry.st_ino) != expected_id:
-      return False
-    if _is_dirfd_mount_crossing(parent_fd, entry_name):
-      return False
-    if pinned_dir_fd is not None:
-      pst = os.fstat(pinned_dir_fd)
-      if (pst.st_dev, pst.st_ino) != expected_id:
-        return False
-      dfd = os.dup(pinned_dir_fd)
-    else:
-      dfd = _open_dir_nofollow(entry_name, parent_fd=parent_fd)
-    try:
-      if expected_inv is not None and _snapshot_existing_dir_inventory(dfd) != expected_inv:
-        return False
-      if not _empty_verified_dir(dfd, expected_id, ""):
-        return False
-    finally:
-      os.close(dfd)
-    st_fin = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
-    if stat.S_ISLNK(st_fin.st_mode) or (st_fin.st_dev, st_fin.st_ino) != expected_id:
-      return False
-    os.rmdir(entry_name, dir_fd=parent_fd); return True
-  except OSError:
-    return False
-class _SecretRefusedError(Exception):
-  pass
-class _ConcurrentMutationError(Exception):
-  pass
-def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None, _before_publish_hook: Optional[Callable[[], None]] = None, _during_final_recheck_hook: Optional[Callable[[], None]] = None, _before_cleanup_hook: Optional[Callable[[], None]] = None,) -> int:
-  ap = argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/."); ap.add_argument("src", help="Source lab directory"); ap.add_argument("dest", help="Destination archive directory (inside VAULT_DIR/Plans unless --allow-dest)"); ap.add_argument("--dry-run", action="store_true", help="Validate, scrub secrets, and preview without writing")
-  ap.add_argument("--overwrite", action="store_true", help="Allow replacing an existing non-empty destination"); ap.add_argument("--allow-dest", action="store_true", help="Allow destination outside VAULT_DIR/Plans"); args = ap.parse_args(argv); cfg = wbconf.load(); vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or cfg["vault_dir"]); plans_real = os.path.realpath(os.path.join(vault_dir, "Plans"))
-  src_raw = Path(os.path.expanduser(args.src))
-  if src_raw.is_symlink() or _has_symlink_ancestor(src_raw):
-    print(f"wb-archive-lab: refused symlinked source path: {args.src}", file=sys.stderr); return 2
-  if not src_raw.is_dir():
-    print(f"wb-archive-lab: source directory not found: {args.src}", file=sys.stderr); return 2
-  src_real = os.path.realpath(src_raw); dest_raw = Path(os.path.expanduser(args.dest)); dest_real, derr = _resolve_dest_real(dest_raw)
-  if derr or not dest_real:
-    print(f"wb-archive-lab: {derr}", file=sys.stderr); return 2
-  if not args.allow_dest:
-    if not dest_real.startswith(plans_real + os.sep):
-      print(f"wb-archive-lab: refused destination outside {plans_real} ({dest_real}); " "place archive inside VAULT_DIR/Plans/<slug> or pass --allow-dest", file=sys.stderr,); return 2
+     v_hash.update(vchunk)
+   finally:
+    os.close(vfd)
+   if v_hash.hexdigest() != digest:
+    raise RuntimeError(f"staged SHA-256 mismatch for {rel_path}")
+ finally:
+  os.close(rfd)
+  if wfd is not None:
+   os.close(wfd)
+  for sdfd in reversed(opened_stage_dirs):
+   try:
+    os.close(sdfd)
+   except OSError:
+    pass
+ return None, digest, total
+def _linux_rename_exchange(path_a: Path | str, path_b: str | Path, dst_dir_fd: Optional[int] = None, src_dir_fd: Optional[int] = None,) -> Tuple[bool, int]:
+ if platform.system() != "Linux":
+  return False, 38
+ mach = platform.machine(); sys_nr = 316 if mach in ("x86_64", "amd64") else (276 if mach in ("aarch64", "arm64") else 0)
+ if sys_nr == 0:
+  return False, 38
+ try:
+  libc = ctypes.CDLL(None, use_errno=True); ctypes.set_errno(0); at_fdcwd = ctypes.c_int(-100); dfd_a = ctypes.c_int(src_dir_fd) if src_dir_fd is not None else at_fdcwd; name_a = os.path.basename(str(path_a)) if src_dir_fd is not None else str(path_a); dfd_b = ctypes.c_int(dst_dir_fd) if dst_dir_fd is not None else at_fdcwd; rc = libc.syscall(ctypes.c_long(sys_nr), dfd_a, ctypes.c_char_p(os.fsencode(name_a)), dfd_b, ctypes.c_char_p(os.fsencode(str(path_b))), ctypes.c_uint(2),)
+  if rc == 0:
+   return True, 0
+  return False, ctypes.get_errno() or 1
+ except Exception:
+  return False, 1
+class _StatxTimestamp(ctypes.Structure):
+ _fields_ = [("tv_sec", ctypes.c_int64), ("tv_nsec", ctypes.c_uint32), ("__reserved", ctypes.c_int32)]
+class _Statx(ctypes.Structure):
+ _fields_ = [
+  ("stx_mask", ctypes.c_uint32), ("stx_blksize", ctypes.c_uint32), ("stx_attributes", ctypes.c_uint64), ("stx_nlink", ctypes.c_uint32),
+  ("stx_uid", ctypes.c_uint32), ("stx_gid", ctypes.c_uint32), ("stx_mode", ctypes.c_uint16), ("__spare0", ctypes.c_uint16 * 1),
+  ("stx_ino", ctypes.c_uint64), ("stx_size", ctypes.c_uint64), ("stx_blocks", ctypes.c_uint64), ("stx_attributes_mask", ctypes.c_uint64),
+  ("stx_atime", _StatxTimestamp), ("stx_btime", _StatxTimestamp), ("stx_ctime", _StatxTimestamp), ("stx_mtime", _StatxTimestamp),
+  ("stx_rdev_major", ctypes.c_uint32), ("stx_rdev_minor", ctypes.c_uint32), ("stx_dev_major", ctypes.c_uint32), ("stx_dev_minor", ctypes.c_uint32),
+  ("stx_mnt_id", ctypes.c_uint64), ("stx_dio_mem_align", ctypes.c_uint32), ("stx_dio_offset_align", ctypes.c_uint32), ("__spare3", ctypes.c_uint64 * 12),
+ ]
+def _linux_statx_mnt_info(dir_fd: int, name: str = "") -> Tuple[Optional[int], bool]:
+ if platform.system() != "Linux":
+  return None, False
+ try:
+  libc = ctypes.CDLL(None, use_errno=True)
+  if not hasattr(libc, "statx"):
+   return None, False
+  stx = _Statx()
+  flags = 0x100 | (0x1000 if not name else 0)  # AT_SYMLINK_NOFOLLOW | (AT_EMPTY_PATH if !name)
+  rc = libc.statx(ctypes.c_int(dir_fd), os.fsencode(name), ctypes.c_int(flags), ctypes.c_uint(0x1000), ctypes.byref(stx))
+  if rc != 0:
+   return None, False
+  mnt_id = int(stx.stx_mnt_id) if (stx.stx_mask & 0x1000) else None; is_root = bool((stx.stx_attributes_mask & 0x2000) and (stx.stx_attributes & 0x2000)); return mnt_id, is_root
+ except Exception:
+  return None, False
+def _is_dirfd_mount_crossing(parent_fd: int, child_name: str, parent_dev: Optional[int] = None, parent_mnt_id: Optional[int] = None) -> bool:
+ try:
+  p_dev = parent_dev if parent_dev is not None else os.fstat(parent_fd).st_dev; c_st = os.stat(child_name, dir_fd=parent_fd, follow_symlinks=False)
+  if c_st.st_dev != p_dev:
+   return True
+ except OSError:
+  return True
+ p_mnt = parent_mnt_id if parent_mnt_id is not None else _linux_statx_mnt_info(parent_fd, "")[0]; c_mnt, c_is_root = _linux_statx_mnt_info(parent_fd, child_name)
+ if c_is_root:
+  return True
+ if platform.system() == "Linux" and (p_mnt is None or c_mnt is None):
+  return True
+ if p_mnt is not None and c_mnt is not None and p_mnt != c_mnt:
+  return True
+ return False
+def _snapshot_existing_dir_inventory(dir_fd: int, rel_prefix: str = "") -> Dict[str, Tuple[Any, ...]]:
+ snap: Dict[str, Tuple[Any, ...]] = {}; p_dev = os.fstat(dir_fd).st_dev; p_mnt, p_is_root = _linux_statx_mnt_info(dir_fd, "")
+ if platform.system() == "Linux" and p_mnt is None:
+  raise OSError("cannot verify mount identity via statx")
+ if not rel_prefix and p_is_root:
+  raise OSError("refused mounted archive root directory")
+ for name in sorted(os.listdir(dir_fd)):
+  rel = f"{rel_prefix}/{name}" if rel_prefix else name; st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False); fmt = stat.S_IFMT(st.st_mode)
+  if stat.S_ISLNK(st.st_mode):
+   snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, os.readlink(name, dir_fd=dir_fd))
+  elif stat.S_ISDIR(st.st_mode):
+   if _is_dirfd_mount_crossing(dir_fd, name, p_dev, p_mnt):
+    raise OSError(f"refused nested mountpoint inside archive: {rel}")
+   snap[rel] = (fmt, st.st_dev, st.st_ino, 0, ""); cfd = _open_dir_nofollow(name, parent_fd=dir_fd)
+   try:
+    c_mnt_sub, c_root_sub = _linux_statx_mnt_info(cfd, "")
+    if (platform.system() == "Linux" and (c_mnt_sub is None or c_mnt_sub != p_mnt)) or c_root_sub or os.fstat(cfd).st_dev != p_dev:
+     raise OSError(f"refused nested mountpoint inside archive: {rel}")
+    snap.update(_snapshot_existing_dir_inventory(cfd, rel))
+   finally:
+    os.close(cfd)
+  elif stat.S_ISREG(st.st_mode):
+   ffd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd); h = hashlib.sha256()
+   try:
+    while True:
+     b = os.read(ffd, CHUNK_BYTES)
+     if not b:
+      break
+     h.update(b)
+   finally:
+    os.close(ffd)
+   snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, h.hexdigest())
   else:
-    home_real = os.path.realpath(os.path.expanduser("~")); vault_real = os.path.realpath(vault_dir)
-    if dest_real in ("/", home_real, vault_real, plans_real):
-      print(f"wb-archive-lab: refused root destination {dest_real}", file=sys.stderr); return 2
-  if (dest_real == src_real or dest_real.startswith(src_real + os.sep) or src_real.startswith(dest_real + os.sep)):
-    print(f"wb-archive-lab: source and destination overlap ({src_real} vs {dest_real})", file=sys.stderr); return 2
-  dest_p = Path(dest_real); initial_dest_existed = False; initial_dest_id: Optional[Tuple[int, int]] = None; initial_dest_inv: Optional[Dict[str, Tuple[Any, ...]]] = None; dest_exists_nonempty = False
-  if os.path.lexists(dest_p):
-    try:
-      init_st = os.lstat(dest_p)
-    except OSError as exc:
-      print(f"wb-archive-lab: cannot stat destination {dest_p}: {exc}", file=sys.stderr); return 2
-    if stat.S_ISLNK(init_st.st_mode) or not stat.S_ISDIR(init_st.st_mode):
-      print(f"wb-archive-lab: destination exists and is not a directory: {dest_p}", file=sys.stderr); return 2
-    initial_dest_existed = True; initial_dest_id = (init_st.st_dev, init_st.st_ino)
-    try:
-      init_dfd = _open_dir_nofollow(str(dest_p))
-      try:
-        init_est = os.fstat(init_dfd)
-        if (init_est.st_dev, init_est.st_ino) != initial_dest_id:
-          print(f"wb-archive-lab: destination directory changed concurrently: {dest_p}", file=sys.stderr); return 2
-        dest_exists_nonempty = bool(os.listdir(init_dfd))
-        if dest_exists_nonempty and not args.overwrite:
-          print(f"wb-archive-lab: destination is non-empty ({dest_p}); pass --overwrite to replace it", file=sys.stderr,); return 2
-        if dest_exists_nonempty:
-          initial_dest_inv = _snapshot_existing_dir_inventory(init_dfd)
-      finally:
-        os.close(init_dfd)
-    except OSError as exc:
-      print(f"wb-archive-lab: cannot inspect destination {dest_p}: {exc}", file=sys.stderr); return 2
+   snap[rel] = (fmt, st.st_dev, st.st_ino, st.st_size, str(st.st_mtime_ns))
+ return snap
+def _open_or_create_nofollow_chain(base_real: str, rel_parts: List[str]) -> int:
+ base_p = Path(base_real)
+ if _has_symlink_ancestor(base_p):
+  raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {base_real}")
+ missing_base: List[str] = []; cur = base_p
+ while not cur.exists():
+  if cur.is_symlink():
+   raise _ConcurrentMutationError(f"refused symlinked destination ancestor: {cur}")
+  if cur.parent == cur:
+   break
+  missing_base.append(cur.name); cur = cur.parent
+ if _has_symlink_ancestor(cur):
+  raise _ConcurrentMutationError(f"destination ancestor traverses a symlink: {cur}")
+ try:
+  cur_fd = _open_dir_nofollow(str(cur))
+ except OSError as exc:
+  raise _ConcurrentMutationError(f"cannot open destination root {cur}: {exc}") from exc
+ for seg in list(reversed(missing_base)) + list(rel_parts):
   try:
-    root_fd = _open_dir_nofollow(src_real)
+   try:
+    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+   except FileExistsError:
+    pass
+   nxt_fd = _open_dir_nofollow(seg, parent_fd=cur_fd)
   except OSError as exc:
-    print(f"wb-archive-lab: cannot open source directory {src_real}: {exc}", file=sys.stderr); return 2
-  def _collect_eligible_source_tree(start_fd: int) -> Tuple[Optional[str], List[Tuple[str, Tuple[int, int], int, int, int]], int]:
-    acc: List[Tuple[str, Tuple[int, int], int, int, int]] = []; excl = 0
-    def _inspect_fd_tree(dir_fd: int, rel_prefix: str) -> Optional[str]:
-      nonlocal excl
-      try:
-        names = sorted(os.listdir(dir_fd))
-      except OSError as exc:
-        return f"traversal error in {rel_prefix or '.'}: {exc}"
-      subdirs: List[Tuple[str, str]] = []
-      for name in names:
-        rel_entry = f"{rel_prefix}/{name}" if rel_prefix else name
-        try:
-          est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except OSError as exc:
-          return f"cannot stat {rel_entry}: {exc}"
-        if stat.S_ISLNK(est.st_mode):
-          return f"refused symlink entry: {rel_entry}"
-        if stat.S_ISDIR(est.st_mode):
-          if name in EXCLUDED_DIRS:
-            excl += 1; continue
-          if name.startswith("."):
-            return f"refused hidden dot-directory: {rel_entry}"
-          subdirs.append((name, rel_entry))
-        elif stat.S_ISREG(est.st_mode):
-          if name.lower().endswith(EXCLUDED_SUFFIXES):
-            excl += 1; continue
-          if name.startswith("."):
-            return f"refused hidden dotfile: {rel_entry}"
-          if rel_entry == "ARCHIVE_MANIFEST.json":
-            continue
-          if wbverify.normalize_manifest_relpath(rel_entry) != rel_entry:
-            return f"refused non-portable or unsafe manifest path: {rel_entry!r}"
-          acc.append((rel_entry, (est.st_dev, est.st_ino), est.st_size, est.st_mtime_ns, est.st_ctime_ns))
-        else:
-          return f"refused special/non-regular entry: {rel_entry}"
-      for dname, rel_d in subdirs:
-        try:
-          child_fd = _open_dir_nofollow(dname, parent_fd=dir_fd)
-        except OSError as exc:
-          return f"cannot open directory {rel_d}: {exc}"
-        try:
-          err_sub = _inspect_fd_tree(child_fd, rel_d)
-          if err_sub:
-            return err_sub
-        finally:
-          os.close(child_fd)
-      return None
-    err_out = _inspect_fd_tree(start_fd, ""); return err_out, acc, excl
-  try:
-    walk_err, accepted, excluded_count = _collect_eligible_source_tree(root_fd)
-    if walk_err:
-      print(f"wb-archive-lab: {walk_err}", file=sys.stderr); return 2
-    if not accepted:
-      print(f"wb-archive-lab: refused archiving {src_real}: 0 eligible regular files after exclusions " f"({excluded_count} bloat item(s) excluded)", file=sys.stderr,); return 2
-    meta_path_blob = "\n".join([os.path.basename(src_real)] + [rel_f for rel_f, *_rest in accepted]); path_sec_err = wbconf.scan_text_secrets("archive path/filename metadata", meta_path_blob)
-    if path_sec_err:
-      print(f"wb-archive-lab: {path_sec_err}", file=sys.stderr); return 3
-    total_scan_bytes = 0; first_pass_meta: Dict[str, Tuple[str, int]] = {}
-    for rel_f, exp_id, exp_sz, *_ts in accepted:
-      try:
-        sec_err, scan_sha, nbytes = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=None)
-      except OSError as exc:
-        print(f"wb-archive-lab: failed reading {rel_f}: {exc}", file=sys.stderr); return 2
-      if sec_err:
-        print(f"wb-archive-lab: {sec_err}", file=sys.stderr); return 3
-      if nbytes != exp_sz:
-        print(f"wb-archive-lab: source file size changed during scan for {rel_f} ({exp_sz} -> {nbytes})", file=sys.stderr); return 2
-      first_pass_meta[rel_f] = (scan_sha, nbytes); total_scan_bytes += nbytes
-    if args.dry_run:
-      print(f"[dry-run] wb-archive-lab: {len(accepted)} file(s) ({wbclean.format_bytes(total_scan_bytes)}), " f"{excluded_count} bloat item(s) excluded -> {dest_p}"); return 0
-    if _after_scan_hook is not None:
-      _after_scan_hook()
-    dest_parent = dest_p.parent; dest_parent_fd: Optional[int] = None; stage_parent_fd: Optional[int] = None; stage_dir_fd: Optional[int] = None; displaced_dir_fd: Optional[int] = None; stage_base: Path = dest_parent; stage_leaf: str = ""; orig_stage_id: Optional[Tuple[int, int]] = None; stage_dir: Optional[Path] = None; preserve_stage_on_err = False
-    def _stage_identity_intact() -> bool:
-      if (stage_dir is None or stage_parent_fd is None or stage_dir_fd is None or not stage_leaf or orig_stage_id is None):
-        return False
-      try:
-        if _has_symlink_ancestor(stage_base):
-          return False
-        if not os.path.samestat(os.fstat(stage_parent_fd), os.lstat(stage_base)):
-          return False
-        st_pin = os.fstat(stage_dir_fd)
-        if (st_pin.st_dev, st_pin.st_ino) != orig_stage_id:
-          return False
-        st_rel = os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False)
-        if stat.S_ISLNK(st_rel.st_mode) or not stat.S_ISDIR(st_rel.st_mode):
-          return False
-        return os.path.samestat(st_pin, st_rel) and os.path.samestat(st_pin, os.lstat(stage_dir))
-      except OSError:
-        return False
+   os.close(cur_fd); raise _ConcurrentMutationError(f"refused symlink or non-directory destination ancestor {seg!r}: {exc}") from exc
+  os.close(cur_fd); cur_fd = nxt_fd
+ return cur_fd
+def _rmtree_dirfd_verified(parent_fd: int, entry_name: str, expected_id: Tuple[int, int], pinned_dir_fd: Optional[int] = None, expected_inv: Optional[Dict[str, Tuple[Any, ...]]] = None, removed_counter: Optional[List[int]] = None,) -> bool:
+ def _bump_removed() -> None:
+  if removed_counter is not None:
+   removed_counter[0] += 1
+ def _empty_verified_dir(dfd: int, dir_id: Tuple[int, int], rel_prefix: str = "") -> bool:
+  fst = os.fstat(dfd)
+  if not stat.S_ISDIR(fst.st_mode) or (fst.st_dev, fst.st_ino) != dir_id:
+   return False
+  names = sorted(os.listdir(dfd))
+  if expected_inv is not None:
+   want_direct = sorted(k[len(rel_prefix) + 1:] if rel_prefix else k for k in expected_inv if ((k.startswith(rel_prefix + "/") and "/" not in k[len(rel_prefix) + 1:]) if rel_prefix else ("/" not in k)))
+   if names != want_direct:
+    return False
+  for nm in names:
+   rel_c = f"{rel_prefix}/{nm}" if rel_prefix else nm; cst = os.stat(nm, dir_fd=dfd, follow_symlinks=False); cfmt = stat.S_IFMT(cst.st_mode)
+   if expected_inv is not None:
+    exp_rec = expected_inv.get(rel_c)
+    if exp_rec is None or exp_rec[0] != cfmt or exp_rec[1] != cst.st_dev or exp_rec[2] != cst.st_ino:
+     return False
+    if stat.S_ISREG(cst.st_mode):
+     if exp_rec[3] != cst.st_size:
+      return False
+     rfd_c = os.open(nm, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd); hc = hashlib.sha256()
+     try:
+      while True:
+       bc = os.read(rfd_c, CHUNK_BYTES)
+       if not bc:
+        break
+       hc.update(bc)
+     finally:
+      os.close(rfd_c)
+     if hc.hexdigest() != exp_rec[4]:
+      return False
+    elif stat.S_ISLNK(cst.st_mode) and os.readlink(nm, dir_fd=dfd) != exp_rec[4]:
+     return False
+   if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+    if _is_dirfd_mount_crossing(dfd, nm, fst.st_dev):
+     return False
+    cid = (cst.st_dev, cst.st_ino); cfd = _open_dir_nofollow(nm, parent_fd=dfd)
     try:
-      if not args.allow_dest:
-        rel_to_plans = os.path.relpath(str(dest_p), plans_real)
-        if rel_to_plans in ("", ".") or rel_to_plans.startswith("..") or os.path.isabs(rel_to_plans):
-          raise _ConcurrentMutationError(f"destination escaped {plans_real}: {dest_p}")
-        rel_segs = [s for s in rel_to_plans.split(os.sep) if s]; dest_parent_fd = _open_or_create_nofollow_chain(plans_real, rel_segs[:-1]); leaf_name = rel_segs[-1]
-      else:
-        parent_abs = os.path.abspath(str(dest_parent)); rel_segs_all = [s for s in parent_abs.split(os.sep) if s]; dest_parent_fd = _open_or_create_nofollow_chain(os.sep, rel_segs_all); leaf_name = dest_p.name
-      if _has_symlink_ancestor(dest_parent) or not os.path.samestat(os.fstat(dest_parent_fd), os.lstat(dest_parent)):
-        raise _ConcurrentMutationError(f"destination parent modified concurrently to symlink or mismatched inode: {dest_parent}")
-      if not args.allow_dest:
-        real_dp = os.path.realpath(dest_parent)
-        if real_dp != plans_real and not real_dp.startswith(plans_real + os.sep):
-          raise _ConcurrentMutationError(f"destination parent escaped {plans_real}: {real_dp}")
-      dest_leaf_exists = False; dest_leaf_nonempty = False; orig_leaf_id: Optional[Tuple[int, int]] = initial_dest_id; pre_overwrite_inv: Optional[Dict[str, Tuple[Any, ...]]] = initial_dest_inv
-      try:
-        leaf_st = os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False)
-        if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
-          raise _ConcurrentMutationError(f"destination exists and is not a regular directory: {dest_p}")
-        if not initial_dest_existed or (leaf_st.st_dev, leaf_st.st_ino) != initial_dest_id:
-          raise _ConcurrentMutationError(f"destination directory changed concurrently before staging: {dest_p}")
-        dest_leaf_exists = True; leaf_fd = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd)
-        try:
-          cur_inv = _snapshot_existing_dir_inventory(leaf_fd); dest_leaf_nonempty = bool(cur_inv)
-          if dest_leaf_nonempty and not args.overwrite:
-            raise _ConcurrentMutationError(f"destination became non-empty concurrently ({dest_p}); pass --overwrite")
-          if (initial_dest_inv or {}) != cur_inv:
-            raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during source scan: {dest_p}")
-        finally:
-          os.close(leaf_fd)
-      except FileNotFoundError:
-        if initial_dest_existed:
-          raise _ConcurrentMutationError(f"destination directory removed concurrently before staging: {dest_p}")
-      dp_stat = os.fstat(dest_parent_fd); stage_base = dest_parent
-      for ext_base in (Path(wbconf.state_dir("archive-stage")), Path(tempfile.gettempdir())):
-        try:
-          ext_base.mkdir(parents=True, mode=0o700, exist_ok=True)
-          if (not ext_base.is_symlink() and not _has_symlink_ancestor(ext_base) and ext_base.stat().st_dev == dp_stat.st_dev and ext_base.lstat().st_uid == os.getuid()):
-            stage_base = ext_base; break
-        except OSError:
-          continue
-      stage_parent_fd = _open_dir_nofollow(str(stage_base))
-      if not os.path.samestat(os.fstat(stage_parent_fd), os.lstat(stage_base)):
-        raise _ConcurrentMutationError(f"staging parent replaced concurrently: {stage_base}")
-      stage_dir = Path(tempfile.mkdtemp(prefix=f".{leaf_name}.wb-stage-", dir=str(stage_base))); stage_leaf = stage_dir.name; stage_dir_fd = _open_dir_nofollow(stage_leaf, parent_fd=stage_parent_fd); os.fchmod(stage_dir_fd, 0o700); st_init = os.fstat(stage_dir_fd); orig_stage_id = (st_init.st_dev, st_init.st_ino)
-      if not _stage_identity_intact():
-        preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staging directory replaced concurrently during creation: {stage_dir}")
-      manifest_assets: List[Dict[str, Any]] = []; manifest_files: List[str] = []
-      for rel_f, exp_id, _sz, *_ts in accepted:
-        sec_err, staged_sha, written = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=stage_dir_fd)
-        if sec_err:
-          raise _SecretRefusedError(sec_err)
-        if (staged_sha, written) != first_pass_meta.get(rel_f):
-          raise _ConcurrentMutationError(f"source file modified concurrently between scan and staging: {rel_f}")
-        manifest_files.append(rel_f); manifest_assets.append({"path": rel_f, "sha256": staged_sha, "bytes": written})
-      total_bytes = sum(a["bytes"] for a in manifest_assets); manifest_doc = {"schema_version": 1, "source_basename": os.path.basename(src_real), "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "total_files": len(manifest_files), "total_bytes": total_bytes, "excluded_items": excluded_count, "files": manifest_files, "assets": manifest_assets,}; manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-      manifest_sha = hashlib.sha256(manifest_bytes).hexdigest(); mtmp_nm = f".ARCHIVE_MANIFEST.{os.getpid()}.{time.monotonic_ns()}.tmp"; mfd = os.open(mtmp_nm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=stage_dir_fd); mpub = False
-      try:
-        try:
-          wbconf.write_all_bytes(mfd, manifest_bytes); os.fsync(mfd)
-        finally:
-          os.close(mfd)
-        os.replace(mtmp_nm, "ARCHIVE_MANIFEST.json", src_dir_fd=stage_dir_fd, dst_dir_fd=stage_dir_fd); mpub = True
-      finally:
-        if not mpub:
-          try:
-            os.unlink(mtmp_nm, dir_fd=stage_dir_fd)
-          except OSError:
-            pass
-      expected_staged_inv = _snapshot_existing_dir_inventory(stage_dir_fd); expected_reg_files = {k: v for k, v in first_pass_meta.items()}; expected_reg_files["ARCHIVE_MANIFEST.json"] = (manifest_sha, len(manifest_bytes)); seen_staged_regs = set()
-      for s_rel, s_rec in expected_staged_inv.items():
-        s_fmt = s_rec[0]
-        if s_fmt == stat.S_IFDIR:
-          continue
-        if s_fmt != stat.S_IFREG or s_rel not in expected_reg_files:
-          preserve_stage_on_err = True; raise _ConcurrentMutationError(f"unexpected entry appeared in staging directory: {s_rel}")
-        exp_s_sha, exp_s_len = expected_reg_files[s_rel]
-        if s_rec[3] != exp_s_len or s_rec[4] != exp_s_sha:
-          preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged file digest mismatch during staging: {s_rel}")
-        seen_staged_regs.add(s_rel)
-      if seen_staged_regs != set(expected_reg_files):
-        raise _ConcurrentMutationError("staged directory missing expected files")
-      for walk_root, _wdirs, _wfiles in os.walk(stage_dir, topdown=False):
-        wbconf.fsync_dir(walk_root, strict=True)
-      os.fsync(stage_dir_fd)
-      if stage_parent_fd != dest_parent_fd:
-        os.fsync(stage_parent_fd)
-      if _before_publish_hook is not None:
-        _before_publish_hook()
-      def _assert_source_root_and_inventory_unchanged() -> None:
-        if src_raw.is_symlink() or _has_symlink_ancestor(src_raw):
-          raise _ConcurrentMutationError(f"source path or ancestor replaced with symlink during archiving: {src_raw}")
-        try:
-          cur_src_st = os.lstat(src_raw)
-        except OSError as exc:
-          raise _ConcurrentMutationError(f"source directory disappeared concurrently before publication: {src_raw}: {exc}") from exc
-        if not os.path.samestat(os.fstat(root_fd), cur_src_st):
-          raise _ConcurrentMutationError(f"source root directory was replaced concurrently during archiving: {src_raw}")
-        walk_err_chk, accepted_chk, _excl_chk = _collect_eligible_source_tree(root_fd)
-        if walk_err_chk:
-          raise _ConcurrentMutationError(f"source directory became invalid concurrently during archiving: {walk_err_chk}")
-        if accepted_chk != accepted:
-          raise _ConcurrentMutationError("source directory inventory changed concurrently during archiving (files added, removed, or modified)")
-      _assert_source_root_and_inventory_unchanged()
-      for rel_f, exp_id, _sz, *_ts in accepted:
-        try:
-          re_sec_err, re_sha, re_bytes = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=None)
-        except OSError as exc:
-          raise _ConcurrentMutationError(f"source file became unreadable concurrently before publication ({rel_f}): {exc}") from exc
-        if re_sec_err:
-          raise _SecretRefusedError(re_sec_err)
-        if (re_sha, re_bytes) != first_pass_meta.get(rel_f):
-          raise _ConcurrentMutationError(f"source file content changed concurrently before publication: {rel_f}")
-      if _during_final_recheck_hook is not None:
-        _during_final_recheck_hook()
-      _assert_source_root_and_inventory_unchanged()
-      if not _stage_identity_intact():
-        preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staging directory replaced concurrently before publication; preserved untouched at {stage_dir}")
-      try:
-        final_staged_inv = _snapshot_existing_dir_inventory(stage_dir_fd)
-      except OSError as exc:
-        preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged archive became unreadable concurrently before publication: {exc}") from exc
-      if final_staged_inv != expected_staged_inv:
-        preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged archive contents modified concurrently before publication; preserved untouched at {stage_dir}")
-      if _has_symlink_ancestor(dest_parent) or not os.path.samestat(os.fstat(dest_parent_fd), os.lstat(dest_parent)):
-        raise _ConcurrentMutationError(f"destination parent replaced concurrently before publication: {dest_parent}")
-      if dest_leaf_exists:
-        try:
-          cur_leaf_st = os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False)
-        except FileNotFoundError as exc:
-          raise _ConcurrentMutationError(f"destination removed concurrently during staging: {dest_p}") from exc
-        if (stat.S_ISLNK(cur_leaf_st.st_mode) or not stat.S_ISDIR(cur_leaf_st.st_mode) or (cur_leaf_st.st_dev, cur_leaf_st.st_ino) != orig_leaf_id):
-          raise _ConcurrentMutationError(f"destination directory replaced concurrently during staging: {dest_p}")
-        if not dest_leaf_nonempty:
-          lf_chk = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd)
-          try:
-            became_nonempty = bool(os.listdir(lf_chk))
-          finally:
-            os.close(lf_chk)
-          if became_nonempty and not args.overwrite:
-            raise _ConcurrentMutationError(f"destination became non-empty concurrently during staging: {dest_p}")
-        if not dest_leaf_nonempty:
-          os.replace(stage_leaf, leaf_name, src_dir_fd=stage_parent_fd, dst_dir_fd=dest_parent_fd); os.fsync(dest_parent_fd)
-          if stage_parent_fd != dest_parent_fd:
-            os.fsync(stage_parent_fd)
-        else:
-          assert orig_stage_id is not None and orig_leaf_id is not None; displaced_dir_fd = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd); disp_init_st = os.fstat(displaced_dir_fd)
-          if (disp_init_st.st_dev, disp_init_st.st_ino) != orig_leaf_id:
-            raise _ConcurrentMutationError(f"destination directory replaced concurrently right before exchange: {dest_p}")
-          preserve_stage_on_err = True; ex_ok, ex_errno = _linux_rename_exchange(stage_dir, leaf_name, dst_dir_fd=dest_parent_fd, src_dir_fd=stage_parent_fd,)
-          if not ex_ok:
-            if _stage_identity_intact():
-              preserve_stage_on_err = False
-            raise RuntimeError(f"atomic RENAME_EXCHANGE failed for non-empty overwrite (errno={ex_errno}: {os.strerror(ex_errno)}); " "existing archive left completely untouched")
-          swapped_st = os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False)
-          if (swapped_st.st_dev, swapped_st.st_ino) != orig_leaf_id:
-            try:
-              os.fsync(dest_parent_fd); os.fsync(stage_parent_fd)
-            except OSError:
-              pass
-            raise _ConcurrentMutationError(f"destination directory replaced concurrently at exchange boundary; " f"preserved displaced directory for recovery at {stage_dir} and current destination at {dest_p}")
-          if pre_overwrite_inv is not None:
-            post_exch_inv = _snapshot_existing_dir_inventory(displaced_dir_fd)
-            if post_exch_inv != pre_overwrite_inv:
-              os.fsync(dest_parent_fd); os.fsync(stage_parent_fd); raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during staging; " f"displaced archive preserved for recovery at {stage_dir}")
-          os.fsync(dest_parent_fd); os.fsync(stage_parent_fd); lstat_sw = os.lstat(stage_dir)
-          if _before_cleanup_hook is not None:
-            _before_cleanup_hook()
-          if (lstat_sw.st_dev, lstat_sw.st_ino) == orig_leaf_id and _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_leaf_id, pinned_dir_fd=displaced_dir_fd, expected_inv=pre_overwrite_inv,):
-            preserve_stage_on_err = False
-          else:
-            print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but retained displaced archive untouched at {stage_dir} (cleanup identity or inventory mismatch)", file=sys.stderr,)
-      else:
-        try:
-          os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False); raise _ConcurrentMutationError(f"destination appeared concurrently during staging: {dest_p}")
-        except FileNotFoundError:
-          pass
-        os.replace(stage_leaf, leaf_name, src_dir_fd=stage_parent_fd, dst_dir_fd=dest_parent_fd); os.fsync(dest_parent_fd)
-        if stage_parent_fd != dest_parent_fd:
-          os.fsync(stage_parent_fd)
-    except _SecretRefusedError as sec_exc:
-      if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
-        _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
-      print(f"wb-archive-lab: {sec_exc}", file=sys.stderr); return 3
-    except _ConcurrentMutationError as mut_exc:
-      msg = str(mut_exc)
-      if stage_dir is not None:
-        if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
-          _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
-        elif preserve_stage_on_err and str(stage_dir) not in msg:
-          msg = f"{msg}; previous archive preserved for recovery at {stage_dir} (new archive published at {dest_p})"
-      print(f"wb-archive-lab: {msg}", file=sys.stderr); return 2
-    except BaseException as exc:
-      if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
-        _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
-      if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-        if preserve_stage_on_err and stage_dir is not None:
-          print(f"wb-archive-lab: interrupted after exchange; previous archive preserved for recovery at {stage_dir} " f"(new archive published at {dest_p})", file=sys.stderr,)
-        raise
-      extra = (f" (previous archive preserved for recovery at {stage_dir}; new archive published at {dest_p})" if (preserve_stage_on_err and stage_dir is not None) else ""); print(f"wb-archive-lab: failed: {exc}{extra}", file=sys.stderr); return 1
+     c_mnt_r, c_root_r = _linux_statx_mnt_info(cfd, "")
+     if (platform.system() == "Linux" and c_mnt_r is None) or c_root_r or os.fstat(cfd).st_dev != fst.st_dev:
+      return False
+     if not _empty_verified_dir(cfd, cid, rel_c):
+      return False
     finally:
-      for extra_fd in (displaced_dir_fd, stage_dir_fd, stage_parent_fd, dest_parent_fd):
-        if extra_fd is not None:
-          try:
-            os.close(extra_fd)
-          except OSError:
-            pass
+     os.close(cfd)
+    cst_after = os.stat(nm, dir_fd=dfd, follow_symlinks=False)
+    if stat.S_ISLNK(cst_after.st_mode) or (cst_after.st_dev, cst_after.st_ino) != cid:
+     return False
+    os.rmdir(nm, dir_fd=dfd); _bump_removed()
+   else:
+    os.unlink(nm, dir_fd=dfd); _bump_removed()
+  return True
+ try:
+  st_entry = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+  if stat.S_ISLNK(st_entry.st_mode) or not stat.S_ISDIR(st_entry.st_mode):
+   return False
+  if (st_entry.st_dev, st_entry.st_ino) != expected_id:
+   return False
+  if _is_dirfd_mount_crossing(parent_fd, entry_name):
+   return False
+  if pinned_dir_fd is not None:
+   pst = os.fstat(pinned_dir_fd)
+   if (pst.st_dev, pst.st_ino) != expected_id:
+    return False
+   dfd = os.dup(pinned_dir_fd)
+  else:
+   dfd = _open_dir_nofollow(entry_name, parent_fd=parent_fd)
+  try:
+   if expected_inv is not None and _snapshot_existing_dir_inventory(dfd) != expected_inv:
+    return False
+   if not _empty_verified_dir(dfd, expected_id, ""):
+    return False
   finally:
+   os.close(dfd)
+  st_fin = os.stat(entry_name, dir_fd=parent_fd, follow_symlinks=False)
+  if stat.S_ISLNK(st_fin.st_mode) or (st_fin.st_dev, st_fin.st_ino) != expected_id:
+   return False
+  os.rmdir(entry_name, dir_fd=parent_fd); return True
+ except OSError:
+  return False
+class _SecretRefusedError(Exception):
+ pass
+class _ConcurrentMutationError(Exception):
+ pass
+def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None, _before_publish_hook: Optional[Callable[[], None]] = None, _during_final_recheck_hook: Optional[Callable[[], None]] = None, _before_cleanup_hook: Optional[Callable[[], None]] = None,) -> int:
+ ap = argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/."); ap.add_argument("src", help="Source lab directory"); ap.add_argument("dest", help="Destination archive directory (inside VAULT_DIR/Plans unless --allow-dest)"); ap.add_argument("--dry-run", action="store_true", help="Validate, scrub secrets, and preview without writing"); ap.add_argument("--overwrite", action="store_true", help="Allow replacing an existing non-empty destination"); ap.add_argument("--allow-dest", action="store_true", help="Allow destination outside VAULT_DIR/Plans"); args = ap.parse_args(argv); cfg = wbconf.load(); vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or cfg["vault_dir"]); plans_real = os.path.realpath(os.path.join(vault_dir, "Plans"))
+ src_raw = Path(os.path.expanduser(args.src))
+ if src_raw.is_symlink() or _has_symlink_ancestor(src_raw):
+  print(f"wb-archive-lab: refused symlinked source path: {args.src}", file=sys.stderr); return 2
+ if not src_raw.is_dir():
+  print(f"wb-archive-lab: source directory not found: {args.src}", file=sys.stderr); return 2
+ src_real = os.path.realpath(src_raw); dest_raw = Path(os.path.expanduser(args.dest)); dest_real, derr = _resolve_dest_real(dest_raw)
+ if derr or not dest_real:
+  print(f"wb-archive-lab: {derr}", file=sys.stderr); return 2
+ if not args.allow_dest:
+  if not dest_real.startswith(plans_real + os.sep):
+   print(f"wb-archive-lab: refused destination outside {plans_real} ({dest_real}); " "place archive inside VAULT_DIR/Plans/<slug> or pass --allow-dest", file=sys.stderr,); return 2
+ else:
+  home_real = os.path.realpath(os.path.expanduser("~")); vault_real = os.path.realpath(vault_dir)
+  if dest_real in ("/", home_real, vault_real, plans_real):
+   print(f"wb-archive-lab: refused root destination {dest_real}", file=sys.stderr); return 2
+ if (dest_real == src_real or dest_real.startswith(src_real + os.sep) or src_real.startswith(dest_real + os.sep)):
+  print(f"wb-archive-lab: source and destination overlap ({src_real} vs {dest_real})", file=sys.stderr); return 2
+ dest_p = Path(dest_real); initial_dest_existed = False; initial_dest_id: Optional[Tuple[int, int]] = None; initial_dest_inv: Optional[Dict[str, Tuple[Any, ...]]] = None; dest_exists_nonempty = False
+ if os.path.lexists(dest_p):
+  try:
+   init_st = os.lstat(dest_p)
+  except OSError as exc:
+   print(f"wb-archive-lab: cannot stat destination {dest_p}: {exc}", file=sys.stderr); return 2
+  if stat.S_ISLNK(init_st.st_mode) or not stat.S_ISDIR(init_st.st_mode):
+   print(f"wb-archive-lab: destination exists and is not a directory: {dest_p}", file=sys.stderr); return 2
+  initial_dest_existed = True; initial_dest_id = (init_st.st_dev, init_st.st_ino)
+  try:
+   init_dfd = _open_dir_nofollow(str(dest_p))
+   try:
+    init_est = os.fstat(init_dfd)
+    if (init_est.st_dev, init_est.st_ino) != initial_dest_id:
+     print(f"wb-archive-lab: destination directory changed concurrently: {dest_p}", file=sys.stderr); return 2
+    dest_exists_nonempty = bool(os.listdir(init_dfd))
+    if dest_exists_nonempty and not args.overwrite:
+     print(f"wb-archive-lab: destination is non-empty ({dest_p}); pass --overwrite to replace it", file=sys.stderr,); return 2
+    if dest_exists_nonempty:
+     initial_dest_inv = _snapshot_existing_dir_inventory(init_dfd)
+   finally:
+    os.close(init_dfd)
+  except OSError as exc:
+   print(f"wb-archive-lab: cannot inspect destination {dest_p}: {exc}", file=sys.stderr); return 2
+ try:
+  root_fd = _open_dir_nofollow(src_real)
+ except OSError as exc:
+  print(f"wb-archive-lab: cannot open source directory {src_real}: {exc}", file=sys.stderr); return 2
+ def _collect_eligible_source_tree(start_fd: int) -> Tuple[Optional[str], List[Tuple[str, Tuple[int, int], int, int, int]], int]:
+  acc: List[Tuple[str, Tuple[int, int], int, int, int]] = []; excl = 0
+  def _inspect_fd_tree(dir_fd: int, rel_prefix: str) -> Optional[str]:
+   nonlocal excl
+   try:
+    names = sorted(os.listdir(dir_fd))
+   except OSError as exc:
+    return f"traversal error in {rel_prefix or '.'}: {exc}"
+   subdirs: List[Tuple[str, str]] = []
+   for name in names:
+    rel_entry = f"{rel_prefix}/{name}" if rel_prefix else name
     try:
-      os.close(root_fd)
+     est = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as exc:
+     return f"cannot stat {rel_entry}: {exc}"
+    if stat.S_ISLNK(est.st_mode):
+     return f"refused symlink entry: {rel_entry}"
+    if stat.S_ISDIR(est.st_mode):
+     if name in EXCLUDED_DIRS:
+      excl += 1; continue
+     if name.startswith("."):
+      return f"refused hidden dot-directory: {rel_entry}"
+     subdirs.append((name, rel_entry))
+    elif stat.S_ISREG(est.st_mode):
+     if name.lower().endswith(EXCLUDED_SUFFIXES):
+      excl += 1; continue
+     if name.startswith("."):
+      return f"refused hidden dotfile: {rel_entry}"
+     if rel_entry == "ARCHIVE_MANIFEST.json":
+      continue
+     if wbverify.normalize_manifest_relpath(rel_entry) != rel_entry:
+      return f"refused non-portable or unsafe manifest path: {rel_entry!r}"
+     acc.append((rel_entry, (est.st_dev, est.st_ino), est.st_size, est.st_mtime_ns, est.st_ctime_ns))
+    else:
+     return f"refused special/non-regular entry: {rel_entry}"
+   for dname, rel_d in subdirs:
+    try:
+     child_fd = _open_dir_nofollow(dname, parent_fd=dir_fd)
+    except OSError as exc:
+     return f"cannot open directory {rel_d}: {exc}"
+    try:
+     err_sub = _inspect_fd_tree(child_fd, rel_d)
+     if err_sub:
+      return err_sub
+    finally:
+     os.close(child_fd)
+   return None
+  err_out = _inspect_fd_tree(start_fd, ""); return err_out, acc, excl
+ try:
+  walk_err, accepted, excluded_count = _collect_eligible_source_tree(root_fd)
+  if walk_err:
+   print(f"wb-archive-lab: {walk_err}", file=sys.stderr); return 2
+  if not accepted:
+   print(f"wb-archive-lab: refused archiving {src_real}: 0 eligible regular files after exclusions " f"({excluded_count} bloat item(s) excluded)", file=sys.stderr,); return 2
+  meta_path_blob = "\n".join([os.path.basename(src_real)] + [rel_f for rel_f, *_rest in accepted]); path_sec_err = wbconf.scan_text_secrets("archive path/filename metadata", meta_path_blob)
+  if path_sec_err:
+   print(f"wb-archive-lab: {path_sec_err}", file=sys.stderr); return 3
+  total_scan_bytes = 0; first_pass_meta: Dict[str, Tuple[str, int]] = {}
+  for rel_f, exp_id, exp_sz, *_ts in accepted:
+   try:
+    sec_err, scan_sha, nbytes = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=None)
+   except OSError as exc:
+    print(f"wb-archive-lab: failed reading {rel_f}: {exc}", file=sys.stderr); return 2
+   if sec_err:
+    print(f"wb-archive-lab: {sec_err}", file=sys.stderr); return 3
+   if nbytes != exp_sz:
+    print(f"wb-archive-lab: source file size changed during scan for {rel_f} ({exp_sz} -> {nbytes})", file=sys.stderr); return 2
+   first_pass_meta[rel_f] = (scan_sha, nbytes); total_scan_bytes += nbytes
+  if args.dry_run:
+   print(f"[dry-run] wb-archive-lab: {len(accepted)} file(s) ({wbclean.format_bytes(total_scan_bytes)}), " f"{excluded_count} bloat item(s) excluded -> {dest_p}"); return 0
+  if _after_scan_hook is not None:
+   _after_scan_hook()
+  dest_parent = dest_p.parent; dest_parent_fd: Optional[int] = None; stage_parent_fd: Optional[int] = None; stage_dir_fd: Optional[int] = None; displaced_dir_fd: Optional[int] = None; stage_base: Path = dest_parent; stage_leaf: str = ""; orig_stage_id: Optional[Tuple[int, int]] = None; stage_dir: Optional[Path] = None; preserve_stage_on_err = False
+  def _stage_identity_intact() -> bool:
+   if (stage_dir is None or stage_parent_fd is None or stage_dir_fd is None or not stage_leaf or orig_stage_id is None):
+    return False
+   try:
+    if _has_symlink_ancestor(stage_base):
+     return False
+    if not os.path.samestat(os.fstat(stage_parent_fd), os.lstat(stage_base)):
+     return False
+    st_pin = os.fstat(stage_dir_fd)
+    if (st_pin.st_dev, st_pin.st_ino) != orig_stage_id:
+     return False
+    st_rel = os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(st_rel.st_mode) or not stat.S_ISDIR(st_rel.st_mode):
+     return False
+    return os.path.samestat(st_pin, st_rel) and os.path.samestat(st_pin, os.lstat(stage_dir))
+   except OSError:
+    return False
+  try:
+   if not args.allow_dest:
+    rel_to_plans = os.path.relpath(str(dest_p), plans_real)
+    if rel_to_plans in ("", ".") or rel_to_plans.startswith("..") or os.path.isabs(rel_to_plans):
+     raise _ConcurrentMutationError(f"destination escaped {plans_real}: {dest_p}")
+    rel_segs = [s for s in rel_to_plans.split(os.sep) if s]; dest_parent_fd = _open_or_create_nofollow_chain(plans_real, rel_segs[:-1]); leaf_name = rel_segs[-1]
+   else:
+    parent_abs = os.path.abspath(str(dest_parent)); rel_segs_all = [s for s in parent_abs.split(os.sep) if s]; dest_parent_fd = _open_or_create_nofollow_chain(os.sep, rel_segs_all); leaf_name = dest_p.name
+   if _has_symlink_ancestor(dest_parent) or not os.path.samestat(os.fstat(dest_parent_fd), os.lstat(dest_parent)):
+    raise _ConcurrentMutationError(f"destination parent modified concurrently to symlink or mismatched inode: {dest_parent}")
+   if not args.allow_dest:
+    real_dp = os.path.realpath(dest_parent)
+    if real_dp != plans_real and not real_dp.startswith(plans_real + os.sep):
+     raise _ConcurrentMutationError(f"destination parent escaped {plans_real}: {real_dp}")
+   dest_leaf_exists = False; dest_leaf_nonempty = False; orig_leaf_id: Optional[Tuple[int, int]] = initial_dest_id; pre_overwrite_inv: Optional[Dict[str, Tuple[Any, ...]]] = initial_dest_inv
+   try:
+    leaf_st = os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(leaf_st.st_mode) or not stat.S_ISDIR(leaf_st.st_mode):
+     raise _ConcurrentMutationError(f"destination exists and is not a regular directory: {dest_p}")
+    if not initial_dest_existed or (leaf_st.st_dev, leaf_st.st_ino) != initial_dest_id:
+     raise _ConcurrentMutationError(f"destination directory changed concurrently before staging: {dest_p}")
+    dest_leaf_exists = True; leaf_fd = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd)
+    try:
+     cur_inv = _snapshot_existing_dir_inventory(leaf_fd); dest_leaf_nonempty = bool(cur_inv)
+     if dest_leaf_nonempty and not args.overwrite:
+      raise _ConcurrentMutationError(f"destination became non-empty concurrently ({dest_p}); pass --overwrite")
+     if (initial_dest_inv or {}) != cur_inv:
+      raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during source scan: {dest_p}")
+    finally:
+     os.close(leaf_fd)
+   except FileNotFoundError:
+    if initial_dest_existed:
+     raise _ConcurrentMutationError(f"destination directory removed concurrently before staging: {dest_p}")
+   dp_stat = os.fstat(dest_parent_fd); stage_base = dest_parent
+   for ext_base in (Path(wbconf.state_dir("archive-stage")), Path(tempfile.gettempdir())):
+    try:
+     ext_base.mkdir(parents=True, mode=0o700, exist_ok=True)
+     if (not ext_base.is_symlink() and not _has_symlink_ancestor(ext_base) and ext_base.stat().st_dev == dp_stat.st_dev and ext_base.lstat().st_uid == os.getuid()):
+      stage_base = ext_base; break
     except OSError:
+     continue
+   stage_parent_fd = _open_dir_nofollow(str(stage_base))
+   if not os.path.samestat(os.fstat(stage_parent_fd), os.lstat(stage_base)):
+    raise _ConcurrentMutationError(f"staging parent replaced concurrently: {stage_base}")
+   stage_dir = Path(tempfile.mkdtemp(prefix=f".{leaf_name}.wb-stage-", dir=str(stage_base))); stage_leaf = stage_dir.name; stage_dir_fd = _open_dir_nofollow(stage_leaf, parent_fd=stage_parent_fd); os.fchmod(stage_dir_fd, 0o700); st_init = os.fstat(stage_dir_fd); orig_stage_id = (st_init.st_dev, st_init.st_ino)
+   if not _stage_identity_intact():
+    preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staging directory replaced concurrently during creation: {stage_dir}")
+   manifest_assets: List[Dict[str, Any]] = []; manifest_files: List[str] = []
+   for rel_f, exp_id, _sz, *_ts in accepted:
+    sec_err, staged_sha, written = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=stage_dir_fd)
+    if sec_err:
+     raise _SecretRefusedError(sec_err)
+    if (staged_sha, written) != first_pass_meta.get(rel_f):
+     raise _ConcurrentMutationError(f"source file modified concurrently between scan and staging: {rel_f}")
+    manifest_files.append(rel_f); manifest_assets.append({"path": rel_f, "sha256": staged_sha, "bytes": written})
+   total_bytes = sum(a["bytes"] for a in manifest_assets); manifest_doc = {"schema_version": 1, "source_basename": os.path.basename(src_real), "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "total_files": len(manifest_files), "total_bytes": total_bytes, "excluded_items": excluded_count, "files": manifest_files, "assets": manifest_assets,}; manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+   manifest_sha = hashlib.sha256(manifest_bytes).hexdigest(); mtmp_nm = f".ARCHIVE_MANIFEST.{os.getpid()}.{time.monotonic_ns()}.tmp"; mfd = os.open(mtmp_nm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=stage_dir_fd); mpub = False
+   try:
+    try:
+     wbconf.write_all_bytes(mfd, manifest_bytes); os.fsync(mfd)
+    finally:
+     os.close(mfd)
+    os.replace(mtmp_nm, "ARCHIVE_MANIFEST.json", src_dir_fd=stage_dir_fd, dst_dir_fd=stage_dir_fd); mpub = True
+   finally:
+    if not mpub:
+     try:
+      os.unlink(mtmp_nm, dir_fd=stage_dir_fd)
+     except OSError:
       pass
-  print(f"wb-archive-lab: archived {len(accepted)} file(s) ({wbclean.format_bytes(total_bytes)}), " f"excluded {excluded_count} bloat item(s) -> {dest_p}"); return 0
+   expected_staged_inv = _snapshot_existing_dir_inventory(stage_dir_fd); expected_reg_files = {k: v for k, v in first_pass_meta.items()}; expected_reg_files["ARCHIVE_MANIFEST.json"] = (manifest_sha, len(manifest_bytes)); seen_staged_regs = set()
+   for s_rel, s_rec in expected_staged_inv.items():
+    s_fmt = s_rec[0]
+    if s_fmt == stat.S_IFDIR:
+     continue
+    if s_fmt != stat.S_IFREG or s_rel not in expected_reg_files:
+     preserve_stage_on_err = True; raise _ConcurrentMutationError(f"unexpected entry appeared in staging directory: {s_rel}")
+    exp_s_sha, exp_s_len = expected_reg_files[s_rel]
+    if s_rec[3] != exp_s_len or s_rec[4] != exp_s_sha:
+     preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged file digest mismatch during staging: {s_rel}")
+    seen_staged_regs.add(s_rel)
+   if seen_staged_regs != set(expected_reg_files):
+    raise _ConcurrentMutationError("staged directory missing expected files")
+   for walk_root, _wdirs, _wfiles in os.walk(stage_dir, topdown=False):
+    wbconf.fsync_dir(walk_root, strict=True)
+   os.fsync(stage_dir_fd)
+   if stage_parent_fd != dest_parent_fd:
+    os.fsync(stage_parent_fd)
+   if _before_publish_hook is not None:
+    _before_publish_hook()
+   def _assert_source_root_and_inventory_unchanged() -> None:
+    if src_raw.is_symlink() or _has_symlink_ancestor(src_raw):
+     raise _ConcurrentMutationError(f"source path or ancestor replaced with symlink during archiving: {src_raw}")
+    try:
+     cur_src_st = os.lstat(src_raw)
+    except OSError as exc:
+     raise _ConcurrentMutationError(f"source directory disappeared concurrently before publication: {src_raw}: {exc}") from exc
+    if not os.path.samestat(os.fstat(root_fd), cur_src_st):
+     raise _ConcurrentMutationError(f"source root directory was replaced concurrently during archiving: {src_raw}")
+    walk_err_chk, accepted_chk, _excl_chk = _collect_eligible_source_tree(root_fd)
+    if walk_err_chk:
+     raise _ConcurrentMutationError(f"source directory became invalid concurrently during archiving: {walk_err_chk}")
+    if accepted_chk != accepted:
+     raise _ConcurrentMutationError("source directory inventory changed concurrently during archiving (files added, removed, or modified)")
+   _assert_source_root_and_inventory_unchanged()
+   for rel_f, exp_id, _sz, *_ts in accepted:
+    try:
+     re_sec_err, re_sha, re_bytes = _stream_scan_and_optional_copy(root_fd, rel_f, exp_id, stage_root_fd=None)
+    except OSError as exc:
+     raise _ConcurrentMutationError(f"source file became unreadable concurrently before publication ({rel_f}): {exc}") from exc
+    if re_sec_err:
+     raise _SecretRefusedError(re_sec_err)
+    if (re_sha, re_bytes) != first_pass_meta.get(rel_f):
+     raise _ConcurrentMutationError(f"source file content changed concurrently before publication: {rel_f}")
+   if _during_final_recheck_hook is not None:
+    _during_final_recheck_hook()
+   _assert_source_root_and_inventory_unchanged()
+   if not _stage_identity_intact():
+    preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staging directory replaced concurrently before publication; preserved untouched at {stage_dir}")
+   try:
+    final_staged_inv = _snapshot_existing_dir_inventory(stage_dir_fd)
+   except OSError as exc:
+    preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged archive became unreadable concurrently before publication: {exc}") from exc
+   if final_staged_inv != expected_staged_inv:
+    preserve_stage_on_err = True; raise _ConcurrentMutationError(f"staged archive contents modified concurrently before publication; preserved untouched at {stage_dir}")
+   if _has_symlink_ancestor(dest_parent) or not os.path.samestat(os.fstat(dest_parent_fd), os.lstat(dest_parent)):
+    raise _ConcurrentMutationError(f"destination parent replaced concurrently before publication: {dest_parent}")
+   if dest_leaf_exists:
+    try:
+     cur_leaf_st = os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False)
+    except FileNotFoundError as exc:
+     raise _ConcurrentMutationError(f"destination removed concurrently during staging: {dest_p}") from exc
+    if (stat.S_ISLNK(cur_leaf_st.st_mode) or not stat.S_ISDIR(cur_leaf_st.st_mode) or (cur_leaf_st.st_dev, cur_leaf_st.st_ino) != orig_leaf_id):
+     raise _ConcurrentMutationError(f"destination directory replaced concurrently during staging: {dest_p}")
+    if not dest_leaf_nonempty:
+     lf_chk = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd)
+     try:
+      became_nonempty = bool(os.listdir(lf_chk))
+     finally:
+      os.close(lf_chk)
+     if became_nonempty and not args.overwrite:
+      raise _ConcurrentMutationError(f"destination became non-empty concurrently during staging: {dest_p}")
+    if not dest_leaf_nonempty:
+     os.replace(stage_leaf, leaf_name, src_dir_fd=stage_parent_fd, dst_dir_fd=dest_parent_fd); os.fsync(dest_parent_fd)
+     if stage_parent_fd != dest_parent_fd:
+      os.fsync(stage_parent_fd)
+    else:
+     assert orig_stage_id is not None and orig_leaf_id is not None; displaced_dir_fd = _open_dir_nofollow(leaf_name, parent_fd=dest_parent_fd); disp_init_st = os.fstat(displaced_dir_fd)
+     if (disp_init_st.st_dev, disp_init_st.st_ino) != orig_leaf_id:
+      raise _ConcurrentMutationError(f"destination directory replaced concurrently right before exchange: {dest_p}")
+     preserve_stage_on_err = True; ex_ok, ex_errno = _linux_rename_exchange(stage_dir, leaf_name, dst_dir_fd=dest_parent_fd, src_dir_fd=stage_parent_fd,)
+     if not ex_ok:
+      if _stage_identity_intact():
+       preserve_stage_on_err = False
+      raise RuntimeError(f"atomic RENAME_EXCHANGE failed for non-empty overwrite (errno={ex_errno}: {os.strerror(ex_errno)}); " "existing archive left completely untouched")
+     swapped_st = os.stat(stage_leaf, dir_fd=stage_parent_fd, follow_symlinks=False)
+     if (swapped_st.st_dev, swapped_st.st_ino) != orig_leaf_id:
+      try:
+       os.fsync(dest_parent_fd); os.fsync(stage_parent_fd)
+      except OSError:
+       pass
+      raise _ConcurrentMutationError(f"destination directory replaced concurrently at exchange boundary; " f"preserved displaced directory for recovery at {stage_dir} and current destination at {dest_p}")
+     if pre_overwrite_inv is not None:
+      post_exch_inv = _snapshot_existing_dir_inventory(displaced_dir_fd)
+      if post_exch_inv != pre_overwrite_inv:
+       os.fsync(dest_parent_fd); os.fsync(stage_parent_fd); raise _ConcurrentMutationError(f"existing destination archive was modified concurrently during staging; " f"displaced archive preserved for recovery at {stage_dir}")
+     os.fsync(dest_parent_fd); os.fsync(stage_parent_fd); lstat_sw = os.lstat(stage_dir)
+     if _before_cleanup_hook is not None:
+      _before_cleanup_hook()
+     rm_cnt = [0]
+     if (lstat_sw.st_dev, lstat_sw.st_ino) == orig_leaf_id and _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_leaf_id, pinned_dir_fd=displaced_dir_fd, expected_inv=pre_overwrite_inv, removed_counter=rm_cnt,):
+      preserve_stage_on_err = False
+     elif rm_cnt[0] > 0:
+      print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but halted displaced-archive cleanup after partial deletion ({rm_cnt[0]} verified entry/entries removed before concurrent mutation); remaining recovery contents retained at {stage_dir}", file=sys.stderr,)
+     else:
+      print(f"wb-archive-lab: warning: published new archive to {dest_p}, " f"but retained displaced archive untouched at {stage_dir} (cleanup identity or inventory mismatch)", file=sys.stderr,)
+   else:
+    try:
+     os.stat(leaf_name, dir_fd=dest_parent_fd, follow_symlinks=False); raise _ConcurrentMutationError(f"destination appeared concurrently during staging: {dest_p}")
+    except FileNotFoundError:
+     pass
+    os.replace(stage_leaf, leaf_name, src_dir_fd=stage_parent_fd, dst_dir_fd=dest_parent_fd); os.fsync(dest_parent_fd)
+    if stage_parent_fd != dest_parent_fd:
+     os.fsync(stage_parent_fd)
+  except _SecretRefusedError as sec_exc:
+   if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
+    _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
+   print(f"wb-archive-lab: {sec_exc}", file=sys.stderr); return 3
+  except _ConcurrentMutationError as mut_exc:
+   msg = str(mut_exc)
+   if stage_dir is not None:
+    if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
+     _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
+    elif preserve_stage_on_err and str(stage_dir) not in msg:
+     msg = f"{msg}; previous archive preserved for recovery at {stage_dir} (new archive published at {dest_p})"
+   print(f"wb-archive-lab: {msg}", file=sys.stderr); return 2
+  except BaseException as exc:
+   if (stage_parent_fd is not None and stage_leaf and orig_stage_id is not None and not preserve_stage_on_err and _stage_identity_intact()):
+    _rmtree_dirfd_verified(stage_parent_fd, stage_leaf, orig_stage_id, pinned_dir_fd=stage_dir_fd)
+   if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+    if preserve_stage_on_err and stage_dir is not None:
+     print(f"wb-archive-lab: interrupted after exchange; previous archive preserved for recovery at {stage_dir} " f"(new archive published at {dest_p})", file=sys.stderr,)
+    raise
+   extra = (f" (previous archive preserved for recovery at {stage_dir}; new archive published at {dest_p})" if (preserve_stage_on_err and stage_dir is not None) else ""); print(f"wb-archive-lab: failed: {exc}{extra}", file=sys.stderr); return 1
+  finally:
+   for extra_fd in (displaced_dir_fd, stage_dir_fd, stage_parent_fd, dest_parent_fd):
+    if extra_fd is not None:
+     try:
+      os.close(extra_fd)
+     except OSError:
+      pass
+ finally:
+  try:
+   os.close(root_fd)
+  except OSError:
+   pass
+ print(f"wb-archive-lab: archived {len(accepted)} file(s) ({wbclean.format_bytes(total_bytes)}), " f"excluded {excluded_count} bloat item(s) -> {dest_p}"); return 0
 if __name__ == "__main__":
-  sys.exit(main(sys.argv[1:]))
+ sys.exit(main(sys.argv[1:]))

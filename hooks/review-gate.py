@@ -667,7 +667,7 @@ def handle(event):
             "decision": "deny",
             "reason": (
                 f"Refusing inline environment override(s) ({', '.join(sorted(disallowed_inline))}) on `gh {gseg['topic']} create`; "
-                "run `gh` directly without inline Git/GitHub configuration overrides, or use `REVIEW_SKIP='<reason>'`."
+                "remove the disallowed inline Git/GitHub configuration override(s) and run `gh` directly."
             ),
         }
 

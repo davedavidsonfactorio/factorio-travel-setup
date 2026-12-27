@@ -2350,15 +2350,13 @@ def test_cross_review_parallel_codex_opus_quota_skip_and_fail_closed(tmp_path: P
     assert r10.returncode == 0 and r10.stdout.startswith("Verdict: OK")
     gem_args = json.loads(agy_args_f.read_text(encoding="utf-8"))
     assert gem_args[gem_args.index("--model") + 1] == "gemini-4-carbon-high"
-import shutil as _shutil_g
-REAL_GIT = _shutil_g.which("git") or "git"
+import shutil as _shutil_g; REAL_GIT = _shutil_g.which("git") or "git"
 
 def _g(git_bin, repo_p, env_d, *gargs):
     return subprocess.run([git_bin, "-C", str(repo_p), *gargs], env=env_d, check=True)
 
 def _gac(repo_p, env_d, msg, *paths):
-    _g(REAL_GIT, repo_p, env_d, "add", *(paths or (".",)))
-    _g(REAL_GIT, repo_p, env_d, "commit", "-q", "-m", msg)
+    _g(REAL_GIT, repo_p, env_d, "add", *(paths or (".",))); _g(REAL_GIT, repo_p, env_d, "commit", "-q", "-m", msg)
 
 def _stub_cdx_ok(h):
     _stub(h / ".local" / "bin" / "codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: OK\\n### Blocker\\nNone\\n'\n")
@@ -2379,13 +2377,10 @@ def _init_bare(b_p, env_d):
     return subprocess.run([REAL_GIT, "init", "--bare", "-q", "-b", "main", str(b_p)], env=env_d, check=True)
 
 def _setup_repo_cfg(r_p, b_p, env_d):
-    _g(REAL_GIT, r_p, env_d, "config", "user.email", "t@example.com")
-    _g(REAL_GIT, r_p, env_d, "config", "user.name", "T")
-    _g(REAL_GIT, r_p, env_d, "remote", "add", "origin", str(b_p))
+    _g(REAL_GIT, r_p, env_d, "config", "user.email", "t@example.com"); _g(REAL_GIT, r_p, env_d, "config", "user.name", "T"); _g(REAL_GIT, r_p, env_d, "remote", "add", "origin", str(b_p))
 
 def _rc0(cmd, env_d, **kw):
-    kw.setdefault("capture_output", True)
-    return subprocess.run(cmd, env=env_d, **kw).returncode == 0
+    kw.setdefault("capture_output", True); return subprocess.run(cmd, env=env_d, **kw).returncode == 0
 
 def _lbin(h, name):
     return str(h / ".local" / "bin" / name)
@@ -3714,74 +3709,66 @@ def test_round34_codex_final_signoff(tmp_path: Path):
  for sp34 in (str(REPO), str(REPO / "lib")):
   if sp34 not in _sys.path:
    _sys.path.insert(0, sp34)
- import wbclean as _wbclean34; import wbvault as _wbvault34; import wbverify as _wbv34
- arch_mod = _load_script("arch_r34", REPO / "bin" / "wb-archive-lab")
- cr_mod = _load_script("cr_r34", REPO / "bin" / "cross-review")
- mdir = tmp_path / "m34"; (mdir / "sub").mkdir(parents=True); (mdir / "sub/f.txt").write_text("MNT\n")
- orig_stx = arch_mod._linux_statx_mnt_info
- mfd = os.open(str(mdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+ import wbclean as _wbclean34; import wbvault as _wbvault34; import wbverify as _wbv34; arch_mod = _load_script("arch_r34", REPO / "bin" / "wb-archive-lab"); cr_mod = _load_script("cr_r34", REPO / "bin" / "cross-review"); mdir = tmp_path / "m34"; (mdir / "sub").mkdir(parents=True); (mdir / "sub/f.txt").write_text("MNT\n"); orig_stx = arch_mod._linux_statx_mnt_info; mfd = os.open(str(mdir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
  try:
-  arch_mod._linux_statx_mnt_info = lambda *a, **kw: (None, False)
-  assert arch_mod._is_dirfd_mount_crossing(mfd, "sub") is True
+  arch_mod._linux_statx_mnt_info = lambda *a, **kw: (None, False); assert arch_mod._is_dirfd_mount_crossing(mfd, "sub") is True
  finally:
-  arch_mod._linux_statx_mnt_info = orig_stx
-  os.close(mfd)
- h_rb = tmp_path / "h-rb34"; env_rb = _ec(h_rb); real_git = REAL_GIT
- p_rb = h_rb / "code/p-rb"; p_rb.parent.mkdir(parents=True, exist_ok=True)
- _g(real_git, tmp_path, env_rb, "init", "-q", "-b", "main", str(p_rb))
- _stub(p_rb / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
- r_chk_rb = _run_t([str(REPO / "install.sh"), "--check-after"], dict(env_rb, WB_SIMULATE_CHECK_FAIL="1"))
- assert r_chk_rb.returncode != 0
- assert not (h_rb / ".local/bin/wb-git-pre-push").exists()
- assert not (p_rb / ".git/hooks/pre-push").exists()
- assert not (p_rb / ".git/hooks/.wb-preserved-hookspath.json").exists()
- assert _run_t([real_git, "-C", str(p_rb), "config", "--local", "--get", "core.hooksPath"], env_rb).returncode != 0
- assert (p_rb / ".git/hooks/push-to-checkout").is_file()
- h_lk = tmp_path / "h-lk34"; env_lk = _ec(h_lk)
- p_ok1 = h_lk / "code/01-ok"; p_lk2 = h_lk / "code/02-locked"
+  arch_mod._linux_statx_mnt_info = orig_stx; os.close(mfd)
+ h_rb = tmp_path / "h-rb34"; env_rb = _ec(h_rb); real_git = REAL_GIT; p_rb = h_rb / "code/p-rb"; p_rb.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env_rb, "init", "-q", "-b", "main", str(p_rb)); _stub(p_rb / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n"); r_chk_rb = _run_t([str(REPO / "install.sh"), "--check-after"], dict(env_rb, WB_SIMULATE_CHECK_FAIL="1")); assert r_chk_rb.returncode != 0
+ assert not (h_rb / ".local/bin/wb-git-pre-push").exists(); assert not (p_rb / ".git/hooks/pre-push").exists(); assert not (p_rb / ".git/hooks/.wb-preserved-hookspath.json").exists(); assert _run_t([real_git, "-C", str(p_rb), "config", "--local", "--get", "core.hooksPath"], env_rb).returncode != 0; assert (p_rb / ".git/hooks/push-to-checkout").is_file(); h_lk = tmp_path / "h-lk34"; env_lk = _ec(h_lk); p_ok1 = h_lk / "code/01-ok"; p_lk2 = h_lk / "code/02-locked"
  for pr in (p_ok1, p_lk2):
-  pr.parent.mkdir(parents=True, exist_ok=True)
-  _g(real_git, tmp_path, env_lk, "init", "-q", "-b", "main", str(pr))
-  _stub(pr / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
- (p_lk2 / ".git/config.lock").write_text("locked\n")
- r_lk_inst = _run_t([str(REPO / "install.sh")], env_lk)
- (p_lk2 / ".git/config.lock").unlink()
- assert r_lk_inst.returncode != 0
- assert not (h_lk / ".gitconfig").exists() or "hooksPath" not in (h_lk / ".gitconfig").read_text()
- assert not (p_ok1 / ".git/hooks/pre-push").exists()
- assert _run_t([real_git, "-C", str(p_ok1), "config", "--local", "--get", "core.hooksPath"], env_lk).returncode != 0
+  pr.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env_lk, "init", "-q", "-b", "main", str(pr)); _stub(pr / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
+ (p_lk2 / ".git/config.lock").write_text("locked\n"); r_lk_inst = _run_t([str(REPO / "install.sh")], env_lk); (p_lk2 / ".git/config.lock").unlink(); assert r_lk_inst.returncode != 0; assert not (h_lk / ".gitconfig").exists() or "hooksPath" not in (h_lk / ".gitconfig").read_text(); assert not (p_ok1 / ".git/hooks/pre-push").exists(); assert _run_t([real_git, "-C", str(p_ok1), "config", "--local", "--get", "core.hooksPath"], env_lk).returncode != 0
  for contra_txt in (
   "Verdict: OK\n### Major\nThe installer deletes existing hooks.\n",
   "Verdict: OK\nMajor: broken check at a.py:1\n",
   "Verdict: OK\n**Major**\nProse finding without bullet.\n",
  ):
-  assert not cr_mod._is_consistent_ok(contra_txt), contra_txt
-  vt, hb, _ = cr_mod.evaluate_review_verdict([cr_mod.ReviewerOutcome("codex", "codex", None, "ok", contra_txt, "", 0.1)], 1, "gemini")
-  assert vt == "issues" and hb is True, contra_txt
- assert cr_mod._changed_paths_for_range(str(p_rb), "bad_rev_1", "bad_rev_2") is None
- vp34 = tmp_path / "vault34"; (vp34 / "Projects").mkdir(parents=True)
- orig_t34 = "# MixRev\n\n## Next session (start here)\n\n- **2026-12-26 | Keep bullet**\n- **2026-12-20 | Older bullet**\n"
- orig_h34 = "# MixRev - History\n\n## Archived Next-Session Blocks\n\n### 2026-12-28 Newer subheading\n- body\n"
- (vp34 / "Projects/MixRev.md").write_text(orig_t34); (vp34 / "Projects/MixRev - History.md").write_text(orig_h34)
- rc_mr, _ = _wbvault34.compact_project(vp34, "MixRev")
- assert rc_mr == 2
- assert (vp34 / "Projects/MixRev.md").read_text() == orig_t34 and (vp34 / "Projects/MixRev - History.md").read_text() == orig_h34
- env34 = _ec(tmp_path / "h34"); _inst_ok(env34); pp34 = _lbin(tmp_path / "h34", "wb-git-pre-push")
- hd34 = tmp_path / "hd34"; hd34.mkdir()
- huge_rel = "/".join(["seg_" + ("x" * 180)] * 12) + "/pre-push-real"
- (hd34 / "pre-push").symlink_to(huge_rel)
+  assert not cr_mod._is_consistent_ok(contra_txt), contra_txt; vt, hb, _ = cr_mod.evaluate_review_verdict([cr_mod.ReviewerOutcome("codex", "codex", None, "ok", contra_txt, "", 0.1)], 1, "gemini"); assert vt == "issues" and hb is True, contra_txt
+ assert cr_mod._changed_paths_for_range(str(p_rb), "bad_rev_1", "bad_rev_2") is None; vp34 = tmp_path / "vault34"; (vp34 / "Projects").mkdir(parents=True); orig_t34 = "# MixRev\n\n## Next session (start here)\n\n- **2026-12-26 | Keep bullet**\n- **2026-12-20 | Older bullet**\n"; orig_h34 = "# MixRev - History\n\n## Archived Next-Session Blocks\n\n### 2026-12-28 Newer subheading\n- body\n"; (vp34 / "Projects/MixRev.md").write_text(orig_t34); (vp34 / "Projects/MixRev - History.md").write_text(orig_h34)
+ rc_mr, _ = _wbvault34.compact_project(vp34, "MixRev"); assert rc_mr == 2; assert (vp34 / "Projects/MixRev.md").read_text() == orig_t34 and (vp34 / "Projects/MixRev - History.md").read_text() == orig_h34; env34 = _ec(tmp_path / "h34"); _inst_ok(env34); pp34 = _lbin(tmp_path / "h34", "wb-git-pre-push"); hd34 = tmp_path / "hd34"; hd34.mkdir(); huge_rel = "/".join(["seg_" + ("x" * 180)] * 12) + "/pre-push-real"; (hd34 / "pre-push").symlink_to(huge_rel)
  raised_ov = False
  try:
   _wbv34.install_pre_push_hook_at(hd34, pp34)
  except (RuntimeError, ValueError):
   raised_ov = True
- assert raised_ov
- assert (hd34 / "pre-push").is_symlink() and os.readlink(hd34 / "pre-push") == huge_rel
- assert not list(hd34.glob("pre-push.wb-chained*"))
- ch34 = tmp_path / "clean-h34"; txd34 = ch34 / ".cache/factorio-workbench/install-tx"; txd34.mkdir(parents=True)
- (txd34 / "pending.json").write_text(json.dumps({"ts": _t34.time() - 500.0, "tx_id": "old", "home": str(ch34)}))
- _wbclean34.clean_dev_caches(home_dir=ch34, tmp_dir=tmp_path / "empty-t34", dry_run=True)
- assert not (txd34 / ".tx.lock").exists()
- rg_mod34 = _load_script("rg_r34", REPO / "hooks" / "review-gate.py")
- assert rg_mod34.handle({"tool": "shell", "command": 'GIT_CONFIG_COUNT=1 REVIEW_SKIP="x" gh pr create --title t'}) is not None
- assert rg_mod34.handle({"tool": "shell", "command": 'REVIEW_SKIP="one-line fix" gh pr create --title t'}) is None
+ assert raised_ov; assert (hd34 / "pre-push").is_symlink() and os.readlink(hd34 / "pre-push") == huge_rel; assert not list(hd34.glob("pre-push.wb-chained*")); ch34 = tmp_path / "clean-h34"; txd34 = ch34 / ".cache/factorio-workbench/install-tx"; txd34.mkdir(parents=True); (txd34 / "pending.json").write_text(json.dumps({"ts": _t34.time() - 500.0, "tx_id": "old", "home": str(ch34)})); _wbclean34.clean_dev_caches(home_dir=ch34, tmp_dir=tmp_path / "empty-t34", dry_run=True)
+ assert not (txd34 / ".tx.lock").exists(); rg_mod34 = _load_script("rg_r34", REPO / "hooks" / "review-gate.py"); assert rg_mod34.handle({"tool": "shell", "command": 'GIT_CONFIG_COUNT=1 REVIEW_SKIP="x" gh pr create --title t'}) is not None; assert rg_mod34.handle({"tool": "shell", "command": 'REVIEW_SKIP="one-line fix" gh pr create --title t'}) is None
+
+def test_round35_codex_final_signoff(tmp_path: Path):
+ import io as _io, sys as _sys
+ for sp35 in (str(REPO), str(REPO / "lib")):
+  if sp35 not in _sys.path:
+   _sys.path.insert(0, sp35)
+ import wbverify as _wbv35; arch_mod = _load_script("arch_r35", REPO / "bin" / "wb-archive-lab"); cr_mod = _load_script("cr_r35", REPO / "bin" / "cross-review"); rg_mod = _load_script("rg_r35", REPO / "hooks" / "review-gate.py"); real_git = REAL_GIT; h_g = tmp_path / "h-g35"; env_g = _ec(h_g); ug = h_g / "user-ghooks"; ug.mkdir(parents=True); _stub(ug / "pre-push", "#!/bin/sh\necho 'USER_GLOBAL_PP_REJECT' >&2\nexit 1\n")
+ _stub(ug / "pre-commit", "#!/bin/sh\necho 'USER_GLOBAL_PC_REJECT' >&2\nexit 1\n"); _run_ok([real_git, "config", "--file", str(h_g / ".gitconfig"), "core.hooksPath", str(ug)], env_g); bare_g = tmp_path / "bg35.git"; _init_bare(bare_g, env_g); p_g = h_g / "code/p-glob"; p_g.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env_g, "init", "-q", "-b", "main", str(p_g)); _setup_repo_cfg(p_g, bare_g, env_g)
+ (p_g / "a.txt").write_text("v1\n"); _g(real_git, p_g, env_g, "add", "a.txt"); _g(real_git, p_g, env_g, "commit", "--no-verify", "-q", "-m", "init"); _stub(p_g / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n"); _inst_ok(env_g); assert _run_t([real_git, "-C", str(p_g), "config", "--local", "--get", "core.hooksPath"], env_g).returncode != 0; (p_g / "a.txt").write_text("v2\n"); _g(real_git, p_g, env_g, "add", "a.txt")
+ r_pc = _run_t([real_git, "-C", str(p_g), "commit", "-m", "c2"], env_g); assert r_pc.returncode != 0 and "USER_GLOBAL_PC_REJECT" in r_pc.stderr; _g(real_git, p_g, env_g, "commit", "--no-verify", "-q", "-m", "c2"); r_pp = _run_t([real_git, "-C", str(p_g), "push", "origin", "main"], dict(env_g, REVIEW_SKIP="test")); assert r_pp.returncode != 0 and "USER_GLOBAL_PP_REJECT" in r_pp.stderr; h_tx = tmp_path / "h-tx35"; env_tx = dict(_ec(h_tx), WB_INSTALL_TX_ID="tx35")
+ p_tx = h_tx / "code/p-lockrb"; p_tx.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env_tx, "init", "-q", "-b", "main", str(p_tx)); _stub(p_tx / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n"); assert _run_t([str(REPO / "install.sh")], env_tx).returncode == 0; (p_tx / ".git/config.lock").write_text("locked\n"); r_c1 = _run_t([str(REPO / "install.sh"), "check"], dict(env_tx, WB_SIMULATE_CHECK_FAIL="1"))
+ assert r_c1.returncode != 0 and (h_tx / ".local/bin/wb-git-pre-push").is_file(); assert (h_tx / ".cache/factorio-workbench/install-tx/pending.json").is_file(); (p_tx / ".git/config.lock").unlink(); r_c2 = _run_t([str(REPO / "install.sh"), "check"], env_tx); assert r_c2.returncode != 0 and not (h_tx / ".local/bin/wb-git-pre-push").exists(); assert not (p_tx / ".git/hooks/pre-push").exists() and not (p_tx / ".git/hooks/.wb-preserved-hookspath.json").exists()
+ assert _run_t([real_git, "-C", str(p_tx), "config", "--local", "--get", "core.hooksPath"], env_tx).returncode != 0; assert not (h_tx / ".cache/factorio-workbench/install-tx/pending.json").exists(); vt_e, hb_e, _ = cr_mod.evaluate_review_verdict([cr_mod.ReviewerOutcome("codex", "codex", None, "ok", "Verdict: ISSUES\n### Major\n", "", 0.1)], 2, "gemini", round2_eligible=True); assert vt_e == "issues" and hb_e is True; h_r2 = tmp_path / "h-r2e"; env_r2 = _ec(h_r2); _inst_ok(env_r2); cr_r2 = _lbin(h_r2, "cross-review")
+ bare_r2 = tmp_path / "br2e.git"; _init_bare(bare_r2, env_r2); p_r2 = h_r2 / "code/p-r2e"; p_r2.parent.mkdir(parents=True, exist_ok=True); _g(real_git, tmp_path, env_r2, "init", "-q", "-b", "main", str(p_r2)); _setup_repo_cfg(p_r2, bare_r2, env_r2); (p_r2 / "x.txt").write_text("1\n"); _gac(p_r2, env_r2, "c1", "."); _push_seed(p_r2, env_r2, "main"); (p_r2 / "x.txt").write_text("2\n"); _gac(p_r2, env_r2, "c2", "."); _stub(h_r2 / ".local/bin/codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n- **Major:** fix x.txt:1\\n'\n")
+ assert _rc0([cr_r2, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(p_r2), "--diff", "origin/main...HEAD", "--round", "1"], env_r2); notes_r2 = tmp_path / "r2e-notes.md"; notes_r2.write_text("Resolved Major 1.\n"); _stub(h_r2 / ".local/bin/codex", "#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n### Major\\n'\n"); assert _rc0([cr_r2, "--reviewer", "codex", "--kind", "code", "--goal", "g", "--repo", str(p_r2), "--diff", "origin/main...HEAD", "--round", "2", "--notes", str(notes_r2)], env_r2)
+ assert _run_t([real_git, "-C", str(p_r2), "push", "origin", "main"], env_r2).returncode != 0
+ for bad_ok in ("Verdict: OK trailing caveat", "Verdict: OK\nI found a major issue in install.py that deletes user files.", "Verdict: OK\nUnexplained commentary about install.py:42.", "Verdict: OK\n### Major\n"):
+  assert not cr_mod._is_consistent_ok(bad_ok), bad_ok; vt_b, hb_b, _ = cr_mod.evaluate_review_verdict([cr_mod.ReviewerOutcome("codex", "codex", None, "ok", bad_ok, "", 0.1)], 1, "gemini"); assert vt_b == "issues" and hb_b is True, bad_ok
+ assert cr_mod._is_consistent_ok("Verdict: OK\n### Blocker\nNone\n### Major\nNone\n"); p_inc = tmp_path / "p-inc"; _g(real_git, tmp_path, env_g, "init", "-q", "-b", "main", str(p_inc)); (p_inc / ".git/broken.cfg").write_text("[bad\n"); (p_inc / ".git/config").write_text((p_inc / ".git/config").read_text() + "\n[include]\n\tpath = broken.cfg\n"); assert _wbv35.inspect_repo_local_hooks_fast(p_inc)["indeterminate"] is True
+ h_bad = tmp_path / "h-bad35"; env_bad = _ec(h_bad); (h_bad / "code/corrupt").mkdir(parents=True); (h_bad / "code/corrupt/.git").write_text("gitdir: /nonexistent/gitdir\n"); assert _run_t([str(REPO / "install.sh")], env_bad).returncode != 0; assert not (h_bad / ".gitconfig").exists() or "hooksPath" not in (h_bad / ".gitconfig").read_text(); s35 = tmp_path / "s35"; s35.mkdir(); (s35 / "new.txt").write_text("NEW\n"); d35 = tmp_path / "vault35/Plans/d35"; d35.mkdir(parents=True)
+ (d35 / "01_first.txt").write_text("FIRST\n"); (d35 / "02_second.txt").write_text("SECOND\n"); orig_ul = os.unlink; ul_calls = [0]
+ def _mut_after_first_unlink(p_arg, *a, **kw):
+  res = orig_ul(p_arg, *a, **kw)
+  if str(p_arg) == "01_first.txt" and ul_calls[0] == 0 and "dir_fd" in kw:
+   ul_calls[0] += 1; mfd_u = os.open("02_second.txt", os.O_WRONLY | os.O_TRUNC, dir_fd=kw["dir_fd"]); os.write(mfd_u, b"MUTATED_MID_CLEANUP\n"); os.close(mfd_u)
+  return res
+ err_buf = _io.StringIO(); old_va, old_h, old_st, old_err = os.environ.get("VAULT_DIR"), os.environ.get("HOME"), os.environ.get("FACTORIO_WB_STATE"), _sys.stderr; os.environ["VAULT_DIR"], os.environ["HOME"], os.environ["FACTORIO_WB_STATE"], _sys.stderr = str(tmp_path / "vault35"), str(tmp_path), str(tmp_path / "st35"), err_buf; os.unlink = _mut_after_first_unlink
+ try:
+  assert arch_mod.main([str(s35), str(d35), "--overwrite"]) == 0
+ finally:
+  os.unlink = orig_ul; _sys.stderr = old_err
+  for k_e, v_e in (("VAULT_DIR", old_va), ("HOME", old_h), ("FACTORIO_WB_STATE", old_st)):
+   if v_e is None: os.environ.pop(k_e, None)
+   else: os.environ[k_e] = v_e
+ w_txt = err_buf.getvalue(); assert "partial" in w_txt.lower() and "untouched" not in w_txt.lower(), w_txt; assert any(p.read_text() == "MUTATED_MID_CLEANUP\n" for p in list((tmp_path / "st35").rglob("02_second.txt")) + list((tmp_path / "vault35").rglob("02_second.txt"))); h_ch = tmp_path / "h-ch35"; env_ch = _ec(h_ch); bare_c = tmp_path / "bc35.git"; _init_bare(bare_c, env_ch); p_c = h_ch / "code/p-ch"; p_c.parent.mkdir(parents=True, exist_ok=True)
+ _g(real_git, tmp_path, env_ch, "init", "-q", "-b", "main", str(p_c)); _setup_repo_cfg(p_c, bare_c, env_ch); (p_c / "scripts").mkdir(); _stub(p_c / "scripts/helper.sh", "#!/bin/sh\necho HELPER_OK\n"); _stub(p_c / ".git/hooks/pre-push", '#!/bin/sh\n[ "$(basename "$0")" = "pre-push" ] || exit 11\n"$(dirname "$0")/../../scripts/helper.sh" || exit 12\necho ok > "$(dirname "$0")/ran-sibling.stamp"\nexit 0\n'); (p_c / "f.txt").write_text("1\n"); _gac(p_c, env_ch, "init", "."); _inst_ok(env_ch)
+ assert _rc0([_lbin(h_ch, "wb-git-pre-push"), "install", "--repo", str(p_c)], env_ch); assert _run_t([real_git, "-C", str(p_c), "push", "origin", "main"], dict(env_ch, REVIEW_SKIP="t")).returncode == 0; assert (p_c / ".git/hooks/ran-sibling.stamp").is_file(); (p_c / "SHA256SUMS").write_text("0" * 64 + "  f.txt\n"); _gac(p_c, env_ch, "add m", "SHA256SUMS"); m_oid = subprocess.check_output([real_git, "-C", str(p_c), "rev-parse", "HEAD:SHA256SUMS"], env=env_ch).decode().strip()
+ assert _wbv35._read_blobs_batched(str(p_c), [m_oid], max_blob_bytes=4) is None; deny_in = rg_mod.handle({"tool": "shell", "command": 'GIT_CONFIG_COUNT=1 gh pr create --title t'}); assert deny_in is not None and "REVIEW_SKIP" not in deny_in["reason"]

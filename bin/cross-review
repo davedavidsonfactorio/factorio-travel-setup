@@ -122,8 +122,8 @@ QUOTA_RX = re.compile(
 
 CODEX_ERR_LINE_RX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)?(?:error|fatal|panicked)\s*[:\[]", re.IGNORECASE)
 
-VERDICT_OK_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*ok\b", re.IGNORECASE)
-VERDICT_ISSUES_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*issues\b", re.IGNORECASE)
+VERDICT_OK_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*ok[*_`.\s]*$", re.IGNORECASE)
+VERDICT_ISSUES_RX = re.compile(r"^\s*[*_`#>\-\s]*verdict\s*:\s*[*_`\s]*issues[*_`.\s]*$", re.IGNORECASE)
 
 _BLOCKER_HEADING_RX = re.compile(
     r"^\s*(?:#{1,6}\s*[*_`\s]*blockers?\b(?:\s*[:\-—]\s*(.*))?|[*_]{2}blockers?[*_]{2}\s*:?\s*(.*))$",
@@ -2048,6 +2048,17 @@ _INLINE_NON_BLOCKER_RX = re.compile(
 )
 
 
+_OK_EXPLICIT_CLEAN_LINE_RX = re.compile(
+    r"^\s*(?:[-*+]\s*)?(?:"
+    r"(?:\*\*|__|`)*\[?(?:blockers?|majors?|minors?|questions?|notes?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(?:none|n/?a|nil|0)\.?|"
+    r"(?:0|no|zero)\s+(?:issues?|findings?|blockers?|majors?|minors?|questions?|problems?|concerns?|regressions?)(?:\s+(?:found|detected)|(?:\s+from\s+[A-Za-z0-9_-]+))?\.?|"
+    r"clean\.?|lgtm\.?|looks\s+good\.?|recovered\s+on\s+retry\.?|"
+    r"(?:visual\s*(?:&|and)\s*code\s+parity|all\s+checks|parity)\s+verified\.?"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
 def _has_non_blocker_findings(review_text: str) -> bool:
     in_sec = False
     sec_lines: List[str] = []
@@ -2055,7 +2066,7 @@ def _has_non_blocker_findings(review_text: str) -> bool:
         ln = raw_ln.strip()
         m_head = _NON_BLOCKER_HEADING_RX.match(raw_ln)
         if m_head:
-            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
                 return True
             inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
             if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
@@ -2064,14 +2075,14 @@ def _has_non_blocker_findings(review_text: str) -> bool:
             sec_lines = [inline_tail] if inline_tail else []
             continue
         if _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln):
-            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
                 return True
             in_sec = True
             sec_lines = []
             continue
         if in_sec:
             if _OTHER_HEADING_RX.match(raw_ln) or _BLOCKER_HEADING_RX.match(raw_ln) or _BARE_BLOCKER_HEADER_RX.match(raw_ln):
-                if not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                if sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
                     return True
                 in_sec = False
                 sec_lines = []
@@ -2080,17 +2091,46 @@ def _has_non_blocker_findings(review_text: str) -> bool:
         m_in = _INLINE_NON_BLOCKER_RX.match(raw_ln)
         if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
             return True
-    if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+    if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
         return True
     return False
 
 
 def _is_consistent_ok(review_text: str) -> bool:
-    return (
-        _is_verdict_ok(review_text)
-        and not _has_unresolved_blocker(review_text)
-        and not _has_non_blocker_findings(review_text)
-    )
+    if not _is_verdict_ok(review_text) or _has_unresolved_blocker(review_text) or _has_non_blocker_findings(review_text):
+        return False
+    non_empty = [ln for ln in (review_text or "").splitlines() if ln.strip()]
+    if not non_empty or not VERDICT_OK_RX.match(non_empty[0]):
+        return False
+    in_sec = False
+    sec_lines: List[str] = []
+    for raw_ln in non_empty[1:]:
+        m_bh = _BLOCKER_HEADING_RX.match(raw_ln)
+        m_nh = _NON_BLOCKER_HEADING_RX.match(raw_ln)
+        is_bare = bool(_BARE_BLOCKER_HEADER_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln))
+        if m_bh or m_nh or is_bare:
+            if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+                return False
+            mh = m_bh or m_nh
+            tail = ((mh.group(1) or mh.group(2) or "").strip()) if mh else ""
+            if tail and not _NONE_TEXT_RX.match(tail):
+                return False
+            in_sec = True
+            sec_lines = [tail] if tail else []
+            continue
+        if in_sec:
+            if _NONE_TEXT_RX.match(raw_ln.strip()):
+                sec_lines.append(raw_ln.strip())
+                continue
+            if not sec_lines:
+                return False
+            in_sec = False
+            sec_lines = []
+        if not _OK_EXPLICIT_CLEAN_LINE_RX.match(raw_ln):
+            return False
+    if in_sec and (not sec_lines or not all(_NONE_TEXT_RX.match(x) for x in sec_lines)):
+        return False
+    return True
 
 
 def _has_substantive_issues_body(review_text: str) -> bool:
@@ -2324,7 +2364,7 @@ def evaluate_review_verdict(
         return "ok", False, opposite_ok
     any_invalid_header = any(_first_verdict_kind(o.text) not in ("ok", "issues") for o in ok_outcomes)
     any_contradictory_ok = any(
-        _first_verdict_kind(o.text) == "ok" and (_has_unresolved_blocker(o.text) or _has_substantive_issues_body(o.text))
+        _first_verdict_kind(o.text) == "ok" and not _is_consistent_ok(o.text)
         for o in ok_outcomes
     )
     any_empty_issues = any(_first_verdict_kind(o.text) == "issues" and not _has_substantive_issues_body(o.text) for o in ok_outcomes)

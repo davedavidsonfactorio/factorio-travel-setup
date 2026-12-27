@@ -827,24 +827,32 @@ def cmd_install(args, journal: dict | None = None) -> int:
     for crepo in cand_roots:
         if crepo.is_dir() and not crepo.is_symlink() and os.path.exists(crepo / ".git"):
             c_gd = wbconf.git_common_dir(str(crepo))
-            if c_gd:
-                rc_gd = os.path.realpath(c_gd)
-                if rc_gd not in seen_common:
-                    seen_common.add(rc_gd)
-                    discovered_repos.append(crepo)
-    # Preserve repositories with active local special hooks (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`)
-    # BEFORE activating global `core.hooksPath` so their existing behavior is never disabled!
+            if not c_gd:
+                raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
+            rc_gd = os.path.realpath(c_gd)
+            if rc_gd not in seen_common:
+                seen_common.add(rc_gd)
+                discovered_repos.append(crepo)
+    # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
+    # (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`) BEFORE activating global `core.hooksPath`!
     preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
     for crepo in discovered_repos:
-        c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
+        c_gd_raw = wbconf.git_common_dir(str(crepo))
+        if not c_gd_raw:
+            raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
+        c_gd = os.path.realpath(c_gd_raw)
         h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
         if h_pre_diag["indeterminate"]:
             raise RuntimeError(f"indeterminate local Git hooks inspection in {crepo}; aborting before global core.hooksPath activation")
         if h_pre_diag["shadowed_special_hooks"] and not h_pre_diag["ungated_hooks_dir"]:
-            was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
-            wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
-            if not args.dry_run:
-                preserved_list.append([str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)])
+            eff_before = wbverify.resolve_effective_hooks_dir(crepo)
+            if eff_before is None:
+                raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}; aborting before global core.hooksPath activation")
+            if os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks"):
+                was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
+                wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+                if not args.dry_run:
+                    preserved_list.append([str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)])
 
     git_hooks_state = wbverify.install_global_git_hooks(
         home(), p["share"], str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, on_mutated=_record_post_state,
@@ -1485,12 +1493,13 @@ def _restore_single_path(
             pass
 
 
-def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapshot: dict | None = None) -> None:
+def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapshot: dict | None = None) -> bool:
     if isinstance(snapshot, list):
         for path, snap in snapshot:
             _restore_single_path(Path(path), snap)
-        return
+        return True
 
+    failed_preserved: List[list] = []
     for p_entry in reversed(((journal or {}).get("preserved_repos") or []) if isinstance(journal, dict) else []):
         if isinstance(p_entry, (list, tuple)) and len(p_entry) >= 3:
             crepo_s, hdir_s, was_mgd = str(p_entry[0]), str(p_entry[1]), bool(p_entry[2])
@@ -1498,7 +1507,30 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
                 try:
                     wbverify.uninstall_repo_pre_push_hook(crepo_s, Path(hdir_s), dry=False)
                 except RuntimeError as exc:
-                    print(f"WARN: rollback failed restoring repo hooks in {crepo_s}: {exc}", file=sys.stderr)
+                    print(
+                        f"ERROR: rollback failed restoring repo hooks in {crepo_s} ({exc}); "
+                        "retaining hook runtime binaries and recovery bundle for retry.",
+                        file=sys.stderr,
+                    )
+                    failed_preserved.append([crepo_s, hdir_s, was_mgd])
+    if isinstance(journal, dict):
+        journal["preserved_repos"] = list(reversed(failed_preserved))
+
+    ip = install_paths()
+    retained_prefixes: Tuple[str, ...] = ()
+    if failed_preserved:
+        retained_prefixes = (
+            os.path.abspath(str(ip["bin"] / "wb-git-pre-push")),
+            os.path.abspath(str(ip["bin"] / "wb-verify")),
+            os.path.abspath(str(ip["lib"])),
+            os.path.abspath(str(Path(wbconf.state_dir("git-hooks")))),
+        )
+
+    def _is_retained_runtime(cand_p: Path) -> bool:
+        if not retained_prefixes:
+            return False
+        ap = os.path.abspath(str(cand_p))
+        return any(ap == pref or ap.startswith(pref + os.sep) for pref in retained_prefixes)
 
     journal_states = (journal or {}).get("post_states") if isinstance(journal, dict) else None
     post_map: Optional[Dict[str, dict]] = None
@@ -1515,6 +1547,8 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
     )
     for path, snap in ordered_managed:
         p_obj = Path(path)
+        if _is_retained_runtime(p_obj):
+            continue
         if snap.get("kind") == "absent" and p_obj.name.startswith("pre-push.wb-chained") and p_obj.exists():
             sib_pp = os.path.abspath(str(p_obj.parent / "pre-push"))
             sib_pre = pre_snap_by_abs.get(sib_pp)
@@ -1526,7 +1560,7 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
 
     h_dir = home()
     gcfg = h_dir / ".gitconfig"
-    managed_gh = wbverify.managed_git_hooks_dir(install_paths()["share"])
+    managed_gh = wbverify.managed_git_hooks_dir(ip["share"])
     if gcfg.is_file() and not gcfg.is_symlink() and not managed_gh.exists():
         try:
             git_env = dict(os.environ, HOME=str(h_dir))
@@ -1566,6 +1600,8 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
 
     for dp in snapshot.get("absent_dirs") or []:
         dp_obj = Path(dp)
+        if _is_retained_runtime(dp_obj):
+            continue
         if dp_obj.is_dir() and not dp_obj.is_symlink():
             try:
                 dp_obj.rmdir()
@@ -1573,6 +1609,7 @@ def restore_managed_inventory(snapshot, journal: dict | None = None, post_snapsh
                 pass
 
     _restore_systemd_timers(snapshot.get("systemd_timers") or {})
+    return len(failed_preserved) == 0
 
 
 def _encode_snap_json(snap: dict) -> dict:
@@ -1662,6 +1699,7 @@ def _save_pending_rollback_bundle(
     post_snapshot: dict,
     journal: dict,
     tx_id: str = "",
+    rollback_incomplete: bool = False,
 ) -> None:
     bp = tx_dir / "pending.json"
     enc_post_states = {
@@ -1673,7 +1711,8 @@ def _save_pending_rollback_bundle(
         "home": os.path.realpath(str(home())),
         "repo_real": os.path.realpath(str(REPO)),
         "ppid": os.getppid(),
-        "tx_id": tx_id,
+        "tx_id": tx_id or "rollback-recovery",
+        "rollback_incomplete": bool(rollback_incomplete),
         "snapshot": _serialize_inventory_json(snapshot),
         "post_snapshot": _serialize_inventory_json(post_snapshot),
         "journal": {
@@ -1733,7 +1772,8 @@ def _peek_pending_rollback_unlocked(
             return None
         if doc.get("repo_real") and doc.get("repo_real") != os.path.realpath(str(REPO)):
             return None
-        if saved_tx != req_tx_id:
+        is_rb_inc = bool(doc.get("rollback_incomplete"))
+        if saved_tx != req_tx_id and not (is_rb_inc and not req_tx_id):
             return None
         raw_j = doc.get("journal") or {}
         dec_post_states = {
@@ -1741,6 +1781,8 @@ def _peek_pending_rollback_unlocked(
             for k, v in ((raw_j.get("post_states") or {}).items())
         }
         return {
+            "tx_id": saved_tx,
+            "rollback_incomplete": is_rb_inc,
             "snapshot": _deserialize_inventory_json(doc["snapshot"]),
             "post_snapshot": _deserialize_inventory_json(doc["post_snapshot"]),
             "journal": {
@@ -1802,7 +1844,13 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             _ACTIVE_BEFORE_REPLACE_HOOK = None
             if rc != 0:
                 print(f"ERROR: install failed (exit {rc}); rolling back full managed-file inventory.", file=sys.stderr)
-                restore_managed_inventory(snapshot, journal=journal, post_snapshot=None)
+                rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=None)
+                if not rb_ok:
+                    _save_pending_rollback_bundle(
+                        tx_dir, snapshot, snapshot_managed_inventory(enable_systemd=enable_sys), journal,
+                        tx_id=str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "rollback-recovery").strip(),
+                        rollback_incomplete=True,
+                    )
                 return rc
             post_snapshot = snapshot_managed_inventory(enable_systemd=enable_sys)
             tx_id = str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "").strip()
@@ -1814,7 +1862,12 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
                         f"ERROR: post-install check failed (exit {chk_rc}); rolling back full managed-file inventory.",
                         file=sys.stderr,
                     )
-                    restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+                    rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+                    if not rb_ok:
+                        _save_pending_rollback_bundle(
+                            tx_dir, snapshot, post_snapshot, journal,
+                            tx_id=tx_id or "rollback-recovery", rollback_incomplete=True,
+                        )
                     return chk_rc
             else:
                 _save_pending_rollback_bundle(tx_dir, snapshot, post_snapshot, journal, tx_id=tx_id)
@@ -1826,14 +1879,24 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             code = sexc.code if isinstance(sexc.code, int) else (1 if sexc.code else 0)
             if code != 0:
                 print(f"ERROR: install exited ({code}); rolling back full managed-file inventory.", file=sys.stderr)
-                restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+                rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+                if not rb_ok:
+                    _save_pending_rollback_bundle(
+                        tx_dir, snapshot, post_snapshot or snapshot_managed_inventory(enable_systemd=enable_sys), journal,
+                        tx_id="rollback-recovery", rollback_incomplete=True,
+                    )
             raise
         except BaseException as exc:
             _ACTIVE_POST_STATES = None
             _ACTIVE_PRE_SNAPSHOT = None
             _ACTIVE_BEFORE_REPLACE_HOOK = None
             print(f"ERROR: install interrupted/failed ({exc}); rolling back full managed-file inventory.", file=sys.stderr)
-            restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+            rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
+            if not rb_ok:
+                _save_pending_rollback_bundle(
+                    tx_dir, snapshot, post_snapshot or snapshot_managed_inventory(enable_systemd=enable_sys), journal,
+                    tx_id="rollback-recovery", rollback_incomplete=True,
+                )
             if isinstance(exc, KeyboardInterrupt):
                 raise
             return 1
@@ -1859,6 +1922,18 @@ def main(argv: List[str]) -> int:
         req_tx = str(args.tx_id or os.environ.get("WB_INSTALL_TX_ID") or "")
         with _hold_tx_lock() as tx_dir:
             pending = _peek_pending_rollback_unlocked(tx_dir, req_tx_id=req_tx, read_only=bool(args.read_only))
+            if pending is not None and pending.get("rollback_incomplete"):
+                rb_ok = restore_managed_inventory(
+                    pending["snapshot"], journal=pending.get("journal"), post_snapshot=pending.get("post_snapshot"),
+                )
+                if rb_ok:
+                    _clear_pending_rollback_unlocked(tx_dir)
+                else:
+                    _save_pending_rollback_bundle(
+                        tx_dir, pending["snapshot"], pending["post_snapshot"], pending["journal"],
+                        tx_id=pending.get("tx_id") or req_tx or "rollback-recovery", rollback_incomplete=True,
+                    )
+                return 1
             try:
                 rc = cmd_check(args)
             except KeyboardInterrupt:
@@ -1869,10 +1944,16 @@ def main(argv: List[str]) -> int:
                         f"ERROR: post-install check raised ({exc}); rolling back full managed-file inventory from preceding install.",
                         file=sys.stderr,
                     )
-                    restore_managed_inventory(
+                    rb_ok = restore_managed_inventory(
                         pending["snapshot"], journal=pending.get("journal"), post_snapshot=pending.get("post_snapshot"),
                     )
-                    _clear_pending_rollback_unlocked(tx_dir)
+                    if rb_ok:
+                        _clear_pending_rollback_unlocked(tx_dir)
+                    else:
+                        _save_pending_rollback_bundle(
+                            tx_dir, pending["snapshot"], pending["post_snapshot"], pending["journal"],
+                            tx_id=pending.get("tx_id") or req_tx or "rollback-recovery", rollback_incomplete=True,
+                        )
                 if isinstance(exc, SystemExit):
                     raise
                 return 1
@@ -1882,10 +1963,18 @@ def main(argv: List[str]) -> int:
                         f"ERROR: post-install check failed (exit {rc}); rolling back full managed-file inventory from preceding install.",
                         file=sys.stderr,
                     )
-                    restore_managed_inventory(
+                    rb_ok = restore_managed_inventory(
                         pending["snapshot"], journal=pending.get("journal"), post_snapshot=pending.get("post_snapshot"),
                     )
-                _clear_pending_rollback_unlocked(tx_dir)
+                    if rb_ok:
+                        _clear_pending_rollback_unlocked(tx_dir)
+                    else:
+                        _save_pending_rollback_bundle(
+                            tx_dir, pending["snapshot"], pending["post_snapshot"], pending["journal"],
+                            tx_id=pending.get("tx_id") or req_tx or "rollback-recovery", rollback_incomplete=True,
+                        )
+                else:
+                    _clear_pending_rollback_unlocked(tx_dir)
             return rc
     if args.action == "uninstall":
         with _hold_tx_lock() as tx_dir:
