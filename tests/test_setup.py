@@ -2482,7 +2482,7 @@ def test_hook_fastpath_latency_budgets_and_full_inventory_install_rollback(tmp_p
  l=_env(tp);iso_codex=tp/_S60;l[_S74]=str(iso_codex);(tp/_S22).mkdir(parents=True);old_cr=tp/_S22/_S6;old_cr.write_text("#!/bin/sh\necho 'OLD_V0_CROSS_REVIEW'\n");old_cr.chmod(493);absent_before=tp/_S22/_S66;assert not absent_before.exists();ext_skill_target=tp/'external-skill-src';ext_skill_target.mkdir();(ext_skill_target/_S53).write_text('# Custom user symlinked cross-review skill\n');(tp/_S83).mkdir(parents=True);skill_link=tp/_S83/_S6;skill_link.symlink_to(ext_skill_target);(tp/_P0).mkdir(parents=True);(tp/_Q0/'GEMINI.md').write_text('# Pre-existing Gemini notes\n');(tp/_P0/_F4).write_text('{"user-hook":{"Stop":[{"command":"echo keep"}]}}\n');iso_codex.mkdir(parents=True);(iso_codex/_E0).write_text('# Pre-existing Codex notes\n')
  def _assert_pre_install_state_intact():
   assert old_cr.read_text()=="#!/bin/sh\necho 'OLD_V0_CROSS_REVIEW'\n";assert not absent_before.exists();assert skill_link.is_symlink()and os.readlink(skill_link)==str(ext_skill_target);assert(tp/_Q0/'GEMINI.md').read_text()=='# Pre-existing Gemini notes\n';assert json.loads((tp/_P0/_F4).read_text())=={'user-hook':{'Stop':[{_S36:'echo keep'}]}};assert(iso_codex/_E0).read_text()=='# Pre-existing Codex notes\n';assert not(iso_codex/_F4).exists()
- q=_run_t([str(REPO/_S5),_S70],l);assert q.returncode!=0 and 'refusing to overwrite skill' in q.stderr;_assert_pre_install_state_intact();p=tp/_S47;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps({_Q4:[str(skill_link)],'skill_links':{str(skill_link):str(ext_skill_target)}}))
+ q=_run_t([str(REPO/_S5),_S70],l);assert q.returncode!=0 and 'refusing to overwrite skill' in q.stderr;_assert_pre_install_state_intact();p=tp/_S47;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps({'files':[str(old_cr)],'file_digests':{str(old_cr):__import__('hashlib').sha256(old_cr.read_bytes()).hexdigest()},_Q4:[str(skill_link)],'skill_links':{str(skill_link):str(ext_skill_target)}}))
  h=_run_t([str(REPO/_S5),_S70],dict(l,WB_SIMULATE_INSTALL_FAIL='mid'));assert h.returncode!=0 and 'rolling back' in h.stderr.lower();_assert_pre_install_state_intact();c=_run_t([str(REPO/_S5),_S70],dict(l,WB_SIMULATE_CHECK_FAIL='1'));assert c.returncode!=0 and 'rolling back' in c.stderr.lower();_assert_pre_install_state_intact();m=_run_t([str(REPO/_S5),_S70],l);assert m.returncode==0;assert absent_before.is_file()
 def test_r01_reg(tmp_path:Path):
  c=tmp_path;import hashlib;import shutil;a=_ec(c);A=c/_S26;A.mkdir(parents=True);g=A/"keep_user_note.md";g.write_text("---\nname: Keep me\n---\nDO_NOT_DELETE\n");z=_run_t([str(REPO/_S5),_S70],dict(a,WB_SIMULATE_INSTALL_FAIL="mid"));assert z.returncode!=0;assert g.is_file()and "DO_NOT_DELETE" in g.read_text();assert not(c/_A1/"Open Threads.md").exists();_inst_ok(a);e=_lbin(c,_S6);h=_lbin(c,_S7);_j=_lbin(c,_R7);o=_lbin(c,_S66);_n=_lbin(c,_S80);ad=_lbin(c,"wt");_r=_lbin(c,_S14);_o=_lbin(c,_S76);ae=_lbin(c,_F8);af=_lbin(c,"vault-recall");hh=str(c/_S4/_N8);q=c/_S42/_B5;assert not(q/_S86).exists();assert not(q/"proc-receive").exists();_stub(c/_S22/_A0,NL.join([_S23,_S81,"sys.stdin.read()","m = os.environ.get('R1_CDX_MODE', 'ok')","if m == 'heading_blocker':","    print('Verdict: ISSUES\\n### Blocker: broken invariant at lib.rs:10')","elif m == 'bare_blocker':","    print('Verdict: ISSUES\\nBlocker\\n- unguarded unwrap at lib.rs:20')","else:","    print('Verdict: OK\\nClean.')","",]),);_stub(c/_S22/"agy",AGY_STUB);r=c/"r1-origin.git";b=c/"code"/"r1repo";b.mkdir(parents=True);_run_ok(["git","init","-q",_G5,"-b","main",str(r)],a);_g("git",str(b),a,"init","-q","-b","main");_g("git",str(b),a,_S31,_S50,_B3);_g("git",str(b),a,_S31,_S52,"T");_g("git",str(b),a,_B1,"add",_S34,str(r));(b/"a.rs").write_text("fn a() -> u32 { 1 }\n");_g("git",str(b),a,"add",".");_g("git",str(b),a,_S49,"-q","-m","c1");_g("git",str(b),dict(a,REVIEW_SKIP="seed"),"push","-q","-u",_S34,"main");(b/"a.rs").write_text("fn a() -> u32 { 2 }\n");_g("git",str(b),a,_S49,"-am","c2","-q");(b/"a.rs").write_text("fn a() -> u32 { 3 }\n");_g("git",str(b),a,_S49,"-am","c3","-q");i=c/"notes.md";i.write_text("notes\n");ao=_run_t([e,_S32,"code",_S33,"g",_S30,str(b),_S35,_S1,_S73,"3",_S84,str(i)],a);assert ao.returncode==2;_run_ok([e,_S32,"code",_S33,"empty",_S30,str(b),_S35,"HEAD..HEAD"],a,capture_output=True);al=_run_t(["git","-C",str(b),"push",_S34,"main"],a);assert al.returncode!=0;_run_ok([e,_S32,"code",_S33,"partial",_S30,str(b),_S35,_M0],a,capture_output=True);j=_run_t(["git","-C",str(b),"push",_S34,"main"],a);assert j.returncode!=0 and "does not cover remote tip" in(j.stderr+j.stdout)
@@ -2525,7 +2525,7 @@ def test_r03_reg(tmp_path:Path):
 def test_r04_reg(tmp_path:Path):
  tp=tmp_path;import base64;import hashlib;import shutil as _sh;import sys as _sys
  if str(REPO/"lib")not in _sys.path:_sys.path.insert(0,str(REPO/"lib"))
- a=_ec(tp);c=REAL_GIT;_inst_ok(a);cr=_lbin(tp,_S6);i=str(tp/_S4/_S43);j=_lbin(tp,_S14);ad=_lbin(tp,_S76);g=_lbin(tp,_S27);_s=_lbin(tp,_S7);s=tp/"origin-r4.git";b=tp/"code"/"proj-r4";b.parent.mkdir(parents=True,exist_ok=True);_init_bare(s,a);_run_ok([c,"init","-q","-b","main",str(b)],a);_setup_repo_cfg(b,s,a);(b/_S67).write_text(_S85);_gac(b,a,"init",".");_push_seed(b,a,"main");_t=_load_script("wbverify_r4",REPO/"lib"/_J0);(b/_S69).write_text("a"*64+"  missing_asset.glb\n");_gac(b,a,"missing asset sums",_S69);ag=_run_ok([c,"-C",str(b),_S41,"HEAD:SHA256SUMS"],a,capture_output=True,text=True).stdout.strip();ae=_run_ok([c,"-C",str(b),"hash-object","-w","--stdin"],a,input=b"",capture_output=True).stdout.decode().strip();_g(c,b,a,_T5,ag,ae);C=_t.verify_committed_tree_manifests(str(b),rev="HEAD",verify_hashes=True);assert not C["ok"]and any("missing_asset.glb" in e for e in C["errors"]);assert _run_c([c,"-C",str(b),"push",_S34,"main"],dict(a,REVIEW_SKIP="test-mrep")).returncode!=0;_g(c,b,a,_B8,_A6,_N5);au=_load_script("install_r4",REPO/_D8);d=tp/"fail-stage-home";(d/_S83/_S6).mkdir(parents=True);h=d/_S83/_S6/_S53;h.write_text(_K3);os.chmod(h,0o640);(d/_S22).mkdir(parents=True);k=tp/"ext-bin-target";k.write_text("#!/bin/sh\necho orig\n");(d/_S22/_S27).symlink_to(k);(d/_S60).mkdir(parents=True);(d/_S60/_E0).write_text("# Custom Codex Preface\n");os.chmod(d/_S60/_E0,0o600);G=_run_t([str(REPO/_S5)],dict(_env(d),CODEX_HOME=str(d/_S60)));assert G.returncode!=0 and "refusing to overwrite skill" in G.stderr and h.read_text()==_K3;H=d/_S47;H.parent.mkdir(parents=True,exist_ok=True);H.write_text(json.dumps({_Q4:[str(h.parent)],_T3:{str(h.parent):{_S53:hashlib.sha256(h.read_bytes()).hexdigest()}}}))
+ a=_ec(tp);c=REAL_GIT;_inst_ok(a);cr=_lbin(tp,_S6);i=str(tp/_S4/_S43);j=_lbin(tp,_S14);ad=_lbin(tp,_S76);g=_lbin(tp,_S27);_s=_lbin(tp,_S7);s=tp/"origin-r4.git";b=tp/"code"/"proj-r4";b.parent.mkdir(parents=True,exist_ok=True);_init_bare(s,a);_run_ok([c,"init","-q","-b","main",str(b)],a);_setup_repo_cfg(b,s,a);(b/_S67).write_text(_S85);_gac(b,a,"init",".");_push_seed(b,a,"main");_t=_load_script("wbverify_r4",REPO/"lib"/_J0);(b/_S69).write_text("a"*64+"  missing_asset.glb\n");_gac(b,a,"missing asset sums",_S69);ag=_run_ok([c,"-C",str(b),_S41,"HEAD:SHA256SUMS"],a,capture_output=True,text=True).stdout.strip();ae=_run_ok([c,"-C",str(b),"hash-object","-w","--stdin"],a,input=b"",capture_output=True).stdout.decode().strip();_g(c,b,a,_T5,ag,ae);C=_t.verify_committed_tree_manifests(str(b),rev="HEAD",verify_hashes=True);assert not C["ok"]and any("missing_asset.glb" in e for e in C["errors"]);assert _run_c([c,"-C",str(b),"push",_S34,"main"],dict(a,REVIEW_SKIP="test-mrep")).returncode!=0;_g(c,b,a,_B8,_A6,_N5);au=_load_script("install_r4",REPO/_D8);d=tp/"fail-stage-home";(d/_S83/_S6).mkdir(parents=True);h=d/_S83/_S6/_S53;h.write_text(_K3);os.chmod(h,0o640);(d/_S22).mkdir(parents=True);k=tp/"ext-bin-target";k.write_text("#!/bin/sh\necho orig\n");(d/_S22/_S27).symlink_to(k);(d/_S60).mkdir(parents=True);(d/_S60/_E0).write_text("# Custom Codex Preface\n");os.chmod(d/_S60/_E0,0o600);G=_run_t([str(REPO/_S5)],dict(_env(d),CODEX_HOME=str(d/_S60)));assert G.returncode!=0 and "refusing to overwrite skill" in G.stderr and h.read_text()==_K3;H=d/_S47;H.parent.mkdir(parents=True,exist_ok=True);H.write_text(json.dumps({'files':[str(d/_S22/_S27)],'file_links':{str(d/_S22/_S27):str(k)},_Q4:[str(h.parent)],_T3:{str(h.parent):{_S53:hashlib.sha256(h.read_bytes()).hexdigest()}}}))
  for aa in("copytree","swap_after_move","copy2","upsert_write"):am=_run_t([str(REPO/_S5)],dict(_env(d),CODEX_HOME=str(d/_S60),WB_SIMULATE_WRITE_FAIL=aa));assert am.returncode!=0 and "Simulated" in am.stderr;assert h.read_text()==_K3;assert(h.stat().st_mode&0o777)==0o640;assert(d/_S22/_S27).is_symlink();assert os.readlink(d/_S22/_S27)==str(k);assert(d/_S60/_E0).read_text()=="# Custom Codex Preface\n";assert((d/_S60/_E0).stat().st_mode&0o777)==0o600
  _g(c,b,a,_S21,"-q","-b","feat-r4");(b/_S67).write_text("pub fn v() -> i32 { 4 }\n");_g(c,b,a,_S49,"-am","feat r4","-q")
  for _p in("gh pr cre'ate' --title t","g'h' p\"r\" cre'ate' --title t",f">{tp/'redir.out'} gh pr create --title t",):l=_run_t([i],a,input=json.dumps({_S13:"r4-nm","cwd":str(b),_S19:"Bash",_S15:{_S36:_p}}));assert "deny" in(l.stdout+l.stderr).lower()or l.returncode==2
@@ -3331,7 +3331,7 @@ def test_r42_reg(tmp_path:Path):
  (i/_H4).write_text('ok\n');(i/_S69).write_text(__import__('hashlib').sha256(b'ok\n').hexdigest()+'  ok.txt\n');_gac(i,e4,'a','.');(e/_S69).write_text(('f'*64)+'  missing.bin\n');_gac(e,e4,'b','.');_g(b,e,e4,_S31,_S37,_S2,str(v));g=dict(e4,GIT_DIR=str(e/'.git'),GIT_WORK_TREE=str(e),GIT_COMMON_DIR=str(e/'.git'));assert _rc0([_lbin(h4,_R7),_S30,str(i)],g);_g(b,i,e4,_S58,'add','-q','-b','wt-a4',str(tp/'wta4'),'main');_g(b,e,e4,_S21,'-q','-b','precious-rb4');(e/'x').write_text('1');_gac(e,e4,'x','x');_g(b,e,e4,_S21,'-q','main');_g(b,e,e4,_S21,'-q','precious-rb4');assert _rc0([_lbin(h4,_S80),f"path:{tp/'wta4'}",_H2,'--force'],g);assert _run_t([b,'-C',str(e),_S41,'--verify','precious-rb4'],e4).returncode==0;l='{"event":"selected_adapter","name":"NVIDIA RTX","device_type":"DiscreteGpu","backend":"Vulkan","selected_adapter":{"name":"llvmpipe","device_type":"Cpu","backend":"Vulkan"}}';assert f.verify_adapter_records(_S51,f.extract_selected_adapter_records(l))[0]is False;h7=tp/'h7-42';(h7/'.cargo').mkdir(parents=True);u=h7/'.cargo/config.toml';u.write_text('[net]\nretry = 2\n');called_cb7=[];_wbc42.upsert_cargo_config(h7,dry=False,on_before_mutate=lambda d,t:called_cb7.append((d.read_text(),t.read_text())));assert len(called_cb7)==1 and '[profile.dev]' not in called_cb7[0][0]and '[profile.dev]' in called_cb7[0][1];m=tp/'fifo42';os.mkfifo(m);assert _run_t([_lbin(h4,_S6),_S32,'doc',_S33,'g',_S92,str(m),_C9],e4).returncode==2
 
 
-def test_fast_r43_archive_exchange_both_sides(tmp_path):
+def test_fast_w4_r43_archive_exchange_both_sides(tmp_path):
  tp=tmp_path;a=_load_script('arch_r43',REPO/'bin'/_S14);v=tp/_A1;(v/_N4).mkdir(parents=True);s=tp/'s43';s.mkdir();(s/_H4).write_text('NEW\n');d=v/'Plans/d43';d.mkdir();(d/_D7).write_text(_B0);rogue=tp/'rogue43';rogue.mkdir();(rogue/_M5).write_text(_T9);st_d=tp/'st43'
  def _swap_stage_at_exch():
   sr=st_d/_A8;a=[p for p in sr.iterdir()if _E1 in p.name];assert len(a)==1;os.rename(a[0],tp/'parked43');os.rename(rogue,a[0])
@@ -3355,7 +3355,7 @@ def test_fast_r43_install_strict_snapshot_and_systemd_bus(tmp_path):
  except ValueError:d=True
  assert d and a.read_text()=='KEEP\n';e=tmp_path/'h-bus43';eb=_ec(e);g=tmp_path/'sc-bus43';g.mkdir();_stub(g/_R9,'#!/bin/sh\necho "Failed to connect to bus: No medium found" >&2\nexit 1\n');assert _run_t([str(REPO/_S5),_N6],dict(eb,PATH=f"{g}:{eb['PATH']}")).returncode!=0;assert not(e/_S18).exists()
 
-def test_fast_r43_python_hook_main_module_pickling_and_wt_enum(tmp_path):
+def test_fast_w2_r43_python_hook_main_module_pickling_and_wt_enum(tmp_path):
  c=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbverify as _wbv;f=c/'hd43';f.mkdir();g=c/'r43';g.mkdir();_stub(f/_S8,'#!/usr/bin/env python3\nimport pickle, sys\ndef top_fn(x): return x + 1\nassert pickle.loads(pickle.dumps(top_fn))(41) == 42\nsys.exit(0)\n');assert _wbv._invoke_chained_hook_preserving_basename(f/_S8,[_S34,'u'],b'',str(g),dict(os.environ))==0;d=REAL_GIT;e=_ec(c);b=c/'p1-43';a=c/'wt2-43';_g(d,c,e,'init','-q','-b','main',str(b));_g(d,b,e,_S31,_S50,'t@e.com');_g(d,b,e,_S31,_S52,'T');(b/'a').write_text('1');_gac(b,e,'init','.');_g(d,b,e,_S58,'add','-q','-b','b2',str(a),'main');(a/_S17).mkdir();_stub(a/_H9,'#!/bin/sh\necho SIBLING_TRACKED\n');_g(d,b,e,_S31,_S37,_S2,str(a/_S17));i=_wbv._list_all_worktree_roots;_wbv._list_all_worktree_roots=lambda rp,ce,fallback_top='':([fallback_top]if fallback_top else[],False)
@@ -3366,7 +3366,7 @@ def test_fast_r43_python_hook_main_module_pickling_and_wt_enum(tmp_path):
   assert h and 'SIBLING_TRACKED' in(a/_H9).read_text()
  finally:_wbv._list_all_worktree_roots=i
 
-def test_fast_r43_review_gate_relevant_remotes_deadline(tmp_path:Path):
+def test_fast_w2_r43_review_gate_relevant_remotes_deadline(tmp_path:Path):
  c=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbconf as _wbc;h=_load_script('rg_r43',REPO/_F2/_D0);b=REAL_GIT;e=_ec(c);f=c/'orig43.git';_init_bare(f,e);a=c/'pr43';_g(b,c,e,'init','-q','-b','main',str(a));_setup_repo_cfg(a,f,e);(a/'a.rs').write_text('fn a(){}\n');_gac(a,e,'c1','.');_g(b,a,e,'push','-q','-u',_S34,'main');_g(b,a,e,_S21,'-q','-b','feat43','main');(a/'a.rs').write_text('fn a2(){}\n');_gac(a,e,'c2','a.rs');_g(b,a,e,'push','-q','-u',_S34,'feat43');_g(b,a,e,_B1,'add','offline-backup','/nonexistent/unreachable/backup43.git');_g(b,a,e,_S31,'remote.origin.gh-resolved','base');i=_wbc.git_common_dir(str(a));j=_run_t([b,'-C',str(a),_S41,'main'],e).stdout.strip();k=_run_t([b,'-C',str(a),_S41,'HEAD'],e).stdout.strip();l=_run_t([b,'-C',str(a),_S41,_J2],e).stdout.strip();g=os.environ.get(_S0);os.environ[_S0]=str(c/'st-rg43')
@@ -3376,12 +3376,12 @@ def test_fast_r43_review_gate_relevant_remotes_deadline(tmp_path:Path):
   if g is None:os.environ.pop(_S0,None)
   else:os.environ[_S0]=g
 
-def test_fast_r43_preserve_dist_bind_mount_and_inode_alias(tmp_path:Path):
+def test_fast_w4_r43_preserve_dist_bind_mount_and_inode_alias(tmp_path:Path):
  tp=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbclean as _wbc;a=tp/'wt43';(a/'dist').mkdir(parents=True);(a/'.git').write_text(f"gitdir: {tp/'fakegd'}\n");b=b'ARTIFACT_43';(a/_A7).write_bytes(b);c=__import__('hashlib').sha256(b).hexdigest();d=tp/'alias-preserve43';(d/'dist').mkdir(parents=True);os.link(a/_A7,d/_A7);e={'ok':False,'unique':[{'rel_path':_A7,'src_path':str(a/_A7),_Q5:c,'is_exec':False,'bytes':len(b),_Q6:'missing-in-primary'}],'unsafe':[],'primary_repo':''};f,_,g=_wbc.preserve_dist_artifacts(a,e,d);assert not f and g;h,_,i=_wbc.preserve_dist_artifacts(a,e,tp/'mnt-preserve43',_mountinfo_text=f'99 1 259:2 /wt43/sub {tp/"mnt-preserve43"} rw - ext4 /dev/nvme0n1p2 rw\n88 1 259:2 / {tp} rw - ext4 /dev/nvme0n1p2 rw\n');assert not h and i
 
-def test_fast_r43_wb_status_git_env_isolation(tmp_path):
+def test_fast_w7_r43_wb_status_git_env_isolation(tmp_path):
  a=tmp_path;g=_load_script('wbs_r43',REPO/'bin'/_S27);b=REAL_GIT;e=_ec(a);c=a/'ra43';d=a/'rb43'
  for r in(c,d):_g(b,a,e,'init','-q','-b','main',str(r));_g(b,r,e,_S31,_S50,'t@e.com');_g(b,r,e,_S31,_S52,'T');(r/'f').write_text(r.name);_gac(r,e,'c','.')
  h=_run_t([b,'-C',str(c),_S41,'HEAD'],e).stdout.strip();f=os.environ.get(_K1);os.environ[_K1]=str(d/'.git')
@@ -3392,7 +3392,7 @@ def test_fast_r43_wb_status_git_env_isolation(tmp_path):
  assert i==0 and j==h
 
 
-def test_fast_r44_archive_quarantine_unscanned_dest(tmp_path):
+def test_fast_w4_r44_archive_quarantine_unscanned_dest(tmp_path):
  tp=tmp_path;b=_load_script('arch_r44',REPO/'bin'/_S14)
  for a in('_before_exchange_hook','_at_exchange_syscall_hook'):
   sub=tp/a;v=sub/_A1;(v/_N4).mkdir(parents=True);s=sub/'s';s.mkdir();(s/_H4).write_text('NEW\n');d=v/'Plans/d';d.mkdir();(d/_D7).write_text(_B0);rogue=sub/'rogue';rogue.mkdir();(rogue/_M5).write_text(_T9);st_d=sub/'st'
@@ -3406,12 +3406,12 @@ def test_fast_r44_archive_quarantine_unscanned_dest(tmp_path):
     else:os.environ[k]=e
   assert rc==2 and(d/_D7).read_text()==_B0 and(not(d/_M5).exists())and(not list(v.rglob(_M5)))
 
-def test_fast_r44_primary_dist_bind_mount_blocked(tmp_path:Path):
+def test_fast_w4_r44_primary_dist_bind_mount_blocked(tmp_path:Path):
  tp=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbclean as _wbc;e=tp/'prim44';a=tp/'wt44';(e/'dist').mkdir(parents=True);(a/'dist').mkdir(parents=True);(a/'.git').write_text(f"gitdir: {tp/'gd44'}\n");(a/_A7).write_bytes(b'ONLY_COPY');os.link(a/_A7,e/_A7);b=_wbc.inspect_unique_dist_artifacts(a,primary_repo=e);assert not b['ok']and len(b['unique'])==1;(e/_A7).unlink();(e/_A7).write_bytes(b'ONLY_COPY');d=f'99 1 259:2 /wt44/dist {e/"dist"} rw - ext4 /dev/nvme0n1p2 rw\n88 1 259:2 / {tp} rw - ext4 /dev/nvme0n1p2 rw\n';c=_wbc.inspect_unique_dist_artifacts(a,primary_repo=e,_mountinfo_text=d);assert not c['ok']and len(c['unique'])==1
 
-def test_fast_r44_python_hook_mp_spawn(tmp_path):
+def test_fast_w2_r44_python_hook_mp_spawn(tmp_path):
  b=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbverify as _wbv;a=b/'hd44';a.mkdir();c=b/'r44';c.mkdir();_stub(a/_S3,'#!/bin/sh\n# factorio-workbench-managed-pre-push-v1\nexec /bin/true run --invoked-hook "$0" -- "$@"\n');_stub(a/_S8,'#!/usr/bin/env python3\nimport multiprocessing as mp, os, sys\ndef sq(v): return v * v\nif __name__ == "__main__":\n assert os.path.basename(sys.argv[0]) == "pre-push"\n ctx = mp.get_context("spawn")\n with ctx.Pool(1) as pool:\n  assert pool.apply(sq, (7,)) == 49\n sys.exit(0)\n');assert _wbv._invoke_chained_hook_preserving_basename(a/_S8,[_S34,'u'],b'',str(c),dict(os.environ))==0
@@ -3432,7 +3432,7 @@ def test_fast_r44_systemd_activation_fail_and_cargo_conc(tmp_path:Path):
   c=_inst.run_install_with_rollback(_ap.Namespace(action=_S38,symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False),_before_replace_hook=_conc_cargo)
  assert c!=0 and 'USER_CARGO_EDIT' in a.read_text()
 
-def test_fast_r44_visual_png_validation_and_ztxt_secret(tmp_path):
+def test_fast_w1_r44_visual_png_validation_and_ztxt_secret(tmp_path):
  tp=tmp_path;import struct,zlib;_a=_load_script('cr_r44',REPO/'bin'/_S6)
  def _ch(t,d):
   return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&4294967295)
@@ -3444,7 +3444,7 @@ def test_fast_r44_visual_png_validation_and_ztxt_secret(tmp_path):
  except _a._SecretDetectedError:_c=True
  assert _c;_d=_ch(b'tEXt',b'Author\x00Alice');_j=tp/'ok.png';_j.write_bytes(b'\x89PNG\r\n\x1a\n'+_g+_d+_h+_i);_k,_=_a.prepare_visual_attachments([],[str(_j)]);assert len(_k)==1 and b'Alice' not in _k[0][1]
 
-def test_fast_r44_review_gate_get_url_shared_deadline(tmp_path:Path):
+def test_fast_w2_r44_review_gate_get_url_shared_deadline(tmp_path:Path):
  c=tmp_path;import time as _tm;f=_load_script('rg_r44',REPO/_F2/_D0);h=REAL_GIT;e=_ec(c);b=c/'b44.git';_init_bare(b,e);a=c/'pr44';_g(h,c,e,'init','-q','-b','main',str(a));_setup_repo_cfg(a,b,e);(a/'a').write_text('1');_gac(a,e,'c1','.');_g(h,a,e,'push','-q','-u',_S34,'main');_g(h,a,e,_S21,'-q','-b','feat44','main');(a/'a').write_text('2');_gac(a,e,'c2','a');_g(h,a,e,'push','-q','-u',_S34,'feat44')
  for i in range(4):_g(h,a,e,_B1,'add',f'f{i}',str(b));_g(h,a,e,_S31,f'remote.f{i}.gh-resolved',f'u/r{i}')
  _g(h,a,e,_S31,'remote.origin.gh-resolved','base');f._PR_GATE_BUDGET_S=0.25;j=c/'sgit';j.mkdir();_stub(j/'git',f'#!/bin/sh\ncase "$*" in *"symbolic-ref"*|*"config"*|*"remote get-url"*) sleep 0.12;; esac\nexec {h!r} "$@"\n');k=os.environ.get('PATH');os.environ['PATH']=f"{j}:{k}";g=_tm.monotonic()
@@ -3452,7 +3452,7 @@ def test_fast_r44_review_gate_get_url_shared_deadline(tmp_path:Path):
  finally:os.environ['PATH']=k or ''
  assert d is not None and d.get('decision')=='deny' and(_tm.monotonic()-g)<0.85
 
-def test_fast_r45_archive_exchange_all_three_cases(tmp_path:Path):
+def test_fast_w4_r45_archive_exchange_all_three_cases(tmp_path:Path):
  tp=tmp_path;am=_load_script('arch_r45',REPO/'bin'/_S14)
  for mode in('both_mismatch','rev_fail','inplace_mut'):
   sub=tp/mode;v=sub/_A1;(v/_N4).mkdir(parents=True);s=sub/'s';s.mkdir();(s/_H4).write_text('NEW\n');d=v/'Plans/d';d.mkdir();(d/_D7).write_text(_B0);rg1=sub/'rg1';rg1.mkdir();(rg1/_M5).write_text('EVIL1\n');rg2=sub/'rg2';rg2.mkdir();(rg2/'evil2.txt').write_text('EVIL2\n');st=sub/'st';orig_ex=am._linux_rename_exchange;calls=[0]
@@ -3501,7 +3501,7 @@ def test_fast_w1_visual_static_png_only_and_raster_check(tmp_path:Path):
  except ValueError:f=True
  assert f
 
-def test_fast_r45_nested_and_bare_repo_hook_preservation(tmp_path):
+def test_fast_w2_r45_nested_and_bare_repo_hook_preservation(tmp_path):
  d=tmp_path;h=d/'h';_fast_no_orca(h);e=_ec(h);c=REAL_GIT;a=h/'code/projects/org/app';b=h/'code/git/srv.git';a.parent.mkdir(parents=True);b.parent.mkdir(parents=True);_g(c,d,e,'init','-q','-b','main',str(a));_stub(a/_S25,_S12);_g(c,d,e,'init','-q',_G5,'-b','main',str(b));_stub(b/'hooks/proc-receive',_S12);_inst_ok(e);assert _run_t([c,'-C',str(a),_S31,_S37,_A3,_S2],e).stdout.strip()==str((a/_S44).resolve());assert _run_t([c,_T2,str(b),_S31,_S37,_A3,_S2],e).stdout.strip()==str((b/_F2).resolve())
 
 def test_fast_r45_mountinfo_fail_closed_and_git_config_scrub(tmp_path):
@@ -3531,7 +3531,7 @@ def test_fast_r46_archive_before_cleanup_dest_mutation(tmp_path):
    else:os.environ[k]=b
  assert rc==2 and any((p.read_text()==_B0 for p in tp.rglob(_D7)))
 
-def test_fast_r46_vault_manifest_enforced_and_deep_nested_repo(tmp_path:Path):
+def test_fast_w2_w7_r46_vault_manifest_enforced_and_deep_nested_repo(tmp_path:Path):
  c=tmp_path;import sys as _sys
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbverify as _wbv;h=c/'h';_fast_no_orca(h);e=_ec(h);a=REAL_GIT;b=h/'code/company/product/team/group/service/sub/repo';b.parent.mkdir(parents=True);_g(a,c,e,'init','-q','-b','main',str(b));_stub(b/_S25,_S12);_inst_ok(e);assert _run_t([a,'-C',str(b),_S31,_S37,_A3,_S2],e).stdout.strip()==str((b/_S44).resolve());v=h/_A1;d=c/'vb.git';_init_bare(d,e);_g(a,c,e,'init','-q','-b','main',str(v));_setup_repo_cfg(v,d,e);(v/'Note.md').write_text('# ok\n');_gac(v,e,'n','Note.md');ho=_run_t([a,'-C',str(v),_S41,'HEAD'],e).stdout.strip();f={_R8:str(v)};assert _wbv.evaluate_workbench_pre_push(str(v),f"refs/heads/main {ho} refs/heads/main {'0'*40}\n".encode(),env=e,cfg=f)[0]==0;(v/_S55).write_text(json.dumps({'files':['gone.png'],_A5:[{'path':'gone.png',_Q5:'b'*64,'bytes':10,'executable':False}]}));_gac(v,e,'bad',_S55);g=_run_t([a,'-C',str(v),_S41,'HEAD'],e).stdout.strip();assert _wbv.evaluate_workbench_pre_push(str(v),f"refs/heads/main {g} refs/heads/main {ho}\n".encode(),env=e,cfg=f)[0]!=0
@@ -4043,3 +4043,68 @@ def test_r53_repo_scope_documents_vault_and_python_chained_file(tmp_path):
  with _inproc_env(e):assert _inst.main([_S20])==0
  assert not _wbv._is_our_managed_hook(app_r/_S40)and _run_t([rg,'-C',str(app_r),_S31,_S37,_A3,_S2],e).returncode!=0
  assert not(v_r/_S79).exists()and _run_t([rg,'-C',str(v_r),_S31,_S37,_A3,_S2],e).returncode!=0
+
+def test_fast_w2_r55_python_hook_startup_isolation(tmp_path):
+ c=tmp_path;import sys as _sys
+ if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
+ import wbverify as _wbv
+ d=c/'hd55';d.mkdir();r=c/'r55';(r/'multiprocessing').mkdir(parents=True)
+ (r/'multiprocessing/__init__.py').write_text('raise RuntimeError("CHECKOUT_MP_HIJACK")\n')
+ ok=c/'mp55.ok'
+ _stub(d/_S8,f'#!/usr/bin/env python3\nimport multiprocessing as mp, pathlib\nassert "CHECKOUT_MP_HIJACK" not in pathlib.Path(mp.__file__).read_text()\npathlib.Path({str(ok)!r}).write_text("ok")\n')
+ assert _wbv._invoke_chained_hook_preserving_basename(d/_S8,[],b'',str(r),None)==0 and ok.is_file()
+
+def test_fast_w1_w3_w4_r55_receipt_preserve_adapter_suffix_and_archive_mode(tmp_path):
+ c=tmp_path;import sys as _sys
+ for p in(str(REPO),str(REPO/'lib')):
+  if p not in _sys.path:_sys.path.insert(0,p)
+ cr=_load_script('cr_r55',REPO/'bin'/_S6);wbr=_load_script('wbr_r55',REPO/'bin'/_S66);arch=_load_script('arch_r55',REPO/'bin'/_S14)
+ sk_txt=(REPO/'skills/cross-review/SKILL.md').read_text()
+ assert 'codex:F1:' in sk_txt and '--goal' in sk_txt and 'Question' in sk_txt
+ pf=c/'p55.md';pf.write_text('# Plan\n');h=c/'h55';e=_ec(h)
+ _stub(h/_S57,'#!/bin/sh\ncat >/dev/null\nprintf "Verdict: ISSUES\\n### Major: m1\\n- m2\\n"\n')
+ n_inc=c/'ninc.md';n_inc.write_text('codex:F1: Fixed.\n')
+ n_all=c/'nall.md';n_all.write_text('codex:F1: Fixed.\ncodex:F2: Rejected.\n')
+ with _inproc_env(e,{_S0:str(c/'crs55')}):
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g55','--file',str(pf),_S73,'1'])==0
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'wrong-goal','--file',str(pf),_S73,'2',_S84,str(n_all)])==0
+  assert json.loads((c/'crs55/cross-review/latest.json').read_text())['verdict']==_K4
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g55','--file',str(pf),_S73,'2',_S84,str(n_inc)])==0
+  assert json.loads((c/'crs55/cross-review/latest.json').read_text())['verdict']==_K4
+  assert cr.main([_S9,_A0,_S32,'plan',_S33,'g55','--file',str(pf),_S73,'2',_S84,str(n_all)])==0
+  assert json.loads((c/'crs55/cross-review/latest.json').read_text())['verdict']=='adjudicated_ok'
+ l1='INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA RTX 2000 Ada", device_type: DiscreteGpu, backend: Vulkan } - Device lost, falling back to software'
+ assert wbr.verify_adapter_records(_S51,wbr.extract_selected_adapter_records(l1))[0]is False
+ l2='{"event":"selected_adapter","name":"NVIDIA RTX 2000 Ada","device_type":"DiscreteGpu","backend":"Vulkan","status":"Device lost"}'
+ assert wbr.verify_adapter_records(_S51,wbr.extract_selected_adapter_records(l2))[0]is False
+ s=c/'lab55';s.mkdir();(s/'priv.toml').write_text('x = 1\n');os.chmod(s/'priv.toml',0o600);(s/'priv.sh').write_text(_P2);os.chmod(s/'priv.sh',0o700)
+ v=c/'v55';(v/_N4).mkdir(parents=True);dst=v/_N4/'2026-12-27-lab55'
+ with _inproc_env(e,{_S11:str(v)}):assert arch.main([str(s),str(dst)])==0
+ assert((dst/'priv.toml').lstat().st_mode&0o777)==0o600 and((dst/'priv.sh').lstat().st_mode&0o777)==0o700
+
+def test_fast_w4_w7_r55_bin_ownership_and_streaming_manifest_budget(tmp_path):
+ c=tmp_path;import sys as _sys,time as _tm
+ for p in(str(REPO),str(REPO/'lib')):
+  if p not in _sys.path:_sys.path.insert(0,p)
+ import install as _inst,wbverify as _wbv;wbs=_load_script('wbs_r55',REPO/'bin'/_S27);rg=REAL_GIT
+ h=c/'hb55';_fast_no_orca(h);e=dict(_ec(h),FACTORIO_BIN=_H0);(h/_S22).mkdir(parents=True,exist_ok=True)
+ ub=h/_S22/_S66;ub.write_text('#!/bin/sh\necho USER_WBRUN_55\n');ub.chmod(0o755)
+ with _inproc_env(e):
+  assert _inst.run_install_with_rollback(_inst.argparse.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=True,check_after=False,tx_id='',read_only=False))!=0
+  assert _inst.run_install_with_rollback(_inst.argparse.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False))!=0
+ assert ub.read_text()=='#!/bin/sh\necho USER_WBRUN_55\n'
+ ub.unlink()
+ with _inproc_env(e):assert _inst.main([])==0
+ ub.write_text('#!/bin/sh\necho MODIFIED_POST_INSTALL_55\n')
+ with _inproc_env(e):assert _inst.main([_S20])==0
+ assert ub.is_file()and 'MODIFIED_POST_INSTALL_55' in ub.read_text()and not(h/_S22/_R7).exists()
+ r=c/'big55';b=c/'big55.git';_init_bare(b,e);_g(rg,c,e,'init','-q','-b','main',str(r));_setup_repo_cfg(r,b,e)
+ (r/_A5).mkdir(parents=True);(r/'assets/a.glb').write_bytes(b'GLB')
+ big_doc={_A5:[{'path':'a.glb','note':'x'*120}for _ in range(2200)]}
+ (r/_H5).write_text(json.dumps(big_doc));_gac(r,e,'big','.')
+ _push_seed(r,e,'main')
+ t0=_tm.perf_counter()
+ res_sh=_wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False,max_manifest_blob_bytes=65536)
+ el_ms=(_tm.perf_counter()-t0)*1000.0
+ assert res_sh.get('deferred_oversized')is True and res_sh.get('transient_error')is True and el_ms<120.0
+ assert _wbv.verify_committed_tree_manifests(str(r),rev='HEAD',verify_hashes=False)['ok']is True

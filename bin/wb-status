@@ -664,7 +664,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   cached=tree_cache.get(tree_oid)
   if isinstance(cached,dict)and 'ok' in cached and('errors' in cached):return cached
   if dl.expired():return None
-  res=wbverify.verify_committed_tree_manifests(checkout_path,rev=commit_oid or 'HEAD',verify_hashes=False,check_disk_hashes=False,timeout=dl.remaining(repo_timeout_cap),deadline_mono=dl_mono)
+  res=wbverify.verify_committed_tree_manifests(checkout_path,rev=commit_oid or 'HEAD',verify_hashes=False,check_disk_hashes=False,timeout=dl.remaining(repo_timeout_cap),deadline_mono=dl_mono,max_manifest_blob_bytes=262144)
   if res.get('timed_out')or res.get('transient_error'):return None
   entry= {'ok':res['ok'],'tree_oid':tree_oid,'manifests_checked':res['manifests_checked'],'assets_checked':res['assets_checked'],'errors':res['errors'][:10],'ts':now_s};tree_cache[tree_oid] =entry;tree_cache_dirty_flag[0] =True;return entry
  repo_alerts:List[str] = [];global_hook_issue='' if dl.expired()else wbverify.inspect_global_pre_push_hook(timeout=dl.remaining(0.04))

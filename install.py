@@ -623,6 +623,26 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
 
 
 _KNOWN_LEGACY_SKILL_SHAS = {("cross-review", "SKILL.md"): "9969d14768743db20dd68d30ede44af132937fb383672f6fd5ec87a6efbb7bc3"}
+_KNOWN_LEGACY_BIN_SHAS = {'blender-gpu-check':'621490f5ddaca7f43da01a46c1551715cd9bf0f5c7fdb36516e284b9c4302a28','cross-review':'b25005da4a558e77bdb51fe4594f0ad76f9aea24d3ced0893b8639f353134f63','factorio-fetch-headless':'22ba8a60e8de5d026fcc203bb82996bb4a8443ea0eea020239a63b44ddef9905','factorio-run':'5c3abe0930dbc121a42eaeea5ca8bb57d63cd5789a86e5fcd421994a9843b814','hook-timings':'983d48287ed8a81651115d4aa74d1c89a324474598725f4ee7b314a4ebbdbaee','lab':'0c7fb52b3ffbbab5d20712e8abf5233273c60da5276cf4d7207dcc7cc4c4825d','memory-stale':'3b0c1fdd498049625a54da10d149e41746ca38ac60559b632842b7b90c158019','orca-install-ubuntu':'4b3db434464822e43dc5a5e0ce2f65af9e08030e34c130a0f752d6ea676b78bd','vault-log':'eb8b411e1c2b5931426ba10924cbeee6f3b770ab7e65474050a1bbdcb07377a4','vault-recall':'24ae032f2a7e8a113afbb2911761b34ab78c445b62fe442e9938736b24480112','vault-sync':'31e5b3b3089b7534d3b2d0911f2f35df85a6371bf9bd0d3cd9e876a5ca900903','wait-for':'d5720fb12b45a7b48313cd880020e997280f71f79631f4577bb3b395cb85ac5a','wb-clean':'69f350253128eec5e2bd5db63bc9d127423b4811edc00ea3fe1a05df190a824d','wb-hook':'736f9e2baea5b135e1570fd891670843f37ce116389b14be57e7b6724d03de13','wb-status':'74429c4888ecdf98810bd2bbc75b8480b48808b0f838ca71ac18475ed9187780','wbconf':'e8c53540190cdea81761e393943a535aea9efde0299fd085325a93a6b743f41c','wt':'bdeff0172e13a68cb4a684aaea7170afd126db5d068d811d361f27a5c545ef2b'}
+
+def _verify_bin_file_managed_for_install(src:Path,dst:Path,prev_manifest:dict)->Optional[str]:
+ if not os.path.lexists(dst):return None
+ if dst.is_symlink():
+  cur_lnk=os.readlink(dst);rec_l=prev_manifest.get('file_links')if isinstance(prev_manifest.get('file_links'),dict)else None
+  if os.path.realpath(dst)==os.path.realpath(src):return None
+  if rec_l is not None and rec_l.get(str(dst))==cur_lnk:return None
+  return f'pre-existing unmanaged symlink -> {cur_lnk!r}'
+ if not dst.is_file():return 'pre-existing non-regular entry'
+ raw_b=dst.read_bytes()
+ if raw_b==src.read_bytes():return None
+ got_sha=hashlib.sha256(raw_b).hexdigest()
+ rec_d=prev_manifest.get('file_digests')if isinstance(prev_manifest.get('file_digests'),dict)else None
+ prev_f=set(prev_manifest.get('files')or[])if isinstance(prev_manifest.get('files'),list)else set()
+ if rec_d is not None:
+  if rec_d.get(str(dst))==got_sha:return None
+  return 'customized or pre-existing unmanaged executable'
+ if str(dst)in prev_f and got_sha==_KNOWN_LEGACY_BIN_SHAS.get(src.name):return None
+ return 'customized or pre-existing unmanaged executable'
 
 def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)->Optional[str]:
  if dst.is_symlink():
@@ -677,6 +697,10 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
     elif os.path.lexists(ldst):
      l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
      if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill {ldst}')
+ for bsrc in sorted((REPO/'bin').iterdir()):
+  if bsrc.is_file():
+   b_err=_verify_bin_file_managed_for_install(bsrc,p['bin']/bsrc.name,g)
+   if b_err is not None:raise RuntimeError(f"refusing to overwrite executable {p['bin']/bsrc.name} ({b_err})")
  if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
 
 def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=(),scan_all_home=True,include_bare=True,explicit_repos=()):
@@ -741,24 +765,33 @@ def cmd_install(args, journal: dict | None = None) -> int:
     gd = gemini_dir(cfg)
 
     installed_files: List[str] = []
+    installed_file_digests: Dict[str, str] = {}
+    installed_file_links: Dict[str, str] = {}
+
+    def _record_installed_file(src_f: Path, dst_f: Path) -> None:
+        installed_files.append(str(dst_f))
+        if not args.symlink:
+            installed_file_digests[str(dst_f)] = hashlib.sha256(src_f.read_bytes()).hexdigest()
+        elif not args.dry_run and dst_f.is_symlink():
+            installed_file_links[str(dst_f)] = os.readlink(dst_f)
 
     for src in sorted((REPO / "lib").rglob("*.py")):
         rel = src.relative_to(REPO / "lib")
         dst = p["lib"] / rel
         _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
-        installed_files.append(str(dst))
+        _record_installed_file(src, dst)
 
     for src in sorted((REPO / "hooks").iterdir()):
         if src.is_file():
             dst = p["hooks"] / src.name
             _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
-            installed_files.append(str(dst))
+            _record_installed_file(src, dst)
 
     for src in sorted((REPO / "bin").iterdir()):
         if src.is_file():
             dst = p["bin"] / src.name
             _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
-            installed_files.append(str(dst))
+            _record_installed_file(src, dst)
 
     skill_roots = [p["agents_skills"], p["claude_skills"]]
     if "gemini" in harnesses and gd.parent.resolve() != home().resolve():
@@ -1183,6 +1216,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
             p["manifest"],
             {
                 "files": installed_files,
+                "file_digests": installed_file_digests,
+                "file_links": installed_file_links,
                 "skills": installed_skills,
                 "skill_files": installed_skill_files,
                 "skill_links": installed_skill_links,
@@ -1219,10 +1254,32 @@ def cmd_uninstall(_args) -> int:
         print(f"ERROR: uninstall aborted before removing hook binaries: {exc}", file=sys.stderr)
         return 1
 
+    file_digests_map = manifest.get("file_digests") if isinstance(manifest.get("file_digests"), dict) else None
+    file_links_map = manifest.get("file_links") if isinstance(manifest.get("file_links"), dict) else None
     for f in manifest.get("files", []):
         fp = Path(f)
-        if fp.is_symlink() or fp.is_file():
-            fp.unlink()
+        if fp.is_symlink():
+            cur_fl = os.readlink(fp)
+            if file_links_map is not None:
+                if file_links_map.get(str(fp)) == cur_fl:
+                    fp.unlink()
+                else:
+                    print(f"WARN: retaining modified/unmanaged file symlink {fp} -> {cur_fl}", file=sys.stderr)
+            elif os.path.realpath(fp).startswith(os.path.realpath(REPO) + os.sep):
+                fp.unlink()
+            else:
+                print(f"WARN: retaining unmanaged file symlink {fp} -> {cur_fl}", file=sys.stderr)
+        elif fp.is_file():
+            got_fsha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            if file_digests_map is not None:
+                if file_digests_map.get(str(fp)) == got_fsha:
+                    fp.unlink()
+                else:
+                    print(f"WARN: retaining modified file {fp}", file=sys.stderr)
+            elif fp.parent == p["bin"] and got_fsha != _KNOWN_LEGACY_BIN_SHAS.get(fp.name):
+                print(f"WARN: retaining modified legacy executable {fp}", file=sys.stderr)
+            else:
+                fp.unlink()
 
     skill_files_map = manifest.get("skill_files") if isinstance(manifest.get("skill_files"), dict) else {}
     skill_links_map = manifest.get("skill_links") if isinstance(manifest.get("skill_links"), dict) else None

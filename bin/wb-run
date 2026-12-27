@@ -278,6 +278,7 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    _remember({'name':'<truncated-adapter-line>','device_type':'Truncated','backend':'Unknown','driver':'','driver_info':''})
    if len(records)>=2:break
    continue
+  j_added=False
   if clean.startswith('{'):
    try:
     q=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
@@ -293,13 +294,13 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
         if fv is not None and(not isinstance(fv,str)):raise ValueError(f'non-string {x}')
        parsed_j.append({'name':str(ro.get('name')or '').strip(),'device_type':str(ro.get('device_type')or '').strip(),'driver':str(ro.get('driver')or '').strip(),'driver_info':str(ro.get('driver_info')or '').strip(),'backend':str(ro.get('backend')or '').strip()})
       if len({_adapter_identity_key(r)for r in parsed_j})>1:raise ValueError('contradictory top-level and nested selected_adapter')
+      j_added=True
       if _remember(parsed_j[0]):break
-      continue
    except ValueError:
     if any((tok in clean for tok in('selected_adapter','adapter_selected'))):
+     j_added=True
      if _remember({'name':f'<malformed-json-adapter-{len(records)}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}):break
-     continue
-  e=list(_ADAPTER_INFO_RX.finditer(clean));o=len(records)
+  e=[]if j_added else list(_ADAPTER_INFO_RX.finditer(clean))
   if e:
    b=clean[:e[0].start()];c=bool(_POSITIVE_SELECTION_PREFIX_RX.search(b)and(not _ENUMERATION_PREFIX_RX.search(b))and(not _ADAPTER_FAIL_RX.search(b)));d=c;t=False;k=False
    for p,w in enumerate(e):
@@ -311,8 +312,10 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if g.get('name')or g.get('device_type')or g.get('backend'):
      t=True
      if _remember(g):k=True;break
+     sfx=clean[w.end():e[p+1].start()if p+1<len(e)else len(clean)]
+     if(_ADAPTER_FAIL_RX.search(sfx)or _POST_SELECT_LOSS_RX.search(sfx))and _remember({'name':'<post-selection-adapter-failure>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):k=True;break
    if k:break
-  a=list(_SELECTED_KV_HEAD_RX.finditer(clean))
+  a=[]if j_added else list(_SELECTED_KV_HEAD_RX.finditer(clean))
   if a and(not _ENUMERATION_PREFIX_RX.search(clean[:a[0].start()])):
    l=bool(_ADAPTER_FAIL_RX.search(clean[:a[0].start()]));i=False
    for f,y in enumerate(a):
@@ -330,9 +333,9 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if dup_kv[0]:rec={'name':f'<duplicate-kv-adapter-field-{f}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}
     elif not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{f}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
     if _remember(rec):i=True;break
-    if l and _remember({'name':f'<failed-or-fallback-selected-adapter-{f}>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):i=True;break
+    if(l or _ADAPTER_FAIL_RX.search(tail)or _POST_SELECT_LOSS_RX.search(tail))and _remember({'name':f'<failed-or-fallback-selected-adapter-{f}>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):i=True;break
    if i:break
-  if o>0 and((_POST_SELECT_LOSS_RX.search(clean)and not _REAL_ENUM_WORD_RX.search(clean))or((e or a)and _ADAPTER_FAIL_RX.search(clean)and not _ENUMERATION_PREFIX_RX.search(clean))):
+  if records and((_POST_SELECT_LOSS_RX.search(clean)and not _REAL_ENUM_WORD_RX.search(clean))or((e or a or j_added)and _ADAPTER_FAIL_RX.search(clean)and not _ENUMERATION_PREFIX_RX.search(clean))):
    if _remember({'name':'<post-selection-adapter-failure>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):break
  return records
 def extract_selected_adapter_records(raw_output:str)->List[Dict[str,str]]:return extract_selected_adapter_records_from_lines(raw_output.splitlines())

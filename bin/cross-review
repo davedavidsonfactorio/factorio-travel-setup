@@ -2084,6 +2084,7 @@ def write_marker(
     goal: str = "",
     series_id: str = "",
     r1_finding_ids: Optional[List[str]] = None,
+    consume_round1_receipt: bool = True,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2149,7 +2150,7 @@ def write_marker(
             kind != "code"
             or bool(common_dir and checkout_root and base_oid and target_commit_oid and base_oid != target_commit_oid and target_tree_oid)
         )
-        if int(round_num) >= 2 and valid_review and opposite_family_ok and not was_truncated:
+        if consume_round1_receipt and int(round_num) >= 2 and valid_review and opposite_family_ok and not was_truncated:
             rec_key2 = _prior_round_receipt_key(
                 kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name, visual_items=visual_items,
             )
@@ -2465,6 +2466,7 @@ def main(argv: List[str]) -> int:
                 goal=args.goal or "",
                 series_id=args.series or "",
                 r1_finding_ids=main_r1_fids,
+                consume_round1_receipt=bool(args.round >= 2 and r2_eligible),
             )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"

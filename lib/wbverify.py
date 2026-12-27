@@ -40,21 +40,53 @@ def resolve_tree_oid(repo:str,rev:str="HEAD",timeout:float=10.0)->Optional[str]:
   if r.returncode==0 and r.stdout.strip():return r.stdout.strip()
  except(OSError,subprocess.SubprocessError):pass
  return None
-def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0)->Optional[Dict[str,Tuple[str,str,str]]]:
- try:r=subprocess.run(['git','--no-replace-objects','-C',repo,'ls-tree','--full-tree','-rz',rev],capture_output=True,text=False,env=_no_replace_env(),timeout=timeout)
+def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0,deadline_mono:Optional[float]=None,manifests_out:Optional[List[Tuple[str,str,str,str,str,str]]]=None)->Optional[Dict[str,Tuple[str,str,str]]]:
+ cap=time.perf_counter()+max(0.001,timeout)
+ if deadline_mono is not None:cap=min(cap,deadline_mono)
+ if time.perf_counter()>=cap:return None
+ proc:Optional[subprocess.Popen]=None;tmr:Optional[threading.Timer]=None;to_f=[False]
+ try:
+  proc=subprocess.Popen(['git','--no-replace-objects','-C',repo,'ls-tree','--full-tree','-rz',rev],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=_no_replace_env());assert proc.stdout is not None
+  def _kl()->None:
+   to_f[0]=True
+   if proc is not None and proc.poll()is None:
+    try:proc.kill()
+    except OSError:pass
+  rem=cap-time.perf_counter()
+  if rem<=0.0:proc.kill();return None
+  tmr=threading.Timer(rem,_kl);tmr.daemon=True;tmr.start();a:Dict[str,Tuple[str,str,str]]={};buf=bytearray();n_rec=0;fd=proc.stdout.fileno()
+  while True:
+   if to_f[0]or time.perf_counter()>=cap:proc.kill();return None
+   chk=os.read(fd,65536)
+   if chk:buf.extend(chk)
+   st_i=0
+   while True:
+    nul_i=buf.find(b'\x00',st_i)
+    if nul_i<0:
+     if st_i>0:del buf[:st_i]
+     break
+    b=bytes(buf[st_i:nul_i]);st_i=nul_i+1;n_rec+=1
+    if(n_rec&63)==0 and(to_f[0]or time.perf_counter()>=cap):proc.kill();return None
+    if not b:continue
+    d=b.find(b'\t')
+    if d<=0:continue
+    try:e=b[:d].decode('ascii',errors='strict').split(' ');h=b[d+1:].decode('utf-8',errors='surrogateescape')
+    except UnicodeDecodeError:continue
+    if len(e)!=3:continue
+    i,j,k=e;a[h]=(i,j,k)
+    if manifests_out is not None:
+     bn=posixpath.basename(h);mk=is_manifest_filename(bn)
+     if mk is not None:manifests_out.append((h,bn,mk,i,j,k))
+   if not chk:break
+  proc.wait(timeout=max(0.01,cap-time.perf_counter()))
+  if to_f[0]or proc.returncode!=0 or buf:return None
+  return a
  except(OSError,subprocess.SubprocessError):return None
- if r.returncode!=0:return None
- a={};c=r.stdout or b''
- for b in c.split(b'\x00'):
-  if not b:continue
-  d=b.find(b'\t')
-  if d<=0:continue
-  f=b[:d];g=b[d+1:]
-  try:e=f.decode('ascii',errors='strict').split(' ');h=g.decode('utf-8',errors='surrogateescape')
-  except UnicodeDecodeError:continue
-  if len(e)!=3:continue
-  i,j,k=e;a[h]=(i,j,k)
- return a
+ finally:
+  if tmr is not None:tmr.cancel()
+  if proc is not None and proc.poll()is None:
+   try:proc.kill();proc.wait(timeout=1.0)
+   except(OSError,subprocess.SubprocessError):pass
 def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None)->Optional[Dict[str,str]]:
  b=list(dict.fromkeys(m for m in blob_oids if m))
  if not b:return{}
@@ -98,7 +130,7 @@ def _rem_timeout(default_cap,deadline_mono):
  if a<=0.0:return None
  return min(default_cap,a)
 MAX_MANIFEST_BLOB_BYTES=8*1024*1024;MAX_TOTAL_MANIFEST_BYTES=32*1024*1024
-def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob_bytes:int=MAX_MANIFEST_BLOB_BYTES,max_total_bytes:int=MAX_TOTAL_MANIFEST_BYTES,deadline_mono:Optional[float]=None)->Optional[Dict[str,bytes]]:
+def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob_bytes:int=MAX_MANIFEST_BLOB_BYTES,max_total_bytes:int=MAX_TOTAL_MANIFEST_BYTES,deadline_mono:Optional[float]=None,oversized_out:Optional[List[bool]]=None)->Optional[Dict[str,bytes]]:
  b=list(dict.fromkeys(n for n in blob_oids if n))
  if not b:return{}
  a=time.perf_counter()+max(0.001,timeout)
@@ -122,7 +154,9 @@ def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob
    f=m.decode("ascii",errors="replace").strip().split()
    if len(f)<3 or f[1]!="blob" or not f[2].isdigit():return None
    n=f[0];j=int(f[2])
-   if j>max_blob_bytes or(c+j)>max_total_bytes:proc.kill();return None
+   if j>max_blob_bytes or(c+j)>max_total_bytes:
+    if oversized_out is not None:oversized_out[0]=True
+    proc.kill();return None
    g:List[bytes]=[];o=j
    while o>0:
     if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
@@ -155,14 +189,15 @@ def _sha256_file(path):
     h.update(a)
   return h.hexdigest()
  except OSError:return None
-def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=False,check_disk_hashes:bool=False,timeout:float=20.0,deadline_mono:Optional[float]=None)->Dict[str,Any]:
+def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=False,check_disk_hashes:bool=False,timeout:float=20.0,deadline_mono:Optional[float]=None,max_manifest_blob_bytes:int=MAX_MANIFEST_BLOB_BYTES)->Dict[str,Any]:
  ab=_rem_timeout(min(10.0,timeout),deadline_mono)
  if ab is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':'','manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before resolving tree OID']}
  a2=resolve_tree_oid(repo,rev,timeout=ab)
  if not a2:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':'','manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'cannot resolve tree OID for {rev!r} in {repo}']}
  af=_rem_timeout(timeout,deadline_mono)
  if af is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before git ls-tree']}
- j=parse_ls_tree_rz(repo,a2,timeout=af)
+ raw_m:List[Tuple[str,str,str,str,str,str]]=[]
+ j=parse_ls_tree_rz(repo,a2,timeout=af,deadline_mono=deadline_mono,manifests_out=raw_m)
  if j is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git ls-tree --full-tree -rz {a2} failed in {repo}']}
  o=repo
  if check_disk_hashes:
@@ -170,10 +205,8 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
   if ac is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before resolving worktree toplevel']}
   o=resolve_worktree_toplevel(repo,timeout=ac)or repo
  a=[];l=0;n=0;t=0;k=0;d=[];b=[]
- for b0,(a0,(ax,an,a8))in enumerate(sorted(j.items())):
-  if deadline_mono is not None and(b0&63)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired while scanning tree entries']}
-  y=posixpath.basename(a0);v=is_manifest_filename(y)
-  if v is None:continue
+ for a0,y,v,ax,an,a8 in sorted(raw_m,key=lambda x:x[0]):
+  if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired while scanning tree entries']}
   l+=1
   if ax=='120000':a.append(f"manifest '{a0}' is a symlink (mode 120000); regular committed blob required");continue
   if ax=='160000' or an=='commit':a.append(f"manifest '{a0}' is a gitlink/submodule (mode {ax}); regular committed blob required");continue
@@ -183,8 +216,10 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
  if b:
   ag=_rem_timeout(min(15.0,timeout),deadline_mono)
   if ag is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before reading manifest blobs']}
-  _y=_read_blobs_batched(repo,b,timeout=ag,deadline_mono=deadline_mono)
-  if _y is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git cat-file --batch failed reading manifest blobs in {repo}']}
+  ov_f=[False];_y=_read_blobs_batched(repo,b,timeout=ag,max_blob_bytes=max_manifest_blob_bytes,deadline_mono=deadline_mono,oversized_out=ov_f)
+  if _y is None:
+   if ov_f[0]and max_manifest_blob_bytes<MAX_MANIFEST_BLOB_BYTES:return{'ok':False,'timed_out':False,'deferred_oversized':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['oversized manifest deferred to --deep']}
+   return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git cat-file --batch failed reading manifest blobs in {repo}']}
   f=_y
  pending_hash_checks=[]
  for a0,y,v,a8,a5 in d:
@@ -1827,7 +1862,7 @@ def _invoke_chained_hook_preserving_basename(ch,hook_cli_args,stdin_bytes,repo,e
  if d in('sh','dash','bash','zsh','ksh','ash'):return subprocess.run([*a,'-c',j,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  if d=='python' or d.startswith('python3'):
   f['WB_CHAINED_HOOK_LOGICAL']=e
-  m='def _wb():\n import multiprocessing.spawn as _mps,os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");lp=os.environ.pop("WB_CHAINED_HOOK_LOGICAL",p);_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_og=_mps.get_preparation_data\n def _gpd(n):\n  d=_og(n)\n  if d.get("init_main_from_path")==lp:d["init_main_from_path"]=rp\n  return d\n _mps.get_preparation_data=_gpd;_c=compile(open(rp,"rb").read(),lp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":lp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())'
+  m='def _wb():\n import sys as _s;_s.path[:]=[x for x in _s.path if x!=""];import os;p=os.environ.pop("WB_CHAINED_HOOK_PATH");lp=os.environ.pop("WB_CHAINED_HOOK_LOGICAL",p);_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));import multiprocessing.spawn as _mps;_og=_mps.get_preparation_data\n def _gpd(n):\n  d=_og(n)\n  if d.get("init_main_from_path")==lp:d["init_main_from_path"]=rp\n  return d\n _mps.get_preparation_data=_gpd;_c=compile(open(rp,"rb").read(),lp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":lp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())'
   return subprocess.run([*a,'-c',m,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  if d=='perl':n='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*a,'-e',n,e]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=f).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode

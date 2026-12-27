@@ -32,18 +32,26 @@ cross-review --kind code --goal "<what was asked>" --repo . --diff origin/main..
 cross-review --kind visual --goal "Check value range, silhouette clarity, and HUD occlusion" \
   --ref ~/vault/Plans/art/07-crossing.png --image /tmp/bay-slice.png
 
-# Round 2 after fixing accepted Blockers/Majors
-cross-review --kind code --goal "<...>" --repo . --diff origin/main...HEAD --round 2 --notes /tmp/review-r1.md
+# Round 2 after fixing accepted Blockers/Majors (must reuse the exact Round-1 --goal and --series-id if set)
+cross-review --kind code --goal "<exact same goal>" --repo . --diff origin/main...HEAD --round 2 --notes /tmp/review-r1.md
 
 # Force live quota recheck across cached cooldown pools
 cross-review --probe-quota --kind doc --goal "recheck pools" --file README.md
 ```
 
-## Handling findings
+## Handling findings & Round-2 adjudication notes
 
 Evaluate every finding on evidence:
 - **Accept**: verified real bug/gap -> fix it.
 - **Reject**: wrong assumption, out of scope, or conflicts with user instructions -> note why in one line.
-- **Question**: genuinely open user decision -> bring to the user.
+- **Question**: genuinely open user decision -> resolve with the user before running Round 2 (open `Question` dispositions are not accepted for `adjudicated_ok`).
+
+Round 1 annotates every Blocker/Major with a reviewer-qualified ID (`[codex:F1]`, `[opus:F1]`). For `--round 2 --notes <path>`, reuse the **identical `--goal`** (and `--series-id` if used) and adjudicate every Round-1 finding ID with a leading affirmative verb (`Fixed`, `Accepted`, `Rejected`, `Resolved`, or `Addressed`), e.g.:
+
+```markdown
+codex:F1: Fixed startup sys.path isolation before importing non-builtin modules.
+codex:F2: Rejected on documented single-user threat model (see W2 brief).
+opus:F1: Accepted and added regression test.
+```
 
 At most **2 rounds**. Report a 1-2 line summary before presenting the work.

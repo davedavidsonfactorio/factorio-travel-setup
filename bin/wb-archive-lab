@@ -54,7 +54,7 @@ def _open_rel_regular_from_root_fd(root_fd,rel_path,expected_id):
    try:os.close(c)
    except OSError:pass
 def _stream_scan_and_optional_copy(root_fd,rel_path,expected_id,stage_root_fd=None):
- h=hashlib.sha256();_g=0;_k=b'';a=None;b=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_a=bool(os.fstat(b).st_mode&73);_b=493 if _a else 420;c=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
+ h=hashlib.sha256();_g=0;_k=b'';a=None;b=_open_rel_regular_from_root_fd(root_fd,rel_path,expected_id);_raw_m=os.fstat(b).st_mode&0o777;_a=bool(_raw_m&73);_b=_raw_m|0o400;c=None;_p=[];_q=None;_l=rel_path.split('/');_c=_l[-1]
  try:
   if stage_root_fd is not None:
    _q=stage_root_fd
