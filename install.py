@@ -671,7 +671,8 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
    for sroot in(p['agents_skills'],p['claude_skills']):
     ldst=sroot/lsrc.name
     if ldst.is_symlink():
-     if str(ldst)not in prev_skills and os.path.realpath(ldst)!=os.path.realpath(lsrc):raise RuntimeError(f'refusing to overwrite external symlinked skill {ldst}')
+     l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
+     if l_err is not None:raise RuntimeError(f'refusing to overwrite external symlinked skill {ldst} ({l_err})')
     elif ldst.exists():
      l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
      if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill directory {ldst}')
@@ -1027,21 +1028,11 @@ def cmd_install(args, journal: dict | None = None) -> int:
             repo_installed.append(str(crepo))
         if not args.dry_run:
             prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
-            tracked_gh_paths = [home() / ".gitconfig", p["share"] / "git-hooks", p["share"] / "git-hooks-wrapped.json"]
-            wrap_cands: List[str] = list(wbverify.load_tracked_global_wrapped_dirs(p["share"]))
-            if isinstance(prev_gh_st, dict):
-                for wd_s in (prev_gh_st.get("wrapped_dirs") or []):
-                    if isinstance(wd_s, str) and wd_s and wd_s not in wrap_cands:
-                        wrap_cands.append(wd_s)
-                if prev_gh_st.get("mode") == "wrapped-existing" and isinstance(prev_gh_st.get("hooks_dir"), str) and prev_gh_st["hooks_dir"] not in wrap_cands:
-                    wrap_cands.append(prev_gh_st["hooks_dir"])
-            for wd_s in wrap_cands:
-                tracked_gh_paths.extend(wbverify.hook_inventory_paths_for_dir(Path(wd_s)))
-            for tp_gh in tracked_gh_paths:
-                _record_mutation_intent(tp_gh, _snapshot_single_path(tp_gh), force_fsync=True)
-            wbverify.uninstall_global_git_hooks(home(), p["share"], prev_gh_st)
-            for tp_gh in tracked_gh_paths:
-                _record_post_state(tp_gh)
+            wbverify.uninstall_global_git_hooks(
+                home(), p["share"], prev_gh_st,
+                on_mutated=_record_post_state,
+                on_before_mutate=_record_hook_before_mutate,
+            )
         git_hooks_state = {"mode": "repo-scoped", "repos": repo_installed}
     else:
         # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
@@ -1685,7 +1676,7 @@ def _restore_single_path(path:Path,snap:dict,post_snap:Optional[dict]=None,has_p
  if post_snap is not None and(not post_snap.get('partial_journal'))and(post_snap==snap):return
  e=snap['kind']
  if e=='dir' and f['kind'] =='dir':
-  if post_snap is not None and post_snap.get('kind') !='dir':print(f'WARN: preserving concurrent user directory replacement at {path} during rollback',file=sys.stderr);return
+  if post_snap is not None and post_snap.get('kind') !='dir' and not(post_snap.get('kind')=='absent' and not f.get('entries')):print(f'WARN: preserving concurrent user directory replacement at {path} during rollback',file=sys.stderr);return
   b=dict(post_snap['entries'])if post_snap and post_snap.get('kind') =='dir' else None;i=bool(post_snap and post_snap.get('partial_journal'));g=dict(snap['entries']);j=sorted(snap['entries'],key=lambda kv:1 if '.wb-chained' in kv[0]else 0)
   for a,h in j:
    if i and b is not None and(a not in b):continue

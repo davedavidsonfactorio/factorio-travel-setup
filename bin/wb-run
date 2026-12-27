@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """wb-run: quiet Cargo & verified Lavapipe/Vulkan Bevy runner (`cargo-test|clippy|bevy-lavapipe|bevy-vulkan`)."""
-from __future__ import annotations;from collections import deque;import glob;import json;import math;import os;import platform;import re;import shutil;import signal;import stat;import subprocess;import sys;import tempfile;import time;from typing import Dict,Iterable,List,Optional,Tuple;NL=chr(10);MAX_PRINT_LINES=140;_OWNED_LOG_NAME_RX=re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$");ANSI_RX=re.compile(r"\x1b\[[0-9;]*[A-Za-z]");CONFLICTING_GPU_ENV_KEYS=("VK_ICD_FILENAMES","VK_DRIVER_FILES","LIBGL_ALWAYS_SOFTWARE","MESA_LOADER_DRIVER_OVERRIDE","WGPU_ADAPTER_NAME","WGPU_BACKEND","WGPU_POWER_PREFERENCE",);SOFTWARE_TOKENS=("llvmpipe","lavapipe","softpipe","swiftshader","warppipe");LAVAPIPE_TOKENS=("llvmpipe","lavapipe");_ENUMERATION_PREFIX_RX=re.compile(r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core|fail\w*|error\w*|warn\w*|unable|cannot|could\s+not|fallback|falling\s+back|lost|panic\w*|unsupported|incompatible|discard\w*|ignor\w*|trying|attempt\w*)\b",re.IGNORECASE,);_POSITIVE_SELECTION_PREFIX_RX=re.compile(r"(?:\bbevy_render::renderer:\s*(?:(?:selected|using|initialized)\s+(?:adapter\s*)?)?$|\b(?:selected|using)[_ ]adapter\s*[:=]?\s*$)",re.IGNORECASE,);_ADAPTER_INFO_RX=re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}");_SELECTED_KV_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$",re.IGNORECASE);_SELECTED_KV_HEAD_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*",re.IGNORECASE);_CARGO_GREEN_NOISE_RX=re.compile(r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|" r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|" r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)");_DIAG_START_RX=re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)");_DIAG_CONT_RX=re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)");_TEST_SUMMARY_RX=re.compile(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored");_BEVY_KEEP_RX=re.compile(r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)",re.IGNORECASE,)
+from __future__ import annotations;from collections import deque;import glob;import json;import math;import os;import platform;import re;import shutil;import signal;import stat;import subprocess;import sys;import tempfile;import time;from typing import Dict,Iterable,List,Optional,Tuple;NL=chr(10);MAX_PRINT_LINES=140;_OWNED_LOG_NAME_RX=re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$");ANSI_RX=re.compile(r"\x1b\[[0-9;]*[A-Za-z]");CONFLICTING_GPU_ENV_KEYS=("VK_ICD_FILENAMES","VK_DRIVER_FILES","LIBGL_ALWAYS_SOFTWARE","MESA_LOADER_DRIVER_OVERRIDE","WGPU_ADAPTER_NAME","WGPU_BACKEND","WGPU_POWER_PREFERENCE",);SOFTWARE_TOKENS=("llvmpipe","lavapipe","softpipe","swiftshader","warppipe");LAVAPIPE_TOKENS=("llvmpipe","lavapipe");_ENUMERATION_PREFIX_RX=re.compile(r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core|trying|attempt\w*)\b",re.IGNORECASE,);_ADAPTER_FAIL_RX=re.compile(r"\b(?:fail\w*|error\w*|warn\w*|unable|cannot|could\s+not|fallback|falling\s+back|fell\s+back|lost|panic\w*|unsupported|incompatible|discard\w*|ignor\w*)\b",re.IGNORECASE,);_POSITIVE_SELECTION_PREFIX_RX=re.compile(r"(?:\bbevy_render::renderer:\s*(?:(?:selected|using|initialized)\s+(?:adapter\s*)?)?$|\b(?:selected|using)[_ ]adapter\s*[:=]?\s*$)",re.IGNORECASE,);_ADAPTER_INFO_RX=re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}");_SELECTED_KV_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$",re.IGNORECASE);_SELECTED_KV_HEAD_RX=re.compile(r"\bselected[_ ]adapter\s*[:=]\s*",re.IGNORECASE);_CARGO_GREEN_NOISE_RX=re.compile(r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|" r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|" r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)");_DIAG_START_RX=re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)");_DIAG_CONT_RX=re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)");_TEST_SUMMARY_RX=re.compile(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored");_BEVY_KEEP_RX=re.compile(r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)",re.IGNORECASE,)
 def _effective_nproc():
  if hasattr(os,'sched_getaffinity'):
   try:
@@ -219,7 +219,7 @@ def _iter_log_lines_for_adapter(log_source,window_chars=65536):
     _p=buf[:cut]
     if not _a:
      _n=ANSI_RX.sub('',_p)
-     if _POSITIVE_SELECTION_PREFIX_RX.search(_n)and(not _ENUMERATION_PREFIX_RX.search(_n)):_a=True
+     if _POSITIVE_SELECTION_PREFIX_RX.search(_n)and(not _ENUMERATION_PREFIX_RX.search(_n))and(not _ADAPTER_FAIL_RX.search(_n)):_a=True
     yield _p;_q=buf[cut:];buf='bevy_render::renderer: '+_q if _a else _q
 def filter_cargo_lines(lines:Iterable[str])->Tuple[List[str],Dict[str,int],List[str],int]:
  ordinary_lines=[];critical_lines=deque(maxlen=MAX_PRINT_LINES);kept_total=0;tail=deque(maxlen=40);totals={'suites':0,'passed':0,'failed':0,'ignored':0};in_diag=False;in_error_diag=False;in_failures=False
@@ -299,13 +299,13 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if any((tok in clean for tok in('selected_adapter','adapter_selected'))):
      if _remember({'name':f'<malformed-json-adapter-{len(records)}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}):break
      continue
-  all_ai=list(_ADAPTER_INFO_RX.finditer(clean))
+  all_ai=list(_ADAPTER_INFO_RX.finditer(clean));had_before=len(records)
   if all_ai:
-   first_prefix=clean[:all_ai[0].start()];capture_all_on_line=bool(_POSITIVE_SELECTION_PREFIX_RX.search(first_prefix)and(not _ENUMERATION_PREFIX_RX.search(first_prefix)));capturing=capture_all_on_line;hit_any=False;stop_now=False
+   first_prefix=clean[:all_ai[0].start()];capture_all_on_line=bool(_POSITIVE_SELECTION_PREFIX_RX.search(first_prefix)and(not _ENUMERATION_PREFIX_RX.search(first_prefix))and(not _ADAPTER_FAIL_RX.search(first_prefix)));capturing=capture_all_on_line;hit_any=False;stop_now=False
    for idx_ai,m_ai in enumerate(all_ai):
     if not capturing:
      seg_pre=first_prefix if idx_ai==0 else clean[all_ai[idx_ai-1].end():m_ai.start()]
-     if _POSITIVE_SELECTION_PREFIX_RX.search(seg_pre)and(not _ENUMERATION_PREFIX_RX.search(seg_pre)):capturing=True
+     if _POSITIVE_SELECTION_PREFIX_RX.search(seg_pre)and(not _ENUMERATION_PREFIX_RX.search(seg_pre))and(not _ADAPTER_FAIL_RX.search(seg_pre)):capturing=True
     if not capturing:continue
     parsed=_parse_adapter_struct_fields(m_ai.group(1))
     if parsed.get('name')or parsed.get('device_type')or parsed.get('backend'):
@@ -314,7 +314,7 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    if stop_now:break
   kv_heads=list(_SELECTED_KV_HEAD_RX.finditer(clean))
   if kv_heads and(not _ENUMERATION_PREFIX_RX.search(clean[:kv_heads[0].start()])):
-   stop_kv=False
+   kv_pre_fail=bool(_ADAPTER_FAIL_RX.search(clean[:kv_heads[0].start()]));stop_kv=False
    for idx_kv,mkv in enumerate(kv_heads):
     seg_end=kv_heads[idx_kv+1].start()if idx_kv+1<len(kv_heads)else len(clean);tail=clean[mkv.end():seg_end].lstrip();m_lead_ai=re.match('^AdapterInfo\\s*\\{[^}]*\\}\\s*',tail)
     if m_lead_ai:
@@ -330,7 +330,10 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if dup_kv[0]:rec={'name':f'<duplicate-kv-adapter-field-{idx_kv}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}
     elif not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{idx_kv}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
     if _remember(rec):stop_kv=True;break
+    if kv_pre_fail and _remember({'name':f'<failed-or-fallback-selected-adapter-{idx_kv}>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):stop_kv=True;break
    if stop_kv:break
+  if had_before>0 and(all_ai or kv_heads)and _ADAPTER_FAIL_RX.search(clean)and(not _ENUMERATION_PREFIX_RX.search(clean)):
+   if _remember({'name':'<post-selection-adapter-failure>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):break
  return records
 def extract_selected_adapter_records(raw_output:str)->List[Dict[str,str]]:return extract_selected_adapter_records_from_lines(raw_output.splitlines())
 def _is_software_record(rec):

@@ -713,6 +713,7 @@ def scan_png_compressed_chunks_secrets(data: bytes, label: str, max_decomp: int=
  if len(data) < 33:
   return f'refused malformed PNG file (< 33 bytes) in {label}'
  pos = 8
+ saw_iend = False
  while pos < len(data):
   if pos + 12 > len(data):
    return f'refused truncated PNG chunk in {label}'
@@ -730,6 +731,9 @@ def scan_png_compressed_chunks_secrets(data: bytes, label: str, max_decomp: int=
     out = dc.decompress(cb[nul + 2:], max_decomp + 1)
     if dc.unconsumed_tail or len(out) > max_decomp:
      return f'refused oversized compressed PNG {ctype!r} metadata in {label}'
+    out += dc.flush()
+    if not dc.eof or dc.unused_data or len(out) > max_decomp:
+     return f'refused truncated or trailing compressed PNG {ctype!r} metadata in {label}'
    except _zl.error:
     return f'refused corrupt compressed PNG {ctype!r} metadata in {label}'
    hit = scan_text_secrets(f"{label} ({ctype.decode('ascii', 'replace')})", out.decode('latin-1'))
@@ -754,6 +758,9 @@ def scan_png_compressed_chunks_secrets(data: bytes, label: str, max_decomp: int=
      rest = dc.decompress(rest, max_decomp + 1)
      if dc.unconsumed_tail or len(rest) > max_decomp:
       return f'refused oversized compressed PNG iTXt metadata in {label}'
+     rest += dc.flush()
+     if not dc.eof or dc.unused_data or len(rest) > max_decomp:
+      return f'refused truncated or trailing compressed PNG iTXt metadata in {label}'
     except _zl.error:
      return f'refused corrupt compressed PNG iTXt metadata in {label}'
    hit = scan_text_secrets(f'{label} (iTXt)', rest.decode('latin-1'))
@@ -761,5 +768,10 @@ def scan_png_compressed_chunks_secrets(data: bytes, label: str, max_decomp: int=
     return hit
   pos += 12 + clen
   if ctype == b'IEND':
+   if clen != 0 or pos != len(data):
+    return f'refused malformed or trailing bytes after PNG IEND in {label}'
+   saw_iend = True
    break
+ if not saw_iend:
+  return f'refused PNG missing IEND chunk in {label}'
  return None

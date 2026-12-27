@@ -1012,8 +1012,8 @@ def _readline_deadline(sel,fd,deadline_mono):
 
 def _clean_blob_cache_state()->Tuple[str,str,Set[str]]:
  import hashlib as _hl
- a=_hl.sha256(repr(SECRET_PATTERNS).encode('utf-8')).hexdigest()[:16]
- p=os.path.join(wbconf.state_dir('cross-review'),'clean-blobs-v1.json')
+ a=_hl.sha256(b'png-v2:'+repr(SECRET_PATTERNS).encode('utf-8')).hexdigest()[:16]
+ p=os.path.join(wbconf.state_dir('cross-review'),'clean-blobs-v2.json')
  try:
   doc=json.loads(open(p,encoding='utf-8').read())
   if isinstance(doc,dict)and doc.get('ver')==a and isinstance(doc.get('oids'),list):
@@ -1042,7 +1042,7 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
   raw_r=subprocess.run(['git','--no-replace-objects','-C',scan_root,'--no-pager','log','--no-color','--root','-m','--raw','-z','--no-abbrev','--no-renames','--ignore-submodules=none','--format=','--end-of-options',rev_spec],capture_output=True,env=nr_env,timeout=max(1.0,min(15.0,deadline_mono-time.monotonic())))
  except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f'commit history raw scan failed ({rev_spec}): {type(exc).__name__}')from exc
  if raw_r.returncode!=0:raise RuntimeError(f"commit history raw scan failed ({rev_spec}): {(raw_r.stderr or b'').decode('utf-8',errors='replace').strip()or f'exit {raw_r.returncode}'}")
- r_toks=raw_r.stdout.split(b'\x00');ri=0;raw_paths_batch:List[str] = []
+ r_toks=raw_r.stdout.split(b'\x00');ri=0;raw_paths_batch:List[str] = [];png_doids:Set[str]=set()
  while ri+1<len(r_toks):
   rmeta=r_toks[ri]
   if not rmeta.startswith(b':'):ri+=1;continue
@@ -1051,7 +1051,9 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
   rmparts=rmeta[1:].decode('ascii',errors='replace').split()
   if len(rmparts) >=5 and rmparts[1]in('100644','100755','120000'):
    rs_oid,rd_oid= (rmparts[2],rmparts[3])
-   if rd_oid and(not re.fullmatch('0+',rd_oid))and(rd_oid!=rs_oid)and(rd_oid not in seen_raw_doids):seen_raw_doids.add(rd_oid);raw_changed_doids.append(rd_oid)
+   if rd_oid and(not re.fullmatch('0+',rd_oid))and(rd_oid!=rs_oid):
+    if rpath_b.lower().endswith(b'.png'):png_doids.add(rd_oid)
+    if rd_oid not in seen_raw_doids:seen_raw_doids.add(rd_oid);raw_changed_doids.append(rd_oid)
  if raw_paths_batch:
   rp_err=check_secrets(f'reachable commit paths ({rev_spec})','\n'.join(raw_paths_batch))
   if rp_err:return rp_err
@@ -1099,7 +1101,9 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
      if m_idx:cand_s=m_idx.group(1).decode('ascii');cand_d=m_idx.group(2).decode('ascii');cur_soid='' if re.fullmatch('0+',cand_s)else cand_s;cur_doid='' if re.fullmatch('0+',cand_d)else cand_d
     elif not in_hunk and ln_b.startswith(b'Binary files ')and ln_b.endswith(b' differ'):
      if cur_doid and cur_doid not in seen_bin_doids:seen_bin_doids.add(cur_doid);binary_doids.append(cur_doid)
-    elif in_hunk and ln_b.startswith(b'+'):added_batch.append(ln_b[1:]);added_batch_bytes+=len(ln_b)
+    elif in_hunk and ln_b.startswith(b'+'):
+     if cur_doid and ln_b.startswith(b'+\x89PNG\r\n'):png_doids.add(cur_doid)
+     added_batch.append(ln_b[1:]);added_batch_bytes+=len(ln_b)
     if added_batch_bytes>=262144:
      f_err=_flush_added_batch()
      if f_err:return f_err
@@ -1126,7 +1130,7 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
    log_err_tf.close()
   except OSError:pass
  for rd_cand in raw_changed_doids:
-  if rd_cand not in hunk_scanned_doids and rd_cand not in seen_bin_doids:seen_bin_doids.add(rd_cand);binary_doids.append(rd_cand)
+  if(rd_cand in png_doids or rd_cand not in hunk_scanned_doids)and rd_cand not in seen_bin_doids:seen_bin_doids.add(rd_cand);binary_doids.append(rd_cand)
  cache_p,cache_ver,clean_cached=_clean_blob_cache_state()
  binary_doids=[oid for oid in binary_doids if oid not in clean_cached]
  if not binary_doids:return None
@@ -1163,12 +1167,21 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
   for expected_oid in binary_doids:
    _write_all_deadline((expected_oid+'\n').encode('ascii'));hdr=_pull_header_line().strip();hparts=hdr.split()
    if len(hparts) <3 or hparts[1] !='blob' or(not hparts[2].isdigit()):raise RuntimeError(f'git cat-file --batch missing blob {expected_oid}: {hdr!r}')
-   bsize=int(hparts[2]);rem_b=bsize;carry=b''
+   bsize=int(hparts[2]);rem_b=bsize;carry=b'';png_buf:Optional[List[bytes]]=[]if bsize<=32*1024*1024 else None;is_png_b=False;chk_png=False
    while rem_b>0:
-    step_n=min(262144,rem_b);data=_pull_bytes(step_n);rem_b-=len(data);window=carry+data;b_err,carry=wbconf.scan_stream_window_secrets(f'reachable commit blob {expected_oid[:12]} ({rev_spec})',window)
+    step_n=min(262144,rem_b);data=_pull_bytes(step_n);rem_b-=len(data)
+    if not chk_png:
+     chk_png=True;is_png_b=data.startswith(b'\x89PNG\r\n\x1a\n')
+     if not is_png_b:png_buf=None
+    if png_buf is not None:png_buf.append(data)
+    window=carry+data;b_err,carry=wbconf.scan_stream_window_secrets(f'reachable commit blob {expected_oid[:12]} ({rev_spec})',window)
     if b_err:return b_err
    trailing_nl=_pull_bytes(1)
    if trailing_nl!=b'\n':raise RuntimeError(f'git cat-file --batch framing error on {expected_oid}')
+   if is_png_b:
+    if png_buf is None:return f'refused oversized PNG blob {expected_oid[:12]} (> 32 MiB) in commit history ({rev_spec}); cannot verify compressed metadata chunks'
+    p_err=wbconf.scan_png_compressed_chunks_secrets(b''.join(png_buf),f'reachable commit PNG blob {expected_oid[:12]} ({rev_spec})')
+    if p_err:return p_err
    newly_clean.append(expected_oid)
   sel_w.close();sel_w=None;proc.stdin.close();proc.stdin=None;rem_wait=max(0.5,deadline_mono-time.monotonic());rc_cf=proc.wait(timeout=rem_wait)
   if rc_cf!=0:cf_err_tf.seek(0);err_cf=cf_err_tf.read(4096).decode('utf-8',errors='replace').strip();raise RuntimeError(f'git cat-file --batch exited {rc_cf}: {err_cf}')
@@ -1989,17 +2002,71 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='',
 
 
 _DISPOSITION_RX = re.compile(r'\b(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\b', re.IGNORECASE)
+_R1_SEV_HEAD_RX = re.compile(
+ r'^\s*(?:#{1,6}\s*[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
+ r'[*_]{2}(?:blockers?|majors?)[*_]{2}\s*:?\s*(.*)|'
+ r'(?:blockers?|majors?)\s*:?\s*)$',
+ re.IGNORECASE,
+)
+_R1_INLINE_SEV_RX = re.compile(
+ r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\*\*|__|`)*\[?(?:blockers?|majors?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$',
+ re.IGNORECASE,
+)
+_R1_BULLET_RX = re.compile(r'^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$')
+_NOTES_FID_RX = re.compile(r'(?im)(?:^|[\n;])\s*(?:[-*+]|\d+[.)])?\s*\*{0,2}\[?(F[1-9]\d*)\]?\*{0,2}(?:\s*[:\-—.)]|\s+)')
 
-def _extract_r1_major_blocker_count(review_text: str) -> int:
- in_sev = False; cnt = 0
+def _extract_r1_finding_ids(review_text: str) -> List[str]:
+ in_sev = False; sec_items: List[str] = []; cur_prose: List[str] = []; total = 0
+ def _flush_sec():
+  nonlocal total
+  if cur_prose:
+   joined = ' '.join(cur_prose).strip(); cur_prose.clear()
+   if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
+  total += len(sec_items); sec_items.clear()
  for raw_ln in (review_text or '').splitlines():
   s = raw_ln.strip()
-  if not s: continue
-  if re.match(r'^#{1,4}\s*(?:blocker|major)s?\b', s, re.IGNORECASE): in_sev = True; continue
-  if re.match(r'^#{1,4}\s*(?:minor|nit|note|reviewer|verdict)\b', s, re.IGNORECASE): in_sev = False; continue
-  if re.match(r'^(?:[-*]|\d+\.)\s+\*{0,2}(?:blocker|major)\b', s, re.IGNORECASE): cnt += 1; continue
-  if in_sev and re.match(r'^(?:[-*]|\d+\.)\s+\S', s) and not re.match(r'^(?:[-*]|\d+\.)\s*none\b', s, re.IGNORECASE): cnt += 1
- return cnt
+  mh = _R1_SEV_HEAD_RX.match(raw_ln)
+  if mh:
+   if in_sev: _flush_sec()
+   in_sev = True
+   inl = (mh.group(1) or mh.group(2) or '').strip()
+   if inl and not _NONE_TEXT_RX.match(inl): sec_items.append(inl)
+   continue
+  if not in_sev:
+   mi = _R1_INLINE_SEV_RX.match(raw_ln)
+   if mi and not _NONE_TEXT_RX.match(mi.group(1)): total += 1
+   continue
+  if not s:
+   if cur_prose:
+    joined = ' '.join(cur_prose).strip(); cur_prose.clear()
+    if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
+   continue
+  if _OTHER_HEADING_RX.match(raw_ln) or _NON_BLOCKER_HEADING_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln) or VERDICT_OK_RX.match(s) or s.lower().startswith('verdict:'):
+   _flush_sec(); in_sev = False
+   mi2 = _R1_INLINE_SEV_RX.match(raw_ln)
+   if mi2 and not _NONE_TEXT_RX.match(mi2.group(1)): total += 1
+   continue
+  mb = _R1_BULLET_RX.match(raw_ln)
+  if mb:
+   if cur_prose:
+    joined = ' '.join(cur_prose).strip(); cur_prose.clear()
+    if joined and not _NONE_TEXT_RX.match(joined): sec_items.append(joined)
+   indent = len(mb.group(1).expandtabs(2)); btxt = mb.group(2).strip()
+   if indent >= 2 and sec_items: continue
+   if btxt and not _NONE_TEXT_RX.match(btxt): sec_items.append(btxt)
+   continue
+  if not sec_items: cur_prose.append(s)
+ if in_sev: _flush_sec()
+ return [f'F{i}' for i in range(1, total + 1)]
+
+def _notes_adjudicate_findings(notes_txt: str, finding_ids: List[str]) -> bool:
+ if not finding_ids: return bool(_DISPOSITION_RX.search(notes_txt))
+ matches = list(_NOTES_FID_RX.finditer(notes_txt)); per_id: Dict[str, bool] = {}
+ for ix, m_f in enumerate(matches):
+  fid = m_f.group(1).upper(); end_p = matches[ix + 1].start() if ix + 1 < len(matches) else len(notes_txt)
+  body = notes_txt[m_f.end():end_p]
+  if _DISPOSITION_RX.search(body): per_id[fid] = True
+ return all(per_id.get(req_f.upper(), False) for req_f in finding_ids)
 
 def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None,goal='',series_id=''):
  if was_truncated or not notes_path:return False
@@ -2011,8 +2078,7 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
    notes_txt=l.read(65536)
    if not notes_txt.strip():return False
  except OSError:return False
- disp_hits=len(_DISPOSITION_RX.findall(notes_txt))
- if disp_hits<1:return False
+ if not _DISPOSITION_RX.search(notes_txt):return False
  m=now if now is not None else time.time()
  try:n=wbconf.state_dir('cross-review')
  except OSError:return False
@@ -2025,8 +2091,11 @@ def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_min
  if doc.get('round')!=1 or doc.get('opposite_family_ok')is not True or doc.get('valid_review')is not True or(doc.get('kind')!=kind)or(doc.get('was_truncated')is True):return False
  rec_ser=str(doc.get('series_id')or '');req_ser=str(series_id or '')
  if(rec_ser or req_ser)and rec_ser!=req_ser:return False
- req_disp=int(doc.get('finding_count')or 0)
- if req_disp>1 and disp_hits<req_disp:return False
+ rec_goal_top=str(doc.get('goal')or '').strip();req_goal_top=str(goal or '').strip()
+ if(rec_goal_top or req_goal_top)and rec_goal_top!=req_goal_top:return False
+ raw_fids=doc.get('finding_ids')
+ req_fids=[str(x)for x in raw_fids if isinstance(x,str)]if isinstance(raw_fids,list)else[f'F{i}'for i in range(1,int(doc.get('finding_count')or 0)+1)]
+ if not _notes_adjudicate_findings(notes_txt,req_fids):return False
  try:q=float(doc.get('ts')or 0.0)
  except(TypeError,ValueError):return False
  if not 0.0<=m-q<=max(60.0,float(ttl_minutes)*60.0):return False
@@ -2158,8 +2227,9 @@ def write_marker(
         "visual_attachments": _norm_visual_items(visual_items),
         "goal": str(goal or "").strip(),
         "series_id": str(series_id or "").strip(),
-        "finding_count": _extract_r1_major_blocker_count(review_text) if int(round_num) == 1 else 0,
+        "finding_ids": _extract_r1_finding_ids(review_text) if int(round_num) == 1 else [],
     }
+    payload["finding_count"] = len(payload["finding_ids"])
     try:
         state = wbconf.state_dir("cross-review")
         for name in sorted(names):
