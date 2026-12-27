@@ -24,30 +24,30 @@ def _atomic_write_md(dst,content):
  finally:
   if os.path.lexists(tmp):tmp.unlink(missing_ok=True)
 def cmd_add(args:argparse.Namespace)->int:
- cfg=wbconf.load()
- try:_a=Path(wbconf.validate_private_memory_dir(wbconf.memory_dir(cfg),cfg))
+ l=wbconf.load()
+ try:_a=Path(wbconf.validate_private_memory_dir(wbconf.memory_dir(l),l))
  except ValueError as exc:print(f"wb-memory add: {exc}",file=sys.stderr);return 2
- cwd=os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
- if args.is_global:scope="global";project_id=""
+ m=os.path.abspath(os.path.expanduser(args.cwd or os.getcwd()))
+ if args.is_global:g="global";a=""
  else:
-  scope="project";project_id=wbmemory.canonical_project_id(cwd)
-  if not project_id:print(f"wb-memory add: {cwd} is not inside a recognized Git repository; " "cd into a project repo/worktree or pass --global explicitly.",file=sys.stderr,);return 2
- title=args.title.strip()
- if not title:print("wb-memory add: title cannot be empty",file=sys.stderr);return 2
- tags=",".join(t.strip()for t in(args.tags or "").split(",")if t.strip());body=args.body
- if body is None and not sys.stdin.isatty():
+  g="project";a=wbmemory.canonical_project_id(m)
+  if not a:print(f"wb-memory add: {m} is not inside a recognized Git repository; " "cd into a project repo/worktree or pass --global explicitly.",file=sys.stderr,);return 2
+ d=args.title.strip()
+ if not d:print("wb-memory add: title cannot be empty",file=sys.stderr);return 2
+ j=",".join(t.strip()for t in(args.tags or "").split(",")if t.strip());c=args.body
+ if c is None and not sys.stdin.isatty():
   _d=sys.stdin.read().strip()
-  if _d:body=_d
- if not body:body=args.description or title
+  if _d:c=_d
+ if not c:c=args.description or d
  _e=(args.description or "").strip()
- if not _e:_e=f"Tags: {tags}" if tags else body.splitlines()[0][:120]
- _c=datetime.date.today().isoformat();prefix=args.type if args.type in wbmemory.TYPE_PREFIXES else "feedback";proj_prefix=(project_id.split("-")[0]+"_")if project_id else "global_";base_stem=f"{prefix}_{proj_prefix}{_slugify(title)}";_b=_build_memory_markdown(name=title,description=_e,mem_type=prefix,scope=scope,project_id=project_id,tags=tags,triggers=(args.triggers or "").strip(),verified_date=_c,body=body,);sec_err=wbconf.scan_text_secrets("memory note",_b)
- if sec_err:print(f"wb-memory add: {sec_err}",file=sys.stderr);return 3
+ if not _e:_e=f"Tags: {j}" if j else c.splitlines()[0][:120]
+ _c=datetime.date.today().isoformat();h=args.type if args.type in wbmemory.TYPE_PREFIXES else "feedback";e=(a.split("-")[0]+"_")if a else "global_";b=f"{h}_{e}{_slugify(d)}";_b=_build_memory_markdown(name=d,description=_e,mem_type=h,scope=g,project_id=a,tags=j,triggers=(args.triggers or "").strip(),verified_date=_c,body=c,);f=wbconf.scan_text_secrets("memory note",_b)
+ if f:print(f"wb-memory add: {f}",file=sys.stderr);return 3
  with wbmemory.hold_memory_lock(_a):
-  dst=_a/f"{base_stem}.md";suffix=2
-  while dst.exists():dst=_a/f"{base_stem}_{suffix}.md";suffix+=1
-  _atomic_write_md(dst,_b);wbmemory.sync_memory_index_unlocked(str(_a))
- print(f"wb-memory: saved {dst} (scope={scope}{', project='+project_id if project_id else ''})");return 0
+  k=_a/f"{b}.md";i=2
+  while k.exists():k=_a/f"{b}_{i}.md";i+=1
+  _atomic_write_md(k,_b);wbmemory.sync_memory_index_unlocked(str(_a))
+ print(f"wb-memory: saved {k} (scope={g}{', project='+a if a else ''})");return 0
 def cmd_list(args:argparse.Namespace)->int:
  c=wbconf.load();b=wbconf.memory_dir(c);_a=wbmemory.load_memories(b)
  if args.all:_b=_a
@@ -63,15 +63,15 @@ def _find_existing_paths_matching_claude_slug(slug:str)->List[Path]:
  def _walk(cur_dir:str,pos:int)->None:
   try:
    with os.scandir(cur_dir)as it:
-    for entry in it:
-     name=entry.name;elen=len(name);end=pos+1+elen
-     if end>n:continue
-     if _claude_slug_for_path(name)!=slug[pos+1:end]:continue
-     full_s=os.path.join(cur_dir,name)if cur_dir!=os.sep else(os.sep+name)
-     if end==n:found.append(Path(full_s))
-     elif slug[end]=="-":
+    for c in it:
+     a=c.name;e=len(a);d=pos+1+e
+     if d>n:continue
+     if _claude_slug_for_path(a)!=slug[pos+1:d]:continue
+     b=os.path.join(cur_dir,a)if cur_dir!=os.sep else(os.sep+a)
+     if d==n:found.append(Path(b))
+     elif slug[d]=="-":
       try:
-       if entry.is_dir(follow_symlinks=True):_walk(full_s,end)
+       if c.is_dir(follow_symlinks=True):_walk(b,d)
       except OSError:continue
   except OSError:return
  _walk(os.sep,0);return found
@@ -79,48 +79,48 @@ def _extract_claude_transcript_cwds(slug_dir:Path)->Tuple[List[str],Optional[str
  cwds:List[str]=[];seen=set()
  def _add_path(val:object)->None:
   if isinstance(val,str)and val and val not in seen:seen.add(val);cwds.append(val)
- try:entries=sorted(os.scandir(slug_dir),key=lambda e:e.name)
+ try:d=sorted(os.scandir(slug_dir),key=lambda e:e.name)
  except OSError as exc:return[],f"cannot enumerate {slug_dir.name}: {exc}"
  def _open_regular_text_nonblock(path_s:str):
-  flags=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0);fd=os.open(path_s,flags)
+  a=os.O_RDONLY|getattr(os,"O_NOFOLLOW",0)|getattr(os,"O_NONBLOCK",0);fd=os.open(path_s,a)
   try:
    st=os.fstat(fd)
    if not stat.S_ISREG(st.st_mode):raise OSError(f"not a regular file: {path_s}")
    return os.fdopen(fd,"r",encoding="utf-8",errors="replace")
   except BaseException:os.close(fd);raise
- for entry in entries:
-  nm=entry.name
+ for b in d:
+  nm=b.name
   if nm=="sessions-index.json":
-   if entry.is_symlink():return[],f"refused symlinked sessions-index.json in {slug_dir.name}"
+   if b.is_symlink():return[],f"refused symlinked sessions-index.json in {slug_dir.name}"
    try:
-    if not entry.is_file(follow_symlinks=False):return[],f"non-regular sessions-index.json in {slug_dir.name}"
-    with _open_regular_text_nonblock(entry.path)as idx_f:idx_doc=json.loads(idx_f.read())
+    if not b.is_file(follow_symlinks=False):return[],f"non-regular sessions-index.json in {slug_dir.name}"
+    with _open_regular_text_nonblock(b.path)as i:a=json.loads(i.read())
    except(OSError,ValueError)as exc:return[],f"unreadable or invalid sessions-index.json in {slug_dir.name}: {type(exc).__name__}"
-   if not isinstance(idx_doc,dict):return[],f"invalid sessions-index.json root type in {slug_dir.name}"
+   if not isinstance(a,dict):return[],f"invalid sessions-index.json root type in {slug_dir.name}"
    for k in("originalPath","projectPath","cwd"):
-    if k in idx_doc and idx_doc[k]is not None and not isinstance(idx_doc[k],str):return[],f"invalid {k} field in sessions-index.json ({slug_dir.name})"
-    _add_path(idx_doc.get(k))
-   if "entries" in idx_doc and idx_doc["entries"]is not None:
-    if not isinstance(idx_doc["entries"],list):return[],f"invalid entries list in sessions-index.json ({slug_dir.name})"
-    for ent in idx_doc["entries"]:
-     if not isinstance(ent,dict):return[],f"invalid entry object in sessions-index.json ({slug_dir.name})"
+    if k in a and a[k]is not None and not isinstance(a[k],str):return[],f"invalid {k} field in sessions-index.json ({slug_dir.name})"
+    _add_path(a.get(k))
+   if "entries" in a and a["entries"]is not None:
+    if not isinstance(a["entries"],list):return[],f"invalid entries list in sessions-index.json ({slug_dir.name})"
+    for g in a["entries"]:
+     if not isinstance(g,dict):return[],f"invalid entry object in sessions-index.json ({slug_dir.name})"
      for k in("originalPath","projectPath","cwd"):
-      if k in ent and ent[k]is not None and not isinstance(ent[k],str):return[],f"invalid {k} field in sessions-index.json ({slug_dir.name})"
-      _add_path(ent.get(k))
+      if k in g and g[k]is not None and not isinstance(g[k],str):return[],f"invalid {k} field in sessions-index.json ({slug_dir.name})"
+      _add_path(g.get(k))
   elif nm.endswith(".jsonl"):
-   if entry.is_symlink():return[],f"refused symlinked transcript {nm} in {slug_dir.name}"
+   if b.is_symlink():return[],f"refused symlinked transcript {nm} in {slug_dir.name}"
    try:
-    if not entry.is_file(follow_symlinks=False):return[],f"non-regular transcript {nm} in {slug_dir.name}"
-    with _open_regular_text_nonblock(entry.path)as f:
-     for lineno,ln in enumerate(f,1):
+    if not b.is_file(follow_symlinks=False):return[],f"non-regular transcript {nm} in {slug_dir.name}"
+    with _open_regular_text_nonblock(b.path)as f:
+     for c,ln in enumerate(f,1):
       s=ln.strip()
       if not s:continue
-      try:obj=json.loads(s)
-      except ValueError:return[],f"malformed JSONL record at {nm}:{lineno} in {slug_dir.name}"
-      if not isinstance(obj,dict):return[],f"non-object JSONL record at {nm}:{lineno} in {slug_dir.name}"
+      try:h=json.loads(s)
+      except ValueError:return[],f"malformed JSONL record at {nm}:{c} in {slug_dir.name}"
+      if not isinstance(h,dict):return[],f"non-object JSONL record at {nm}:{c} in {slug_dir.name}"
       for k in("cwd","projectPath","originalPath"):
-       if k in obj and obj[k]is not None and not isinstance(obj[k],str):return[],f"invalid {k} field at {nm}:{lineno} in {slug_dir.name}"
-       _add_path(obj.get(k))
+       if k in h and h[k]is not None and not isinstance(h[k],str):return[],f"invalid {k} field at {nm}:{c} in {slug_dir.name}"
+       _add_path(h.get(k))
    except OSError as exc:return[],f"unreadable transcript {nm} in {slug_dir.name}: {type(exc).__name__}"
  return cwds,None
 def _is_repo_or_worktree_root(sub):
@@ -144,103 +144,103 @@ def _discover_allowed_code_dir_slugs(code_dir):
   else:c[_b]=[g for g,h in f]
  return(d,c)
 def cmd_import(args:argparse.Namespace)->int:
- cfg=wbconf.load()
- try:mem_dir=Path(wbconf.validate_private_memory_dir(wbconf.memory_dir(cfg),cfg))
+ a5=wbconf.load()
+ try:h=Path(wbconf.validate_private_memory_dir(wbconf.memory_dir(a5),a5))
  except ValueError as exc:print(f"wb-memory import: {exc}",file=sys.stderr);return 2
- code_dir=Path(os.path.expanduser(args.code_dir or cfg.get("code_dir")or "~/code"));claude_projects=Path(os.path.expanduser(args.claude_dir or "~/.claude/projects"))
- if not claude_projects.is_dir():print(f"wb-memory import: no legacy Claude projects directory at {claude_projects}");return 0
- _a,ambiguous_slugs=_discover_allowed_code_dir_slugs(code_dir)
- for slug in list(_a.keys()):
-  proj_name,proj_id=_a[slug];_k=_find_existing_paths_matching_claude_slug(slug);outside_hits:List[str]=[]
+ d=Path(os.path.expanduser(args.code_dir or a5.get("code_dir")or "~/code"));k=Path(os.path.expanduser(args.claude_dir or "~/.claude/projects"))
+ if not k.is_dir():print(f"wb-memory import: no legacy Claude projects directory at {k}");return 0
+ _a,g=_discover_allowed_code_dir_slugs(d)
+ for f in list(_a.keys()):
+  a,proj_id=_a[f];_k=_find_existing_paths_matching_claude_slug(f);m:List[str]=[]
   for mp in _k:
    _x=wbmemory.canonical_project_id(mp)if _is_repo_or_worktree_root(mp)else ""
    if _x==proj_id:continue
    try:
-    if mp.resolve()==(code_dir/proj_name).resolve():continue
+    if mp.resolve()==(d/a).resolve():continue
    except OSError:pass
-   outside_hits.append(str(mp))
-  if outside_hits:del _a[slug];ambiguous_slugs[slug]=[str(code_dir/proj_name)]+outside_hits
- explicit_maps:Dict[str,Tuple[str,str,Path]]={}
- for raw_m in getattr(args,"slug_maps",None)or[]:
-  if "=" not in raw_m:print(f"wb-memory import: invalid --map {raw_m!r} (expected <slug>=<repo-path>)",file=sys.stderr);return 2
-  _v,_s=raw_m.split("=",1);_m=_s.strip()
-  if _m.lower()=="global":explicit_maps[_v.strip()]=("global","",code_dir.resolve()if code_dir.exists()else code_dir);continue
-  mp_obj=Path(os.path.abspath(os.path.expanduser(_m)))
-  if not _is_repo_or_worktree_root(mp_obj):print(f"wb-memory import: --map target {mp_obj} is not a recognized Git repository (or 'global')",file=sys.stderr);return 2
-  _w=wbmemory.canonical_project_id(mp_obj)
-  if not _w:print(f"wb-memory import: cannot resolve canonical project id for {mp_obj}",file=sys.stderr);return 2
-  explicit_maps[_v.strip()]=(mp_obj.name,_w,mp_obj.resolve())
+   m.append(str(mp))
+  if m:del _a[f];g[f]=[str(d/a)]+m
+ j:Dict[str,Tuple[str,str,Path]]={}
+ for a0 in getattr(args,"slug_maps",None)or[]:
+  if "=" not in a0:print(f"wb-memory import: invalid --map {a0!r} (expected <slug>=<repo-path>)",file=sys.stderr);return 2
+  _v,_s=a0.split("=",1);_m=_s.strip()
+  if _m.lower()=="global":j[_v.strip()]=("global","",d.resolve()if d.exists()else d);continue
+  r=Path(os.path.abspath(os.path.expanduser(_m)))
+  if not _is_repo_or_worktree_root(r):print(f"wb-memory import: --map target {r} is not a recognized Git repository (or 'global')",file=sys.stderr);return 2
+  _w=wbmemory.canonical_project_id(r)
+  if not _w:print(f"wb-memory import: cannot resolve canonical project id for {r}",file=sys.stderr);return 2
+  j[_v.strip()]=(r.name,_w,r.resolve())
  _h=set()
- if code_dir.is_dir()and not code_dir.is_symlink():
-  _n=code_dir.resolve()
-  for rslug in{_claude_slug_for_path(Path(os.path.abspath(code_dir))),_claude_slug_for_path(_n),}:
-   root_hits:List[str]=[]
-   for rmp in _find_existing_paths_matching_claude_slug(rslug):
+ if d.is_dir()and not d.is_symlink():
+  _n=d.resolve()
+  for u in{_claude_slug_for_path(Path(os.path.abspath(d))),_claude_slug_for_path(_n),}:
+   s:List[str]=[]
+   for a7 in _find_existing_paths_matching_claude_slug(u):
     try:
-     if rmp.resolve()==_n:continue
+     if a7.resolve()==_n:continue
     except OSError:pass
-    root_hits.append(str(rmp))
-   if root_hits:ambiguous_slugs[rslug]=[str(code_dir)]+root_hits
-   else:_h.add(rslug)
- _q=wbmemory.hold_memory_lock(mem_dir)if args.apply else nullcontext()
+    s.append(str(a7))
+   if s:g[u]=[str(d)]+s
+   else:_h.add(u)
+ _q=wbmemory.hold_memory_lock(h)if args.apply else nullcontext()
  with _q:
   existing_files:Dict[str,str]={}
-  if mem_dir.is_dir():
-   for p in sorted(mem_dir.glob("*.md")):
+  if h.is_dir():
+   for p in sorted(h.glob("*.md")):
     if p.name!="MEMORY.md" and p.is_file()and not p.is_symlink():existing_files[p.name]=p.read_text(encoding="utf-8",errors="replace")
-  _f=set(existing_files.keys());plan:List[Tuple[str,Path,Path,str,str]]=[];skipped_unmatched=0;legacy_root_hint_slugs:List[str]=[];ambiguous_warnings:List[str]=[]
-  for _b in sorted(claude_projects.iterdir()):
+  _f=set(existing_files.keys());y:List[Tuple[str,Path,Path,str,str]]=[];l=0;i:List[str]=[];b:List[str]=[]
+  for _b in sorted(k.iterdir()):
    if _b.is_symlink()or not _b.is_dir():continue
-   slug=_b.name;_c=False
-   if slug in explicit_maps:proj_name,proj_id,_y=explicit_maps[slug];_c=(proj_id=="");_g="global" if _c else "project"
-   elif slug in ambiguous_slugs:
-    if(_b/"memory").is_dir():ambiguous_warnings.append(f"skipped ambiguous legacy slug '{slug}' (collides across: {', '.join(ambiguous_slugs[slug])}; pass --map {slug}=<repo-dir> to import)")
+   f=_b.name;_c=False
+   if f in j:a,proj_id,_y=j[f];_c=(proj_id=="");_g="global" if _c else "project"
+   elif f in g:
+    if(_b/"memory").is_dir():b.append(f"skipped ambiguous legacy slug '{f}' (collides across: {', '.join(g[f])}; pass --map {f}=<repo-dir> to import)")
     continue
-   elif slug in _a:
-    proj_name,proj_id=_a[slug];rec_cwds,_o=_extract_claude_transcript_cwds(_b);expected_real=(code_dir/proj_name).resolve()
+   elif f in _a:
+    a,proj_id=_a[f];rec_cwds,_o=_extract_claude_transcript_cwds(_b);o=(d/a).resolve()
     if _o or not rec_cwds:
-     if(_b/"memory").is_dir():detail_p=_o or "no transcript/index cwd provenance";ambiguous_warnings.append(f"skipped unverified legacy slug '{slug}' ({detail_p}; pass --map {slug}={expected_real} to import)")
+     if(_b/"memory").is_dir():a1=_o or "no transcript/index cwd provenance";b.append(f"skipped unverified legacy slug '{f}' ({a1}; pass --map {f}={o} to import)")
      continue
-    mismatched_cwds=[c for c in rec_cwds if not os.path.isabs(c)or not os.path.isdir(c)or wbmemory.canonical_project_id(c)!=proj_id]
-    if mismatched_cwds:ambiguous_warnings.append(f"skipped ambiguous legacy slug '{slug}' (provenance cwd {mismatched_cwds[0]!r} does not belong to {expected_real}; pass --map {slug}=<repo-dir>)");continue
+    n=[c for c in rec_cwds if not os.path.isabs(c)or not os.path.isdir(c)or wbmemory.canonical_project_id(c)!=proj_id]
+    if n:b.append(f"skipped ambiguous legacy slug '{f}' (provenance cwd {n[0]!r} does not belong to {o}; pass --map {f}=<repo-dir>)");continue
     _g="project"
-   elif slug in _h:
+   elif f in _h:
     _j=_b/"memory"
     if _j.is_dir()and not _j.is_symlink():
-     if not getattr(args,"include_legacy_root_global",False):legacy_root_hint_slugs.append(slug);continue
-     rec_rcwds,rprov_err=_extract_claude_transcript_cwds(_b);code_real_chk=code_dir.resolve()
-     if rprov_err or not rec_rcwds:ambiguous_warnings.append(f"skipped unverified legacy root slug '{slug}' ({rprov_err or 'no transcript/index cwd provenance'}; pass --map {slug}=global)");continue
-     bad_rcwds=[c for c in rec_rcwds if not os.path.isabs(c)or not os.path.isdir(c)or Path(c).resolve()!=code_real_chk]
-     if bad_rcwds:ambiguous_warnings.append(f"skipped ambiguous legacy root slug '{slug}' (transcript cwd {bad_rcwds[0]!r} != {code_real_chk}; pass --map {slug}=global)");continue
-     _c=True;proj_name,proj_id="global","";_g="global"
+     if not getattr(args,"include_legacy_root_global",False):i.append(f);continue
+     rec_rcwds,v=_extract_claude_transcript_cwds(_b);code_real_chk=d.resolve()
+     if v or not rec_rcwds:b.append(f"skipped unverified legacy root slug '{f}' ({v or 'no transcript/index cwd provenance'}; pass --map {f}=global)");continue
+     w=[c for c in rec_rcwds if not os.path.isabs(c)or not os.path.isdir(c)or Path(c).resolve()!=code_real_chk]
+     if w:b.append(f"skipped ambiguous legacy root slug '{f}' (transcript cwd {w[0]!r} != {code_real_chk}; pass --map {f}=global)");continue
+     _c=True;a,proj_id="global","";_g="global"
     else:continue
    else:
-    if(_b/"memory").is_dir():skipped_unmatched+=1
+    if(_b/"memory").is_dir():l+=1
     continue
    _i=_b/"memory"
    if _i.is_symlink()or not _i.is_dir():continue
-   for src_md in sorted(_i.iterdir()):
-    if src_md.name=="MEMORY.md" or not src_md.name.endswith(".md"):continue
-    if src_md.is_symlink()or not src_md.is_file():continue
-    _l=wbconf.scan_text_secrets("legacy memory filename",src_md.name);_p=src_md.read_text(encoding="utf-8",errors="replace")
-    if _l or wbconf.scan_text_secrets(str(src_md),_p):_e=Path("<redacted-secret-filename>.md")if _l else src_md;plan.append(("skip-secret",_e,mem_dir/_e.name,"",proj_name));continue
-    top,_t,body=wbmemory._frontmatter(_p);name=top.get("name")or src_md.stem;aa=top.get("description")or "";_z=(_t.get("type")or top.get("type")or "feedback").strip()or "feedback";triggers=(_t.get("triggers")or top.get("triggers")or "").strip();tags=(_t.get("tags")or top.get("tags")or "").strip();_r=(_t.get("verified")or top.get("verified")or "").strip();_u=f"legacy-claude:root-global/{src_md.name}" if _c else f"legacy-claude:{proj_name}/{src_md.name}";rendered=_build_memory_markdown(name=name,description=aa,mem_type=_z,scope=_g,project_id=proj_id,tags=tags,triggers=triggers,verified_date=_r,body=body,source=_u,)
-    if wbconf.scan_text_secrets("rendered legacy memory",rendered):_e=Path("<redacted-secret-filename>.md");plan.append(("skip-secret",_e,mem_dir/_e.name,"",proj_name));continue
-    if any(existing==rendered for existing in existing_files.values()):plan.append(("skip-identical",src_md,mem_dir/src_md.name,rendered,proj_name));continue
-    _d=src_md.name;action="import"
+   for e in sorted(_i.iterdir()):
+    if e.name=="MEMORY.md" or not e.name.endswith(".md"):continue
+    if e.is_symlink()or not e.is_file():continue
+    _l=wbconf.scan_text_secrets("legacy memory filename",e.name);_p=e.read_text(encoding="utf-8",errors="replace")
+    if _l or wbconf.scan_text_secrets(str(e),_p):_e=Path("<redacted-secret-filename>.md")if _l else e;y.append(("skip-secret",_e,h/_e.name,"",a));continue
+    a2,_t,a8=wbmemory._frontmatter(_p);a9=a2.get("name")or e.stem;aa=a2.get("description")or "";_z=(_t.get("type")or a2.get("type")or "feedback").strip()or "feedback";a3=(_t.get("triggers")or a2.get("triggers")or "").strip();ab=(_t.get("tags")or a2.get("tags")or "").strip();_r=(_t.get("verified")or a2.get("verified")or "").strip();_u=f"legacy-claude:root-global/{e.name}" if _c else f"legacy-claude:{a}/{e.name}";rendered=_build_memory_markdown(name=a9,description=aa,mem_type=_z,scope=_g,project_id=proj_id,tags=ab,triggers=a3,verified_date=_r,body=a8,source=_u,)
+    if wbconf.scan_text_secrets("rendered legacy memory",rendered):_e=Path("<redacted-secret-filename>.md");y.append(("skip-secret",_e,h/_e.name,"",a));continue
+    if any(existing==rendered for existing in existing_files.values()):y.append(("skip-identical",e,h/e.name,rendered,a));continue
+    _d=e.name;t="import"
     if _d in _f:
-     safe_proj=re.sub(r"[^a-z0-9]+","_",proj_name.lower()).strip("_")or "proj";_d=f"{safe_proj}__{src_md.name}";action="collision-renamed";idx=2
-     while _d in _f:_d=f"{safe_proj}__{src_md.stem}_{idx}.md";idx+=1
-    _f.add(_d);existing_files[_d]=rendered;plan.append((action,src_md,mem_dir/_d,rendered,proj_name))
-  mode_label="APPLY" if args.apply else "PREVIEW (dry-run; pass --apply to write)";print(f"# wb-memory import [{mode_label}]");print(f"  canonical store : {mem_dir}");print(f"  code_dir filter : {code_dir} ({skipped_unmatched} outside-code_dir legacy folder(s) ignored)")
-  for rslug in legacy_root_hint_slugs:print(f"  legacy root     : found root code_dir memory '{rslug}' (pass --include-legacy-root-global to import as global)")
-  for aw in ambiguous_warnings:print(f"  WARN            : {aw}",file=sys.stderr)
-  if not plan:print("  no matching legacy memory files found.");return 0
-  imported_n=0
-  for action,src_p,dst_p,rendered,proj_name in plan:
-   print(f"  - [{action:17}] ({proj_name}) {src_p.name} -> {dst_p.name}")
-   if args.apply and action in("import","collision-renamed"):_atomic_write_md(dst_p,rendered);imported_n+=1
-  if args.apply and imported_n>0:wbmemory.sync_memory_index_unlocked(str(mem_dir));print(f"Imported {imported_n} memory file(s) into {mem_dir} (originals left untouched).")
+     x=re.sub(r"[^a-z0-9]+","_",a.lower()).strip("_")or "proj";_d=f"{x}__{e.name}";t="collision-renamed";ac=2
+     while _d in _f:_d=f"{x}__{e.stem}_{ac}.md";ac+=1
+    _f.add(_d);existing_files[_d]=rendered;y.append((t,e,h/_d,rendered,a))
+  z="APPLY" if args.apply else "PREVIEW (dry-run; pass --apply to write)";print(f"# wb-memory import [{z}]");print(f"  canonical store : {h}");print(f"  code_dir filter : {d} ({l} outside-code_dir legacy folder(s) ignored)")
+  for u in i:print(f"  legacy root     : found root code_dir memory '{u}' (pass --include-legacy-root-global to import as global)")
+  for aw in b:print(f"  WARN            : {aw}",file=sys.stderr)
+  if not y:print("  no matching legacy memory files found.");return 0
+  q=0
+  for t,a6,a4,rendered,a in y:
+   print(f"  - [{t:17}] ({a}) {a6.name} -> {a4.name}")
+   if args.apply and t in("import","collision-renamed"):_atomic_write_md(a4,rendered);q+=1
+  if args.apply and q>0:wbmemory.sync_memory_index_unlocked(str(h));print(f"Imported {q} memory file(s) into {h} (originals left untouched).")
  return 0
 def main(argv:List[str])->int:
  ap=argparse.ArgumentParser(description='Manage private project-scoped workbench memories.');c=ap.add_subparsers(dest='cmd',required=True);_a=c.add_parser('add',help='Add a project-scoped (or --global) memory');_a.add_argument('title',help='Short memory title');_a.add_argument('--tags',default='',help='Comma-separated search tags');_a.add_argument('--body',default=None,help='Memory body (or pipe via stdin)');_a.add_argument('--description',default='',help='One-line summary');_a.add_argument('--type',default='feedback',choices=wbmemory.TYPE_PREFIXES);_a.add_argument('--triggers',default='',help='Optional shell command trigger regex');_a.add_argument('--cwd',default=None,help='Project directory (defaults to current working directory)');_a.add_argument('--global',dest='is_global',action='store_true',help='Opt-in global memory across recognized repos');_a.set_defaults(fn=cmd_add);_c=c.add_parser('list',help='List memories matching current project (+ global)');_c.add_argument('--cwd',default=None);_c.add_argument('--all',action='store_true',help='List all memories across all projects');_c.set_defaults(fn=cmd_list);_b=c.add_parser('import',help='Preview or import legacy ~/.claude memories for code_dir projects');d=_b.add_mutually_exclusive_group();d.add_argument('--preview',action='store_true',help='Dry-run preview (default)');d.add_argument('--apply',action='store_true',help='Write imported memories to canonical store');_b.add_argument('--claude-dir',default=None,help='Override ~/.claude/projects path');_b.add_argument('--code-dir',default=None,help='Override code_dir filter');_b.add_argument('--include-legacy-root-global',action='store_true',help='Opt-in import of root code_dir legacy memory folder as global scope');_b.add_argument('--map',dest='slug_maps',action='append',default=[],help='Explicitly map an ambiguous legacy Claude slug to a repository (<slug>=<repo-dir>)');_b.set_defaults(fn=cmd_import);a=[];b=0

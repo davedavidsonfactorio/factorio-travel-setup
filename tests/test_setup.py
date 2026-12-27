@@ -2403,20 +2403,20 @@ def test_w1_visual_cross_review_markers_cooldowns_and_agents_budget(tmp_path:Pat
  for n in("REFERENCE","CANDIDATE","value distribution","silhouette","HUD"):assert n.lower()in vc[_A9].lower()
  primary=tp/"code"/"skygame";primary.mkdir(parents=True);_g("git",str(primary),i,"init","-q","-b","main");_g("git",str(primary),i,_S31,_S50,_B3);_g("git",str(primary),i,_S31,_S52,"T");(primary/_H3).write_text(_F1);_g("git",str(primary),i,"add",".");_g("git",str(primary),i,_S49,"-q","-m","init");b=tp/"orca-wt"/"feat-a";b.parent.mkdir(parents=True);_g("git",str(primary),i,_S58,"add","-q","-b","feat/a",str(b),"main");(b/_H3).write_text("fn main() { println!(\"ok\"); }\n");_g("git",str(b),i,"add",_H3);_g("git",str(b),i,_S49,"-q","-m","feat a");tree_oid=_run_ok(["git","-C",str(b),_S41,_J2],i,capture_output=True,text=True).stdout.strip();sys.path.insert(0,str(REPO/"lib"));import importlib;import wbconf as repo_wbconf;importlib.reload(repo_wbconf)
  def _check_auth()->bool:
-  old_state=os.environ.get(_S0);os.environ[_S0]=str(tp/_S10)
+  a=os.environ.get(_S0);os.environ[_S0]=str(tp/_S10)
   try:return repo_wbconf.has_authorizing_code_review(str(primary),tree_oid,ttl_minutes=45.0)
   finally:
-   if old_state is None:os.environ.pop(_S0,None)
-   else:os.environ[_S0]=old_state
+   if a is None:os.environ.pop(_S0,None)
+   else:os.environ[_S0]=a
  _run_ok([cr,_S32,_C1,_S33,"v",_D2,str(e),_S30,str(b)],a,capture_output=True);assert not _check_auth();_run_ok([cr,_S32,"plan",_S33,"p",_S30,str(b),_S35,_C3],a,capture_output=True);assert not _check_auth();_run_ok([cr,_S32,"code",_S33,"partial",_S30,str(b),_S92,str(b/_H3)],a,capture_output=True);assert not _check_auth();(b/_H3).write_text("fn main() { /* dirty */ }\n");_run_ok([cr,_S32,"code",_S33,"dirty wt",_S30,str(b),_S35,_C3],a,capture_output=True);_g("git",str(b),i,_S21,"--",_H3);assert not _check_auth();_run_ok([cr,_S32,"code",_S33,"r1 issues",_S30,str(b),_S35,_C3],dict(a,W1_CODEX_MODE=_R6),capture_output=True);assert not _check_auth();d=tp/"r1-notes.md";d.write_text("codex:F1: Rejected minor item with evidence.\n");_run_ok([cr,_S32,"code",_S33,"r2 blocker",_S30,str(b),_S35,_C3,_S73,"2",_S84,str(d)],dict(a,W1_CODEX_MODE="issues_blocker"),capture_output=True);assert not _check_auth();_run_ok([cr,_S32,"code",_S33,"r2 without fresh r1",_S30,str(b),_S35,_C3,_S73,"2",_S84,str(d)],dict(a,W1_CODEX_MODE=_R6,W1_OPUS_MODE="ok"),capture_output=True);assert not _check_auth();_run_ok([cr,_S32,"code",_S33,"r1 fresh",_S30,str(b),_S35,_C3],dict(a,W1_CODEX_MODE=_R6),capture_output=True);_run_ok([cr,_S32,"code",_S33,"same fam",_S30,str(b),_S35,_C3,"--author-family","gemini",_S9,_E4],a,capture_output=True);assert not _check_auth();_run_ok([cr,_S32,"code",_S33,"r1 fresh",_S30,str(b),_S35,_C3,_S73,"2",_S84,str(d)],dict(a,W1_CODEX_MODE=_R6,W1_OPUS_MODE="ok"),capture_output=True);_g("git",str(primary),i,_K8,_H1,"-q","feat/a");assert _check_auth()is True
  if f.exists():f.unlink()
  P=_run_t([cr,_S32,"doc",_S33,"trigger opus 95h cap",_S92,str(d)],dict(a,W1_CODEX_MODE="ok",W1_OPUS_MODE="quota_95h"));assert P.returncode==0;j=tp/_S10;h=j/"quota-cooldowns.json";H=j/"quota-cooldowns.json.lock";assert h.is_file()and H.is_file();B=json.loads(h.read_text());I=B.get("pools",B);assert _D1 in I;J=float(I[_D1]["expires_at"]);assert(95*3600)<(J-time.time())<=(96*3600);f.unlink();Q=_run_t([cr,_S32,"doc",_S33,"cached skip opus",_S92,str(d)],dict(a,W1_CODEX_MODE="ok",W1_OPUS_MODE="quota_95h"));assert Q.returncode==0;assert not f.exists();R=_run_t([cr,_S32,"doc",_S33,"codex author uses agy gemini",_S92,str(d)],dict(a,CODEX_THREAD_ID="t-cdx",W1_GEMINI_MODE="ok",W1_OPUS_MODE="quota_95h"));assert R.returncode==0;o=[json.loads(ln)for ln in f.read_text().splitlines()if ln.strip()];assert len(o)==1 and "gemini" in o[0]["model"];S=_run_t([cr,_S32,"doc",_S33,"codex clock cap",_S92,str(d),_S9,_A0],dict(a,W1_CODEX_MODE="quota_clock"));assert S.returncode==4;C=json.loads(h.read_text()).get("pools",{});assert _P8 in C;assert 60<(float(C[_P8]["expires_at"])-time.time())<=905;K=_run_t([T],a);assert K.returncode==0;assert _D1 in K.stdout and _P8 in K.stdout;L=_run_t([cr,"--probe-quota",_S32,"doc",_S33,"clear pools",_S92,str(d)],dict(a,W1_CODEX_MODE="ok",W1_OPUS_MODE="ok"));assert L.returncode==0;g=json.loads(h.read_text()).get("pools",{});assert _D1 not in g and _P8 not in g
 def test_w2_pre_push_hook_chaining_review_gate_and_committed_tree_manifests(tmp_path:Path):
  tp=tmp_path;import hashlib;env=_env(tp);_inst_ok(env);cr=_lbin(tp,_S6);i=_lbin(tp,_S7);l=_lbin(tp,_R7);assert Path(i).is_file();assert Path(l).is_file();_stub(tp/_S22/_A0,"#!/bin/sh\ncat >/dev/null\necho 'Verdict: OK\nClean.'\n",);_stub(tp/_S22/"agy",AGY_STUB)
  def _init_repo_pair(name:str,custom_hooks_dir:Path|None=None):
-  bare=tp/f"{name}-origin.git";repo=tp/"code"/name;repo.mkdir(parents=True);_run_ok(["git","init","-q",_G5,"-b","main",str(bare)],env);_g("git",str(repo),env,"init","-q","-b","main");_g("git",str(repo),env,_S31,_S50,_B3);_g("git",str(repo),env,_S31,_S52,"T");_g("git",str(repo),env,_B1,"add",_S34,str(bare))
-  if custom_hooks_dir is not None:custom_hooks_dir.mkdir(parents=True,exist_ok=True);_g("git",str(repo),env,_S31,_S2,str(custom_hooks_dir))
-  (repo/_S67).write_text("pub fn v() -> u32 { 1 }\n");_g("git",str(repo),env,"add",".");_g("git",str(repo),env,_S49,"-q","-m","seed");_g("git",str(repo),dict(env,REVIEW_SKIP="seed"),"push","-q","-u",_S34,"main");return repo,bare
+  b=tp/f"{name}-origin.git";a=tp/"code"/name;a.mkdir(parents=True);_run_ok(["git","init","-q",_G5,"-b","main",str(b)],env);_g("git",str(a),env,"init","-q","-b","main");_g("git",str(a),env,_S31,_S50,_B3);_g("git",str(a),env,_S31,_S52,"T");_g("git",str(a),env,_B1,"add",_S34,str(b))
+  if custom_hooks_dir is not None:custom_hooks_dir.mkdir(parents=True,exist_ok=True);_g("git",str(a),env,_S31,_S2,str(custom_hooks_dir))
+  (a/_S67).write_text("pub fn v() -> u32 { 1 }\n");_g("git",str(a),env,"add",".");_g("git",str(a),env,_S49,"-q","-m","seed");_g("git",str(a),dict(env,REVIEW_SKIP="seed"),"push","-q","-u",_S34,"main");return a,b
  j=tp/"custom-git-hooks";repo,C=_init_repo_pair("litho",custom_hooks_dir=j);b=tp/"chained-hook.json";_stub(j/_S3,NL.join([_S23,_G6,"stdin_data = sys.stdin.read()","log = os.environ.get('CHAIN_LOG')","if log:","    open(log, 'w', encoding='utf-8').write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_data}))","sys.exit(int(os.environ.get('CHAIN_EXIT', '0')))","",]),)
  for _ in range(2):ri=_run_t([i,_S38,_S30,str(repo)],env);assert ri.returncode==0
  wt=tp/"orca-wt"/"r33-ramp";wt.parent.mkdir(parents=True,exist_ok=True);_g("git",str(repo),env,_S58,"add","-q","-b","topic/ramp",str(wt),"main");(wt/_S67).write_text("pub fn v() -> u32 { 2 }\n");_g("git",str(wt),env,"add",_S67);_g("git",str(wt),env,_S49,"-q","-m","bump v");m=_run_t(["git","-C",str(wt),"push",_S34,"topic/ramp:main"],dict(env,CHAIN_LOG=str(b)));assert m.returncode!=0;assert _S6 in(m.stderr+m.stdout);w=_run_t(["git","-C",str(wt),"push",_S34,"topic/ramp:refs/heads/topic/ramp"],dict(env,CHAIN_LOG=str(b)));assert w.returncode==0;g=json.loads(b.read_text());assert g["argv"][0]==_S34;assert "refs/heads/topic/ramp" in g["stdin"];o=_run_t(["git","-C",str(wt),"push",_S34,":refs/heads/topic/ramp"],dict(env,CHAIN_LOG=str(b),CHAIN_EXIT="7"));assert o.returncode!=0;B=_run_t([cr,_S32,"code",_S33,"bump v",_S30,str(wt),_S35,_C3],env);assert B.returncode==0;_g("git",str(repo),env,_K8,_H1,"-q","topic/ramp");b.unlink(missing_ok=True);y=_run_t(["git","-C",str(repo),"push",_S34,"topic/ramp:refs/heads/topic/ramp-v2","main:refs/heads/main"],dict(env,CHAIN_LOG=str(b)));assert y.returncode==0;n=json.loads(b.read_text());assert len([ln for ln in n["stdin"].splitlines()if ln.strip()])==2;e=tp/_A1;u=tp/"vault-origin.git";_run_ok(["git","init","-q",_G5,"-b","main",str(u)],env);_g("git",str(e),env,"init","-q","-b","main");_g("git",str(e),env,_S31,_S50,_B3);_g("git",str(e),env,_S31,_S52,"T");_g("git",str(e),env,_B1,"add",_S34,str(u));(e/"Notes.md").write_text("# Clean vault note\n");_g("git",str(e),env,"add","-A");_g("git",str(e),env,_S49,"-q","-m","vault note");pv=_run_t(["git","-C",str(e),"push",_S34,"main"],env);assert pv.returncode==0;(e/_S82).write_text("a"*64+"  missing_in_vault.bin\n");_g("git",str(e),env,"add",_S82);_g("git",str(e),env,_S49,"-q","-m","broken vault manifest");assert _run_t(["git","-C",str(e),"push",_S34,"main"],env).returncode!=0;a,A=_init_repo_pair("assets-game");(a/_S95).write_text("/assets/glb/*.glb\n");(a/_A5/"glb").mkdir(parents=True);f=b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00";h=hashlib.sha256(f).hexdigest();d=a/_A5/"glb"/"r29_step_ramp_belt.glb";d.write_bytes(f);(a/_A5/_S82).write_text(f"{h}  glb/r29_step_ramp_belt.glb\n");_g("git",str(a),env,"add",_S95,_K2);_g("git",str(a),env,_S49,"-q","-m","add sums without glb");r=_run_t(["git","-C",str(a),"push",_S34,"main"],dict(env,REVIEW_SKIP="hotfix"));assert r.returncode!=0;assert "r29_step_ramp_belt.glb" in(r.stderr+r.stdout);_g("git",str(a),env,"add","-f",_S78);t=_run_t(["git","-C",str(a),"push",_S34,"main"],dict(env,REVIEW_SKIP="hotfix"));assert t.returncode!=0;_g("git",str(a),env,_B8,"-q","HEAD",_S78);p=tp/"external.glb";p.write_bytes(f);d.unlink();d.symlink_to(p);_g("git",str(a),env,"add","-f",_S78);_g("git",str(a),env,_S49,"-q","-m","commit symlink glb");s=_run_t(["git","-C",str(a),"push",_S34,"main"],dict(env,REVIEW_SKIP="hotfix"));assert s.returncode!=0 and "symlink" in(s.stderr+s.stdout).lower();c=tp/"sub-glb";c.mkdir();_g("git",str(c),env,"init","-q","-b","main");_g("git",str(c),env,_S31,_S50,_B3);_g("git",str(c),env,_S31,_S52,"T");(c/"x").write_text("x");_g("git",str(c),env,"add","x");_g("git",str(c),env,_S49,"-q","-m","sub");v=subprocess.run(["git","-C",str(c),_S41,"HEAD"],capture_output=True,text=True,check=True).stdout.strip();d.unlink();d.write_bytes(f);_g("git",str(a),env,"rm","-q","--cached",_S78);_g("git",str(a),env,"add","-f",_S78);_g("git",str(a),env,_R5,"--add","--cacheinfo",f"160000,{v},assets/glb/gitlink_mod.glb");(a/_A5/_N1).write_text(json.dumps({_A5:[{"path":"glb/gitlink_mod.glb"}]}));_g("git",str(a),env,"add",_H5);_g("git",str(a),env,_S49,"-q","-m","add gitlink manifest");k=_run_t(["git","-C",str(a),"push",_S34,"main"],dict(env,REVIEW_SKIP="hotfix"));assert k.returncode!=0 and "gitlink" in(k.stderr+k.stdout).lower();_g("git",str(a),env,_R5,"--force-remove","assets/glb/gitlink_mod.glb");(a/_A5/_S82).write_text(f"{h}  ../lib.rs\n");(a/_A5/_N1).write_text(json.dumps({"files":["glb/r29_step_ramp_belt.glb"]}));_g("git",str(a),env,"add",_K2,_H5);_g("git",str(a),env,_S49,"-q","-m","traversal sums");x=_run_t(["git","-C",str(a),"push",_S34,"main"],dict(env,REVIEW_SKIP="hotfix"));assert x.returncode!=0;q=a/_A5/"glb"/"step ramp belt v2.glb";q.write_bytes(f);(a/_A5/_S82).write_text(f"{h}  glb/r29_step_ramp_belt.glb\n{h} *glb/step ramp belt v2.glb\n",);(a/_A5/_N1).write_text(json.dumps({_A5:[{"path":"glb/r29_step_ramp_belt.glb"},{"path":"glb/step ramp belt v2.glb"}]}),);_g("git",str(a),env,"add","-f","assets/glb/step ramp belt v2.glb",_K2,_H5);_g("git",str(a),env,_S49,"-q","-m","commit regular glbs");rv=_run_t([l,_S30,str(a)],env);assert rv.returncode==0;z=_run_t(["git","-C",str(a),"push",_S34,"HEAD:main"],dict(env,REVIEW_SKIP="verified asset commit"));assert z.returncode==0
@@ -2463,7 +2463,7 @@ def test_w6_vault_compact_fences_ambiguity_crash_safety_and_bloat_warnings(tmp_p
  assert d.is_file()and "Archive me once" in d.read_text();assert crash_topic.read_text()==crash_orig;A,_=wbvault.compact_project(str(tp/_A1),"CrashTest",dry_run=False);assert A==0;assert d.read_text().count("Archive me once")==1;assert "Archive me once" not in crash_topic.read_text();assert "Keep me" in crash_topic.read_text()
 def test_w7_fast_bounded_wb_status_tree_cache_and_deep_mode(tmp_path:Path):
  tp=tmp_path;import hashlib;import statistics;import time;env=_env(tp);i=tp/"host-tmp";i.mkdir();env["WB_TMP_DIR"]=str(i);_inst_ok(env);e=_lbin(tp,_S27);n=_lbin(tp,"wt")
- def _mk_repo_with_origin(name:str)->tuple[Path,Path]:bare=tp/"remotes"/f"{name}.git";repo=tp/"code"/name;bare.parent.mkdir(parents=True,exist_ok=True);repo.mkdir(parents=True,exist_ok=True);_run_ok(["git","init","-q",_G5,"-b","main",str(bare)],env);_g("git",str(repo),env,"init","-q","-b","main");_g("git",str(repo),env,_S31,_S50,_B3);_g("git",str(repo),env,_S31,_S52,"T");_g("git",str(repo),env,_B1,"add",_S34,str(bare));(repo/_H3).write_text("pub fn ok() {}\n");_g("git",str(repo),env,"add",".");_g("git",str(repo),env,_S49,"-q","-m","init");_g("git",str(repo),dict(env,REVIEW_SKIP="seed"),"push","-q","-u",_S34,"main");_g("git",str(repo),env,"fetch","-q",_S34);return repo,bare
+ def _mk_repo_with_origin(name:str)->tuple[Path,Path]:b=tp/"remotes"/f"{name}.git";a=tp/"code"/name;b.parent.mkdir(parents=True,exist_ok=True);a.mkdir(parents=True,exist_ok=True);_run_ok(["git","init","-q",_G5,"-b","main",str(b)],env);_g("git",str(a),env,"init","-q","-b","main");_g("git",str(a),env,_S31,_S50,_B3);_g("git",str(a),env,_S31,_S52,"T");_g("git",str(a),env,_B1,"add",_S34,str(b));(a/_H3).write_text("pub fn ok() {}\n");_g("git",str(a),env,"add",".");_g("git",str(a),env,_S49,"-q","-m","init");_g("git",str(a),dict(env,REVIEW_SKIP="seed"),"push","-q","-u",_S34,"main");_g("git",str(a),env,"fetch","-q",_S34);return a,b
  q={}
  for nm in("repo-ahead","repo-gap","repo-clean-1","repo-clean-2","repo-clean-3","repo-clean-4"):q[nm],_=_mk_repo_with_origin(nm)
  ra=q["repo-ahead"];(ra/_H3).write_text("pub fn ok() { /* unpushed */ }\n");_g("git",str(ra),env,"add",_H3);_g("git",str(ra),env,_S49,"-q","-m","local ahead commit");rg=q["repo-gap"];(rg/_S95).write_text("*.glb\n");l=b"glTF_VALID_PAYLOAD_V1";s=hashlib.sha256(l).hexdigest();(rg/"ramp.glb").write_bytes(l);(rg/_S82).write_text(f"{s}  ramp.glb\n");_g("git",str(rg),env,"add",_S95,_S82);_g("git",str(rg),env,_S49,"-q","-m","manifest gap");p=q["repo-clean-1"];(p/_Q7).write_bytes(l);(p/_S82).write_text(f"{s}  mesh.bin\n");_g("git",str(p),env,"add",_Q7,_S82);_g("git",str(p),env,_S49,"-q","-m","valid manifest");_g("git",str(p),dict(env,REVIEW_SKIP="seed"),"push","-q",_S34,"main");h=Path(_run_ok([n,_Q9,str(p),"wt-unmerged"],env,capture_output=True,text=True).stdout.strip());(h/_H3).write_text("pub fn feat() {}\n");_g("git",str(h),env,"add",_H3);_g("git",str(h),env,_S49,"-q","-m","unmerged feat");y=Path(_run_ok([n,_Q9,str(p),"wt-dirty"],env,capture_output=True,text=True).stdout.strip());(y/_H3).write_text("pub fn dirty_tracked() {}\n");r=Path(_run_ok([n,_Q9,str(p),"wt-detached"],env,capture_output=True,text=True).stdout.strip());_g("git",str(r),env,_S21,"-q","--detach","HEAD");J=Path(_run_ok([n,_Q9,str(p),"wt-shared"],env,capture_output=True,text=True).stdout.strip());C=time.perf_counter();x=_run_t([e],env);D=(time.perf_counter()-C)*1000.0;assert x.returncode==0 and D<=1500.0;z=x.stdout;a=z.splitlines();m=next((ln for ln in a if "repo-ahead" in ln),"");H=next((ln for ln in a if "repo-gap" in ln),"");o=next((ln for ln in a if "wt-unmerged" in ln),"");t=next((ln for ln in a if "wt-dirty" in ln),"");u=next((ln for ln in a if "wt-detached" in ln),"");assert _M1 in m and "fetched" in m and "needs cross-review" in m;assert "MANIFEST GAP:" in H;assert "[unmerged]" in o and "[+1, needs cross-review]" in o;assert "[1 dirty" in t;assert "[detached]" in u;A=REAL_GIT;c=tp/"git-wrap";c.mkdir();j=tp/"ls-tree-calls.log";_stub(c/"git",NL.join(["#!/bin/sh","case \"$*\" in",f"  *ls-tree*) echo \"$*\" >> {str(j)!r} ;;","esac",f"exec {A!r} \"$@\"","",]),);B=dict(env,PATH=f"{c}:{env['PATH']}");d=_run_t([e],B);assert d.returncode==0;assert not j.exists();assert "[deferred" not in d.stdout
@@ -2595,9 +2595,9 @@ def test_r10_reg(tmp_path):
  for I in('gh pr view "$PR_NUMBER"','gh issue list --assignee "$USER"','gh api "repos/$OWNER/$REPO/pulls"'):C=_run_t([H],m,input=json.dumps({_S13:'ro10','cwd':str(d),_S19:'Bash',_S15:{_S36:I}}));assert C.returncode==0 and C.stdout==''
  p=tp/'anc-race-lab';p.mkdir();(p/_H4).write_text('clean\n');outside_target=tp/'outside-escaped-dir';outside_target.mkdir();y=tp/_S39/'nested_anc'/'arch'
  def _swap_dest_ancestor():
-  nac=tp/_S39/'nested_anc'
-  if nac.exists():_sh.rmtree(nac)
-  nac.parent.mkdir(parents=True,exist_ok=True);nac.symlink_to(outside_target)
+  a=tp/_S39/'nested_anc'
+  if a.exists():_sh.rmtree(a)
+  a.parent.mkdir(parents=True,exist_ok=True);a.symlink_to(outside_target)
  w=os.environ.get(_S11);os.environ[_S11]=str(tp/_A1)
  try:F=x.main([str(p),str(y)],_after_scan_hook=_swap_dest_ancestor)
  finally:
@@ -2609,7 +2609,7 @@ def test_round11_codex_convergence(tmp_path):
  if str(REPO/'lib')not in _sys.path:_sys.path.insert(0,str(REPO/'lib'))
  import wbconf as _wbc;import wbverify as _wbv;o=_ec(tp);d=REAL_GIT;_inst_ok(o);F=_load_script('cr_r11',REPO/'bin'/_S6);w=_load_script('arch_r11',REPO/'bin'/_S14);C=_load_script('wbs_r11',REPO/'bin'/_S27);r=_load_script('wbrun_r11',REPO/'bin'/_S66);H=str(tp/_S4/_S43);D=_lbin(tp,_S76);s=_lbin(tp,_S66);g=tp/'code'/'proj-r11';g.parent.mkdir(parents=True,exist_ok=True);_run_ok([d,'init','-q','-b','main',str(g)],o);_g(d,g,o,_S31,_S50,_B3);_g(d,g,o,_S31,_S52,'T');(g/_S67).write_text('pub fn a() -> i32 { 1 }\n');_gac(g,o,'base','.');(g/_S67).write_text('pub fn a() -> i32 { 999 }\n');(g/':!lib.rs').write_text('magic trick\n');_run_ok([d,'--literal-pathspecs','-C',str(g),'add',_S67,':!lib.rs'],o);_g(d,g,o,_S49,'-q','-m','pathspec trick');_lbl,n=F.read_diff(str(g),_M0);assert '+pub fn a() -> i32 { 999 }' in n and ':!lib.rs' in n;l=tp/'src-lab-11';l.mkdir();(l/_E7).write_text('v2\n');dest_arch=tp/_S39/'arch11';dest_arch.mkdir(parents=True);(dest_arch/_D7).write_text('v1\n')
  def _replace_dest_leaf():
-  moved=tp/_S39/'arch11-moved';dest_arch.rename(moved);dest_arch.mkdir();(dest_arch/'unrelated_precious.txt').write_text(_M8)
+  a=tp/_S39/'arch11-moved';dest_arch.rename(a);dest_arch.mkdir();(dest_arch/'unrelated_precious.txt').write_text(_M8)
  u=os.environ.get(_S11);os.environ[_S11]=str(tp/_A1)
  try:I=w.main([str(l),str(dest_arch),_S75],_before_publish_hook=_replace_dest_leaf)
  finally:
@@ -2648,9 +2648,9 @@ def test_r12_reg(tmp_path:Path):
  for fail_target in("lstat","fsync"):
   W=tp/f"s12-{fail_target}";W.mkdir();(W/_J7).write_text("NEW\n");X=tp/_S39/f"d12-{fail_target}";X.mkdir(parents=True);h=f"OLD_ARCHIVE_{fail_target}\n";(X/"precious_old.txt").write_text(h);E=tp/f"state12-{fail_target}";orig_exch=c._linux_rename_exchange;orig_lstat=c.os.lstat;orig_fsync=c.os.fsync;exchanged_stage=[None]
   def _wrap_exch(pa,*a,**kw):
-   ok,err=orig_exch(pa,*a,**kw)
+   ok,b=orig_exch(pa,*a,**kw)
    if ok:exchanged_stage[0]=Path(pa)
-   return ok,err
+   return ok,b
   def _boom_lstat(p):
    if exchanged_stage[0]is not None and fail_target=="lstat" and _E1 in str(p):raise OSError("injected post-exchange lstat failure")
    return orig_lstat(p)
@@ -2686,9 +2686,9 @@ def test_r13_reg(tmp_path:Path):
  if str(REPO/"lib")not in _sys.path:_sys.path.insert(0,str(REPO/"lib"))
  g=_ec(tp);c=REAL_GIT;_inst_ok(g);t=_lbin(tp,_S6);u=_lbin(tp,_S7);n=_lbin(tp,_S27);z=str(tp/_S4/_S43);e=_load_script("arch_r13",REPO/"bin"/_S14);v=_load_script("mi_r13",REPO/_F2/_S71);y=tp/"b13.git";b=tp/"code"/"p13";b.parent.mkdir(parents=True,exist_ok=True);_init_bare(y,g);_run_ok([c,"init","-q","-b","main",str(b)],g);_setup_repo_cfg(b,y,g);(b/"old_name.rs").write_text("pub fn keep_me() -> i32 { 7 }\n");_gac(b,g,"init",".");_push_seed(b,g,"main");_g(c,b,g,"mv","old_name.rs","new_name.rs");(b/"cr\rmod.rs").write_text("pub fn cr_delta() -> i32 { 1337 }\n");_run_ok([c,"--literal-pathspecs","-C",str(b),"add","cr\rmod.rs"],g);_g(c,b,g,_S49,"-q","-m","mv + cr filename");j=tp/"seen13.txt";_stub(tp/_S22/_A0,f"#!/bin/sh\ncat > {str(j)!r}\nprintf 'Verdict: OK\\n### Blocker\\nNone\\n'\n");assert _rc0([t,_S9,_A0,_S32,"code",_S33,"g",_S30,str(b),_S35,_S1],g);assert "+pub fn cr_delta() -> i32 { 1337 }" in j.read_text();o=_run_t([z],g,input=json.dumps({_S13:"s13","cwd":str(b),_S19:"Bash",_S15:{_S36:"gh pr create --label --title --head other-branch"}}));assert "deny" in o.stdout;h=b/_S44/"_";h.mkdir(parents=True,exist_ok=True);i=tp/"hook-bname.txt";_stub(h/"helper.sh",f"#!/bin/sh\nrecord_bname() {{ printf '%s' \"$1\" > {str(i)!r}; }}\n");_stub(b/_S44/_S3,"#!/bin/sh\n. \"$(dirname -- \"$0\")/_/helper.sh\"\nrecord_bname \"$(basename \"$0\")\"\n[ \"$(basename \"$0\")\" = \"pre-push\" ]\n",);assert _rc0([u,_S38,_S30,str(b),_S16],g);assert _rc0([c,"-C",str(b),"push",_S34,"main"],g);assert i.read_text()==_S3;p=tp/"s13-ki";p.mkdir();(p/"n.txt").write_text("N\n");q=tp/_S39/"d13-ki";q.mkdir(parents=True);(q/"ki_old.txt").write_text("KI_PRECIOUS\n");orig_ex13=e._linux_rename_exchange;ki_stage=[None]
  def _ex_then_sigint(pa,*a,**kw):
-  ok,err=orig_ex13(pa,*a,**kw)
+  ok,b=orig_ex13(pa,*a,**kw)
   if ok:ki_stage[0]=Path(pa);raise KeyboardInterrupt("simulated SIGINT right after renameat2")
-  return ok,err
+  return ok,b
  l,s,m=os.environ.get(_S11),os.environ.get("HOME"),os.environ.get(_S0);os.environ[_S11]=str(tp/_A1);os.environ["HOME"]=str(tp);os.environ[_S0]=str(tp/"state13-ki");e._linux_rename_exchange=_ex_then_sigint;k=False
  try:e.main([str(p),str(q),_S75])
  except KeyboardInterrupt:k=True
@@ -2732,7 +2732,7 @@ def test_r15_reg(tmp_path:Path):
   if A is None:os.environ.pop(_S0,None)
   else:os.environ[_S0]=A
  assert M==2;t=list((tp/"st15").rglob(_M7))+list((tp/_A1).rglob(_M7));assert any(p.read_text()=="DO_NOT_LOSE\n" for p in t);d=tp/"dangling-hooks";d.mkdir();(d/_S3).symlink_to("/nonexistent/user/hook-target");_wbv.install_pre_push_hook_at(d,x);assert os.path.islink(d/_S8);(d/_S3).unlink();(d/_S3).symlink_to(_F7);_wbv.install_pre_push_hook_at(d,x);assert os.readlink(d/_S8)=="/nonexistent/user/hook-target";assert os.readlink(d/_C2)==_F7;_wbv.uninstall_pre_push_hook_at(d);assert os.path.islink(d/_S3)and os.readlink(d/_S3)==_F7;G=tp/"rgsub";m=G/"code";j=tp/"rgsub-code";m.mkdir(parents=True);j.mkdir(parents=True);n=_re.sub(_S77,"-",str(m.resolve()));assert n==_re.sub(_S77,"-",str(j.resolve()));u=tp/"claude-rg"/n/_S99;u.mkdir(parents=True);(u/"leak_global.md").write_text("---\nname: G\ntype: user\n---\nCOLLIDING_ROOT_GLOBAL_SECRET\n");r=_run_t([E,_C4,_E9,_H7,_S90,str(tp/"claude-rg"),_Q1,str(m)],e);assert r.returncode==0 and "ambiguous" in r.stderr.lower();o=tp/_S26;H="\n".join(p.read_text()for p in o.glob("*.md"))if o.is_dir()else "";assert "COLLIDING_ROOT_GLOBAL_SECRET" not in H;h=k.extract_selected_adapter_records_from_lines(['{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"NVIDIA"}','{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"llvmpipe"}',]);assert len(h)==2;N,_=k.verify_adapter_records(_S51,h);assert not N;i=tp/"exp-vault";(i/"Log").mkdir(parents=True);(i/"Projects").mkdir(parents=True);_run_ok([b,"init","-q","-b","main",str(i)],e);_setup_repo_cfg(i,y,e);_g(b,i,e,_S49,_Q2,"-q","-m","v");orig_ccr=g._collect_common_refs;exp_dl=g._Deadline(g.time.perf_counter(),5000.0,deep=False)
- def _expire_after_refs(*a,**kw):res=orig_ccr(*a,**kw);exp_dl.deadline=0.0;return res
+ def _expire_after_refs(*a,**kw):b=orig_ccr(*a,**kw);exp_dl.deadline=0.0;return b
  g._collect_common_refs=_expire_after_refs
  try:J=g.section_vault({_R8:str(i),"voice_profile":str(i/"vp.md"),"recall_skip_pages":[]},{"vault-backup.timer":"inactive"},exp_dl)
  finally:g._collect_common_refs=orig_ccr
@@ -2779,11 +2779,11 @@ def test_r18_reg(tmp_path):
  for E in range(2000):(z/f'b{E}').write_text('a'*40+'\n')
  _x=g._Deadline(g.time.perf_counter()-10.0,1.0,deep=False);an=g.time.perf_counter();assert g._read_refs_pure_python(str(p),{},dl=_x)is None;assert g.time.perf_counter()-an<0.05
 def test_r19_reg(tmp_path):
- tp=tmp_path;c=_env(tp);assert c[_J8]==str(tp/'.local/share');c[_S74]=str(tp/_S60);b=REAL_GIT;_inst_ok(c);o=_lbin(tp,_S6);p=_lbin(tp,_S7);x=str(tp/_S4/_S43);D=_load_script('cr_r19',REPO/'bin'/_S6);v=_load_script('arch_r19',REPO/'bin'/_S14);f=_load_script('wbs_r19',REPO/'bin'/_S27);h=_load_script('wbrun_r19',REPO/'bin'/_S66);E=tp/'b19.git';a=tp/'code'/'p19';a.parent.mkdir(parents=True,exist_ok=True);_init_bare(E,c);_run_ok([b,'init','-q','-b','main',str(a)],c);_setup_repo_cfg(a,E,c);(a/_S91).write_text('vendor/custom_builder -diff\n');(a/'vendor').mkdir();(a/'vendor'/_N9).write_text("print('BUILDER_V1')\n");os.chmod(a/'vendor'/_N9,420);_gac(a,c,'init','.');_push_seed(a,c,'main');d=a/_S44;assert not(d/_S3).exists();_stub(d/_S8,"#!/bin/sh\necho 'STALE_BACKUP_EXECUTED' >&2\nexit 1\n");assert _rc0([p,_S38,_S30,str(a),_S16],c);(a/'vendor'/_N9).write_text("print('BUILDER_V2_EXPOSED')\n");os.chmod(a/'vendor'/_N9,420);_gac(a,c,'update custom_builder','vendor/custom_builder');_l19,L=D.read_diff(str(a),_S1);assert "+print('BUILDER_V2_EXPOSED')" in L;_stub_cdx_ok(tp);assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,_S1],c);y=_run_t([b,'-C',str(a),'push',_S34,'main'],c);assert y.returncode==0 and 'STALE_BACKUP_EXECUTED' not in y.stderr;assert _rc0([p,_S20,_S30,str(a)],c);assert not(d/_S3).exists()and(d/_S8).is_file();j=tp/'wt-override-hooks';j.mkdir();_g(b,a,c,_S31,_S62,'true');_g(b,a,c,_S31,_S98,_S2,str(j));z=_run_t([p,_S38,_S30,str(a),_S16],c);assert z.returncode!=0;assert not(d/_S3).exists();assert not(d/_C0).exists();_g(b,a,c,_S31,_S98,_S89,_S2);_g(b,str(a),dict(c,REVIEW_SKIP='seed'),'push','-q',_S34,'HEAD:refs/heads/origin/main');(a/'b2.rs').write_text('pub fn b2() {}\n');_gac(a,c,'advance main','b2.rs');_g(b,str(a),dict(c,REVIEW_SKIP='seed'),'push','-q',_S34,'main');_g(b,a,c,'fetch','-q',_S34);_g(b,a,c,_S21,'-q','-b','feat-ghmb',_S48);(a/'f.rs').write_text('pub fn f() {}\n');_gac(a,c,'feat','f.rs');_push_seed(a,c,'feat-ghmb');_g(b,a,c,_S31,'branch.feat-ghmb.gh-merge-base',_S48);assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,'refs/remotes/origin/main...HEAD'],c);q=_run_t([x],c,input=json.dumps({_S13:'s19','cwd':str(a),_S19:'Bash',_S15:{_S36:_S72}}));assert 'deny' in q.stdout;assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,'refs/remotes/origin/origin/main...HEAD'],c);k=_run_t([x],c,input=json.dumps({_S13:'s19','cwd':str(a),_S19:'Bash',_S15:{_S36:_S72}}));assert k.returncode==0 and k.stdout=='';G=tp/'s19';G.mkdir();f19=G/'note.txt';f19.write_text('AAAA\n');K=tp/_S39/'d19'
+ tp=tmp_path;c=_env(tp);assert c[_J8]==str(tp/'.local/share');c[_S74]=str(tp/_S60);b=REAL_GIT;_inst_ok(c);o=_lbin(tp,_S6);p=_lbin(tp,_S7);x=str(tp/_S4/_S43);D=_load_script('cr_r19',REPO/'bin'/_S6);v=_load_script('arch_r19',REPO/'bin'/_S14);f=_load_script('wbs_r19',REPO/'bin'/_S27);h=_load_script('wbrun_r19',REPO/'bin'/_S66);E=tp/'b19.git';a=tp/'code'/'p19';a.parent.mkdir(parents=True,exist_ok=True);_init_bare(E,c);_run_ok([b,'init','-q','-b','main',str(a)],c);_setup_repo_cfg(a,E,c);(a/_S91).write_text('vendor/custom_builder -diff\n');(a/'vendor').mkdir();(a/'vendor'/_N9).write_text("print('BUILDER_V1')\n");os.chmod(a/'vendor'/_N9,420);_gac(a,c,'init','.');_push_seed(a,c,'main');d=a/_S44;assert not(d/_S3).exists();_stub(d/_S8,"#!/bin/sh\necho 'STALE_BACKUP_EXECUTED' >&2\nexit 1\n");assert _rc0([p,_S38,_S30,str(a),_S16],c);(a/'vendor'/_N9).write_text("print('BUILDER_V2_EXPOSED')\n");os.chmod(a/'vendor'/_N9,420);_gac(a,c,'update custom_builder','vendor/custom_builder');a0,L=D.read_diff(str(a),_S1);assert "+print('BUILDER_V2_EXPOSED')" in L;_stub_cdx_ok(tp);assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,_S1],c);y=_run_t([b,'-C',str(a),'push',_S34,'main'],c);assert y.returncode==0 and 'STALE_BACKUP_EXECUTED' not in y.stderr;assert _rc0([p,_S20,_S30,str(a)],c);assert not(d/_S3).exists()and(d/_S8).is_file();j=tp/'wt-override-hooks';j.mkdir();_g(b,a,c,_S31,_S62,'true');_g(b,a,c,_S31,_S98,_S2,str(j));z=_run_t([p,_S38,_S30,str(a),_S16],c);assert z.returncode!=0;assert not(d/_S3).exists();assert not(d/_C0).exists();_g(b,a,c,_S31,_S98,_S89,_S2);_g(b,str(a),dict(c,REVIEW_SKIP='seed'),'push','-q',_S34,'HEAD:refs/heads/origin/main');(a/'b2.rs').write_text('pub fn b2() {}\n');_gac(a,c,'advance main','b2.rs');_g(b,str(a),dict(c,REVIEW_SKIP='seed'),'push','-q',_S34,'main');_g(b,a,c,'fetch','-q',_S34);_g(b,a,c,_S21,'-q','-b','feat-ghmb',_S48);(a/'f.rs').write_text('pub fn f() {}\n');_gac(a,c,'feat','f.rs');_push_seed(a,c,'feat-ghmb');_g(b,a,c,_S31,'branch.feat-ghmb.gh-merge-base',_S48);assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,'refs/remotes/origin/main...HEAD'],c);q=_run_t([x],c,input=json.dumps({_S13:'s19','cwd':str(a),_S19:'Bash',_S15:{_S36:_S72}}));assert 'deny' in q.stdout;assert _rc0([o,_S9,_A0,_S32,'code',_S33,'g',_S30,str(a),_S35,'refs/remotes/origin/origin/main...HEAD'],c);k=_run_t([x],c,input=json.dumps({_S13:'s19','cwd':str(a),_S19:'Bash',_S15:{_S36:_S72}}));assert k.returncode==0 and k.stdout=='';G=tp/'s19';G.mkdir();f19=G/'note.txt';f19.write_text('AAAA\n');K=tp/_S39/'d19'
  def _same_size_rewrite():
-  st_b=f19.stat()
+  a=f19.stat()
   with open(f19,'r+b')as wf:wf.seek(0);wf.write(b'BBBB\n');wf.flush()
-  os.utime(f19,ns=(st_b.st_atime_ns,st_b.st_mtime_ns))
+  os.utime(f19,ns=(a.st_atime_ns,a.st_mtime_ns))
  t,C,u=(os.environ.get(_S11),os.environ.get('HOME'),os.environ.get(_S0));os.environ[_S11],os.environ['HOME'],os.environ[_S0]=(str(tp/_A1),str(tp),str(tp/'st19'))
  try:J=v.main([str(G),str(K)],_before_publish_hook=_same_size_rewrite)
  finally:
@@ -2892,9 +2892,9 @@ def test_r26_reg(tmp_path:Path):
  if str(REPO/"lib")not in _sys.path:_sys.path.insert(0,str(REPO/"lib"))
  import wbclean as _wbc26;import wbverify as _wbv26;f=_ec(tp);c=REAL_GIT;_inst_ok(f);g=tp/".cache"/_R3/"install-tx"/_B4;assert not g.exists();g.parent.mkdir(parents=True,exist_ok=True);g.write_text(json.dumps({"ts":_time.time()-400.0,"tx_id":"abandoned-tx","home":str(tp)}));_wbc26.clean_dev_caches(home_dir=tp,tmp_dir=tp/"empty-tmp",dry_run=False);assert not g.exists();K=_lbin(tp,_S6);s=_lbin(tp,_S7);A=_lbin(tp,_S27);e=_load_script("wbrun_r26",REPO/"bin"/_S66);G=_load_script("rmwt_r26",REPO/"bin"/_S80);L=tp/"b26.git";d=tp/"code"/"p26";d.parent.mkdir(parents=True,exist_ok=True);_init_bare(L,f);_run_ok([c,"init","-q","-b","main",str(d)],f);_setup_repo_cfg(d,L,f);(d/_S17).mkdir();i=d/_S17/_S3;_stub(i,"#!/bin/sh\n# note: mentions # factorio-workbench-managed-pre-push in comment\necho 'TRACKED_PROJECT_HOOK'\nexit 0\n");_gac(d,f,"tracked githooks with marker comment",".");_push_seed(d,f,"main");_g(c,d,f,_S31,_S37,_S2,_S17);_run_t([s,_S20,_S30,str(d)],f);assert i.is_file()and "TRACKED_PROJECT_HOOK" in i.read_text();assert _run_t([c,"-C",str(d),"status",_N7],f).stdout=="";victim_dir=tp/"victim-replacement-wb-hooks";victim_dir.mkdir();(victim_dir/_S3).write_text("VICTIM_PRE_PUSH_KEEP\n");(victim_dir/"applypatch-msg").write_text("VICTIM_APPLYPATCH_KEEP\n");wbh_path=d/_S79;displaced_path=d/".git"/"wb-hooks-displaced";orig_ext_pt=_wbv26._external_dir_passthrough_script;swapped_once=[False]
  def _swap_mid_install(ext_spec,hname):
-  res=orig_ext_pt(ext_spec,hname)
+  a=orig_ext_pt(ext_spec,hname)
   if not swapped_once[0]and hname=="commit-msg" and wbh_path.is_dir():swapped_once[0]=True;os.rename(wbh_path,displaced_path);os.rename(victim_dir,wbh_path)
-  return res
+  return a
  h,l=os.environ.get("HOME"),os.environ.get(_S0);os.environ["HOME"]=str(tp);os.environ[_S0]=str(tp/_S10);_wbv26._external_dir_passthrough_script=_swap_mid_install
  try:
   o=False
@@ -2986,7 +2986,7 @@ def test_r28_reg(tmp_path):
  assert not t_errs;assert _wbv28._is_active_managed_pre_push(conc_hd/_S3);assert(conc_hd/_S8).is_file();assert 'ORIG_CONCURRENT_USER_HOOK' in(conc_hd/_S8).read_text();assert not(conc_hd/_C2).exists();w=tp/'s28-lab';w.mkdir();(w/'f.txt').write_text('NEW_ARCHIVE\n');d28=tp/_S39/'d28-dest';d28.mkdir(parents=True);(d28/'orig.txt').write_text('ORIG_D28\n');swap1=tp/_S39/'d28-swap1';swap1.mkdir(parents=True);(swap1/'user_a.txt').write_text('USER_DATA_A\n');swap2=tp/_S39/'d28-swap2';swap2.mkdir(parents=True);(swap2/'user_b.txt').write_text('USER_DATA_B\n');orig_ex28=h._linux_rename_exchange;ex_calls=[0]
  def _double_swap_exch(pa,pb,dst_dir_fd=None,**kw):
   ex_calls[0]+=1
-  if ex_calls[0]==1:os.rename(d28,tp/'d28-moved-orig');os.rename(swap1,d28);ok,err=orig_ex28(pa,pb,dst_dir_fd=dst_dir_fd,**kw);os.rename(d28,tp/'d28-published-stage');os.rename(swap2,d28);return(ok,err)
+  if ex_calls[0]==1:os.rename(d28,tp/'d28-moved-orig');os.rename(swap1,d28);ok,a=orig_ex28(pa,pb,dst_dir_fd=dst_dir_fd,**kw);os.rename(d28,tp/'d28-published-stage');os.rename(swap2,d28);return(ok,a)
   return orig_ex28(pa,pb,dst_dir_fd=dst_dir_fd,**kw)
  k=os.environ.get(_S11);os.environ[_S11],os.environ['HOME'],os.environ[_S0]=(str(tp/_A1),str(tp),str(tp/'st28'));h._linux_rename_exchange=_double_swap_exch
  try:r=h.main([str(w),str(d28),_S75])
@@ -3020,7 +3020,7 @@ def test_r29_reg(tmp_path:Path):
  B=subprocess.Popen([_sys.executable,"-c",f"import sys; sys.path.insert(0, {str(REPO/'lib')!r}); import wbverify; [wbverify.install_repo_pre_push_hook({str(c)!r}, {h!r}) for _ in range(6)]"],env=d,stdout=subprocess.PIPE,stderr=subprocess.PIPE,);n=subprocess.Popen([_sys.executable,"-c",f"import sys; sys.path.insert(0, {str(REPO/'lib')!r}); import wbverify; [wbverify.uninstall_tracked_repo_hooks() for _ in range(6)]"],env=d,stdout=subprocess.PIPE,stderr=subprocess.PIPE,);J,K=B.communicate(timeout=15);L,M=n.communicate(timeout=15);assert B.returncode==0;assert n.returncode==0;_run_ok([h,_S20,_S30,str(c)],d,capture_output=True);_g(b,c,d,_S31,_S37,_S2,_S17);_g(b,c,d,_S31,_S62,"true");v=tp/"wt29-linked";_g(b,c,d,_S58,"add","-q","-b","wt29-br",str(v),"main");_g(b,v,d,_S31,_S98,_S2,_S17);assert _rc0([h,_S38,_S30,str(v)],d);w=tp/_S10/_B5/_R2
  if w.exists():w.unlink()
  E=Path(_run_ok([b,"-C",str(v),_S41,_T2],d,capture_output=True,text=True).stdout.strip());j=E/"config.worktree.lock";j.write_text(_Q8);D=_run_t([_sys.executable,"-c",f"import sys; sys.path.insert(0, {str(REPO/'lib')!r}); import wbverify; wbverify.uninstall_tracked_repo_hooks()"],d);assert D.returncode!=0;j.unlink();A=_run_t([_sys.executable,"-c",f"import sys; sys.path.insert(0, {str(REPO/'lib')!r}); import wbverify; wbverify.uninstall_tracked_repo_hooks()"],d);assert A.returncode==0;assert _run_t([b,"-C",str(v),_S31,_S98,_A3,_S2],d).stdout.strip()==_S17;H=tp/"s29-lab";H.mkdir();(H/"legit.txt").write_text("LEGIT\n");I=tp/_S39/"d29-out";rogue_stage=tp/_S39/"rogue-unscanned-stage";rogue_stage.mkdir(parents=True);(rogue_stage/"unscanned_secret.txt").write_text("UNSCANNED_PAYLOAD\n");st29_dir=tp/"st29"
- def _swap_stage_before_pub():st_root=st29_dir/_A8;stages=[p for p in st_root.iterdir()if _E1 in p.name];assert len(stages)==1;target_stage=stages[0];os.rename(target_stage,tp/"displaced-real-stage29");os.rename(rogue_stage,target_stage)
+ def _swap_stage_before_pub():st_root=st29_dir/_A8;b=[p for p in st_root.iterdir()if _E1 in p.name];assert len(b)==1;a=b[0];os.rename(a,tp/"displaced-real-stage29");os.rename(rogue_stage,a)
  o=os.environ.get(_S11);os.environ[_S11],os.environ["HOME"],os.environ[_S0]=str(tp/_A1),str(tp),str(st29_dir)
  try:z=C.main([str(H),str(I)],_before_publish_hook=_swap_stage_before_pub)
  finally:
@@ -3034,7 +3034,7 @@ def test_r30_reg(tmp_path:Path):
  tp=tmp_path;import sys as _sys
  if str(REPO/"lib")not in _sys.path:_sys.path.insert(0,str(REPO/"lib"))
  d=_ec(tp);b=REAL_GIT;_inst_ok(d);r=tp/_A1/_S95;assert "Projects/.vault-compact.lock" in r.read_text();r.write_text(".obsidian/workspace.json\n");_inst_ok(d);assert "Projects/.vault-compact.lock" in r.read_text()and ".obsidian/workspace.json" in r.read_text();s=_lbin(tp,_S6);t=_lbin(tp,_S7);w=str(tp/_S4/_S43);u=_load_script("arch_r30",REPO/"bin"/_S14);c=_load_script("wbs_r30",REPO/"bin"/_S27);z=tp/"s30-lab";z.mkdir();(z/"legit.txt").write_text("CLEAN_SCANNED\n");B=tp/_S39/"d30-out";st30_dir=tp/"st30"
- def _mutate_child_in_place():st_root=st30_dir/_A8;stages=[p for p in st_root.iterdir()if _E1 in p.name];assert len(stages)==1;(stages[0]/"legit.txt").write_text("TAMPERED_UNSCANNED_IN_PLACE\n")
+ def _mutate_child_in_place():st_root=st30_dir/_A8;a=[p for p in st_root.iterdir()if _E1 in p.name];assert len(a)==1;(a[0]/"legit.txt").write_text("TAMPERED_UNSCANNED_IN_PLACE\n")
  k,h,e=os.environ.get(_S11),os.environ.get("HOME"),os.environ.get(_S0);os.environ[_S11],os.environ["HOME"],os.environ[_S0]=str(tp/_A1),str(tp),str(st30_dir)
  try:j=u.main([str(z),str(B)],_before_publish_hook=_mutate_child_in_place)
  finally:
@@ -3067,7 +3067,7 @@ def test_r31_reg(tmp_path:Path):
  with _inproc_env(c,{_S0:str(tp/_S10)}):
   x=inst_mod.run_install_with_rollback(K,_before_replace_hook=_conc_edit_gi)
  y,t=os.environ.get("HOME"),os.environ.get(_S0);assert x!=0;assert b"USER_CONCURRENT_LINE\n" in D.read_bytes();_inst_ok(c);h=_lbin(tp,_S6);e=_lbin(tp,_S7);U=str(tp/_S4/_S43);H=_load_script("arch_r31",REPO/"bin"/_S14);i=_load_script("cr_r31",REPO/"bin"/_S6);V=tp/"s31-lab";V.mkdir();(V/_J7).write_text("NEW_ARCHIVE\n");Q=o/_N4/"d31-out";Q.mkdir(parents=True);(Q/_D7).write_text("OLD_ARCHIVE\n");unrelated_dir=o/_N4/"unrelated-precious-dir";unrelated_dir.mkdir(parents=True);(unrelated_dir/"precious.txt").write_text(_M8);st31_dir=tp/"st31"
- def _swap_at_cleanup():st_root=st31_dir/_A8;stages=[p for p in st_root.iterdir()if _E1 in p.name];assert len(stages)==1;os.rename(stages[0],tp/"moved-old-archive31");os.rename(unrelated_dir,stages[0])
+ def _swap_at_cleanup():st_root=st31_dir/_A8;a=[p for p in st_root.iterdir()if _E1 in p.name];assert len(a)==1;os.rename(a[0],tp/"moved-old-archive31");os.rename(unrelated_dir,a[0])
  s=os.environ.get(_S11);os.environ[_S11],os.environ["HOME"],os.environ[_S0]=str(o),str(tp),str(st31_dir)
  try:C=H.main([str(V),str(Q),_S75],_before_cleanup_hook=_swap_at_cleanup)
  finally:
@@ -3099,7 +3099,7 @@ def test_r32_reg(tmp_path:Path):
  for P in(str(REPO),str(REPO/"lib")):
   if P not in _sys.path:_sys.path.insert(0,P)
  import wbvault as _wbvault32;import wbverify as _wbv32;c=_ec(tp);b=REAL_GIT;_inst_ok(c);e=_lbin(tp,_S6);f=_lbin(tp,_S7);w=str(tp/".local/share/factorio-workbench/hooks/review-gate.sh");C=_load_script("arch_r32",REPO/"bin"/_S14);M=_load_script("cr_r32",REPO/"bin"/_S6);S=tp/"s32-lab";S.mkdir();(S/_J7).write_text("NEW32\n");N=tp/"vault/Plans/d32-out";N.mkdir(parents=True);(N/_D7).write_text("OLD32\n");st32_dir=tp/"st32"
- def _insert_in_displaced():stages=[p for p in(st32_dir/_A8).iterdir()if _E1 in p.name];assert len(stages)==1;(stages[0]/"concurrent_child.txt").write_text("KEEP_CHILD\n")
+ def _insert_in_displaced():a=[p for p in(st32_dir/_A8).iterdir()if _E1 in p.name];assert len(a)==1;(a[0]/"concurrent_child.txt").write_text("KEEP_CHILD\n")
  import io as _io32,contextlib as _cl32;j=_io32.StringIO();D,K,E=os.environ.get(_S11),os.environ.get("HOME"),os.environ.get(_S0);os.environ[_S11],os.environ["HOME"],os.environ[_S0]=str(tp/_A1),str(tp),str(st32_dir)
  try:
   with _cl32.redirect_stderr(j):O=C.main([str(S),str(N),_S75],_before_cleanup_hook=_insert_in_displaced)
@@ -3166,9 +3166,9 @@ def test_r35_reg(tmp_path):
  for v in('Verdict: OK trailing caveat','Verdict: OK\nI found a major issue in install.py that deletes user files.','Verdict: OK\nUnexplained commentary about install.py:42.','Verdict: OK\n### Major\n'):assert not g._is_consistent_ok(v);S,T,_=g.evaluate_review_verdict([g.ReviewerOutcome(_A0,_A0,None,'ok',v,'',0.1)],1,'gemini');assert S==_K4 and T is True
  assert g._is_consistent_ok('Verdict: OK\n### Blocker\nNone\n### Major\nNone\n');l=tp/'p-inc';_g(b,tp,c,'init','-q','-b','main',str(l));(l/'.git/broken.cfg').write_text('[bad\n');(l/'.git/config').write_text((l/'.git/config').read_text()+'\n[include]\n\tpath = broken.cfg\n');assert _wbv35.inspect_repo_local_hooks_fast(l)['indeterminate']is True;m=tp/'h-bad35';z=_ec(m);(m/'code/corrupt').mkdir(parents=True);(m/'code/corrupt/.git').write_text('gitdir: /nonexistent/gitdir\n');assert _run_t([str(REPO/_S5)],z).returncode!=0;assert not(m/_S45).exists()or 'hooksPath' not in(m/_S45).read_text();L=tp/'s35';L.mkdir();(L/_J7).write_text('NEW\n');F=tp/'vault35/Plans/d35';F.mkdir(parents=True);(F/'01_first.txt').write_text('FIRST\n');(F/_P9).write_text('SECOND\n');orig_ul=os.unlink;ul_calls=[0]
  def _mut_after_first_unlink(p_arg,*a,**kw):
-  res=orig_ul(p_arg,*a,**kw)
-  if str(p_arg)=='01_first.txt' and ul_calls[0]==0 and('dir_fd' in kw):ul_calls[0]+=1;mfd_u=os.open(_P9,os.O_WRONLY|os.O_TRUNC,dir_fd=kw['dir_fd']);os.write(mfd_u,b'MUTATED_MID_CLEANUP\n');os.close(mfd_u)
-  return res
+  c=orig_ul(p_arg,*a,**kw)
+  if str(p_arg)=='01_first.txt' and ul_calls[0]==0 and('dir_fd' in kw):ul_calls[0]+=1;b=os.open(_P9,os.O_WRONLY|os.O_TRUNC,dir_fd=kw['dir_fd']);os.write(b,b'MUTATED_MID_CLEANUP\n');os.close(b)
+  return c
  s=_io.StringIO();G,N,H,C=(os.environ.get(_S11),os.environ.get('HOME'),os.environ.get(_S0),_sys.stderr);os.environ[_S11],os.environ['HOME'],os.environ[_S0],_sys.stderr=(str(tp/'vault35'),str(tp),str(tp/'st35'),s);os.unlink=_mut_after_first_unlink
  try:assert x.main([str(L),str(F),_S75])==0
  finally:
@@ -3334,7 +3334,7 @@ def test_r42_reg(tmp_path:Path):
 def test_fast_r43_archive_exchange_both_sides(tmp_path):
  tp=tmp_path;a=_load_script('arch_r43',REPO/'bin'/_S14);v=tp/_A1;(v/_N4).mkdir(parents=True);s=tp/'s43';s.mkdir();(s/_H4).write_text('NEW\n');d=v/'Plans/d43';d.mkdir();(d/_D7).write_text(_B0);rogue=tp/'rogue43';rogue.mkdir();(rogue/_M5).write_text(_T9);st_d=tp/'st43'
  def _swap_stage_at_exch():
-  sr=st_d/_A8;stgs=[p for p in sr.iterdir()if _E1 in p.name];assert len(stgs)==1;os.rename(stgs[0],tp/'parked43');os.rename(rogue,stgs[0])
+  sr=st_d/_A8;a=[p for p in sr.iterdir()if _E1 in p.name];assert len(a)==1;os.rename(a[0],tp/'parked43');os.rename(rogue,a[0])
  b={k:os.environ.get(k)for k in('HOME',_S11,_S0)};os.environ.update({'HOME':str(tp),_S11:str(v),_S0:str(st_d)})
  try:rc=a.main([str(s),str(d),_S75],_before_exchange_hook=_swap_stage_at_exch)
  finally:
@@ -3397,7 +3397,7 @@ def test_fast_r44_archive_quarantine_unscanned_dest(tmp_path):
  for a in('_before_exchange_hook','_at_exchange_syscall_hook'):
   sub=tp/a;v=sub/_A1;(v/_N4).mkdir(parents=True);s=sub/'s';s.mkdir();(s/_H4).write_text('NEW\n');d=v/'Plans/d';d.mkdir();(d/_D7).write_text(_B0);rogue=sub/'rogue';rogue.mkdir();(rogue/_M5).write_text(_T9);st_d=sub/'st'
   def _swap(sr=st_d/_A8,pk=sub/'parked',rg=rogue):
-   stgs=[p for p in sr.iterdir()if _E1 in p.name];assert len(stgs)==1;os.rename(stgs[0],pk);os.rename(rg,stgs[0])
+   a=[p for p in sr.iterdir()if _E1 in p.name];assert len(a)==1;os.rename(a[0],pk);os.rename(rg,a[0])
   c={k:os.environ.get(k)for k in('HOME',_S11,_S0)};os.environ.update({'HOME':str(sub),_S11:str(v),_S0:str(st_d)})
   try:rc=b.main([str(s),str(d),_S75],**{a:_swap})
   finally:
@@ -3461,10 +3461,10 @@ def test_fast_r45_archive_exchange_all_three_cases(tmp_path:Path):
    if _m=='rev_fail' and _c[0]>=2:return(False,5)
    return _ox(*a,**kw)
   def _hook(_m=mode,sr=st/_A8,dd=d,r1=rg1,r2=rg2,pk=sub/'pk',pk2=sub/'pk2'):
-   stgs=[p for p in sr.iterdir()if _E1 in p.name];assert len(stgs)==1
-   if _m=='inplace_mut':(stgs[0]/_H4).write_text('MUTATED_AT_SYSCALL\n');(stgs[0]/'sneak.txt').write_text(_T9)
-   elif _m=='rev_fail':os.rename(stgs[0],pk);os.rename(r1,stgs[0])
-   else:os.rename(stgs[0],pk);os.rename(r1,stgs[0]);os.rename(dd,pk2);os.rename(r2,dd)
+   a=[p for p in sr.iterdir()if _E1 in p.name];assert len(a)==1
+   if _m=='inplace_mut':(a[0]/_H4).write_text('MUTATED_AT_SYSCALL\n');(a[0]/'sneak.txt').write_text(_T9)
+   elif _m=='rev_fail':os.rename(a[0],pk);os.rename(r1,a[0])
+   else:os.rename(a[0],pk);os.rename(r1,a[0]);os.rename(dd,pk2);os.rename(r2,dd)
   b={k:os.environ.get(k)for k in('HOME',_S11,_S0)};os.environ.update({'HOME':str(sub),_S11:str(v),_S0:str(st)});am._linux_rename_exchange=_ex_wrap
   try:rc=am.main([str(s),str(d),_S75],_at_exchange_syscall_hook=_hook)
   finally:
@@ -3486,15 +3486,15 @@ def test_r45_install_unmanaged_dir_and_systemd_states(tmp_path:Path):
 
 def test_fast_w1_visual_static_png_only_and_raster_check(tmp_path:Path):
  tp=tmp_path;import struct,zlib;cr=_load_script('cr_r45',REPO/'bin'/_S6)
- jpg_p=tp/'p.jpg';jpg_p.write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00\xff\xd9')
- gif_p=tp/'ok.gif';gif_p.write_bytes(b'GIF89a'+struct.pack('<HHBBB',1,1,0,0,0)+b'\x2c'+struct.pack('<HHHHB',0,0,1,1,0)+b'\x02\x02\x44\x01\x00\x3b')
- webp_b=b'WEBP'+b'VP8L\x0f\x00\x00\x00/\x01@\x00\x00\x07\x10\xf5\x8f\xfe\x07"\xa2\xff\x01\x00'
- webp_p=tp/'ok.webp';webp_p.write_bytes(b'RIFF'+struct.pack('<I',len(webp_b))+webp_b)
- for non_png in(jpg_p,gif_p,webp_p):
-  hit_np=False
-  try:cr.prepare_visual_attachments([],[str(non_png)])
-  except ValueError as exc:hit_np='png' in str(exc).lower()
-  assert hit_np
+ g=tp/'p.jpg';g.write_bytes(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00\xff\xd9')
+ h=tp/'ok.gif';h.write_bytes(b'GIF89a'+struct.pack('<HHBBB',1,1,0,0,0)+b'\x2c'+struct.pack('<HHHHB',0,0,1,1,0)+b'\x02\x02\x44\x01\x00\x3b')
+ b=b'WEBP'+b'VP8L\x0f\x00\x00\x00/\x01@\x00\x00\x07\x10\xf5\x8f\xfe\x07"\xa2\xff\x01\x00'
+ c=tp/'ok.webp';c.write_bytes(b'RIFF'+struct.pack('<I',len(b))+b)
+ for i in(g,h,c):
+  e=False
+  try:cr.prepare_visual_attachments([],[str(i)])
+  except ValueError as exc:e='png' in str(exc).lower()
+  assert e
  def _pch(t,d):return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
  a=tp/'bad_raster.png';a.write_bytes(b'\x89PNG\r\n\x1a\n'+_pch(b'IHDR',struct.pack(_G9,4,4,8,2,0,0,0))+_pch(b'IDAT',zlib.compress(b'\x00\x11\x22\x33'))+_pch(b'IEND',b''));f=False
  try:cr.prepare_visual_attachments([],[str(a)])
@@ -3574,7 +3574,7 @@ def test_fast_r47_archive_noreplace_and_empty_dest_post_verify(tmp_path):
   if a=='empty_dest':d.mkdir()
   rg=sub/'rg';rg.mkdir();(rg/_M5).write_text(_T9);st=sub/'st'
   def _swap_pre_pub(sr=st/_A8,pk=sub/'pk',r=rg):
-   stgs=[p for p in sr.iterdir()if _E1 in p.name];assert len(stgs)==1;os.rename(stgs[0],pk);os.rename(r,stgs[0])
+   a=[p for p in sr.iterdir()if _E1 in p.name];assert len(a)==1;os.rename(a[0],pk);os.rename(r,a[0])
   b={k:os.environ.get(k)for k in('HOME',_S11,_S0)};os.environ.update({'HOME':str(sub),_S11:str(v),_S0:str(st)})
   try:rc=am.main([str(s),str(d)],_at_exchange_syscall_hook=_swap_pre_pub)
   finally:
@@ -3851,7 +3851,7 @@ def test_fast_w1_w2_w3_w4_w7_r52_round2_fixes(tmp_path):
  orig_rb=_wbv._read_blobs_batched;orig_pc=_wbv.time.perf_counter;expired_after_read=[False]
  def _fake_pc():return(orig_pc()+100.0)if expired_after_read[0]else orig_pc()
  def _rb_then_expire(*a,**kw):
-  res=orig_rb(*a,**kw);expired_after_read[0]=True;return res
+  b=orig_rb(*a,**kw);expired_after_read[0]=True;return b
  _wbv._read_blobs_batched=_rb_then_expire;_wbv.time.perf_counter=_fake_pc
  try:
   q=_wbv.verify_committed_tree_manifests(str(sr),rev='HEAD',verify_hashes=False,deadline_mono=orig_pc()+10.0)
@@ -3899,14 +3899,14 @@ def test_r52_uninstall_global_crash_and_preserved_to_repo_migration(tmp_path):
  assert not _wbv._is_our_managed_hook(r1/_S40)and 'PRESERVED_LOCAL_ENFORCED_52' in(r1/_S40).read_text()
 
 def test_fast_w3_adapter_device_loss_without_second_struct(tmp_path):
- wbr=_load_script('wbr_r53w3',REPO/'bin'/_S66)
- for loss_ln in(
+ b=_load_script('wbr_r53w3',REPO/'bin'/_S66)
+ for a in(
   'WARN bevy_render::renderer: Device lost; falling back to software',
   'ERROR wgpu_core::device: Device lost',
   'WARN wgpu_hal::vulkan: Device lost; falling back',
  ):
-  recs=wbr.extract_selected_adapter_records('INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan }\n'+loss_ln+'\n')
-  assert wbr.verify_adapter_records(_S51,recs)[0]is False
+  c=b.extract_selected_adapter_records('INFO bevy_render::renderer: Selected adapter AdapterInfo { name: "RTX 4080", device_type: DiscreteGpu, backend: Vulkan }\n'+a+'\n')
+  assert b.verify_adapter_records(_S51,c)[0]is False
 
 def test_fast_w2_r53_r54_archive_manifest_and_global_unmanaged_uninstall(tmp_path):
  tp=tmp_path;import sys as _sys
@@ -3997,8 +3997,8 @@ def test_fast_w4_r53_r54_skill_file_collision_and_quarantine_report(tmp_path):
  st_dir=tp/'st54';orig_lex=arch._linux_rename_exchange;swapped=[False]
  def _swap_first_before_qmove(pa,pb,*a,**kw):
   if not swapped[0]and str(pa)=='01_first.txt':
-   swapped[0]=True;sfd=kw['src_dir_fd'];os.unlink('01_first.txt',dir_fd=sfd)
-   nfd=os.open('01_first.txt',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644,dir_fd=sfd);os.write(nfd,b'UNRELATED_FIRST_54\n');os.close(nfd)
+   swapped[0]=True;b=kw['src_dir_fd'];os.unlink('01_first.txt',dir_fd=b)
+   c=os.open('01_first.txt',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o644,dir_fd=b);os.write(c,b'UNRELATED_FIRST_54\n');os.close(c)
   return orig_lex(pa,pb,*a,**kw)
  err_buf=_io.StringIO();arch._linux_rename_exchange=_swap_first_before_qmove
  try:

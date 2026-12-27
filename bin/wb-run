@@ -20,15 +20,15 @@ def _ensure_private_dir(cand,uid,enforce_chmod=True,reject_group_world_write=Fal
   return True
  except OSError:return False
 def log_dir()->str:
- uid=os.getuid()if hasattr(os,'getuid')else 0;_a=os.environ.get('WB_LOG_DIR')
+ a=os.getuid()if hasattr(os,'getuid')else 0;_a=os.environ.get('WB_LOG_DIR')
  if _a:
   d=os.path.expanduser(_a)
-  if _ensure_private_dir(d,uid,enforce_chmod=False,reject_group_world_write=True):return d
+  if _ensure_private_dir(d,a,enforce_chmod=False,reject_group_world_write=True):return d
   raise OSError(f'WB_LOG_DIR {d!r} must be a user-owned non-symlink directory without group/world write permissions')
  _b=tempfile.gettempdir()
- for _c in(os.path.join(_b,'wb-logs'),os.path.join(_b,f'wb-logs-{uid}')):
-  if _ensure_private_dir(_c,uid,enforce_chmod=True):return _c
- return tempfile.mkdtemp(prefix=f'wb-logs-{uid}-')
+ for _c in(os.path.join(_b,'wb-logs'),os.path.join(_b,f'wb-logs-{a}')):
+  if _ensure_private_dir(_c,a,enforce_chmod=True):return _c
+ return tempfile.mkdtemp(prefix=f'wb-logs-{a}-')
 def prune_logs(d:str,max_age_s:int=86400,keep_recent:int=40)->None:
  try:
   _a=[]
@@ -45,21 +45,21 @@ def prune_logs(d:str,max_age_s:int=86400,keep_recent:int=40)->None:
     except OSError:pass
  except OSError:pass
 def _open_exclusive_log_fd(tag):
- d=log_dir();stamp=time.strftime('%Y%m%d-%H%M%S');fd,_a=tempfile.mkstemp(prefix=f'{tag}-{stamp}-',suffix='.log',dir=d)
+ d=log_dir();a=time.strftime('%Y%m%d-%H%M%S');fd,_a=tempfile.mkstemp(prefix=f'{tag}-{a}-',suffix='.log',dir=d)
  try:os.fchmod(fd,384)
  except OSError:pass
  prune_logs(d);return(fd,_a)
 def _open_exclusive_log(tag):
  fd,_a=_open_exclusive_log_fd(tag);os.close(fd);return _a
 def _parse_positive_timeout(raw_val,flag_name='--timeout'):
- try:val=float(raw_val)
+ try:a=float(raw_val)
  except ValueError as exc:raise ValueError(f'{flag_name} must be a finite positive number (got {raw_val!r})')from exc
- if not math.isfinite(val)or val<=0.0:raise ValueError(f'{flag_name} must be a finite number > 0 seconds (got {raw_val!r})')
- return val
+ if not math.isfinite(a)or a<=0.0:raise ValueError(f'{flag_name} must be a finite number > 0 seconds (got {raw_val!r})')
+ return a
 def _read_env_timeout():
- raw=(os.environ.get('WB_RUN_TIMEOUT')or '').strip()
- if not raw:return 0.0
- return _parse_positive_timeout(raw,flag_name='WB_RUN_TIMEOUT')
+ a=(os.environ.get('WB_RUN_TIMEOUT')or '').strip()
+ if not a:return 0.0
+ return _parse_positive_timeout(a,flag_name='WB_RUN_TIMEOUT')
 def _split_timeout(argv,strip_leading_dashdash=False):
  _a=_read_env_timeout();_b=[];i=0
  while i<len(argv):
@@ -160,9 +160,9 @@ def _iter_log_lines(log_source,max_line_chars=8192):
     if not _h:break
     _b=_h[: -1]if _h.endswith('\n')else _h
     if len(_d)<max_line_chars:
-     rem=max_line_chars-len(_d)
-     if len(_b)>rem:_a=True
-     _d+=_b[:rem]
+     a=max_line_chars-len(_d)
+     if len(_b)>a:_a=True
+     _d+=_b[:a]
     elif _b:_a=True
     if _h.endswith('\n'):break
    _d=_d.rstrip('\r\n');yield(_d+' ...[truncated]' if _a else _d)
@@ -194,55 +194,55 @@ def _iter_log_lines_for_adapter(log_source,window_chars=65536):
      if _b:yield 'selected_adapter ...[truncated]'
     elif _u:yield _u
     continue
-   buf=part;_a=False;_k=False
+   a=part;_a=False;_k=False
    while not _k:
-    while len(buf)<_r:
+    while len(a)<_r:
      _x=f.readline(_d)
      if not _x:_k=True;break
-     if _x.endswith('\n'):buf+=_x.rstrip('\r\n');_k=True;break
-     buf+=_x
+     if _x.endswith('\n'):a+=_x.rstrip('\r\n');_k=True;break
+     a+=_x
     if _k:
-     if buf:yield buf
+     if a:yield a
      break
-    _m=list(_ADAPTER_BOUNDARY_HEAD_RX.finditer(buf));_h=_m[-1]if _m else None
-    if _h is not None and _h.start()>=64:cut=_h.start()
+    _m=list(_ADAPTER_BOUNDARY_HEAD_RX.finditer(a));_h=_m[-1]if _m else None
+    if _h is not None and _h.start()>=64:b=_h.start()
     elif _h is not None:
-     _f=buf[_h.start():];_w=_h.group(0).lower();_i=_w.startswith('adapterinfo')and('{' in _f and '}' not in _f);_j=_f.count('"')%2==1;_t=buf[-512:];_o=bool(re.search('\\b(?:name|device_type|backend|driver|driver_info)=\\S*$',_t))
+     _f=a[_h.start():];_w=_h.group(0).lower();_i=_w.startswith('adapterinfo')and('{' in _f and '}' not in _f);_j=_f.count('"')%2==1;_t=a[-512:];_o=bool(re.search('\\b(?:name|device_type|backend|driver|driver_info)=\\S*$',_t))
      if _i or _j or _o:
       yield 'selected_adapter ...[truncated]'
       while True:
        dr=f.readline(_d)
        if not dr or dr.endswith('\n'):break
       break
-     cut=len(buf)-128
-    else:cut=len(buf)-128
-    _p=buf[:cut]
+     b=len(a)-128
+    else:b=len(a)-128
+    _p=a[:b]
     if not _a:
      _n=ANSI_RX.sub('',_p)
      if _POSITIVE_SELECTION_PREFIX_RX.search(_n)and(not _ENUMERATION_PREFIX_RX.search(_n))and(not _ADAPTER_FAIL_RX.search(_n)):_a=True
-    yield _p;_q=buf[cut:];buf='bevy_render::renderer: '+_q if _a else _q
+    yield _p;_q=a[b:];a='bevy_render::renderer: '+_q if _a else _q
 def filter_cargo_lines(lines:Iterable[str])->Tuple[List[str],Dict[str,int],List[str],int]:
- ordinary_lines=[];critical_lines=deque(maxlen=MAX_PRINT_LINES);kept_total=0;tail=deque(maxlen=40);totals={'suites':0,'passed':0,'failed':0,'ignored':0};in_diag=False;in_error_diag=False;in_failures=False
+ ordinary_lines=[];critical_lines=deque(maxlen=MAX_PRINT_LINES);kept_total=0;i=deque(maxlen=40);d={'suites':0,'passed':0,'failed':0,'ignored':0};b=False;a=False;c=False
  def _keep(ln:str,critical:bool=False)->None:
   nonlocal kept_total;kept_total+=1
   if critical:critical_lines.append(ln)
   elif len(ordinary_lines)<MAX_PRINT_LINES:ordinary_lines.append(ln)
- for raw_ln in lines:
-  clean=ANSI_RX.sub('',raw_ln);tail.append(clean);m_sum=_TEST_SUMMARY_RX.search(clean)
-  if m_sum:
-   in_failures=False;in_diag=False;in_error_diag=False;totals['suites']+=1;totals['passed']+=int(m_sum.group(2));totals['failed']+=int(m_sum.group(3));totals['ignored']+=int(m_sum.group(4))
-   if m_sum.group(1)=='FAILED':_keep(clean,critical=True)
+ for h in lines:
+  clean=ANSI_RX.sub('',h);i.append(clean);e=_TEST_SUMMARY_RX.search(clean)
+  if e:
+   c=False;b=False;a=False;d['suites']+=1;d['passed']+=int(e.group(2));d['failed']+=int(e.group(3));d['ignored']+=int(e.group(4))
+   if e.group(1)=='FAILED':_keep(clean,critical=True)
    continue
-  if clean.strip()=='failures:' or(clean.strip().startswith('---- ')and clean.strip().endswith(' stdout ---')or(clean.strip().startswith('---- ')and clean.strip().endswith(' stdout ----'))):in_failures=True;in_diag=False;in_error_diag=False;_keep(clean,critical=True);continue
-  if in_failures:_keep(clean,critical=True);continue
-  if _DIAG_START_RX.match(clean):in_diag=True;in_error_diag=clean.lstrip().startswith('error');_keep(clean,critical=in_error_diag);continue
-  if in_diag:
-   if not clean.strip():in_diag=False;in_error_diag=False;continue
-   if _DIAG_CONT_RX.match(clean)or clean.startswith('   '):_keep(clean,critical=in_error_diag);continue
-   in_diag=False;in_error_diag=False
+  if clean.strip()=='failures:' or(clean.strip().startswith('---- ')and clean.strip().endswith(' stdout ---')or(clean.strip().startswith('---- ')and clean.strip().endswith(' stdout ----'))):c=True;b=False;a=False;_keep(clean,critical=True);continue
+  if c:_keep(clean,critical=True);continue
+  if _DIAG_START_RX.match(clean):b=True;a=clean.lstrip().startswith('error');_keep(clean,critical=a);continue
+  if b:
+   if not clean.strip():b=False;a=False;continue
+   if _DIAG_CONT_RX.match(clean)or clean.startswith('   '):_keep(clean,critical=a);continue
+   b=False;a=False
   if _CARGO_GREEN_NOISE_RX.match(clean):continue
   if any((k in clean for k in('FAILED','panicked at','error:','error[','TIMEOUT:'))):_keep(clean,critical=True)
- crit_list=list(critical_lines);keep_ord=max(0,MAX_PRINT_LINES-len(crit_list));kept=ordinary_lines[:keep_ord]+crit_list;return(kept,totals,list(tail),kept_total)
+ f=list(critical_lines);g=max(0,MAX_PRINT_LINES-len(f));j=ordinary_lines[:g]+f;return(j,d,list(i),kept_total)
 def filter_cargo_output(raw_output:str)->Tuple[List[str],Dict[str,int]]:_b,_a,_,_=filter_cargo_lines(raw_output.splitlines());return _b,_a
 def _parse_adapter_struct_fields(body):
  dup=[False]
@@ -254,9 +254,9 @@ def _parse_adapter_struct_fields(body):
   ms=list(re.finditer(rf'\b{key}\s*:\s*"?([A-Za-z0-9_]+)"?',body))
   if len(ms)>1:dup[0]=True
   return ms[0].group(1).strip()if ms else ""
- res={"name":_str_field("name"),"device_type":_ident_field("device_type"),"driver":_str_field("driver"),"driver_info":_str_field("driver_info"),"backend":_ident_field("backend")}
+ a={"name":_str_field("name"),"device_type":_ident_field("device_type"),"driver":_str_field("driver"),"driver_info":_str_field("driver_info"),"backend":_ident_field("backend")}
  if dup[0]:return{"name":"<duplicate-struct-adapter-field>","device_type":"Malformed","driver":"","driver_info":"","backend":"Unknown"}
- return res
+ return a
 def _adapter_identity_key(rec):
  return(rec.get('name','').strip().lower(),rec.get('device_type','').strip().lower(),rec.get('backend','').strip().lower(),rec.get('driver','').strip().lower(),rec.get('driver_info','').strip().lower())
 def _no_dup_json_pairs(pairs):
@@ -268,11 +268,11 @@ def _no_dup_json_pairs(pairs):
 def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[str,str]]:
  records=[];seen_keys=set()
  def _remember(rec:Dict[str,str])->bool:
-  key=_adapter_identity_key(rec)
-  if key not in seen_keys:seen_keys.add(key);records.append(rec)
+  a=_adapter_identity_key(rec)
+  if a not in seen_keys:seen_keys.add(a);records.append(rec)
   return len(records)>=2
- for raw_ln in lines:
-  clean=ANSI_RX.sub('',raw_ln).strip()
+ for v in lines:
+  clean=ANSI_RX.sub('',v).strip()
   if not clean:continue
   if clean.endswith(' ...[truncated]')and any((tok in clean for tok in('AdapterInfo','selected_adapter','adapter_selected','SELECTED_ADAPTER'))):
    _remember({'name':'<truncated-adapter-line>','device_type':'Truncated','backend':'Unknown','driver':'','driver_info':''})
@@ -280,17 +280,17 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    continue
   if clean.startswith('{'):
    try:
-    obj=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
-    if isinstance(obj,dict):
-     top_sel=obj.get('event')in('selected_adapter','adapter_selected');has_nst='selected_adapter' in obj
-     if has_nst and(not isinstance(obj['selected_adapter'],dict)):raise ValueError('non-object selected_adapter')
-     cands_j=([obj]if top_sel else[])+([obj['selected_adapter']]if has_nst else[])
-     if cands_j:
+    q=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
+    if isinstance(q,dict):
+     s=q.get('event')in('selected_adapter','adapter_selected');m='selected_adapter' in q
+     if m and(not isinstance(q['selected_adapter'],dict)):raise ValueError('non-object selected_adapter')
+     n=([q]if s else[])+([q['selected_adapter']]if m else[])
+     if n:
       parsed_j=[]
-      for ro in cands_j:
-       for fld in('name','device_type','driver','driver_info','backend'):
-        fv=ro.get(fld)
-        if fv is not None and(not isinstance(fv,str)):raise ValueError(f'non-string {fld}')
+      for ro in n:
+       for x in('name','device_type','driver','driver_info','backend'):
+        fv=ro.get(x)
+        if fv is not None and(not isinstance(fv,str)):raise ValueError(f'non-string {x}')
        parsed_j.append({'name':str(ro.get('name')or '').strip(),'device_type':str(ro.get('device_type')or '').strip(),'driver':str(ro.get('driver')or '').strip(),'driver_info':str(ro.get('driver_info')or '').strip(),'backend':str(ro.get('backend')or '').strip()})
       if len({_adapter_identity_key(r)for r in parsed_j})>1:raise ValueError('contradictory top-level and nested selected_adapter')
       if _remember(parsed_j[0]):break
@@ -299,40 +299,40 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
     if any((tok in clean for tok in('selected_adapter','adapter_selected'))):
      if _remember({'name':f'<malformed-json-adapter-{len(records)}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}):break
      continue
-  all_ai=list(_ADAPTER_INFO_RX.finditer(clean));had_before=len(records)
-  if all_ai:
-   first_prefix=clean[:all_ai[0].start()];capture_all_on_line=bool(_POSITIVE_SELECTION_PREFIX_RX.search(first_prefix)and(not _ENUMERATION_PREFIX_RX.search(first_prefix))and(not _ADAPTER_FAIL_RX.search(first_prefix)));capturing=capture_all_on_line;hit_any=False;stop_now=False
-   for idx_ai,m_ai in enumerate(all_ai):
-    if not capturing:
-     seg_pre=first_prefix if idx_ai==0 else clean[all_ai[idx_ai-1].end():m_ai.start()]
-     if _POSITIVE_SELECTION_PREFIX_RX.search(seg_pre)and(not _ENUMERATION_PREFIX_RX.search(seg_pre))and(not _ADAPTER_FAIL_RX.search(seg_pre)):capturing=True
-    if not capturing:continue
-    parsed=_parse_adapter_struct_fields(m_ai.group(1))
-    if parsed.get('name')or parsed.get('device_type')or parsed.get('backend'):
-     hit_any=True
-     if _remember(parsed):stop_now=True;break
-   if stop_now:break
-  kv_heads=list(_SELECTED_KV_HEAD_RX.finditer(clean))
-  if kv_heads and(not _ENUMERATION_PREFIX_RX.search(clean[:kv_heads[0].start()])):
-   kv_pre_fail=bool(_ADAPTER_FAIL_RX.search(clean[:kv_heads[0].start()]));stop_kv=False
-   for idx_kv,mkv in enumerate(kv_heads):
-    seg_end=kv_heads[idx_kv+1].start()if idx_kv+1<len(kv_heads)else len(clean);tail=clean[mkv.end():seg_end].lstrip();m_lead_ai=re.match('^AdapterInfo\\s*\\{[^}]*\\}\\s*',tail)
-    if m_lead_ai:
-     tail=tail[m_lead_ai.end():].lstrip()
+  e=list(_ADAPTER_INFO_RX.finditer(clean));o=len(records)
+  if e:
+   b=clean[:e[0].start()];c=bool(_POSITIVE_SELECTION_PREFIX_RX.search(b)and(not _ENUMERATION_PREFIX_RX.search(b))and(not _ADAPTER_FAIL_RX.search(b)));d=c;t=False;k=False
+   for p,w in enumerate(e):
+    if not d:
+     h=b if p==0 else clean[e[p-1].end():w.start()]
+     if _POSITIVE_SELECTION_PREFIX_RX.search(h)and(not _ENUMERATION_PREFIX_RX.search(h))and(not _ADAPTER_FAIL_RX.search(h)):d=True
+    if not d:continue
+    g=_parse_adapter_struct_fields(w.group(1))
+    if g.get('name')or g.get('device_type')or g.get('backend'):
+     t=True
+     if _remember(g):k=True;break
+   if k:break
+  a=list(_SELECTED_KV_HEAD_RX.finditer(clean))
+  if a and(not _ENUMERATION_PREFIX_RX.search(clean[:a[0].start()])):
+   l=bool(_ADAPTER_FAIL_RX.search(clean[:a[0].start()]));i=False
+   for f,y in enumerate(a):
+    u=a[f+1].start()if f+1<len(a)else len(clean);tail=clean[y.end():u].lstrip();j=re.match('^AdapterInfo\\s*\\{[^}]*\\}\\s*',tail)
+    if j:
+     tail=tail[j.end():].lstrip()
      if not tail:continue
     dup_kv=[False]
     def _kv_single(rx_s:str)->str:
      ms=list(re.finditer(rx_s,tail))
      if len(ms)>1:dup_kv[0]=True;return ''
      if not ms:return ''
-     m_obj=ms[0];raw_v=m_obj.group(1)if m_obj.group(1)is not None else m_obj.group(2)or '';return raw_v.strip()
+     a=ms[0];b=a.group(1)if a.group(1)is not None else a.group(2)or '';return b.strip()
     rec={'name':_kv_single('\\bname=(?:"([^"]*)"|(\\S+))'),'device_type':_kv_single('\\bdevice_type=(?:"([^"]*)"|([A-Za-z0-9_]+))'),'backend':_kv_single('\\bbackend=(?:"([^"]*)"|([A-Za-z0-9_]+))'),'driver':_kv_single('\\bdriver=(?:"([^"]*)"|(\\S+))'),'driver_info':_kv_single('\\bdriver_info=(?:"([^"]*)"|(\\S+))')}
-    if dup_kv[0]:rec={'name':f'<duplicate-kv-adapter-field-{idx_kv}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}
-    elif not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{idx_kv}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
-    if _remember(rec):stop_kv=True;break
-    if kv_pre_fail and _remember({'name':f'<failed-or-fallback-selected-adapter-{idx_kv}>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):stop_kv=True;break
-   if stop_kv:break
-  if had_before>0 and((_POST_SELECT_LOSS_RX.search(clean)and not _REAL_ENUM_WORD_RX.search(clean))or((all_ai or kv_heads)and _ADAPTER_FAIL_RX.search(clean)and not _ENUMERATION_PREFIX_RX.search(clean))):
+    if dup_kv[0]:rec={'name':f'<duplicate-kv-adapter-field-{f}>','device_type':'Malformed','backend':'Unknown','driver':'','driver_info':''}
+    elif not(rec['name']or rec['device_type']or rec['backend']):rec={'name':f'<incomplete-selected-adapter-{f}>','device_type':'Unknown','backend':'Unknown','driver':'','driver_info':''}
+    if _remember(rec):i=True;break
+    if l and _remember({'name':f'<failed-or-fallback-selected-adapter-{f}>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):i=True;break
+   if i:break
+  if o>0 and((_POST_SELECT_LOSS_RX.search(clean)and not _REAL_ENUM_WORD_RX.search(clean))or((e or a)and _ADAPTER_FAIL_RX.search(clean)and not _ENUMERATION_PREFIX_RX.search(clean))):
    if _remember({'name':'<post-selection-adapter-failure>','device_type':'Failed','backend':'Unknown','driver':'','driver_info':''}):break
  return records
 def extract_selected_adapter_records(raw_output:str)->List[Dict[str,str]]:return extract_selected_adapter_records_from_lines(raw_output.splitlines())
@@ -387,47 +387,47 @@ def cmd_cargo(sub:str,argv:List[str])->int:
  try:_a,_f=_split_timeout(argv,strip_leading_dashdash=False)
  except ValueError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 2
  _b='test' if sub=='cargo-test' else 'clippy'
- try:log_fd,log_path=_open_exclusive_log_fd(sub)
+ try:e,d=_open_exclusive_log_fd(sub)
  except OSError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 1
- try:t0=time.monotonic();rc,_c=run_process_group_to_log([_d,_b]+_f,dict(os.environ),_a,log_path,log_fd=log_fd);elapsed=time.monotonic()-t0;kept,totals,_e,kept_total=filter_cargo_lines(_iter_log_lines(log_fd))
- finally:os.close(log_fd)
- if rc!=0 and(not kept):kept=_e;kept_total=len(_e)
- for ln in kept:print(ln)
- if kept_total>len(kept):print(f'... ({kept_total-len(kept)} more diagnostic lines in {log_path})')
- summary_bits=''
- if sub=='cargo-test' and totals['suites']>0:print(f"test totals: {totals['passed']} passed; {totals['failed']} failed; {totals['ignored']} ignored ({totals['suites']} suite(s))");summary_bits=f" suites={totals['suites']} passed={totals['passed']} failed={totals['failed']} ignored={totals['ignored']}"
- to_bit=' timeout=true' if _c else '';print(f'RESULT: {sub} exit={rc}{summary_bits} elapsed={elapsed:.1f}s{to_bit} full_log={log_path}');return rc
+ try:t0=time.monotonic();rc,_c=run_process_group_to_log([_d,_b]+_f,dict(os.environ),_a,d,log_fd=e);g=time.monotonic()-t0;f,a,_e,b=filter_cargo_lines(_iter_log_lines(e))
+ finally:os.close(e)
+ if rc!=0 and(not f):f=_e;b=len(_e)
+ for ln in f:print(ln)
+ if b>len(f):print(f'... ({b-len(f)} more diagnostic lines in {d})')
+ c=''
+ if sub=='cargo-test' and a['suites']>0:print(f"test totals: {a['passed']} passed; {a['failed']} failed; {a['ignored']} ignored ({a['suites']} suite(s))");c=f" suites={a['suites']} passed={a['passed']} failed={a['failed']} ignored={a['ignored']}"
+ h=' timeout=true' if _c else '';print(f'RESULT: {sub} exit={rc}{c} elapsed={g:.1f}s{h} full_log={d}');return rc
 def cmd_bevy(mode:str,argv:List[str])->int:
- try:timeout_s,rest=_split_timeout(argv,strip_leading_dashdash=True)
+ try:e,f=_split_timeout(argv,strip_leading_dashdash=True)
  except ValueError as exc:print(f'wb-run {mode}: {exc}',file=sys.stderr);return 2
- if rest and rest[0]=='--':rest=rest[1:]
- if not rest:print(f'Usage: wb-run {mode} [--timeout SEC] -- <cmd...>',file=sys.stderr);return 2
+ if f and f[0]=='--':f=f[1:]
+ if not f:print(f'Usage: wb-run {mode} [--timeout SEC] -- <cmd...>',file=sys.stderr);return 2
  _e=prepare_bevy_env(mode)
- try:log_fd,log_path=_open_exclusive_log_fd(mode)
+ try:d,b=_open_exclusive_log_fd(mode)
  except OSError as exc:print(f'wb-run {mode}: {exc}',file=sys.stderr);return 1
  try:
   t0=time.monotonic()
-  try:rc,_f=run_process_group_to_log(rest,_e,timeout_s,log_path,log_fd=log_fd)
-  except OSError as exc:print(f'wb-run {mode}: failed launching {rest[0]!r}: {exc}',file=sys.stderr);return 1
-  elapsed=time.monotonic()-t0
-  if _f:print(f'[TIMEOUT] Killed process group after {timeout_s}s (full_log={log_path})');return 124
-  _g=extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(log_fd));verified,_i=verify_adapter_records(mode,_g);print(_i);_l=[];_m=deque(maxlen=40);kept_total=0;_k=deque(maxlen=30);_a=0;_h=re.compile("(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)",re.IGNORECASE)
-  for _j in _iter_log_lines(log_fd):
+  try:rc,_f=run_process_group_to_log(f,_e,e,b,log_fd=d)
+  except OSError as exc:print(f'wb-run {mode}: failed launching {f[0]!r}: {exc}',file=sys.stderr);return 1
+  i=time.monotonic()-t0
+  if _f:print(f'[TIMEOUT] Killed process group after {e}s (full_log={b})');return 124
+  _g=extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(d));c,_i=verify_adapter_records(mode,_g);print(_i);_l=[];_m=deque(maxlen=40);a=0;_k=deque(maxlen=30);_a=0;_h=re.compile("(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)",re.IGNORECASE)
+  for _j in _iter_log_lines(d):
    _b=ANSI_RX.sub('',_j);_k.append(_b);_d=bool(_h.search(_b))
    if _d:_a=12
    elif _a>0 and _b.strip():_d=True;_a-=1
    else:_a=0
-   if _d:kept_total+=1;_m.append(_b)
+   if _d:a+=1;_m.append(_b)
    elif _BEVY_KEEP_RX.search(_b):
-    kept_total+=1
+    a+=1
     if len(_l)<MAX_PRINT_LINES:_l.append(_b)
- finally:os.close(log_fd)
- _c=list(_m);kept=_l[:max(0,MAX_PRINT_LINES-len(_c))]+_c
- if(rc!=0 or not verified)and(not kept):
-  kept=list(_k);kept_total=len(kept)
- for ln in kept:print(ln)
- if kept_total>len(kept):print(f'... ({kept_total-len(kept)} more lines in {log_path})')
- final_rc=rc if rc!=0 else 0 if verified else 2;print(f'RESULT: {mode} exit={final_rc} cmd_exit={rc} verified={str(verified).lower()} elapsed={elapsed:.1f}s full_log={log_path}');return final_rc
+ finally:os.close(d)
+ _c=list(_m);g=_l[:max(0,MAX_PRINT_LINES-len(_c))]+_c
+ if(rc!=0 or not c)and(not g):
+  g=list(_k);a=len(g)
+ for ln in g:print(ln)
+ if a>len(g):print(f'... ({a-len(g)} more lines in {b})')
+ h=rc if rc!=0 else 0 if c else 2;print(f'RESULT: {mode} exit={h} cmd_exit={rc} verified={str(c).lower()} elapsed={i:.1f}s full_log={b}');return h
 def main(argv:List[str])->int:
  if not argv or argv[0]in("-h","--help"):print(__doc__.strip());return 0
  a=argv[0]

@@ -77,14 +77,14 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    if not f or timed_out_flag[0]:return None
    j=f.decode("ascii",errors="replace").strip().split()
    if len(j)<3 or j[1]!="blob" or not j[2].isdigit():return None
-   m=j[0];n=int(j[2]);orig_sz=n;h=hashlib.sha256()
+   m=j[0];n=int(j[2]);l=n;h=hashlib.sha256()
    while n>0:
     if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
     k=proc.stdout.read(min(1024*1024,n))
     if not k:return None
     h.update(k);n-=len(k)
    proc.stdout.read(1);g[m]=h.hexdigest()
-   if sizes_out is not None:sizes_out[m]=orig_sz
+   if sizes_out is not None:sizes_out[m]=l
   proc.stdin.close();proc.stdin=None;e=max(0.01,a-time.perf_counter());proc.wait(timeout=e);return g if(not timed_out_flag[0]and proc.returncode==0)else None
  except(OSError,subprocess.SubprocessError):return None
  finally:
@@ -158,158 +158,158 @@ def _sha256_file(path):
 def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=False,check_disk_hashes:bool=False,timeout:float=20.0,deadline_mono:Optional[float]=None)->Dict[str,Any]:
  ab=_rem_timeout(min(10.0,timeout),deadline_mono)
  if ab is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':'','manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before resolving tree OID']}
- tree_oid=resolve_tree_oid(repo,rev,timeout=ab)
- if not tree_oid:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':'','manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'cannot resolve tree OID for {rev!r} in {repo}']}
+ a2=resolve_tree_oid(repo,rev,timeout=ab)
+ if not a2:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':'','manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'cannot resolve tree OID for {rev!r} in {repo}']}
  af=_rem_timeout(timeout,deadline_mono)
- if af is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before git ls-tree']}
- j=parse_ls_tree_rz(repo,tree_oid,timeout=af)
- if j is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git ls-tree --full-tree -rz {tree_oid} failed in {repo}']}
+ if af is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before git ls-tree']}
+ j=parse_ls_tree_rz(repo,a2,timeout=af)
+ if j is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git ls-tree --full-tree -rz {a2} failed in {repo}']}
  o=repo
  if check_disk_hashes:
   ac=_rem_timeout(min(5.0,timeout),deadline_mono)
-  if ac is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before resolving worktree toplevel']}
+  if ac is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':0,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before resolving worktree toplevel']}
   o=resolve_worktree_toplevel(repo,timeout=ac)or repo
  a=[];l=0;n=0;t=0;k=0;d=[];b=[]
- for idx_t,(tree_path,(mode,obj_type,manifest_oid))in enumerate(sorted(j.items())):
-  if deadline_mono is not None and(idx_t&63)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired while scanning tree entries']}
-  y=posixpath.basename(tree_path);v=is_manifest_filename(y)
+ for b0,(a0,(ax,an,a8))in enumerate(sorted(j.items())):
+  if deadline_mono is not None and(b0&63)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired while scanning tree entries']}
+  y=posixpath.basename(a0);v=is_manifest_filename(y)
   if v is None:continue
   l+=1
-  if mode=='120000':a.append(f"manifest '{tree_path}' is a symlink (mode 120000); regular committed blob required");continue
-  if mode=='160000' or obj_type=='commit':a.append(f"manifest '{tree_path}' is a gitlink/submodule (mode {mode}); regular committed blob required");continue
-  if mode not in('100644','100755')or obj_type!='blob':a.append(f"manifest '{tree_path}' has unsupported mode/type ({mode} {obj_type})");continue
-  d.append((tree_path,y,v,manifest_oid,posixpath.dirname(tree_path)));b.append(manifest_oid)
+  if ax=='120000':a.append(f"manifest '{a0}' is a symlink (mode 120000); regular committed blob required");continue
+  if ax=='160000' or an=='commit':a.append(f"manifest '{a0}' is a gitlink/submodule (mode {ax}); regular committed blob required");continue
+  if ax not in('100644','100755')or an!='blob':a.append(f"manifest '{a0}' has unsupported mode/type ({ax} {an})");continue
+  d.append((a0,y,v,a8,posixpath.dirname(a0)));b.append(a8)
  f={}
  if b:
   ag=_rem_timeout(min(15.0,timeout),deadline_mono)
-  if ag is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before reading manifest blobs']}
+  if ag is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':['deadline expired before reading manifest blobs']}
   _y=_read_blobs_batched(repo,b,timeout=ag,deadline_mono=deadline_mono)
-  if _y is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git cat-file --batch failed reading manifest blobs in {repo}']}
+  if _y is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':0,'hash_verified_assets':0,'path_only_assets':0,'errors':[f'git cat-file --batch failed reading manifest blobs in {repo}']}
   f=_y
  pending_hash_checks=[]
- for tree_path,y,v,manifest_oid,manifest_dir in d:
-  if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing manifests']}
-  _u=f.get(manifest_oid)
-  if _u is None:a.append(f"cannot read committed manifest '{tree_path}' ({manifest_oid[:12]})");continue
+ for a0,y,v,a8,a5 in d:
+  if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing manifests']}
+  _u=f.get(a8)
+  if _u is None:a.append(f"cannot read committed manifest '{a0}' ({a8[:12]})");continue
   try:z=_u.decode('utf-8')
-  except UnicodeDecodeError as exc:a.append(f"manifest '{tree_path}' is not valid UTF-8: {exc}");continue
+  except UnicodeDecodeError as exc:a.append(f"manifest '{a0}' is not valid UTF-8: {exc}");continue
   if v=='sha256sums':
-   for lineno,ad in enumerate(z.splitlines(),1):
-    if deadline_mono is not None and(lineno&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing SHA256SUMS']}
-    line=ad.rstrip('\r')
-    if not line.strip()or line.lstrip().startswith('#'):continue
-    m=SHA256_LINE_RX.match(line)
-    if not m:a.append(f'{tree_path}:{lineno}: malformed SHA256SUMS line: {line[:120]!r}');continue
-    expected_hex=m.group(1).lower();clean_rel=normalize_manifest_relpath(m.group(2))
-    if not clean_rel:a.append(f'{tree_path}:{lineno}: invalid or traversal asset path: {m.group(2)[:120]!r}');continue
-    target_path=f'{manifest_dir}/{clean_rel}'if manifest_dir else clean_rel;n+=1;ctx_lbl=f'{tree_path}:{lineno}';h=_check_regular_blob_entry(j,target_path,ctx_lbl,a)
+   for aq,ad in enumerate(z.splitlines(),1):
+    if deadline_mono is not None and(aq&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing SHA256SUMS']}
+    az=ad.rstrip('\r')
+    if not az.strip()or az.lstrip().startswith('#'):continue
+    m=SHA256_LINE_RX.match(az)
+    if not m:a.append(f'{a0}:{aq}: malformed SHA256SUMS line: {az[:120]!r}');continue
+    a6=m.group(1).lower();a4=normalize_manifest_relpath(m.group(2))
+    if not a4:a.append(f'{a0}:{aq}: invalid or traversal asset path: {m.group(2)[:120]!r}');continue
+    r=f'{a5}/{a4}'if a5 else a4;n+=1;a3=f'{a0}:{aq}';h=_check_regular_blob_entry(j,r,a3,a)
     if h:
-     if verify_hashes or check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,expected_hex))
+     if verify_hashes or check_disk_hashes:pending_hash_checks.append((a3,r,h,a6))
      else:k+=1
   elif v=='json_manifest':
    if y=='ARCHIVE_MANIFEST.json':
-    aj,aa,_v=parse_archive_manifest_strict(z,tree_path,deadline_mono=deadline_mono)
-    if _v==['__WB_DEADLINE_EXPIRED__']:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing ARCHIVE_MANIFEST.json']}
+    aj,aa,_v=parse_archive_manifest_strict(z,a0,deadline_mono=deadline_mono)
+    if _v==['__WB_DEADLINE_EXPIRED__']:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing ARCHIVE_MANIFEST.json']}
     if _v:a.extend(_v);continue
-    decl_b_map={normalize_manifest_relpath(it.get('path')or it.get('file')or it.get('rel_path')or ''):it.get('bytes')for it in((aj or{}).get('assets')or[])if isinstance(it,dict)and isinstance(it.get('bytes'),int)}
-    for idx_a,(slot_label,clean_rel,c,expected_exec)in enumerate(aa):
-     if deadline_mono is not None and(idx_a&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while checking ARCHIVE_MANIFEST.json assets']}
-     target_path=f'{manifest_dir}/{clean_rel}'if manifest_dir else clean_rel;n+=1;ctx_lbl=f'{tree_path} ({slot_label})';h=_check_regular_blob_entry(j,target_path,ctx_lbl,a)
+    ay={normalize_manifest_relpath(it.get('path')or it.get('file')or it.get('rel_path')or ''):it.get('bytes')for it in((aj or{}).get('assets')or[])if isinstance(it,dict)and isinstance(it.get('bytes'),int)}
+    for b1,(a7,a4,c,a1)in enumerate(aa):
+     if deadline_mono is not None and(b1&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while checking ARCHIVE_MANIFEST.json assets']}
+     r=f'{a5}/{a4}'if a5 else a4;n+=1;a3=f'{a0} ({a7})';h=_check_regular_blob_entry(j,r,a3,a)
      if h:
-      if expected_exec is not None:
-       c_mode=j[target_path][0];_p=c_mode=='100755'
-       if _p!=expected_exec:a.append(f"{ctx_lbl}: committed git mode {c_mode} for '{target_path}' does not match manifest executable={expected_exec}");continue
+      if a1 is not None:
+       ak=j[r][0];_p=ak=='100755'
+       if _p!=a1:a.append(f"{a3}: committed git mode {ak} for '{r}' does not match manifest executable={a1}");continue
        if check_disk_hashes:
         p=o;w=False
-        for q in target_path.split('/'):
+        for q in r.split('/'):
          p=os.path.join(p,q)
          if os.path.islink(p):w=True;break
-        i=os.path.join(o,*target_path.split('/'))
-        if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=expected_exec):a.append(f"{ctx_lbl}: working-tree executable bit for '{target_path}' does not match manifest executable={expected_exec}");continue
-      if verify_hashes or check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,c,decl_b_map.get(clean_rel)))
+        i=os.path.join(o,*r.split('/'))
+        if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=a1):a.append(f"{a3}: working-tree executable bit for '{r}' does not match manifest executable={a1}");continue
+      if verify_hashes or check_disk_hashes:pending_hash_checks.append((a3,r,h,c,ay.get(a4)))
       else:k+=1
     continue
    try:s=json.loads(z,object_pairs_hook=_no_dup_json_pairs)
-   except ValueError as exc:a.append(f'{tree_path}: invalid JSON: {exc}');continue
-   if not isinstance(s,dict):a.append(f'{tree_path}: expected top-level JSON object');continue
+   except ValueError as exc:a.append(f'{a0}: invalid JSON: {exc}');continue
+   if not isinstance(s,dict):a.append(f'{a0}: expected top-level JSON object');continue
    _l=False;g=[]
-   for key_name in('files','assets'):
-    if key_name in s:
-     x=s[key_name]
-     if not isinstance(x,list):a.append(f"{tree_path}: '{key_name}' must be a JSON array");_l=True;continue
+   for ai in('files','assets'):
+    if ai in s:
+     x=s[ai]
+     if not isinstance(x,list):a.append(f"{a0}: '{ai}' must be a JSON array");_l=True;continue
      _l=True
-     for idx,item in enumerate(x):g.append((f'{key_name}[{idx}]',item))
-   if not _l:a.append(f"{tree_path}: JSON manifest must contain 'files' or 'assets' list");continue
+     for b3,a9 in enumerate(x):g.append((f'{ai}[{b3}]',a9))
+   if not _l:a.append(f"{a0}: JSON manifest must contain 'files' or 'assets' list");continue
    _h=False
-   for idx_g,(slot_label,item)in enumerate(g):
-    if deadline_mono is not None and(idx_g&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing JSON manifest']}
-    c=None;_m=False;expected_exec=None
-    if isinstance(item,str):
-     if _h:a.append(f'{tree_path} ({slot_label}): ARCHIVE_MANIFEST.json entry must be an object with sha256');continue
-     raw_rel=item
-    elif isinstance(item,dict):
-     raw_rel=item.get('path')if 'path' in item else item.get('file')if 'file' in item else item.get('rel_path')
-     if 'executable' in item:
-      raw_ex=item['executable']
-      if not isinstance(raw_ex,bool):a.append(f'{tree_path} ({slot_label}): malformed executable value {raw_ex!r} (expected JSON boolean)');continue
-      expected_exec=raw_ex
-     if 'sha256' in item:
-      _m=True;raw_sha=item['sha256']
-      if isinstance(raw_sha,str)and re.fullmatch('[0-9a-fA-F]{64}',raw_sha):c=raw_sha.lower()
-      else:a.append(f'{tree_path} ({slot_label}): malformed sha256 value {raw_sha!r} (expected 64 hex chars)');continue
-    else:a.append(f'{tree_path} ({slot_label}): invalid asset entry {item!r}');continue
-    if _h and(not _m):a.append(f'{tree_path} ({slot_label}): ARCHIVE_MANIFEST.json asset entry missing required sha256');continue
-    clean_rel=normalize_manifest_relpath(raw_rel)if isinstance(raw_rel,str)else None
-    if not clean_rel:a.append(f'{tree_path} ({slot_label}): invalid or traversal asset path {raw_rel!r}');continue
-    target_path=f'{manifest_dir}/{clean_rel}'if manifest_dir else clean_rel
-    if not _h and manifest_dir and(target_path not in j)and clean_rel.startswith(manifest_dir+'/')and(clean_rel in j):target_path=clean_rel
-    n+=1;ctx_lbl=f'{tree_path} ({slot_label})';h=_check_regular_blob_entry(j,target_path,ctx_lbl,a)
+   for b2,(a7,a9)in enumerate(g):
+    if deadline_mono is not None and(b2&31)==0 and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while parsing JSON manifest']}
+    c=None;_m=False;a1=None
+    if isinstance(a9,str):
+     if _h:a.append(f'{a0} ({a7}): ARCHIVE_MANIFEST.json entry must be an object with sha256');continue
+     al=a9
+    elif isinstance(a9,dict):
+     al=a9.get('path')if 'path' in a9 else a9.get('file')if 'file' in a9 else a9.get('rel_path')
+     if 'executable' in a9:
+      aw=a9['executable']
+      if not isinstance(aw,bool):a.append(f'{a0} ({a7}): malformed executable value {aw!r} (expected JSON boolean)');continue
+      a1=aw
+     if 'sha256' in a9:
+      _m=True;am=a9['sha256']
+      if isinstance(am,str)and re.fullmatch('[0-9a-fA-F]{64}',am):c=am.lower()
+      else:a.append(f'{a0} ({a7}): malformed sha256 value {am!r} (expected 64 hex chars)');continue
+    else:a.append(f'{a0} ({a7}): invalid asset entry {a9!r}');continue
+    if _h and(not _m):a.append(f'{a0} ({a7}): ARCHIVE_MANIFEST.json asset entry missing required sha256');continue
+    a4=normalize_manifest_relpath(al)if isinstance(al,str)else None
+    if not a4:a.append(f'{a0} ({a7}): invalid or traversal asset path {al!r}');continue
+    r=f'{a5}/{a4}'if a5 else a4
+    if not _h and a5 and(r not in j)and a4.startswith(a5+'/')and(a4 in j):r=a4
+    n+=1;a3=f'{a0} ({a7})';h=_check_regular_blob_entry(j,r,a3,a)
     if h:
-     if expected_exec is not None:
-      c_mode=j[target_path][0];_p=c_mode=='100755'
-      if _p!=expected_exec:a.append(f"{ctx_lbl}: committed git mode {c_mode} for '{target_path}' does not match manifest executable={expected_exec}");continue
+     if a1 is not None:
+      ak=j[r][0];_p=ak=='100755'
+      if _p!=a1:a.append(f"{a3}: committed git mode {ak} for '{r}' does not match manifest executable={a1}");continue
       if check_disk_hashes:
        p=o;w=False
-       for q in target_path.split('/'):
+       for q in r.split('/'):
         p=os.path.join(p,q)
         if os.path.islink(p):w=True;break
-       i=os.path.join(o,*target_path.split('/'))
-       if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=expected_exec):a.append(f"{ctx_lbl}: working-tree executable bit for '{target_path}' does not match manifest executable={expected_exec}");continue
-     if c and(verify_hashes or check_disk_hashes):pending_hash_checks.append((ctx_lbl,target_path,h,c))
-     elif check_disk_hashes:pending_hash_checks.append((ctx_lbl,target_path,h,''))
+       i=os.path.join(o,*r.split('/'))
+       if not w and os.path.isfile(i)and(bool(os.lstat(i).st_mode&73)!=a1):a.append(f"{a3}: working-tree executable bit for '{r}' does not match manifest executable={a1}");continue
+     if c and(verify_hashes or check_disk_hashes):pending_hash_checks.append((a3,r,h,c))
+     elif check_disk_hashes:pending_hash_checks.append((a3,r,h,''))
      else:k+=1
- e={};bsz_map:Dict[str,int]={};_q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
+ e={};ar:Dict[str,int]={};_q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
  if _q:
   ah=_rem_timeout(timeout,deadline_mono)
-  if ah is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired before verifying committed asset blob hashes']}
-  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=bsz_map)
-  if _z is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':[f'streaming git cat-file --batch failed hashing referenced asset blobs in {repo}']}
+  if ah is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired before verifying committed asset blob hashes']}
+  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=ar)
+  if _z is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':[f'streaming git cat-file --batch failed hashing referenced asset blobs in {repo}']}
   e=_z
- for ph_item in pending_hash_checks:
-  ctx_lbl,target_path,h,expected_hex=ph_item[:4];exp_b=ph_item[4]if len(ph_item)>4 else None
-  if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while hashing asset files']}
+ for at in pending_hash_checks:
+  a3,r,h,a6=at[:4];ap=at[4]if len(at)>4 else None
+  if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while hashing asset files']}
   u=True
-  if expected_hex and verify_hashes:
-   actual_hex=e.get(h)
-   if actual_hex is None:a.append(f"{ctx_lbl}: failed reading committed blob '{target_path}'");u=False
-   elif actual_hex!=expected_hex:a.append(f"{ctx_lbl}: committed blob SHA-256 mismatch for '{target_path}' (expected {expected_hex[:12]}..., got {actual_hex[:12]}...)");u=False
-   elif exp_b is not None and bsz_map.get(h)!=exp_b:a.append(f"{ctx_lbl}: committed blob byte count {bsz_map.get(h)} for '{target_path}' does not match manifest bytes={exp_b}");u=False
+  if a6 and verify_hashes:
+   ae=e.get(h)
+   if ae is None:a.append(f"{a3}: failed reading committed blob '{r}'");u=False
+   elif ae!=a6:a.append(f"{a3}: committed blob SHA-256 mismatch for '{r}' (expected {a6[:12]}..., got {ae[:12]}...)");u=False
+   elif ap is not None and ar.get(h)!=ap:a.append(f"{a3}: committed blob byte count {ar.get(h)} for '{r}' does not match manifest bytes={ap}");u=False
   if check_disk_hashes:
-   ref_hex=expected_hex if expected_hex else e.get(h)or '';_s=o;_o=False
-   for ao in target_path.split('/'):
+   au=a6 if a6 else e.get(h)or '';_s=o;_o=False
+   for ao in r.split('/'):
     _s=os.path.join(_s,ao)
     if os.path.islink(_s):_o=True;break
-   _w=os.path.join(o,*target_path.split('/'))
-   if _o or not os.path.isfile(_w):a.append(f"{ctx_lbl}: working-tree file missing or traverses a symlink: '{target_path}'");u=False
-   elif not ref_hex:a.append(f"{ctx_lbl}: failed reading committed blob SHA-256 for '{target_path}'");u=False
+   _w=os.path.join(o,*r.split('/'))
+   if _o or not os.path.isfile(_w):a.append(f"{a3}: working-tree file missing or traverses a symlink: '{r}'");u=False
+   elif not au:a.append(f"{a3}: failed reading committed blob SHA-256 for '{r}'");u=False
    else:
-    disk_hex=_sha256_file(_w)
-    if disk_hex!=ref_hex:a.append(f"{ctx_lbl}: working-tree SHA-256 mismatch for '{target_path}' (expected {ref_hex[:12]}..., got {(disk_hex or 'unreadable')[:12]}...)");u=False
-    elif exp_b is not None and os.lstat(_w).st_size!=exp_b:a.append(f"{ctx_lbl}: working-tree byte count for '{target_path}' does not match manifest bytes={exp_b}");u=False
+    av=_sha256_file(_w)
+    if av!=au:a.append(f"{a3}: working-tree SHA-256 mismatch for '{r}' (expected {au[:12]}..., got {(av or 'unreadable')[:12]}...)");u=False
+    elif ap is not None and os.lstat(_w).st_size!=ap:a.append(f"{a3}: working-tree byte count for '{r}' does not match manifest bytes={ap}");u=False
   if u:
-   if expected_hex:t+=1
+   if a6:t+=1
    else:k+=1
- return{'ok':len(a)==0,'timed_out':False,'transient_error':False,'tree_oid':tree_oid,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':a}
+ return{'ok':len(a)==0,'timed_out':False,'transient_error':False,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':a}
 def is_vault_common_dir(common_dir:str,cfg:Optional[Dict[str,Any]]=None)->bool:
  if isinstance(cfg,dict)and isinstance(cfg.get("vault_dir"),str)and cfg["vault_dir"].strip():c=cfg["vault_dir"]
  else:c=wbconf.trusted_vault_dir()
@@ -365,55 +365,55 @@ def evaluate_workbench_pre_push(repo:str,stdin_bytes:bytes,env:Optional[Dict[str
 _UNSET=object()
 def _no_dup_json_pairs(pairs):
  a={}
- for k_p,b in pairs:
-  if k_p in a:raise ValueError(f'duplicate JSON key {k_p!r}')
-  a[k_p]=b
+ for c,b in pairs:
+  if c in a:raise ValueError(f'duplicate JSON key {c!r}')
+  a[c]=b
  return a
 def parse_archive_manifest_strict(text:str,ctx_label:str="ARCHIVE_MANIFEST.json",deadline_mono:Optional[float]=None)->Tuple[Optional[Dict[str,Any]],List[Tuple[str,str,str,Optional[bool]]],List[str]]:
- errs:List[str]=[]
+ e:List[str]=[]
  try:doc=json.loads(text,object_pairs_hook=_no_dup_json_pairs)
  except ValueError as exc:return None,[],[f"{ctx_label}: invalid JSON: {exc}"]
  if not isinstance(doc,dict):return None,[],[f"{ctx_label}: expected top-level JSON object"]
- if "files" in doc and not isinstance(doc["files"],list):errs.append(f"{ctx_label}: 'files' must be a JSON array")
+ if "files" in doc and not isinstance(doc["files"],list):e.append(f"{ctx_label}: 'files' must be a JSON array")
  assets=doc.get("assets")
- if not isinstance(assets,list)or len(assets)==0:errs.append(f"{ctx_label}: ARCHIVE_MANIFEST.json must contain a non-empty 'assets' array with sha256 digests");return None,[],errs
- if "file_count" in doc and "total_files" in doc and doc["file_count"]!=doc["total_files"]:errs.append(f"{ctx_label}: inconsistent 'file_count' ({doc['file_count']!r}) vs 'total_files' ({doc['total_files']!r})")
- for fc_key in("total_files","file_count"):
-  if fc_key in doc:
-   fc_v=doc[fc_key]
-   if not isinstance(fc_v,int)or isinstance(fc_v,bool)or fc_v!=len(assets):errs.append(f"{ctx_label}: '{fc_key}' ({fc_v!r}) does not match assets count ({len(assets)})")
- tot_decl:Optional[int]=None
+ if not isinstance(assets,list)or len(assets)==0:e.append(f"{ctx_label}: ARCHIVE_MANIFEST.json must contain a non-empty 'assets' array with sha256 digests");return None,[],e
+ if "file_count" in doc and "total_files" in doc and doc["file_count"]!=doc["total_files"]:e.append(f"{ctx_label}: inconsistent 'file_count' ({doc['file_count']!r}) vs 'total_files' ({doc['total_files']!r})")
+ for n in("total_files","file_count"):
+  if n in doc:
+   s=doc[n]
+   if not isinstance(s,int)or isinstance(s,bool)or s!=len(assets):e.append(f"{ctx_label}: '{n}' ({s!r}) does not match assets count ({len(assets)})")
+ g:Optional[int]=None
  if "total_bytes" in doc:
-  tb_v=doc["total_bytes"]
-  if not isinstance(tb_v,int)or isinstance(tb_v,bool)or tb_v<0:errs.append(f"{ctx_label}: invalid 'total_bytes' ({tb_v!r})")
-  else:tot_decl=tb_v
+  p=doc["total_bytes"]
+  if not isinstance(p,int)or isinstance(p,bool)or p<0:e.append(f"{ctx_label}: invalid 'total_bytes' ({p!r})")
+  else:g=p
  if "files" in doc and isinstance(doc["files"],list):
   norm_files=[normalize_manifest_relpath(x)if isinstance(x,str)else None for x in doc["files"]];d=[normalize_manifest_relpath(a.get("path")if isinstance(a,dict)and isinstance(a.get("path"),str)else "")for a in assets]
   if any(nf is None for nf in norm_files)or norm_files!=d:return None,[],[f"{ctx_label}: ARCHIVE_MANIFEST.json 'files' list does not match 'assets' paths"]
- parsed_items:List[Tuple[str,str,str,Optional[bool]]]=[];seen_rel:Set[str]=set();sum_b=0;all_have_b=True
- for idx,b in enumerate(assets):
-  if deadline_mono is not None and(idx&31)==0 and time.perf_counter()>=deadline_mono:return None,[],['__WB_DEADLINE_EXPIRED__']
-  slot=f"assets[{idx}]"
-  if not isinstance(b,dict):errs.append(f"{ctx_label} ({slot}): ARCHIVE_MANIFEST.json entry must be an object with sha256");continue
-  raw_rel=b.get("path")if "path" in b else(b.get("file")if "file" in b else b.get("rel_path"));expected_exec:Optional[bool]=None
+ h:List[Tuple[str,str,str,Optional[bool]]]=[];m:Set[str]=set();r=0;j=True
+ for t,b in enumerate(assets):
+  if deadline_mono is not None and(t&31)==0 and time.perf_counter()>=deadline_mono:return None,[],['__WB_DEADLINE_EXPIRED__']
+  k=f"assets[{t}]"
+  if not isinstance(b,dict):e.append(f"{ctx_label} ({k}): ARCHIVE_MANIFEST.json entry must be an object with sha256");continue
+  l=b.get("path")if "path" in b else(b.get("file")if "file" in b else b.get("rel_path"));f:Optional[bool]=None
   if "executable" in b:
-   raw_ex=b["executable"]
-   if not isinstance(raw_ex,bool):errs.append(f"{ctx_label} ({slot}): malformed executable value {raw_ex!r} (expected JSON boolean)");continue
-   expected_exec=raw_ex
+   o=b["executable"]
+   if not isinstance(o,bool):e.append(f"{ctx_label} ({k}): malformed executable value {o!r} (expected JSON boolean)");continue
+   f=o
   if "bytes" in b:
-   nb_v=b["bytes"]
-   if not isinstance(nb_v,int)or isinstance(nb_v,bool)or nb_v<0:errs.append(f"{ctx_label} ({slot}): malformed bytes value {nb_v!r} (expected non-negative integer)");continue
-   sum_b+=nb_v
-  else:all_have_b=False
-  if "sha256" not in b:errs.append(f"{ctx_label} ({slot}): ARCHIVE_MANIFEST.json asset entry missing required sha256");continue
-  raw_sha=b["sha256"]
-  if not(isinstance(raw_sha,str)and re.fullmatch(r"[0-9a-fA-F]{64}",raw_sha)):errs.append(f"{ctx_label} ({slot}): malformed sha256 value {raw_sha!r} (expected 64 hex chars)");continue
-  c=normalize_manifest_relpath(raw_rel)if isinstance(raw_rel,str)else None
-  if not c:errs.append(f"{ctx_label} ({slot}): invalid or traversal asset path {raw_rel!r}");continue
-  if c in seen_rel:errs.append(f"{ctx_label} ({slot}): duplicate asset path {c!r}");continue
-  seen_rel.add(c);parsed_items.append((slot,c,raw_sha.lower(),expected_exec))
- if tot_decl is not None and all_have_b and not errs and sum_b!=tot_decl:errs.append(f"{ctx_label}: 'total_bytes' ({tot_decl}) does not match sum of asset bytes ({sum_b})")
- return(doc if not errs else None),parsed_items,errs
+   q=b["bytes"]
+   if not isinstance(q,int)or isinstance(q,bool)or q<0:e.append(f"{ctx_label} ({k}): malformed bytes value {q!r} (expected non-negative integer)");continue
+   r+=q
+  else:j=False
+  if "sha256" not in b:e.append(f"{ctx_label} ({k}): ARCHIVE_MANIFEST.json asset entry missing required sha256");continue
+  i=b["sha256"]
+  if not(isinstance(i,str)and re.fullmatch(r"[0-9a-fA-F]{64}",i)):e.append(f"{ctx_label} ({k}): malformed sha256 value {i!r} (expected 64 hex chars)");continue
+  c=normalize_manifest_relpath(l)if isinstance(l,str)else None
+  if not c:e.append(f"{ctx_label} ({k}): invalid or traversal asset path {l!r}");continue
+  if c in m:e.append(f"{ctx_label} ({k}): duplicate asset path {c!r}");continue
+  m.add(c);h.append((k,c,i.lower(),f))
+ if g is not None and j and not e and r!=g:e.append(f"{ctx_label}: 'total_bytes' ({g}) does not match sum of asset bytes ({r})")
+ return(doc if not e else None),h,e
 NON_PASSTHROUGH_SPECIAL_HOOKS=("push-to-checkout","proc-receive","fsmonitor-watchman")
 def _reject_control_chars_in_hook_spec(val,field_name):
  if any((ch in val for ch in('\r','\n','\x00'))):raise ValueError(f'refused CR/LF/NUL control character in {field_name}')
@@ -644,83 +644,83 @@ def _git_config_get_strict(cmd,env):
  raise RuntimeError(f"{' '.join(cmd)} failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()}")
 def uninstall_tracked_repo_hooks(cfg:Optional[Dict[str,Any]]=None,state_entry:Optional[Dict[str,Any]]=None)->None:
  with _hold_repo_hooks_lock():
-  reg_p=_repo_hooks_registry_path();reg_entries=_load_repo_hooks_registry_strict(reg_p);candidates=[]
-  for e in reg_entries:
+  l=_repo_hooks_registry_path();w=_load_repo_hooks_registry_strict(l);f=[]
+  for e in w:
    rp_s=str(e.get('repo')or '');gd_s=str(e.get('git_dir')or '');hd_p=Path(str(e['hooks_dir']))
    if not gd_s and hd_p.name=='hooks' and(hd_p.parent/'HEAD').is_file():gd_s=str(hd_p.parent)
-   candidates.append((rp_s,gd_s,hd_p,True,e))
-  loaded=cfg if cfg is not None else wbconf.load();home_d=Path(os.path.expanduser('~'));code_root=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')));vault_root=Path(os.path.expanduser(str(loaded.get('vault_dir')or '~/vault')))
+   f.append((rp_s,gd_s,hd_p,True,e))
+  loaded=cfg if cfg is not None else wbconf.load();ad=Path(os.path.expanduser('~'));a5=Path(os.path.expanduser(str(loaded.get('code_dir')or '~/code')));a0=Path(os.path.expanduser(str(loaded.get('vault_dir')or '~/vault')))
   st_gh=state_entry
   if st_gh is None:
-   st_p=Path(os.path.expanduser('~/.local/share/factorio-workbench/install-state.json'))
-   if st_p.is_file()and(not st_p.is_symlink()):
+   ab=Path(os.path.expanduser('~/.local/share/factorio-workbench/install-state.json'))
+   if ab.is_file()and(not ab.is_symlink()):
     try:
-     st_doc=json.loads(st_p.read_text(encoding='utf-8'))
-     if isinstance(st_doc,dict)and isinstance(st_doc.get('git_hooks'),dict):st_gh=st_doc['git_hooks']
+     y=json.loads(ab.read_text(encoding='utf-8'))
+     if isinstance(y,dict)and isinstance(y.get('git_hooks'),dict):st_gh=y['git_hooks']
     except(OSError,ValueError):pass
-  scan_roots=[code_root,home_d/'orca'/'workspaces',vault_root,*[Path(os.path.expanduser(str(r)))for r in(loaded.get('extra_repo_roots')or())if r]]
-  for env_r in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep):
-   if env_r.strip():scan_roots.append(Path(os.path.expanduser(env_r.strip())))
-  disc_repos,_=wbconf.discover_git_repos(scan_roots,include_bare=True)
-  extra_rps=[Path(os.path.expanduser(str(x)))for x in((st_gh or{}).get('repos')or[])if isinstance(x,str)and x]
-  admin_cands:List[Tuple[str,Path]]=[]
-  seen_adm:Set[str]=set()
-  for r_cand in[*disc_repos,*extra_rps]:
-   if not r_cand.exists():continue
-   cd_s=_fast_common_dir_local(str(r_cand),1.0)or wbconf.git_common_dir(str(r_cand),timeout=2.0)
-   if cd_s:
-    rcd=os.path.realpath(cd_s)
-    if rcd not in seen_adm:seen_adm.add(rcd);admin_cands.append((str(r_cand),Path(rcd)))
-  for adm_s in((st_gh or{}).get('admin_dirs')or[]):
-   if isinstance(adm_s,str)and adm_s and os.path.isdir(adm_s):
-    rcd=os.path.realpath(adm_s)
-    if rcd not in seen_adm:seen_adm.add(rcd);admin_cands.append((rcd,Path(rcd)))
-  for rp_hint,gd_path in admin_cands:
-   gd_c=str(gd_path)
-   for admin_sub in('hooks','wb-hooks'):
-    ch_hooks=gd_path/admin_sub
-    if not ch_hooks.is_symlink()and(_is_our_managed_hook(ch_hooks/'pre-push')or(ch_hooks/'.wb-preserved-hookspath.json').is_file()):candidates.append((rp_hint,gd_c,ch_hooks,False,{}))
-   wt_root=gd_path/'worktrees'
-   if wt_root.is_dir()and(not wt_root.is_symlink()):
-    for wt_adm in sorted(wt_root.iterdir()):
-     if wt_adm.is_dir()and(not wt_adm.is_symlink()):
-      wt_wbh=wt_adm/'wb-hooks'
-      if not wt_wbh.is_symlink()and(_is_our_managed_hook(wt_wbh/'pre-push')or(wt_wbh/'.wb-preserved-hookspath.json').is_file()):candidates.append((rp_hint,gd_c,wt_wbh,False,{'worktree_git_dir':str(wt_adm.resolve())}))
+  o=[a5,ad/'orca'/'workspaces',a0,*[Path(os.path.expanduser(str(r)))for r in(loaded.get('extra_repo_roots')or())if r]]
+  for ac in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep):
+   if ac.strip():o.append(Path(os.path.expanduser(ac.strip())))
+  a1,_=wbconf.discover_git_repos(o,include_bare=True)
+  a6=[Path(os.path.expanduser(str(x)))for x in((st_gh or{}).get('repos')or[])if isinstance(x,str)and x]
+  g:List[Tuple[str,Path]]=[]
+  i:Set[str]=set()
+  for p in[*a1,*a6]:
+   if not p.exists():continue
+   af=_fast_common_dir_local(str(p),1.0)or wbconf.git_common_dir(str(p),timeout=2.0)
+   if af:
+    a2=os.path.realpath(af)
+    if a2 not in i:i.add(a2);g.append((str(p),Path(a2)))
+  for z in((st_gh or{}).get('admin_dirs')or[]):
+   if isinstance(z,str)and z and os.path.isdir(z):
+    a2=os.path.realpath(z)
+    if a2 not in i:i.add(a2);g.append((a2,Path(a2)))
+  for a3,t in g:
+   ag=str(t)
+   for a7 in('hooks','wb-hooks'):
+    j=t/a7
+    if not j.is_symlink()and(_is_our_managed_hook(j/'pre-push')or(j/'.wb-preserved-hookspath.json').is_file()):f.append((a3,ag,j,False,{}))
+   u=t/'worktrees'
+   if u.is_dir()and(not u.is_symlink()):
+    for q in sorted(u.iterdir()):
+     if q.is_dir()and(not q.is_symlink()):
+      s=q/'wb-hooks'
+      if not s.is_symlink()and(_is_our_managed_hook(s/'pre-push')or(s/'.wb-preserved-hookspath.json').is_file()):f.append((a3,ag,s,False,{'worktree_git_dir':str(q.resolve())}))
   def _build_complete_registry_record(rp_s:str,gd_s:str,hd_p:Path,wt_gd_s:str,raw_e:Dict[str,str])->Dict[str,str]:
-   rec={'repo':os.path.realpath(rp_s or gd_s or wt_gd_s),'hooks_dir':os.path.realpath(str(hd_p)),'chained_backup':str(raw_e.get('chained_backup')or 'none')}
-   if gd_s:rec['git_dir']=os.path.realpath(gd_s)
-   if wt_gd_s:rec['worktree_git_dir']=os.path.realpath(wt_gd_s)
-   return rec
-  seen=set();failures=[];failed_entries=[]
-  for rp,gd,hd,from_reg,raw_entry in candidates:
-   wt_gd_e=str(raw_entry.get('worktree_git_dir')or '');target=wt_gd_e if wt_gd_e and os.path.isdir(wt_gd_e)else gd if gd and os.path.isdir(gd)else rp;key=(os.path.abspath(wt_gd_e or target or rp),os.path.abspath(str(hd)))
-   if key in seen:continue
-   seen.add(key)
-   if wt_gd_e and(not os.path.exists(wt_gd_e)):
+   a={'repo':os.path.realpath(rp_s or gd_s or wt_gd_s),'hooks_dir':os.path.realpath(str(hd_p)),'chained_backup':str(raw_e.get('chained_backup')or 'none')}
+   if gd_s:a['git_dir']=os.path.realpath(gd_s)
+   if wt_gd_s:a['worktree_git_dir']=os.path.realpath(wt_gd_s)
+   return a
+  ah=set();d=[];b=[]
+  for rp,gd,hd,n,c in f:
+   a=str(c.get('worktree_git_dir')or '');k=a if a and os.path.isdir(a)else gd if gd and os.path.isdir(gd)else rp;ai=(os.path.abspath(a or k or rp),os.path.abspath(str(hd)))
+   if ai in ah:continue
+   ah.add(ai)
+   if a and(not os.path.exists(a)):
     if gd and os.path.isdir(gd)and(Path(gd)/'HEAD').is_file():
      if hd.is_dir():
       try:
-       gd_real_m=os.path.realpath(gd);wt_real_m=os.path.realpath(wt_gd_e);is_admin_m=_is_git_admin_managed_hooks_dir(gd_real_m,hd,wt_git_dir=wt_real_m);shared_other_m=False
-       if not is_admin_m and reg_p.is_file()and(not reg_p.is_symlink()):
-        hd_real_m=os.path.realpath(hd)
-        for e_m in _load_repo_hooks_registry_strict(reg_p):
-         if e_m.get('hooks_dir')!=hd_real_m:continue
-         other_m_key=e_m.get('worktree_git_dir')or e_m.get('git_dir')or e_m.get('repo')or ''
-         if other_m_key and other_m_key!=wt_real_m:shared_other_m=True;break
-       if not shared_other_m:uninstall_pre_push_hook_at(hd,recorded_chained=raw_entry.get('chained_backup'))
-       _unrecord_repo_hook_install_unlocked(rp or gd,hd,worktree_git_dir=wt_gd_e)
-      except(OSError,RuntimeError)as exc:failures.append(f'{wt_gd_e}: {exc}');failed_entries.append(_build_complete_registry_record(rp,gd,hd,wt_gd_e,raw_entry))
+       a8=os.path.realpath(gd);v=os.path.realpath(a);a4=_is_git_admin_managed_hooks_dir(a8,hd,wt_git_dir=v);h=False
+       if not a4 and l.is_file()and(not l.is_symlink()):
+        a9=os.path.realpath(hd)
+        for ae in _load_repo_hooks_registry_strict(l):
+         if ae.get('hooks_dir')!=a9:continue
+         m=ae.get('worktree_git_dir')or ae.get('git_dir')or ae.get('repo')or ''
+         if m and m!=v:h=True;break
+       if not h:uninstall_pre_push_hook_at(hd,recorded_chained=c.get('chained_backup'))
+       _unrecord_repo_hook_install_unlocked(rp or gd,hd,worktree_git_dir=a)
+      except(OSError,RuntimeError)as exc:d.append(f'{a}: {exc}');b.append(_build_complete_registry_record(rp,gd,hd,a,c))
      continue
-    if from_reg:failures.append(f'{wt_gd_e}: tracked worktree repository unavailable ({gd})');failed_entries.append(_build_complete_registry_record(rp,gd,hd,wt_gd_e,raw_entry))
+    if n:d.append(f'{a}: tracked worktree repository unavailable ({gd})');b.append(_build_complete_registry_record(rp,gd,hd,a,c))
     continue
-   if not target or not os.path.isdir(target)or(not hd.is_dir()):
-    if from_reg:failures.append(f'{wt_gd_e or rp or gd}: tracked repository or hooks directory unavailable ({hd})');failed_entries.append(_build_complete_registry_record(rp,gd,hd,wt_gd_e,raw_entry))
+   if not k or not os.path.isdir(k)or(not hd.is_dir()):
+    if n:d.append(f'{a or rp or gd}: tracked repository or hooks directory unavailable ({hd})');b.append(_build_complete_registry_record(rp,gd,hd,a,c))
     continue
-   try:rec_cb_e=raw_entry.get('chained_backup')if from_reg else None;uninstall_repo_pre_push_hook(target,hd,dry=False,_registry_locked=True,recorded_chained=rec_cb_e,worktree_git_dir=wt_gd_e)
-   except RuntimeError as exc:failures.append(f'{target}: {exc}');failed_entries.append(_build_complete_registry_record(rp or target,gd,hd,wt_gd_e,raw_entry))
-  if failed_entries:wbconf.atomic_write_json(reg_p,failed_entries,fsync_parent=True)
-  elif reg_p.is_file():reg_p.unlink(missing_ok=True)
-  if failures:raise RuntimeError('failed restoring repository Git hooks: '+'; '.join(failures))
+   try:aa=c.get('chained_backup')if n else None;uninstall_repo_pre_push_hook(k,hd,dry=False,_registry_locked=True,recorded_chained=aa,worktree_git_dir=a)
+   except RuntimeError as exc:d.append(f'{k}: {exc}');b.append(_build_complete_registry_record(rp or k,gd,hd,a,c))
+  if b:wbconf.atomic_write_json(l,b,fsync_parent=True)
+  elif l.is_file():l.unlink(missing_ok=True)
+  if d:raise RuntimeError('failed restoring repository Git hooks: '+'; '.join(d))
 def _external_dir_passthrough_script(ext_hooks_spec,hook_name):
  _reject_control_chars_in_hook_spec(ext_hooks_spec,'external hooks directory');_reject_control_chars_in_hook_spec(hook_name,'hook name');d=os.path.expanduser(ext_hooks_spec)
  if os.path.isabs(d):b=f'ext_hook={shlex.quote(os.path.join(d,hook_name))}'
@@ -864,13 +864,13 @@ def _is_hooks_dir_registered_for_repo(common_real,rp_real,hooks_dir,wt_git_dir='
 def _load_verified_admin_preserved_meta(repo,hooks_dir,wt_git_dir='',_registry_locked=False,require_owned=True):
  d,b=_canonical_repo_and_git_dir(repo)
  if not b or not _is_git_admin_managed_hooks_dir(b,hooks_dir,wt_git_dir=wt_git_dir):return None
- meta_file=hooks_dir/'.wb-preserved-hookspath.json'
- if not meta_file.is_file()or meta_file.is_symlink():return None
+ g=hooks_dir/'.wb-preserved-hookspath.json'
+ if not g.is_file()or g.is_symlink():return None
  if require_owned:
   e=_is_our_managed_hook(hooks_dir/'pre-push');f=_is_hooks_dir_registered_for_repo(b,d,hooks_dir,wt_git_dir=wt_git_dir,_locked=_registry_locked)
   if not e and(not f):return None
- try:a=json.loads(meta_file.read_text(encoding='utf-8'))
- except(OSError,ValueError)as exc:raise RuntimeError(f'cannot read {meta_file}: {exc}')from exc
+ try:a=json.loads(g.read_text(encoding='utf-8'))
+ except(OSError,ValueError)as exc:raise RuntimeError(f'cannot read {g}: {exc}')from exc
  if not isinstance(a,dict):return None
  c=str(a.get('installed_hooks_path')or '')
  if not c or os.path.realpath(c)!=os.path.realpath(hooks_dir):return None
@@ -895,91 +895,91 @@ def _list_all_worktree_roots(rp,clean_env,fallback_top=''):
  except(OSError,subprocess.SubprocessError):return(a,False)
 def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=False,ignore_global_dir:Optional[Path]=None,force_admin_dispatcher:bool=False)->Dict[str,Any]:
  if any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError("refused pre-push binary path containing CR/LF/NUL control characters")
- rp=os.path.abspath(os.path.expanduser(str(repo)));common=wbconf.git_common_dir(rp)
- if not common:raise RuntimeError(f"not a Git repository: {repo}")
- clean_env=wbconf.scrub_git_context_env(_no_replace_env());raw_cfg_hp=""
+ rp=os.path.abspath(os.path.expanduser(str(repo)));b5=wbconf.git_common_dir(rp)
+ if not b5:raise RuntimeError(f"not a Git repository: {repo}")
+ m=wbconf.scrub_git_context_env(_no_replace_env());w=""
  try:
-  r_raw_hp=subprocess.run(["git","-C",rp,"config","-z","--includes","--get-all","core.hooksPath"],capture_output=True,text=False,env=clean_env,timeout=5,)
+  r_raw_hp=subprocess.run(["git","-C",rp,"config","-z","--includes","--get-all","core.hooksPath"],capture_output=True,text=False,env=m,timeout=5,)
   if r_raw_hp.returncode not in(0,1):raise RuntimeError(f"git config core.hooksPath lookup failed in {rp}: " f"{(r_raw_hp.stderr or b'').decode('utf-8',errors='replace').strip()}")
   if r_raw_hp.returncode==0 and r_raw_hp.stdout:
-   hp_vals=[b.decode("utf-8",errors="surrogateescape")for b in r_raw_hp.stdout.split(b"\x00")if b]
-   for hv in hp_vals:
+   ak=[b.decode("utf-8",errors="surrogateescape")for b in r_raw_hp.stdout.split(b"\x00")if b]
+   for hv in ak:
     if any(c in hv for c in("\r","\n","\x00")):raise RuntimeError(f"refused core.hooksPath containing CR/LF/NUL control characters in {rp}")
-   if hp_vals:raw_cfg_hp=hp_vals[-1]
+   if ak:w=ak[-1]
  except RuntimeError:raise
  except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f"git config core.hooksPath lookup failed in {rp}: {exc}")from exc
  hooks_dir=resolve_effective_hooks_dir(rp,ignore_dir=ignore_global_dir)
  if hooks_dir is None:raise RuntimeError(f"not a Git repository: {repo}")
- real_hd=os.path.realpath(hooks_dir);real_cd=os.path.realpath(common);toplevel=resolve_worktree_toplevel(rp);real_top=os.path.realpath(toplevel)if toplevel else "";cfg_scope="--local"
+ real_hd=os.path.realpath(hooks_dir);a0=os.path.realpath(b5);ao=resolve_worktree_toplevel(rp);aa=os.path.realpath(ao)if ao else "";v="--local"
  try:
-  r_sc=subprocess.run(["git","-C",rp,"config","-z","--includes","--show-scope","--get-all","core.hooksPath"],capture_output=True,text=False,env=clean_env,timeout=5,)
+  r_sc=subprocess.run(["git","-C",rp,"config","-z","--includes","--show-scope","--get-all","core.hooksPath"],capture_output=True,text=False,env=m,timeout=5,)
   if r_sc.returncode==0 and r_sc.stdout:
-   sc_toks=[b.decode("utf-8",errors="surrogateescape")for b in r_sc.stdout.split(b"\x00")if b]
-   for idx_s in range(len(sc_toks)-2,-1,-2):
-    val_s=os.path.expanduser(sc_toks[idx_s+1])
-    if ignore_global_dir is not None and os.path.isabs(val_s)and os.path.realpath(val_s)==os.path.realpath(ignore_global_dir):continue
-    if sc_toks[idx_s].strip().lower()=="worktree":cfg_scope="--worktree"
+   al=[b.decode("utf-8",errors="surrogateescape")for b in r_sc.stdout.split(b"\x00")if b]
+   for bh in range(len(al)-2,-1,-2):
+    bi=os.path.expanduser(al[bh+1])
+    if ignore_global_dir is not None and os.path.isabs(bi)and os.path.realpath(bi)==os.path.realpath(ignore_global_dir):continue
+    if al[bh].strip().lower()=="worktree":v="--worktree"
     break
  except(OSError,subprocess.SubprocessError):pass
- wt_git_dir=_resolve_repo_worktree_gitdir(rp,clean_env)if cfg_scope=="--worktree" else "";admin_dir=Path(wt_git_dir)if wt_git_dir else Path(real_cd);expected_ext_hooks_dir=admin_dir/"wb-hooks"
- if admin_dir.is_symlink()or expected_ext_hooks_dir.is_symlink():raise RuntimeError(f"refused symlinked Git hooks dispatcher path: {expected_ext_hooks_dir}")
- if os.path.lexists(expected_ext_hooks_dir)and not expected_ext_hooks_dir.is_dir():raise RuntimeError(f"refused non-directory Git hooks dispatcher path: {expected_ext_hooks_dir}")
- all_wt_roots,wt_enum_ok=_list_all_worktree_roots(rp,clean_env,fallback_top=real_top);in_git_admin=(real_hd==real_cd or real_hd.startswith(real_cd+os.sep)or bool(wt_git_dir and(real_hd==os.path.realpath(wt_git_dir)or real_hd.startswith(os.path.realpath(wt_git_dir)+os.sep))))
- if not in_git_admin and not wt_enum_ok:raise RuntimeError(f"cannot enumerate linked Git worktrees in {rp} to classify core.hooksPath ({hooks_dir}); refusing non-admin hook modification")
- in_worktree=bool(not in_git_admin and any(real_hd==wtr or real_hd.startswith(wtr+os.sep)for wtr in all_wt_roots));existing_ext_src=""
- if not in_worktree and real_hd==os.path.realpath(expected_ext_hooks_dir)and not hooks_dir.is_symlink():
-  mdoc=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=wt_git_dir)
-  if(isinstance(mdoc,dict)and isinstance(mdoc.get("external_source_hooks_dir"),str)and mdoc["external_source_hooks_dir"]and mdoc.get("config_scope")in(None,cfg_scope)):existing_ext_src=mdoc["external_source_hooks_dir"]
- inherited_global=bool(not existing_ext_src and is_inherited_global_hooks_dir(rp,hooks_dir))
- native_managed=bool(real_hd==os.path.realpath(Path(real_cd)/"hooks")and _is_our_managed_hook(hooks_dir/"pre-push"))
- force_ext=bool(force_admin_dispatcher and not existing_ext_src and not native_managed and real_hd!=os.path.realpath(expected_ext_hooks_dir))
- use_native_ext=bool(inherited_global or force_ext or(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS))))
- if not in_worktree and not existing_ext_src and not use_native_ext:
-  was_managed=_is_our_managed_hook(hooks_dir/"pre-push");info=install_pre_push_hook_at(hooks_dir,pre_push_bin,dry=dry)
-  if not dry and not inherited_global:
-   rec_cb=Path(info["chained"]).name if info.get("chained")else "none"
-   try:record_repo_hook_install(rp,hooks_dir,chained_backup=rec_cb,worktree_git_dir=wt_git_dir)
+ k=_resolve_repo_worktree_gitdir(rp,m)if v=="--worktree" else "";a7=Path(k)if k else Path(a0);d=a7/"wb-hooks"
+ if a7.is_symlink()or d.is_symlink():raise RuntimeError(f"refused symlinked Git hooks dispatcher path: {d}")
+ if os.path.lexists(d)and not d.is_dir():raise RuntimeError(f"refused non-directory Git hooks dispatcher path: {d}")
+ all_wt_roots,aw=_list_all_worktree_roots(rp,m,fallback_top=aa);a5=(real_hd==a0 or real_hd.startswith(a0+os.sep)or bool(k and(real_hd==os.path.realpath(k)or real_hd.startswith(os.path.realpath(k)+os.sep))))
+ if not a5 and not aw:raise RuntimeError(f"cannot enumerate linked Git worktrees in {rp} to classify core.hooksPath ({hooks_dir}); refusing non-admin hook modification")
+ a9=bool(not a5 and any(real_hd==wtr or real_hd.startswith(wtr+os.sep)for wtr in all_wt_roots));i=""
+ if not a9 and real_hd==os.path.realpath(d)and not hooks_dir.is_symlink():
+  ax=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=k)
+  if(isinstance(ax,dict)and isinstance(ax.get("external_source_hooks_dir"),str)and ax["external_source_hooks_dir"]and ax.get("config_scope")in(None,v)):i=ax["external_source_hooks_dir"]
+ p=bool(not i and is_inherited_global_hooks_dir(rp,hooks_dir))
+ ah=bool(real_hd==os.path.realpath(Path(a0)/"hooks")and _is_our_managed_hook(hooks_dir/"pre-push"))
+ b3=bool(force_admin_dispatcher and not i and not ah and real_hd!=os.path.realpath(d))
+ ai=bool(p or b3 or(real_hd==os.path.realpath(Path(a0)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS))))
+ if not a9 and not i and not ai:
+  at=_is_our_managed_hook(hooks_dir/"pre-push");ap=install_pre_push_hook_at(hooks_dir,pre_push_bin,dry=dry)
+  if not dry and not p:
+   b6=Path(ap["chained"]).name if ap.get("chained")else "none"
+   try:record_repo_hook_install(rp,hooks_dir,chained_backup=b6,worktree_git_dir=k)
    except(OSError,RuntimeError):
-    if not was_managed:uninstall_pre_push_hook_at(hooks_dir,recorded_chained=rec_cb)
+    if not at:uninstall_pre_push_hook_at(hooks_dir,recorded_chained=b6)
     raise
-  return info
- ext_hooks_dir=hooks_dir if existing_ext_src else(admin_dir/"wb-hooks")
- if existing_ext_src:ext_src_spec=existing_ext_src
- elif inherited_global and os.path.realpath(hooks_dir)==os.path.realpath(managed_git_hooks_dir()):ext_src_spec=str(Path(real_cd)/"hooks")
- elif not inherited_global and raw_cfg_hp and not os.path.isabs(os.path.expanduser(raw_cfg_hp)):ext_src_spec=raw_cfg_hp
+  return ap
+ ext_hooks_dir=hooks_dir if i else(a7/"wb-hooks")
+ if i:ext_src_spec=i
+ elif p and os.path.realpath(hooks_dir)==os.path.realpath(managed_git_hooks_dir()):ext_src_spec=str(Path(a0)/"hooks")
+ elif not p and w and not os.path.isabs(os.path.expanduser(w)):ext_src_spec=w
  else:ext_src_spec=str(hooks_dir)
  if any(c in ext_src_spec for c in("\r","\n","\x00"))or any(c in pre_push_bin for c in("\r","\n","\x00")):raise RuntimeError(f"refused hook specification containing CR/LF/NUL control characters in {rp}")
- exp_src_spec=os.path.expanduser(ext_src_spec);ext_src_dir=Path(exp_src_spec)if os.path.isabs(exp_src_spec)else((Path(real_top)/exp_src_spec)if real_top else hooks_dir)
- if ext_src_dir.is_dir():
+ x=os.path.expanduser(ext_src_spec);u=Path(x)if os.path.isabs(x)else((Path(aa)/x)if aa else hooks_dir)
+ if u.is_dir():
   for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS:
-   sp_p=ext_src_dir/sp_h
-   if sp_p.is_file()and os.access(sp_p,os.X_OK):raise RuntimeError(f"refusing external dispatcher for worktree hooks directory {ext_src_dir} containing executable special hook " f"{sp_h!r} (presence/absence alters native Git special-hook semantics)")
- meta_file=ext_hooks_dir/".wb-preserved-hookspath.json";ext_src_pp=ext_src_dir/"pre-push";chained_disp=str(ext_src_pp)if(ext_src_pp.is_file()and not _is_our_managed_hook(ext_src_pp))else ""
- if dry:return{"hook":str(ext_hooks_dir/"pre-push"),"chained":chained_disp,"preserved":False}
+   bn=u/sp_h
+   if bn.is_file()and os.access(bn,os.X_OK):raise RuntimeError(f"refusing external dispatcher for worktree hooks directory {u} containing executable special hook " f"{sp_h!r} (presence/absence alters native Git special-hook semantics)")
+ a8=ext_hooks_dir/".wb-preserved-hookspath.json";a3=u/"pre-push";y=str(a3)if(a3.is_file()and not _is_our_managed_hook(a3))else ""
+ if dry:return{"hook":str(ext_hooks_dir/"pre-push"),"chained":y,"preserved":False}
  if ext_hooks_dir.is_symlink()or(os.path.lexists(ext_hooks_dir)and not ext_hooks_dir.is_dir()):raise RuntimeError(f"refused symlinked or non-directory Git hooks dispatcher path: {ext_hooks_dir}")
- ext_lock_ctx=_hold_hooks_dir_lock(ext_hooks_dir);ext_lock_ctx.__enter__()
+ z=_hold_hooks_dir_lock(ext_hooks_dir);z.__enter__()
  try:
   if ext_hooks_dir.is_symlink()or(os.path.lexists(ext_hooks_dir)and not ext_hooks_dir.is_dir()):raise RuntimeError(f"refused symlinked or non-directory Git hooks dispatcher path: {ext_hooks_dir}")
-  pre_call_hp=_git_config_get_strict(["git","-C",rp,"config",cfg_scope,"--get","core.hooksPath"],clean_env,)or None;historical_prev_hp:Optional[str]=pre_call_hp;historical_scope=cfg_scope;historical_wt_gd=wt_git_dir;prev_doc=_load_verified_admin_preserved_meta(rp,ext_hooks_dir,wt_git_dir=wt_git_dir)
-  if isinstance(prev_doc,dict):
-   if "previous_local_hooks_path" in prev_doc:historical_prev_hp=prev_doc["previous_local_hooks_path"]
-   if isinstance(prev_doc.get("config_scope"),str)and prev_doc["config_scope"]in("--local","--worktree"):historical_scope=prev_doc["config_scope"]
-   if isinstance(prev_doc.get("worktree_git_dir"),str)and prev_doc["worktree_git_dir"]:historical_wt_gd=prev_doc["worktree_git_dir"]
+  s=_git_config_get_strict(["git","-C",rp,"config",v,"--get","core.hooksPath"],m,)or None;t:Optional[str]=s;e=v;j=k;q=_load_verified_admin_preserved_meta(rp,ext_hooks_dir,wt_git_dir=k)
+  if isinstance(q,dict):
+   if "previous_local_hooks_path" in q:t=q["previous_local_hooks_path"]
+   if isinstance(q.get("config_scope"),str)and q["config_scope"]in("--local","--worktree"):e=q["config_scope"]
+   if isinstance(q.get("worktree_git_dir"),str)and q["worktree_git_dir"]:j=q["worktree_git_dir"]
   created_ext_dir=not os.path.lexists(ext_hooks_dir)
   if created_ext_dir:
    try:os.mkdir(ext_hooks_dir,0o755)
    except FileExistsError:created_ext_dir=False
-  ext_dir_flags=os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0)
-  try:ext_dir_fd=os.open(str(ext_hooks_dir),ext_dir_flags)
+  am=os.O_RDONLY|getattr(os,"O_DIRECTORY",0)|getattr(os,"O_NOFOLLOW",0)
+  try:ext_dir_fd=os.open(str(ext_hooks_dir),am)
   except OSError as exc:raise RuntimeError(f"refused opening Git hooks dispatcher directory {ext_hooks_dir}: {exc}")from exc
- except BaseException:ext_lock_ctx.__exit__(*sys.exc_info());raise
+ except BaseException:z.__exit__(*sys.exc_info());raise
  try:
   if not os.path.samestat(os.fstat(ext_dir_fd),os.lstat(ext_hooks_dir)):raise RuntimeError(f"concurrent replacement detected on Git hooks dispatcher directory: {ext_hooks_dir}")
   pre_ext_entries:Dict[str,Tuple[str,Any]]={}
   try:
-   for e_name in sorted(os.listdir(ext_dir_fd)):
-    ekind,epayload=_read_entry_at_dirfd(ext_dir_fd,e_name)
-    if ekind!="absent":pre_ext_entries[e_name]=(ekind,epayload)
+   for b7 in sorted(os.listdir(ext_dir_fd)):
+    bj,be=_read_entry_at_dirfd(ext_dir_fd,b7)
+    if bj!="absent":pre_ext_entries[b7]=(bj,be)
   except OSError as exc:
    if created_ext_dir and os.path.samestat(os.fstat(ext_dir_fd),os.lstat(ext_hooks_dir)):
     try:ext_hooks_dir.rmdir()
@@ -987,186 +987,186 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
    raise RuntimeError(f"cannot snapshot existing dispatcher directory {ext_hooks_dir}: {exc}")from exc
   mutated_ext_names:Set[str]=set();displaced_ext_backup:List[str]=[""]
   def _rollback_ext_dir_mutations()->List[str]:
-   rb_errors:List[str]=[];pending=set(mutated_ext_names);pre_push_restored=("pre-push" not in pending);bak_slot=displaced_ext_backup[0]
-   if bak_slot and bak_slot in pending and bak_slot not in pre_ext_entries:
+   d:List[str]=[];pending=set(mutated_ext_names);b=("pre-push" not in pending);c=displaced_ext_backup[0]
+   if c and c in pending and c not in pre_ext_entries:
     try:
-     if _read_entry_at_dirfd(ext_dir_fd,"pre-push")==pre_ext_entries.get("pre-push"):pre_push_restored=True;pending.discard("pre-push")
+     if _read_entry_at_dirfd(ext_dir_fd,"pre-push")==pre_ext_entries.get("pre-push"):b=True;pending.discard("pre-push")
      else:
-      bk_kind,_=_read_entry_at_dirfd(ext_dir_fd,bak_slot)
-      if bk_kind!="absent":
-       os.replace(bak_slot,"pre-push",src_dir_fd=ext_dir_fd,dst_dir_fd=ext_dir_fd)
+      i,_=_read_entry_at_dirfd(ext_dir_fd,c)
+      if i!="absent":
+       os.replace(c,"pre-push",src_dir_fd=ext_dir_fd,dst_dir_fd=ext_dir_fd)
        if _read_entry_at_dirfd(ext_dir_fd,"pre-push")==pre_ext_entries.get("pre-push"):
-        pre_push_restored=True;pending.discard("pre-push")
-        if _read_entry_at_dirfd(ext_dir_fd,bak_slot)[0]=="absent":pending.discard(bak_slot)
+        b=True;pending.discard("pre-push")
+        if _read_entry_at_dirfd(ext_dir_fd,c)[0]=="absent":pending.discard(c)
     except OSError:pass
    for nm in sorted(n for n in pending if ".wb-chained" not in n):
-    prev_entry=pre_ext_entries.get(nm);expected_state=prev_entry if prev_entry is not None else("absent",None)
+    a=pre_ext_entries.get(nm);e=a if a is not None else("absent",None)
     try:
-     cur_k,_=_read_entry_at_dirfd(ext_dir_fd,nm)
-     if prev_entry is None:
-      if cur_k in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
-     elif prev_entry[0]=="symlink":
-      if cur_k in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
-      os.symlink(prev_entry[1],nm,dir_fd=ext_dir_fd)
-     elif prev_entry[0]=="file":_atomic_write_at_dirfd(ext_dir_fd,nm,prev_entry[1][0],prev_entry[1][1])
-     actual_after=_read_entry_at_dirfd(ext_dir_fd,nm)
-     if actual_after!=expected_state:raise OSError(f"restored state verification mismatch for {nm!r}")
-     if nm=="pre-push":pre_push_restored=True
-    except OSError as r_exc:rec_hint=f" (recovery backup retained at {ext_hooks_dir/bak_slot})" if(nm=="pre-push" and bak_slot)else "";rb_errors.append(f"failed restoring {ext_hooks_dir/nm}: {r_exc}{rec_hint}")
+     f,_=_read_entry_at_dirfd(ext_dir_fd,nm)
+     if a is None:
+      if f in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
+     elif a[0]=="symlink":
+      if f in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
+      os.symlink(a[1],nm,dir_fd=ext_dir_fd)
+     elif a[0]=="file":_atomic_write_at_dirfd(ext_dir_fd,nm,a[1][0],a[1][1])
+     g=_read_entry_at_dirfd(ext_dir_fd,nm)
+     if g!=e:raise OSError(f"restored state verification mismatch for {nm!r}")
+     if nm=="pre-push":b=True
+    except OSError as r_exc:h=f" (recovery backup retained at {ext_hooks_dir/c})" if(nm=="pre-push" and c)else "";d.append(f"failed restoring {ext_hooks_dir/nm}: {r_exc}{h}")
    for nm in sorted(n for n in pending if ".wb-chained" in n):
-    prev_entry=pre_ext_entries.get(nm)
-    if prev_entry is None and nm==bak_slot and not pre_push_restored:continue
+    a=pre_ext_entries.get(nm)
+    if a is None and nm==c and not b:continue
     try:
-     cur_k,_=_read_entry_at_dirfd(ext_dir_fd,nm)
-     if prev_entry is None:
-      if cur_k in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
-     elif prev_entry[0]=="symlink":
-      if cur_k in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
-      os.symlink(prev_entry[1],nm,dir_fd=ext_dir_fd)
-     elif prev_entry[0]=="file":_atomic_write_at_dirfd(ext_dir_fd,nm,prev_entry[1][0],prev_entry[1][1])
-    except OSError as b_exc:rb_errors.append(f"failed restoring backup slot {ext_hooks_dir/nm}: {b_exc}")
+     f,_=_read_entry_at_dirfd(ext_dir_fd,nm)
+     if a is None:
+      if f in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
+     elif a[0]=="symlink":
+      if f in("file","symlink"):os.unlink(nm,dir_fd=ext_dir_fd)
+      os.symlink(a[1],nm,dir_fd=ext_dir_fd)
+     elif a[0]=="file":_atomic_write_at_dirfd(ext_dir_fd,nm,a[1][0],a[1][1])
+    except OSError as b_exc:d.append(f"failed restoring backup slot {ext_hooks_dir/nm}: {b_exc}")
    try:os.fsync(ext_dir_fd)
    except OSError:pass
-   if not rb_errors:
+   if not d:
     try:
      if(created_ext_dir and os.path.lexists(ext_hooks_dir)and os.path.samestat(os.fstat(ext_dir_fd),os.lstat(ext_hooks_dir))):ext_hooks_dir.rmdir()
     except OSError:pass
-   return rb_errors
-  info:Dict[str,Any]={"hook":str(ext_hooks_dir/"pre-push"),"chained":chained_disp,"preserved":False}
+   return d
+  ap:Dict[str,Any]={"hook":str(ext_hooks_dir/"pre-push"),"chained":y,"preserved":False}
   try:
-   selected_ext_chained="";ext_pp_prev=pre_ext_entries.get("pre-push")
-   if ext_pp_prev is not None and ext_pp_prev[0]=="file" and _is_modified_managed_hook_bytes(ext_pp_prev[1][0]):raise RuntimeError(f"modified workbench hook wrapper conflict at {ext_hooks_dir/'pre-push'}; preserving customized hook untouched")
+   a="";f=pre_ext_entries.get("pre-push")
+   if f is not None and f[0]=="file" and _is_modified_managed_hook_bytes(f[1][0]):raise RuntimeError(f"modified workbench hook wrapper conflict at {ext_hooks_dir/'pre-push'}; preserving customized hook untouched")
    ext_baks:List[Tuple[int,str]]=[]
-   for bnm in pre_ext_entries:
-    if bnm=="pre-push.wb-chained":ext_baks.append((1,bnm))
-    elif bnm.startswith("pre-push.wb-chained."):
-     bsuf=bnm[len("pre-push.wb-chained."):]
-     if bsuf.isdigit()and int(bsuf)>=2:ext_baks.append((int(bsuf),bnm))
-   ext_baks.sort(key=lambda pair:pair[0]);is_prev_managed=bool(ext_pp_prev is not None and ext_pp_prev[0]=="file" and len(ext_pp_prev[1][0])<=4096 and _is_valid_managed_hook_text(ext_pp_prev[1][0].decode("utf-8",errors="replace")));dest_ext_bak="";selected_ext_exec:Optional[bool]=None;selected_ext_kind:Optional[str]=None;selected_ext_target:str=""
-   if is_prev_managed and ext_pp_prev is not None:
-    prev_txt=ext_pp_prev[1][0].decode("utf-8",errors="replace")
-    for pln in prev_txt.splitlines():
-     if pln.startswith("# wb-chained-backup:"):
-      pval=pln.split(":",1)[1].strip()
-      if pval and pval!="none":
-       if pval not in pre_ext_entries:raise RuntimeError(f"recorded chained pre-push backup is missing ({ext_hooks_dir/pval}); refusing reinstall")
-       selected_ext_chained=pval
-     elif pln.startswith("# wb-chained-exec:"):
-      eval_s=pln.split(":",1)[1].strip()
-      if eval_s in("0","1"):selected_ext_exec=(eval_s=="1")
-     elif pln.startswith("# wb-chained-kind:"):
-      kval_s=pln.split(":",1)[1].strip()
-      if kval_s in("file","symlink"):selected_ext_kind=kval_s
-     elif pln.startswith("# wb-chained-target-hex:"):
-      tval_s=pln.split(":",1)[1].strip()
-      if tval_s:selected_ext_target=bytes.fromhex(tval_s).decode("utf-8",errors="surrogateescape")
-    if selected_ext_chained:
-     bk_ent=pre_ext_entries.get(selected_ext_chained)
-     if bk_ent is not None:
-      if selected_ext_exec is None and bk_ent[0]=="file":selected_ext_exec=bool((bk_ent[1][1]&0o111)!=0)
-      if selected_ext_kind is None and bk_ent[0]in("file","symlink"):
-       selected_ext_kind=bk_ent[0]
-       if bk_ent[0]=="symlink":selected_ext_target=str(bk_ent[1]or "")
-   elif ext_pp_prev is not None:
-    if not ext_baks and "pre-push.wb-chained" not in pre_ext_entries:dest_ext_bak="pre-push.wb-chained"
+   for bk in pre_ext_entries:
+    if bk=="pre-push.wb-chained":ext_baks.append((1,bk))
+    elif bk.startswith("pre-push.wb-chained."):
+     bl=bk[len("pre-push.wb-chained."):]
+     if bl.isdigit()and int(bl)>=2:ext_baks.append((int(bl),bk))
+   ext_baks.sort(key=lambda pair:pair[0]);ab=bool(f is not None and f[0]=="file" and len(f[1][0])<=4096 and _is_valid_managed_hook_text(f[1][0].decode("utf-8",errors="replace")));o="";g:Optional[bool]=None;h:Optional[str]=None;l:str=""
+   if ab and f is not None:
+    bf=f[1][0].decode("utf-8",errors="replace")
+    for ay in bf.splitlines():
+     if ay.startswith("# wb-chained-backup:"):
+      az=ay.split(":",1)[1].strip()
+      if az and az!="none":
+       if az not in pre_ext_entries:raise RuntimeError(f"recorded chained pre-push backup is missing ({ext_hooks_dir/az}); refusing reinstall")
+       a=az
+     elif ay.startswith("# wb-chained-exec:"):
+      b8=ay.split(":",1)[1].strip()
+      if b8 in("0","1"):g=(b8=="1")
+     elif ay.startswith("# wb-chained-kind:"):
+      b9=ay.split(":",1)[1].strip()
+      if b9 in("file","symlink"):h=b9
+     elif ay.startswith("# wb-chained-target-hex:"):
+      ba=ay.split(":",1)[1].strip()
+      if ba:l=bytes.fromhex(ba).decode("utf-8",errors="surrogateescape")
+    if a:
+     a1=pre_ext_entries.get(a)
+     if a1 is not None:
+      if g is None and a1[0]=="file":g=bool((a1[1][1]&0o111)!=0)
+      if h is None and a1[0]in("file","symlink"):
+       h=a1[0]
+       if a1[0]=="symlink":l=str(a1[1]or "")
+   elif f is not None:
+    if not ext_baks and "pre-push.wb-chained" not in pre_ext_entries:o="pre-push.wb-chained"
     else:
-     nxt_idx=max({1}|{idx for idx,_n in ext_baks})+1
-     while f"pre-push.wb-chained.{nxt_idx}" in pre_ext_entries:nxt_idx+=1
-     dest_ext_bak=f"pre-push.wb-chained.{nxt_idx}"
-    selected_ext_chained=dest_ext_bak
-    if ext_pp_prev[0]=="file":selected_ext_exec=bool((ext_pp_prev[1][1]&0o111)!=0);selected_ext_kind="file"
-    elif ext_pp_prev[0]=="symlink":selected_ext_exec=bool(os.access(ext_hooks_dir/"pre-push",os.X_OK));selected_ext_kind="symlink";selected_ext_target=str(ext_pp_prev[1]or "")
-    else:selected_ext_exec=bool(os.access(ext_hooks_dir/"pre-push",os.X_OK))
-   pp_txt=_wrapper_script(pre_push_bin,selected_ext_chained,external_hooks_dir=ext_src_spec,chained_exec=selected_ext_exec if selected_ext_chained else None,chained_kind=selected_ext_kind if selected_ext_chained else None,chained_target=selected_ext_target if(selected_ext_chained and selected_ext_kind=="symlink")else "",)
-   if not _is_valid_managed_hook_text(pp_txt):raise RuntimeError("generated pre-push wrapper failed template validation")
-   pp_payload=pp_txt.encode("utf-8")
-   if dest_ext_bak:
-    tmp_pp=f".pre-push.{os.getpid()}.{time.monotonic_ns()}.tmp";pfd0=os.open(tmp_pp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600,dir_fd=ext_dir_fd);pub_pp=False
+     an=max({1}|{idx for idx,_n in ext_baks})+1
+     while f"pre-push.wb-chained.{an}" in pre_ext_entries:an+=1
+     o=f"pre-push.wb-chained.{an}"
+    a=o
+    if f[0]=="file":g=bool((f[1][1]&0o111)!=0);h="file"
+    elif f[0]=="symlink":g=bool(os.access(ext_hooks_dir/"pre-push",os.X_OK));h="symlink";l=str(f[1]or "")
+    else:g=bool(os.access(ext_hooks_dir/"pre-push",os.X_OK))
+   bb=_wrapper_script(pre_push_bin,a,external_hooks_dir=ext_src_spec,chained_exec=g if a else None,chained_kind=h if a else None,chained_target=l if(a and h=="symlink")else "",)
+   if not _is_valid_managed_hook_text(bb):raise RuntimeError("generated pre-push wrapper failed template validation")
+   ad=bb.encode("utf-8")
+   if o:
+    au=f".pre-push.{os.getpid()}.{time.monotonic_ns()}.tmp";b0=os.open(au,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600,dir_fd=ext_dir_fd);bc=False
     try:
-     try:os.fchmod(pfd0,0o600);wbconf.write_all_bytes(pfd0,pp_payload);os.fsync(pfd0);os.fchmod(pfd0,0o755)
-     finally:os.close(pfd0)
+     try:os.fchmod(b0,0o600);wbconf.write_all_bytes(b0,ad);os.fsync(b0);os.fchmod(b0,0o755)
+     finally:os.close(b0)
      if os.environ.get("WB_SIMULATE_HOOK_WRITE_FAIL")=="1":raise OSError("Simulated pre-push wrapper staging failure")
-     _create_backup_noreplace("pre-push",dest_ext_bak,dir_fd=ext_dir_fd);displaced_ext_backup[0]=dest_ext_bak;mutated_ext_names.add(dest_ext_bak);mutated_ext_names.add("pre-push");os.replace(tmp_pp,"pre-push",src_dir_fd=ext_dir_fd,dst_dir_fd=ext_dir_fd);pub_pp=True
+     _create_backup_noreplace("pre-push",o,dir_fd=ext_dir_fd);displaced_ext_backup[0]=o;mutated_ext_names.add(o);mutated_ext_names.add("pre-push");os.replace(au,"pre-push",src_dir_fd=ext_dir_fd,dst_dir_fd=ext_dir_fd);bc=True
     finally:
-     if not pub_pp:
-      try:os.unlink(tmp_pp,dir_fd=ext_dir_fd)
+     if not bc:
+      try:os.unlink(au,dir_fd=ext_dir_fd)
       except OSError:pass
-   else:_atomic_write_at_dirfd(ext_dir_fd,"pre-push",pp_payload,0o755,check_sim_fail=True);mutated_ext_names.add("pre-push")
-   for hname in sorted(PASSTHROUGH_CLIENT_HOOKS):
-    cur_h=pre_ext_entries.get(hname)
-    if cur_h is not None and cur_h[0]=="file" and _is_modified_managed_hook_bytes(cur_h[1][0]):raise RuntimeError(f"modified workbench passthrough hook conflict at {ext_hooks_dir/hname}; preserving customized hook untouched")
-    cur_is_managed=bool(cur_h is not None and cur_h[0]=="file" and len(cur_h[1][0])<=4096 and _is_valid_managed_hook_text(cur_h[1][0].decode("utf-8",errors="replace")))
-    if cur_h is None or cur_is_managed:
-     pt_txt=_external_dir_passthrough_script(ext_src_spec,hname)
-     if not _is_valid_managed_hook_text(pt_txt):raise RuntimeError(f"generated passthrough script for {hname} failed template validation")
-     pt_bytes=pt_txt.encode("utf-8");_atomic_write_at_dirfd(ext_dir_fd,hname,pt_bytes,0o755);mutated_ext_names.add(hname)
+   else:_atomic_write_at_dirfd(ext_dir_fd,"pre-push",ad,0o755,check_sim_fail=True);mutated_ext_names.add("pre-push")
+   for ac in sorted(PASSTHROUGH_CLIENT_HOOKS):
+    a4=pre_ext_entries.get(ac)
+    if a4 is not None and a4[0]=="file" and _is_modified_managed_hook_bytes(a4[1][0]):raise RuntimeError(f"modified workbench passthrough hook conflict at {ext_hooks_dir/ac}; preserving customized hook untouched")
+    aj=bool(a4 is not None and a4[0]=="file" and len(a4[1][0])<=4096 and _is_valid_managed_hook_text(a4[1][0].decode("utf-8",errors="replace")))
+    if a4 is None or aj:
+     bd=_external_dir_passthrough_script(ext_src_spec,ac)
+     if not _is_valid_managed_hook_text(bd):raise RuntimeError(f"generated passthrough script for {ac} failed template validation")
+     bg=bd.encode("utf-8");_atomic_write_at_dirfd(ext_dir_fd,ac,bg,0o755);mutated_ext_names.add(ac)
    if not os.path.samestat(os.fstat(ext_dir_fd),os.lstat(ext_hooks_dir)):raise RuntimeError(f"concurrent replacement detected on Git hooks dispatcher directory: {ext_hooks_dir}")
    os.fsync(ext_dir_fd)
   except BaseException as stage_exc:
-   rb_errs=_rollback_ext_dir_mutations()
-   if rb_errs:
+   b1=_rollback_ext_dir_mutations()
+   if b1:
     if isinstance(stage_exc,(KeyboardInterrupt,SystemExit)):raise
-    raise RuntimeError(f"hook dispatcher install failed ({stage_exc}); rollback incomplete: {'; '.join(rb_errs)}")from stage_exc
+    raise RuntimeError(f"hook dispatcher install failed ({stage_exc}); rollback incomplete: {'; '.join(b1)}")from stage_exc
    raise
-  cfg_git_base=(["git","--git-dir",historical_wt_gd]if(historical_scope=="--worktree" and historical_wt_gd)else["git","-C",rp]);rec_ext_cb=selected_ext_chained if selected_ext_chained else "none";meta_doc:Dict[str,Any]={"previous_local_hooks_path":historical_prev_hp,"config_scope":historical_scope,"installed_hooks_path":str(ext_hooks_dir),"external_source_hooks_dir":ext_src_spec,"chained_backup":rec_ext_cb,}
-  if historical_wt_gd:meta_doc["worktree_git_dir"]=historical_wt_gd
-  meta_bytes=(json.dumps(meta_doc,indent=2,sort_keys=True)+"\n").encode("utf-8")
+  r=(["git","--git-dir",j]if(e=="--worktree" and j)else["git","-C",rp]);ae=a if a else "none";aq:Dict[str,Any]={"previous_local_hooks_path":t,"config_scope":e,"installed_hooks_path":str(ext_hooks_dir),"external_source_hooks_dir":ext_src_spec,"chained_backup":ae,}
+  if j:aq["worktree_git_dir"]=j
+  af=(json.dumps(aq,indent=2,sort_keys=True)+"\n").encode("utf-8")
   try:
-   rc=subprocess.run(cfg_git_base+["config",historical_scope,"core.hooksPath",str(ext_hooks_dir)],capture_output=True,text=True,env=clean_env,timeout=5,)
-   if rc.returncode!=0:raise RuntimeError(f"git config {historical_scope} core.hooksPath failed: {(rc.stderr or rc.stdout).strip()}")
-   eff_hd=resolve_effective_hooks_dir(rp)
-   if eff_hd is None or os.path.realpath(eff_hd)!=os.path.realpath(ext_hooks_dir):raise RuntimeError(f"effective core.hooksPath for {rp} resolves to {eff_hd} instead of {ext_hooks_dir}")
-   _atomic_write_at_dirfd(ext_dir_fd,meta_file.name,meta_bytes,0o600);mutated_ext_names.add(meta_file.name);os.fsync(ext_dir_fd)
+   rc=subprocess.run(r+["config",e,"core.hooksPath",str(ext_hooks_dir)],capture_output=True,text=True,env=m,timeout=5,)
+   if rc.returncode!=0:raise RuntimeError(f"git config {e} core.hooksPath failed: {(rc.stderr or rc.stdout).strip()}")
+   av=resolve_effective_hooks_dir(rp)
+   if av is None or os.path.realpath(av)!=os.path.realpath(ext_hooks_dir):raise RuntimeError(f"effective core.hooksPath for {rp} resolves to {av} instead of {ext_hooks_dir}")
+   _atomic_write_at_dirfd(ext_dir_fd,a8.name,af,0o600);mutated_ext_names.add(a8.name);os.fsync(ext_dir_fd)
    if not os.path.samestat(os.fstat(ext_dir_fd),os.lstat(ext_hooks_dir)):raise RuntimeError(f"concurrent replacement detected on Git hooks dispatcher directory: {ext_hooks_dir}")
-   record_repo_hook_install(rp,ext_hooks_dir,chained_backup=rec_ext_cb,worktree_git_dir=historical_wt_gd)
+   record_repo_hook_install(rp,ext_hooks_dir,chained_backup=ae,worktree_git_dir=j)
   except BaseException as exc:
-   expected_pre=pre_call_hp or ""
-   try:cur_now=_git_config_get_strict(cfg_git_base+["config",historical_scope,"--get","core.hooksPath"],clean_env)
-   except RuntimeError:cur_now="<unknown>"
-   if cur_now==expected_pre:cfg_rb_ok=True
+   a6=s or ""
+   try:b2=_git_config_get_strict(r+["config",e,"--get","core.hooksPath"],m)
+   except RuntimeError:b2="<unknown>"
+   if b2==a6:a2=True
    else:
-    cfg_rb_ok=False
+    a2=False
     try:
-     if isinstance(pre_call_hp,str)and pre_call_hp:rb_r=subprocess.run(cfg_git_base+["config",historical_scope,"core.hooksPath",pre_call_hp],capture_output=True,text=True,env=clean_env,timeout=5);rb_exit_ok=rb_r.returncode==0
-     else:rb_r=subprocess.run(cfg_git_base+["config",historical_scope,"--unset","core.hooksPath"],capture_output=True,text=True,env=clean_env,timeout=5);rb_exit_ok=rb_r.returncode in(0,5)
-     if rb_exit_ok:ver_after=_git_config_get_strict(cfg_git_base+["config",historical_scope,"--get","core.hooksPath"],clean_env);cfg_rb_ok=(ver_after==expected_pre)
-    except(OSError,subprocess.SubprocessError,RuntimeError):cfg_rb_ok=False
-   if cfg_rb_ok:
-    rb_errs2=_rollback_ext_dir_mutations()
-    if rb_errs2:
+     if isinstance(s,str)and s:bm=subprocess.run(r+["config",e,"core.hooksPath",s],capture_output=True,text=True,env=m,timeout=5);ag=bm.returncode==0
+     else:bm=subprocess.run(r+["config",e,"--unset","core.hooksPath"],capture_output=True,text=True,env=m,timeout=5);ag=bm.returncode in(0,5)
+     if ag:b4=_git_config_get_strict(r+["config",e,"--get","core.hooksPath"],m);a2=(b4==a6)
+    except(OSError,subprocess.SubprocessError,RuntimeError):a2=False
+   if a2:
+    ar=_rollback_ext_dir_mutations()
+    if ar:
      if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
-     raise RuntimeError(f"failed configuring external worktree hooks dispatcher ({exc}); rollback incomplete: {'; '.join(rb_errs2)}")from exc
+     raise RuntimeError(f"failed configuring external worktree hooks dispatcher ({exc}); rollback incomplete: {'; '.join(ar)}")from exc
    else:
-    try:_atomic_write_at_dirfd(ext_dir_fd,meta_file.name,meta_bytes,0o600);os.fsync(ext_dir_fd)
+    try:_atomic_write_at_dirfd(ext_dir_fd,a8.name,af,0o600);os.fsync(ext_dir_fd)
     except OSError:pass
     if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
-    raise RuntimeError(f"failed configuring external worktree hooks dispatcher ({exc}); " f"ALSO failed restoring {historical_scope} core.hooksPath (preserved active dispatcher and recovery metadata in {ext_hooks_dir})")from exc
+    raise RuntimeError(f"failed configuring external worktree hooks dispatcher ({exc}); " f"ALSO failed restoring {e} core.hooksPath (preserved active dispatcher and recovery metadata in {ext_hooks_dir})")from exc
    if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
    raise RuntimeError(f"failed configuring external worktree hooks dispatcher: {exc}")from exc
  finally:
   try:os.close(ext_dir_fd)
   except OSError:pass
-  ext_lock_ctx.__exit__(None,None,None)
- info["chained"]=chained_disp;return info
+  z.__exit__(None,None,None)
+ ap["chained"]=y;return ap
 def preserve_local_hooks_for_repo(repo:str|Path,pre_push_bin:str,dry:bool=False)->Dict[str,Any]:
  a=contextlib.nullcontext()if dry else _hold_repo_hooks_lock()
  with a:return _preserve_local_hooks_for_repo_locked(repo,pre_push_bin,dry=dry)
 def _preserve_local_hooks_for_repo_locked(repo,pre_push_bin,dry=False):
  rp=str(repo);l=wbconf.git_common_dir(rp)
  if not l:raise RuntimeError(f'not a Git repository: {repo}')
- c=os.path.realpath(l);local_hooks_dir=Path(c)/'hooks';d=local_hooks_dir/'.wb-preserved-hookspath.json';e=wbconf.scrub_git_context_env(_no_replace_env());f=_git_config_get_strict(['git','--git-dir',c,'config','--local','--get','core.hooksPath'],e)or None;b=None;a=f
+ c=os.path.realpath(l);o=Path(c)/'hooks';d=o/'.wb-preserved-hookspath.json';e=wbconf.scrub_git_context_env(_no_replace_env());f=_git_config_get_strict(['git','--git-dir',c,'config','--local','--get','core.hooksPath'],e)or None;b=None;a=f
  if d.is_file()and(not d.is_symlink()):
   b=d.read_bytes();j=json.loads(b.decode('utf-8'))
   if isinstance(j,dict)and 'previous_local_hooks_path' in j:a=j['previous_local_hooks_path']
- n=_is_our_managed_hook(local_hooks_dir/'pre-push');g=install_pre_push_hook_at(local_hooks_dir,pre_push_bin,dry=dry)
+ n=_is_our_managed_hook(o/'pre-push');g=install_pre_push_hook_at(o,pre_push_bin,dry=dry)
  if not dry:
   h=Path(g['chained']).name if g.get('chained')else 'none'
   try:
-   rc=subprocess.run(['git','--git-dir',c,'config','--local','core.hooksPath',str(local_hooks_dir)],capture_output=True,text=True,env=e,timeout=5)
+   rc=subprocess.run(['git','--git-dir',c,'config','--local','core.hooksPath',str(o)],capture_output=True,text=True,env=e,timeout=5)
    if rc.returncode!=0:raise RuntimeError(f'git config --local core.hooksPath failed: {(rc.stderr or rc.stdout).strip()}')
-   eff_hd=resolve_effective_hooks_dir(rp)
-   if eff_hd is None or os.path.realpath(eff_hd)!=os.path.realpath(local_hooks_dir):raise RuntimeError(f'effective core.hooksPath for {rp} resolves to {eff_hd} instead of {local_hooks_dir} (overridden by higher-precedence --worktree or environment Git config)')
-   wbconf.atomic_write_json(d,{'previous_local_hooks_path':a,'installed_hooks_path':str(local_hooks_dir),'chained_backup':h},fsync_parent=True);record_repo_hook_install(c,local_hooks_dir,chained_backup=h)
+   p=resolve_effective_hooks_dir(rp)
+   if p is None or os.path.realpath(p)!=os.path.realpath(o):raise RuntimeError(f'effective core.hooksPath for {rp} resolves to {p} instead of {o} (overridden by higher-precedence --worktree or environment Git config)')
+   wbconf.atomic_write_json(d,{'previous_local_hooks_path':a,'installed_hooks_path':str(o),'chained_backup':h},fsync_parent=True);record_repo_hook_install(c,o,chained_backup=h)
   except BaseException as exc:
    try:m=_git_config_get_strict(['git','--git-dir',c,'config','--local','--get','core.hooksPath'],e)or None
    except RuntimeError:m='<unknown>'
@@ -1181,13 +1181,13 @@ def _preserve_local_hooks_for_repo_locked(repo,pre_push_bin,dry=False):
      try:d.write_bytes(b)
      except OSError:pass
     else:d.unlink(missing_ok=True)
-    if not n:uninstall_pre_push_hook_at(local_hooks_dir,recorded_chained=h)
+    if not n:uninstall_pre_push_hook_at(o,recorded_chained=h)
    else:
-    try:wbconf.atomic_write_json(d,{'previous_local_hooks_path':a,'installed_hooks_path':str(local_hooks_dir),'chained_backup':h},fsync_parent=True)
+    try:wbconf.atomic_write_json(d,{'previous_local_hooks_path':a,'installed_hooks_path':str(o),'chained_backup':h},fsync_parent=True)
     except OSError:pass
    if isinstance(exc,(KeyboardInterrupt,SystemExit)):raise
    raise RuntimeError(f'failed persisting preserved local hooks metadata: {exc}')from exc
- g['local_hooks_dir']=str(local_hooks_dir);return g
+ g['local_hooks_dir']=str(o);return g
 def uninstall_repo_pre_push_hook(repo:str|Path,hooks_dir:Path,dry:bool=False,_registry_locked:bool=False,recorded_chained:Optional[str]=None,worktree_git_dir:str='',fallback_prev_hooks_path:Any=_UNSET,fallback_config_scope:str='--local')->bool:
  a=contextlib.nullcontext()if dry or _registry_locked else _hold_repo_hooks_lock()
  with a:return _uninstall_repo_pre_push_hook_locked(repo,hooks_dir,dry=dry,_registry_locked=True,recorded_chained=recorded_chained,worktree_git_dir=worktree_git_dir,fallback_prev_hooks_path=fallback_prev_hooks_path,fallback_config_scope=fallback_config_scope)
@@ -1386,9 +1386,9 @@ def _next_chained_backup_slot(hooks_dir,existing_backups=None):
   if p.name.startswith('pre-push.wb-chained.'):
    a=p.name[len('pre-push.wb-chained.'):]
    if a.isdigit():d.add(int(a))
- idx=max(d)+1
- while os.path.lexists(hooks_dir/f'pre-push.wb-chained.{idx}'):idx+=1
- return hooks_dir/f'pre-push.wb-chained.{idx}'
+ e=max(d)+1
+ while os.path.lexists(hooks_dir/f'pre-push.wb-chained.{e}'):e+=1
+ return hooks_dir/f'pre-push.wb-chained.{e}'
 def install_pre_push_hook_at(hooks_dir:Path,pre_push_bin:str,dry:bool=False,on_mutated:Optional[Callable[[Path],None]]=None,on_before_mutate:Optional[Callable[[Path,Optional[Path]],None]]=None,external_hooks_dir:str='')->Dict[str,Any]:
  r=contextlib.nullcontext()if dry else _hold_hooks_dir_lock(hooks_dir)
  with r:
@@ -1533,7 +1533,7 @@ def resolve_global_configured_hooks_dir(home_dir:Path)->Tuple[str,Optional[Path]
   try:r=subprocess.run(["git","config","-z","--file",str(cf),"--includes","--get-all","core.hooksPath"],capture_output=True,text=False,env=e,timeout=5,)
   except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f"git config --file {cf} core.hooksPath failed: {exc}")from exc
   if r.returncode==1 and not(r.stderr or b"").strip():continue
-  if r.returncode!=0:err_s=((r.stderr or b"")or(r.stdout or b"")).decode("utf-8",errors="replace").strip();raise RuntimeError(f"git config --file {cf} core.hooksPath failed (exit {r.returncode}): {err_s}")
+  if r.returncode!=0:i=((r.stderr or b"")or(r.stdout or b"")).decode("utf-8",errors="replace").strip();raise RuntimeError(f"git config --file {cf} core.hooksPath failed (exit {r.returncode}): {i}")
   d=[b.decode("utf-8",errors="surrogateescape")for b in(r.stdout or b"").split(b"\x00")if b]
   for v_item in d:
    if any(c in v_item for c in("\r","\n","\x00")):raise RuntimeError(f"refused global core.hooksPath containing CR/LF/NUL control characters in {cf}")
@@ -1568,11 +1568,11 @@ def hook_inventory_paths_for_dir(hooks_dir:Path)->List[Path]:a=_list_chained_bac
 def _global_wrapped_registry_path(share_dir):
  return share_dir/'git-hooks-wrapped.json'
 def _load_tracked_global_wrapped_entries(share_dir):
- reg_p=_global_wrapped_registry_path(share_dir)
- if reg_p.is_symlink():raise RuntimeError(f'refused symlinked global wrapped hooks registry: {reg_p}')
- if not reg_p.exists():return[]
+ e=_global_wrapped_registry_path(share_dir)
+ if e.is_symlink():raise RuntimeError(f'refused symlinked global wrapped hooks registry: {e}')
+ if not e.exists():return[]
  try:
-  d=json.loads(reg_p.read_text(encoding='utf-8'))
+  d=json.loads(e.read_text(encoding='utf-8'))
   if not isinstance(d,list):raise ValueError('global wrapped hooks registry must be a JSON list')
   c=[]
   for b in d:
@@ -1583,7 +1583,7 @@ def _load_tracked_global_wrapped_entries(share_dir):
     c.append(a)
    else:raise ValueError('invalid global wrapped hooks registry entry')
   return c
- except(OSError,ValueError)as exc:raise RuntimeError(f'corrupted global wrapped hooks registry {reg_p}: {exc}')from exc
+ except(OSError,ValueError)as exc:raise RuntimeError(f'corrupted global wrapped hooks registry {e}: {exc}')from exc
 def load_tracked_global_wrapped_dirs(share_dir:Path)->List[str]:return[e["hooks_dir"]for e in _load_tracked_global_wrapped_entries(share_dir)]
 def _record_global_wrapped_dir(share_dir,hooks_dir,chained_backup='none',on_mutated=None,on_before_mutate=None):
  k=_global_wrapped_registry_path(share_dir);j=_load_tracked_global_wrapped_entries(share_dir);f=os.path.realpath(str(hooks_dir));c=chained_backup if chained_backup else 'none';g=False;d=False
@@ -1647,7 +1647,7 @@ def install_global_git_hooks(home_dir:Path,share_dir:Path,pre_push_bin:str,dry:b
   if on_mutated is not None:on_mutated(e)
  return{'mode':'global-hooks-path','hooks_dir':str(w),'gitconfig':str(e)}
 def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional[Dict[str,Any]]=None,on_mutated:Optional[Callable[[Path],None]]=None,on_before_mutate:Optional[Callable[[Path,Optional[Path]],None]]=None)->None:
- gitconfig=home_dir/'.gitconfig';gdir=managed_git_hooks_dir(share_dir);j=_git_env_for_home(home_dir);s=(state_entry or{}).get('mode');g=(state_entry or{}).get('hooks_dir');wrapped_entries=_load_tracked_global_wrapped_entries(share_dir);d={e['hooks_dir']:e.get('chained_backup')for e in wrapped_entries};a=[e['hooks_dir']for e in wrapped_entries]
+ o=home_dir/'.gitconfig';gdir=managed_git_hooks_dir(share_dir);j=_git_env_for_home(home_dir);s=(state_entry or{}).get('mode');g=(state_entry or{}).get('hooks_dir');wrapped_entries=_load_tracked_global_wrapped_entries(share_dir);d={e['hooks_dir']:e.get('chained_backup')for e in wrapped_entries};a=[e['hooks_dir']for e in wrapped_entries]
  for i in(state_entry or{}).get('wrapped_dirs')or[]:
   if isinstance(i,str)and i and(i not in a):a.append(i)
  if s=='wrapped-existing' and isinstance(g,str)and g:
@@ -1655,64 +1655,64 @@ def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional
   if g not in d and isinstance((state_entry or{}).get('chained_backup'),str):d[g]=str((state_entry or{})['chained_backup'])
  b=[];c=[]
  for k in a:
-  wd_p=Path(k);l=d.get(k);f={'hooks_dir':k}
+  z=Path(k);l=d.get(k);f={'hooks_dir':k}
   if l:f['chained_backup']=l
-  if not wd_p.is_dir():c.append(f'wrapped global hooks directory unavailable: {wd_p}');b.append(f);continue
-  try:uninstall_pre_push_hook_at(wd_p,recorded_chained=l,on_mutated=on_mutated,on_before_mutate=on_before_mutate)
-  except(OSError,RuntimeError)as exc:c.append(f'{wd_p}: {exc}');b.append(f)
+  if not z.is_dir():c.append(f'wrapped global hooks directory unavailable: {z}');b.append(f);continue
+  try:uninstall_pre_push_hook_at(z,recorded_chained=l,on_mutated=on_mutated,on_before_mutate=on_before_mutate)
+  except(OSError,RuntimeError)as exc:c.append(f'{z}: {exc}');b.append(f)
  m=_global_wrapped_registry_path(share_dir)
  if b:
-  share_dir.mkdir(parents=True,exist_ok=True);mfd,mtmp_s=tempfile.mkstemp(prefix=f'.{m.name}.',suffix='.tmp',dir=str(share_dir));mtmp=Path(mtmp_s)
+  share_dir.mkdir(parents=True,exist_ok=True);a3,a4=tempfile.mkstemp(prefix=f'.{m.name}.',suffix='.tmp',dir=str(share_dir));a0=Path(a4)
   try:
-   try:os.fchmod(mfd,384);wbconf.write_all_bytes(mfd,(json.dumps(b,indent=2,sort_keys=True)+'\n').encode('utf-8'));os.fsync(mfd)
-   finally:os.close(mfd)
-   if on_before_mutate is not None:on_before_mutate(m,mtmp)
-   os.replace(mtmp,m);wbconf.fsync_dir(share_dir)
+   try:os.fchmod(a3,384);wbconf.write_all_bytes(a3,(json.dumps(b,indent=2,sort_keys=True)+'\n').encode('utf-8'));os.fsync(a3)
+   finally:os.close(a3)
+   if on_before_mutate is not None:on_before_mutate(m,a0)
+   os.replace(a0,m);wbconf.fsync_dir(share_dir)
    if on_mutated is not None:on_mutated(m)
   finally:
-   if os.path.lexists(mtmp):mtmp.unlink(missing_ok=True)
+   if os.path.lexists(a0):a0.unlink(missing_ok=True)
  elif m.exists():
   if on_before_mutate is not None:on_before_mutate(m,None)
   m.unlink(missing_ok=True)
   if on_mutated is not None:on_mutated(m)
  if c:raise RuntimeError('failed restoring wrapped global hooks: '+'; '.join(c))
  n=False
- if gitconfig.exists()or gitconfig.is_symlink():
-  q=_git_config_get_strict(['git','config','--file',str(gitconfig),'--get','core.hooksPath'],j);h=os.path.expanduser(q)if q else ''
+ if o.exists()or o.is_symlink():
+  q=_git_config_get_strict(['git','config','--file',str(o),'--get','core.hooksPath'],j);h=os.path.expanduser(q)if q else ''
   if h and os.path.realpath(h)==os.path.realpath(gdir):n=True
  if n:
-  if gitconfig.is_symlink():raise RuntimeError(f'refused modifying symlinked Git config {gitconfig}')
-  if os.path.lexists(str(gitconfig)+'.lock'):raise RuntimeError(f'Git config lockfile exists: {gitconfig}.lock')
+  if o.is_symlink():raise RuntimeError(f'refused modifying symlinked Git config {o}')
+  if os.path.lexists(str(o)+'.lock'):raise RuntimeError(f'Git config lockfile exists: {o}.lock')
   if on_before_mutate is not None:
-   gc_mode=gitconfig.lstat().st_mode&0o777;gfd,gtmp_s=tempfile.mkstemp(prefix='.gitconfig.',suffix='.tmp',dir=str(home_dir));gtmp=Path(gtmp_s)
+   w=o.lstat().st_mode&0o777;a2,a5=tempfile.mkstemp(prefix='.gitconfig.',suffix='.tmp',dir=str(home_dir));y=Path(a5)
    try:
-    try:os.fchmod(gfd,0o600);wbconf.write_all_bytes(gfd,gitconfig.read_bytes());os.fsync(gfd);os.fchmod(gfd,gc_mode)
-    finally:os.close(gfd)
-    r_pre_u=subprocess.run(['git','config','--file',str(gtmp),'--unset','core.hooksPath'],capture_output=True,text=True,env=j,timeout=5)
-    if r_pre_u.returncode not in(0,5):raise RuntimeError(f'git config --unset core.hooksPath failed (exit {r_pre_u.returncode}): {(r_pre_u.stderr or r_pre_u.stdout).strip()}')
-    os.chmod(gtmp,gc_mode);on_before_mutate(gitconfig,gtmp)
+    try:os.fchmod(a2,0o600);wbconf.write_all_bytes(a2,o.read_bytes());os.fsync(a2);os.fchmod(a2,w)
+    finally:os.close(a2)
+    t=subprocess.run(['git','config','--file',str(y),'--unset','core.hooksPath'],capture_output=True,text=True,env=j,timeout=5)
+    if t.returncode not in(0,5):raise RuntimeError(f'git config --unset core.hooksPath failed (exit {t.returncode}): {(t.stderr or t.stdout).strip()}')
+    os.chmod(y,w);on_before_mutate(o,y)
    finally:
-    if os.path.lexists(gtmp):gtmp.unlink(missing_ok=True)
-  try:r_un=subprocess.run(['git','config','--file',str(gitconfig),'--unset','core.hooksPath'],capture_output=True,text=True,env=j,timeout=5)
+    if os.path.lexists(y):y.unlink(missing_ok=True)
+  try:a1=subprocess.run(['git','config','--file',str(o),'--unset','core.hooksPath'],capture_output=True,text=True,env=j,timeout=5)
   except(OSError,subprocess.SubprocessError)as exc:raise RuntimeError(f'git config --unset core.hooksPath failed: {exc}')from exc
-  if r_un.returncode not in(0,5):raise RuntimeError(f'git config --unset core.hooksPath failed (exit {r_un.returncode}): {(r_un.stderr or r_un.stdout).strip()}')
-  r=_git_config_get_strict(['git','config','--file',str(gitconfig),'--get','core.hooksPath'],j)
+  if a1.returncode not in(0,5):raise RuntimeError(f'git config --unset core.hooksPath failed (exit {a1.returncode}): {(a1.stderr or a1.stdout).strip()}')
+  r=_git_config_get_strict(['git','config','--file',str(o),'--get','core.hooksPath'],j)
   if r:
    p=os.path.expanduser(r)
    if os.path.realpath(p)==os.path.realpath(gdir):raise RuntimeError('global core.hooksPath still points to managed git-hooks dir after --unset')
-  if on_mutated is not None:on_mutated(gitconfig)
+  if on_mutated is not None:on_mutated(o)
  if gdir.is_dir():
   uninstall_pre_push_hook_at(gdir,on_mutated=on_mutated,on_before_mutate=on_before_mutate)
-  for child in list(gdir.iterdir()):
-   if _is_our_managed_hook(child):
+  for v in list(gdir.iterdir()):
+   if _is_our_managed_hook(v):
     try:
-     if on_before_mutate is not None:on_before_mutate(child,None)
-     child.unlink()
-     if on_mutated is not None:on_mutated(child)
+     if on_before_mutate is not None:on_before_mutate(v,None)
+     v.unlink()
+     if on_mutated is not None:on_mutated(v)
     except OSError:pass
-  rem_unmgd=sorted(x.name for x in gdir.iterdir())
-  if rem_unmgd:
-   print(f"Note: preserved unmanaged file(s) in {gdir}: {', '.join(rem_unmgd)}",file=sys.stderr)
+  u=sorted(x.name for x in gdir.iterdir())
+  if u:
+   print(f"Note: preserved unmanaged file(s) in {gdir}: {', '.join(u)}",file=sys.stderr)
    if on_mutated is not None:on_mutated(gdir)
   else:
    try:
@@ -1750,42 +1750,42 @@ def uninstall_global_pre_push_cli(hooks_dir:Path,dry:bool=False)->bool:
 def _verify_and_discover_chained_pre_push_hooks(repo:str,invoked_hook:Optional[str]=None,)->Tuple[List[Path],Optional[str]]:
  candidates:List[Path]=[];b=os.path.realpath(invoked_hook)if invoked_hook else "";a=True
  def _resolve_ext_hook_spec(spec_s:str)->Path:
-  exp_s=os.path.expanduser(spec_s)
-  if os.path.isabs(exp_s):return Path(exp_s)
-  inv_top=resolve_worktree_toplevel(repo);return(Path(inv_top)/exp_s)if inv_top else(Path(repo)/exp_s)
+  a=os.path.expanduser(spec_s)
+  if os.path.isabs(a):return Path(a)
+  b=resolve_worktree_toplevel(repo);return(Path(b)/a)if b else(Path(repo)/a)
  def _validate_recorded_backup(wrapper_p:Path,rec_p:Path)->Optional[str]:
-  try:st_b=rec_p.lstat()
+  try:d=rec_p.lstat()
   except OSError:return(f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is missing ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
-  rec_kind,rec_target=_read_recorded_chained_kind_and_target(wrapper_p)
-  if rec_kind=="symlink":
-   if not stat.S_ISLNK(st_b.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup changed entry type ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
-   try:cur_target=os.readlink(rec_p)
-   except OSError:cur_target=""
-   if rec_target and cur_target!=rec_target:return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup target changed ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
-   try:dst_st=rec_p.stat()
+  c,a=_read_recorded_chained_kind_and_target(wrapper_p)
+  if c=="symlink":
+   if not stat.S_ISLNK(d.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup changed entry type ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
+   try:b=os.readlink(rec_p)
+   except OSError:b=""
+   if a and b!=a:return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup target changed ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
+   try:e=rec_p.stat()
    except OSError:return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup is dangling ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
-   if not stat.S_ISREG(dst_st.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup points to non-regular file ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
+   if not stat.S_ISREG(e.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded symlink chained pre-push backup points to non-regular file ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
   else:
-   if stat.S_ISLNK(st_b.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded regular-file chained pre-push backup was replaced by a symlink ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
-   if not stat.S_ISREG(st_b.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is not a regular file ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
+   if stat.S_ISLNK(d.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded regular-file chained pre-push backup was replaced by a symlink ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
+   if not stat.S_ISREG(d.st_mode):return(f"[wb-pre-push] BLOCKED push: recorded chained pre-push backup is not a regular file ({rec_p}); " f"restore {rec_p} or reinstall your pre-push hook before pushing.")
   if _read_recorded_chained_exec(wrapper_p)is True and not os.access(rec_p,os.X_OK):return(f"[wb-pre-push] BLOCKED push: recorded executable chained pre-push backup lost execute permission ({rec_p}); " f"restore `chmod +x {rec_p}` or reinstall your pre-push hook before pushing.")
   return None
  seen_wraps:Set[str]=set()
  def _collect_hook_or_unwrap(hp:Path,depth:int=0)->Optional[str]:
   if depth>4:return None
   if _is_our_managed_hook(hp):
-   rhp=os.path.realpath(hp)
-   if rhp in seen_wraps:return None
-   seen_wraps.add(rhp);e_sp=_read_recorded_external_hooks_dir(hp);h_rc,r_p=_read_recorded_chained_backup(hp)
-   if h_rc:
-    if r_p is not None:
-     be=_validate_recorded_backup(hp,r_p)
+   c=os.path.realpath(hp)
+   if c in seen_wraps:return None
+   seen_wraps.add(c);a=_read_recorded_external_hooks_dir(hp);d,b=_read_recorded_chained_backup(hp)
+   if d:
+    if b is not None:
+     be=_validate_recorded_backup(hp,b)
      if be:return be
-     candidates.append(r_p)
-   elif e_sp is None:
-    bks=_list_chained_backups(hp.parent)
-    if bks:candidates.append(bks[-1])
-   if e_sp is not None:return _collect_hook_or_unwrap(_resolve_ext_hook_spec(e_sp)/"pre-push",depth+1)
+     candidates.append(b)
+   elif a is None:
+    e=_list_chained_backups(hp.parent)
+    if e:candidates.append(e[-1])
+   if a is not None:return _collect_hook_or_unwrap(_resolve_ext_hook_spec(a)/"pre-push",depth+1)
    return None
   candidates.append(hp);return None
  if invoked_hook:

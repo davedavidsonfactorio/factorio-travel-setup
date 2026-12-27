@@ -194,47 +194,47 @@ def _build_updated_history(topic_name,existing_hist_text,archived_blocks,source_
    if len(c)!=len(e)or[d for d,_b in c]!=[d for d,_b in e]:return(None,"combined '## Archived Next-Session Blocks' failed block-boundary round-trip check")
  return(_g,None)
 def compact_project(vault_dir:str|Path,topic:str,dry_run:bool=False,keep:int=1,_before_write_hook:Optional[Callable[[],None]]=None,_after_history_write_hook:Optional[Callable[[],None]]=None,_mid_history_stage_hook:Optional[Callable[[],None]]=None,_mid_source_stage_hook:Optional[Callable[[],None]]=None,)->Tuple[int,str]:
- projects_dir=Path(os.path.expanduser(str(vault_dir)))/"Projects"
- if not projects_dir.is_dir()or projects_dir.is_symlink():return 2,f"vault-compact: missing Projects directory at {projects_dir}"
- _l=nullcontext()if dry_run else _hold_compact_lock(projects_dir)
+ d=Path(os.path.expanduser(str(vault_dir)))/"Projects"
+ if not d.is_dir()or d.is_symlink():return 2,f"vault-compact: missing Projects directory at {d}"
+ _l=nullcontext()if dry_run else _hold_compact_lock(d)
  with _l:
-  topic_path=_resolve_topic_file(projects_dir,topic)
-  if topic_path is None:return 2,f"vault-compact: project page not found for {topic!r} in {projects_dir}"
-  topic_name=topic_path.stem;history_path=projects_dir/f"{topic_name} - History.md"
-  if history_path.is_symlink():return 2,f"vault-compact: refused symlinked history file {history_path}"
-  _h=_sha256_optional_file(topic_path);_f=_sha256_optional_file(history_path)
-  if _h in(None,"NON_REGULAR")or _f=="NON_REGULAR":return 2,f"vault-compact: non-regular source or history file for {topic_name}"
-  src_bytes=topic_path.read_bytes()
-  try:_m=src_bytes.decode("utf-8")
-  except UnicodeDecodeError as exc:return 2,f"vault-compact: {topic_path} is not valid UTF-8: {exc}"
-  existing_hist_text:Optional[str]=None
-  if history_path.exists():
-   try:existing_hist_text=history_path.read_bytes().decode("utf-8")
-   except UnicodeDecodeError as exc:return 2,f"vault-compact: {history_path} is not valid UTF-8: {exc}"
+  a=_resolve_topic_file(d,topic)
+  if a is None:return 2,f"vault-compact: project page not found for {topic!r} in {d}"
+  h=a.stem;c=d/f"{h} - History.md"
+  if c.is_symlink():return 2,f"vault-compact: refused symlinked history file {c}"
+  _h=_sha256_optional_file(a);_f=_sha256_optional_file(c)
+  if _h in(None,"NON_REGULAR")or _f=="NON_REGULAR":return 2,f"vault-compact: non-regular source or history file for {h}"
+  k=a.read_bytes()
+  try:_m=k.decode("utf-8")
+  except UnicodeDecodeError as exc:return 2,f"vault-compact: {a} is not valid UTF-8: {exc}"
+  g:Optional[str]=None
+  if c.exists():
+   try:g=c.read_bytes().decode("utf-8")
+   except UnicodeDecodeError as exc:return 2,f"vault-compact: {c} is not valid UTF-8: {exc}"
   _n,sections,_o=split_h2_sections(_m)
-  if _o:return 2,f"vault-compact: structural ambiguity in {topic_path.name}: unclosed Markdown code fence"
+  if _o:return 2,f"vault-compact: structural ambiguity in {a.name}: unclosed Markdown code fence"
   sh_indices=[i for i,(_lno,head,_body)in enumerate(sections)if _START_HERE_H2_RX.match(head.rstrip("\r\n"))]
-  if not sh_indices:return 0,f"vault-compact: {topic_path.name}: no '## Next session (start here)' section found (nothing to do)"
-  if len(sh_indices)>1:line_list=", ".join(str(sections[i][0])for i in sh_indices);return(2,f"vault-compact: structural ambiguity in {topic_path.name}: found {len(sh_indices)} " f"'## Next session (start here)' sections (lines {line_list}); aborting without changes",)
-  _p=sh_indices[0];_k,_t,_r=sections[_p];_s,blocks,ambig_err=_parse_start_here_blocks(_r,_k)
-  if ambig_err:return 2,f"vault-compact: ambiguity in {topic_path.name}: {ambig_err}; aborting without changes"
-  if len(blocks)<=1:return 0,f"vault-compact: {topic_path.name} is already compact ({len(blocks)} dated block(s))"
-  newest_date=blocks[0][0];_i=sum(1 for d_str,_b in blocks if d_str==newest_date);_q=max(max(1,int(keep)),_i);kept_blocks=blocks[:_q];archived_blocks=blocks[_q:]
-  if not archived_blocks:return 0,f"vault-compact: {topic_path.name} is already compact (all {len(blocks)} block(s) dated {newest_date})"
-  _g=NL+(NL+NL).join(b.rstrip(NL)for _d,b in kept_blocks)+NL+NL;rebuilt_parts:List[str]=["".join(_n)]
-  for idx,(_lno,head,_u)in enumerate(sections):
-   rebuilt_parts.append(head)
-   if idx==_p:rebuilt_parts.append(_g)
-   else:rebuilt_parts.append("".join(_u))
-  _j="".join(rebuilt_parts);new_src_bytes=_j.encode("utf-8");_c,hist_err=_build_updated_history(topic_name,existing_hist_text,archived_blocks,source_style=_s)
-  if hist_err or _c is None:return 2,f"vault-compact: ambiguity in {history_path.name}: {hist_err}; aborting without changes"
-  _a=_c.encode("utf-8");summary=(f"vault-compact: {topic_path.name}: {len(src_bytes)}B -> {len(new_src_bytes)}B " f"(kept {len(kept_blocks)} newest block(s) @ {newest_date}, archived {len(archived_blocks)} older block(s) -> " f"'{history_path.name}')")
-  if dry_run:return 0,f"[dry-run] {summary}"
+  if not sh_indices:return 0,f"vault-compact: {a.name}: no '## Next session (start here)' section found (nothing to do)"
+  if len(sh_indices)>1:o=", ".join(str(sections[i][0])for i in sh_indices);return(2,f"vault-compact: structural ambiguity in {a.name}: found {len(sh_indices)} " f"'## Next session (start here)' sections (lines {o}); aborting without changes",)
+  _p=sh_indices[0];_k,_t,_r=sections[_p];_s,blocks,l=_parse_start_here_blocks(_r,_k)
+  if l:return 2,f"vault-compact: ambiguity in {a.name}: {l}; aborting without changes"
+  if len(blocks)<=1:return 0,f"vault-compact: {a.name} is already compact ({len(blocks)} dated block(s))"
+  newest_date=blocks[0][0];_i=sum(1 for d_str,_b in blocks if d_str==newest_date);_q=max(max(1,int(keep)),_i);kept_blocks=blocks[:_q];f=blocks[_q:]
+  if not f:return 0,f"vault-compact: {a.name} is already compact (all {len(blocks)} block(s) dated {newest_date})"
+  _g=NL+(NL+NL).join(b.rstrip(NL)for _d,b in kept_blocks)+NL+NL;e:List[str]=["".join(_n)]
+  for p,(_lno,head,_u)in enumerate(sections):
+   e.append(head)
+   if p==_p:e.append(_g)
+   else:e.append("".join(_u))
+  _j="".join(e);j=_j.encode("utf-8");_c,m=_build_updated_history(h,g,f,source_style=_s)
+  if m or _c is None:return 2,f"vault-compact: ambiguity in {c.name}: {m}; aborting without changes"
+  _a=_c.encode("utf-8");n=(f"vault-compact: {a.name}: {len(k)}B -> {len(j)}B " f"(kept {len(kept_blocks)} newest block(s) @ {newest_date}, archived {len(f)} older block(s) -> " f"'{c.name}')")
+  if dry_run:return 0,f"[dry-run] {n}"
   if _before_write_hook is not None:_before_write_hook()
-  if _sha256_optional_file(topic_path)!=_h or _sha256_optional_file(history_path)!=_f:return 4,f"vault-compact: aborted: {topic_path.name} or {history_path.name} changed concurrently since snapshot"
+  if _sha256_optional_file(a)!=_h or _sha256_optional_file(c)!=_f:return 4,f"vault-compact: aborted: {a.name} or {c.name} changed concurrently since snapshot"
   try:
-   _write_fsync_replace(history_path,_a,expected_before_sha=_f,_mid_stage_hook=_mid_history_stage_hook,);_e=hashlib.sha256(_a).hexdigest()
+   _write_fsync_replace(c,_a,expected_before_sha=_f,_mid_stage_hook=_mid_history_stage_hook,);_e=hashlib.sha256(_a).hexdigest()
    if _after_history_write_hook is not None:_after_history_write_hook()
-   _write_fsync_replace(topic_path,new_src_bytes,expected_before_sha=_h,extra_verify=(history_path,_e),_mid_stage_hook=_mid_source_stage_hook,)
+   _write_fsync_replace(a,j,expected_before_sha=_h,extra_verify=(c,_e),_mid_stage_hook=_mid_source_stage_hook,)
   except _ConcurrentVaultEditError as exc:return 4,f"vault-compact: aborted: {exc}"
-  return 0,summary
+  return 0,n
