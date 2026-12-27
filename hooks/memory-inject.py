@@ -81,7 +81,7 @@ def decide(event, cfg, state, now):
     allow_untagged = (os.environ.get("WB_ALLOW_UNTAGGED_MEMORIES") == "1") or bool(cfg.get("allow_untagged_legacy_memories"))
     untagged_fallback_only = False
     if not active_proj:
-        if allow_untagged and not has_cwd_field:
+        if not has_cwd_field:
             untagged_fallback_only = True
         else:
             return None
@@ -108,7 +108,10 @@ def decide(event, cfg, state, now):
         cache_path = os.path.join(state, "fts-cache.sqlite")
         all_memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
         if untagged_fallback_only:
-            memories = [m for m in all_memories if not m.project and (not m.scope or m.scope == "global")]
+            memories = [
+                m for m in all_memories
+                if not m.project and (m.scope == "global" or (allow_untagged and not m.scope))
+            ]
         else:
             memories = wbmemory.filter_for_project(all_memories, active_proj, allow_untagged_legacy=allow_untagged)
         try:

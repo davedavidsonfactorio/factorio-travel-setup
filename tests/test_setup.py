@@ -3638,7 +3638,10 @@ def test_round36_codex_final_signoff(tmp_path:Path):
   assert _inst36.main(["install"])!=0
  finally:
   _wbv36.record_repo_hook_install=orig_rec;os.environ.clear();os.environ.update(old_env2)
- assert (h2 / ".local/bin/wb-git-pre-push").is_file() and (h2 / ".cache/factorio-workbench/install-tx/pending.json").is_file();(p2 / ".git/config.lock").unlink();assert _run_t([str(REPO / "install.sh"),"check"],env2).returncode!=0;assert not (h2 / ".local/bin/wb-git-pre-push").exists() and not (p2 / ".git/hooks/pre-push").exists();assert _run_t([real_git,"-C",str(p2),"config","--local","--get","core.hooksPath"],env2).returncode!=0;p_many=tmp_path / "p-many";_g(real_git,tmp_path,env1,"init","-q","-b","main",str(p_many));oids_m=[subprocess.check_output([real_git,"-C",str(p_many),"hash-object","-w","--stdin"],input=f"manifest-{i}\n".encode(),env=env1).decode().strip() for i in range(2500)];got_m=_wbv36._read_blobs_batched(str(p_many),oids_m,timeout=10.0);assert got_m is not None and len(got_m)==2500;s_mnt=tmp_path / "s-mnt36";(s_mnt / "nested").mkdir(parents=True);(s_mnt / "nested/leak.txt").write_text("MOUNTED_SECRET\n");d_mnt=tmp_path / "v36/Plans/out";orig_stx36=arch_mod._linux_statx_mnt_info;old_e36=os.environ.copy();os.environ.update({"VAULT_DIR":str(tmp_path / "v36"),"HOME":str(tmp_path),"FACTORIO_WB_STATE":str(tmp_path / "st36")});arch_mod._linux_statx_mnt_info=lambda dfd,nm="":(200 if nm=="nested" else 100,nm=="nested")
+ assert (h2 / ".local/bin/wb-git-pre-push").is_file() and (h2 / ".cache/factorio-workbench/install-tx/pending.json").is_file();(p2 / ".git/config.lock").unlink();assert _run_t([str(REPO / "install.sh"),"check"],env2).returncode!=0;assert not (h2 / ".local/bin/wb-git-pre-push").exists() and not (p2 / ".git/hooks/pre-push").exists();assert _run_t([real_git,"-C",str(p2),"config","--local","--get","core.hooksPath"],env2).returncode!=0;p_many=tmp_path / "p-many";_g(real_git,tmp_path,env1,"init","-q","-b","main",str(p_many));many_dir=tmp_path / "many-src";many_dir.mkdir();many_paths=[]
+ for i in range(2500):
+  mp_i=many_dir / f"m_{i}.txt";mp_i.write_text(f"manifest-{i}\n");many_paths.append(str(mp_i))
+ oids_m=subprocess.check_output([real_git,"-C",str(p_many),"hash-object","-w","--stdin-paths"],input=("\n".join(many_paths) + "\n").encode(),env=env1).decode().splitlines();got_m=_wbv36._read_blobs_batched(str(p_many),oids_m,timeout=10.0);assert got_m is not None and len(got_m)==2500;s_mnt=tmp_path / "s-mnt36";(s_mnt / "nested").mkdir(parents=True);(s_mnt / "nested/leak.txt").write_text("MOUNTED_SECRET\n");d_mnt=tmp_path / "v36/Plans/out";orig_stx36=arch_mod._linux_statx_mnt_info;old_e36=os.environ.copy();os.environ.update({"VAULT_DIR":str(tmp_path / "v36"),"HOME":str(tmp_path),"FACTORIO_WB_STATE":str(tmp_path / "st36")});arch_mod._linux_statx_mnt_info=lambda dfd,nm="":(200 if nm=="nested" else 100,nm=="nested")
  try:
   assert arch_mod.main([str(s_mnt),str(d_mnt)])==2 and not d_mnt.exists()
  finally:
@@ -3647,3 +3650,74 @@ def test_round36_codex_final_signoff(tmp_path:Path):
  for idx_f in range(550):
   (p_lg / f"pad_{idx_f:04d}.txt").write_text("x\n")
  (p_lg / "scripts").mkdir();_stub(p_lg / "scripts/helper.sh","#!/bin/sh\nexit 0\n");(p_lg / ".git/hooks/state.txt").write_text("v1\n");_stub(p_lg / ".git/hooks/pre-push",'#!/bin/sh\n"$(dirname "$0")/../../scripts/helper.sh" || exit 21\nd=$(dirname "$0")\necho v2 > "$d/.st.tmp" && mv "$d/.st.tmp" "$d/state.txt"\nexit 0\n');_gac(p_lg,env_lg,"init550",".");assert _rc0([_lbin(h_lg,"wb-git-pre-push"),"install","--repo",str(p_lg)],env_lg);assert _run_t([real_git,"-C",str(p_lg),"push","origin","main"],dict(env_lg,REVIEW_SKIP="lg")).returncode==0;assert (p_lg / ".git/hooks/state.txt").read_text()=="v2\n";_run_ok([_lbin(h_lg,"wb-memory"),"add","Private Lg Rule","--tags","vulkan,shader","--body","PRIVATE_LG_ONLY_SECRET","--cwd",str(p_lg)],env_lg);hook_mi=str(h_lg / ".local/share/factorio-workbench/hooks/memory-inject.py");r_nocwd=subprocess.run([hook_mi],input=json.dumps({"hook_event_name":"UserPromptSubmit","session_id":"nc1","prompt":"check vulkan shader"}),cwd=str(p_lg),env=dict(env_lg,WB_HOOK_ADAPTER="codex",WB_ALLOW_UNTAGGED_MEMORIES="1"),capture_output=True,text=True);assert "PRIVATE_LG_ONLY_SECRET" not in r_nocwd.stdout;_g(real_git,p_lg,env_lg,"checkout","-q","-b","side36");(p_lg / "side36.txt").write_text("s\n");_gac(p_lg,env_lg,"side commit","side36.txt");patch36=subprocess.check_output([real_git,"-C",str(p_lg),"format-patch","-1","--stdout","HEAD"],env=env_lg);_g(real_git,p_lg,env_lg,"checkout","-q","main");(p_lg / "main36.txt").write_text("m\n");_gac(p_lg,env_lg,"main commit","main36.txt");_stub(p_lg / ".git/hooks/commit-msg","#!/bin/sh\necho CM_REJECT >&2\nexit 1\n");_stub(p_lg / ".git/hooks/applypatch-msg",'#!/bin/sh\ncm="$(git rev-parse --git-path hooks/commit-msg)"\n[ -x "$cm" ] && exec "$cm" "$@"\nexit 0\n');r_mrg=_run_t([real_git,"-C",str(p_lg),"merge","--no-ff","-m","m","side36"],env_lg);assert r_mrg.returncode!=0 and "CM_REJECT" in r_mrg.stderr;_run_t([real_git,"-C",str(p_lg),"merge","--abort"],env_lg);r_am=subprocess.run([real_git,"-C",str(p_lg),"am"],input=patch36,env=env_lg,capture_output=True,text=False);assert r_am.returncode!=0 and b"CM_REJECT" in r_am.stderr
+
+def test_round37_codex_final_signoff(tmp_path:Path):
+ import hashlib as _hl37,sys as _sys,time as _t37
+ for sp37 in (str(REPO),str(REPO / "lib")):
+  if sp37 not in _sys.path:
+   _sys.path.insert(0,sp37)
+ import install as _inst37,wbmemory as _wbm37,wbverify as _wbv37
+ cr_mod=_load_script("cr_r37",REPO / "bin" / "cross-review");wbm_bin_mod=_load_script("wbmb_r37",REPO / "bin" / "wb-memory");real_git=REAL_GIT
+ h1=tmp_path / "h1-37";env1=_ec(h1);_inst_ok(env1);b1=tmp_path / "b1-37.git";_init_bare(b1,env1);p1=h1 / "code/p1";p1.parent.mkdir(parents=True,exist_ok=True)
+ _g(real_git,tmp_path,env1,"init","-q","-b","main",str(p1));_setup_repo_cfg(p1,b1,env1);(p1 / "a.txt").write_text("1\n");_gac(p1,env1,"init",".")
+ (p1 / ".git/hooks/sib_dir").mkdir(parents=True,exist_ok=True);(p1 / ".git/hooks/sib_dir/keep.txt").write_text("DO_NOT_DELETE\n");(p1 / ".git/hooks/conc.txt").write_text("USER_V1\n")
+ _stub(p1 / ".git/hooks/pre-push",f'#!/bin/sh\n[ "$(basename "$0")" = "pre-push" ] || exit 11\nd=$(dirname "$0")\nrm -f "$d/sib_dir"\necho USER_CONC_EDIT > {str(p1 / ".git/hooks/conc.txt")!r}\necho HOOK_OVERWRITE > "$d/.c.tmp" && mv "$d/.c.tmp" "$d/conc.txt"\nexit 1\n')
+ assert _rc0([_lbin(h1,"wb-git-pre-push"),"install","--repo",str(p1),"--preserve-local-hooks"],env1)
+ assert _run_t([real_git,"-C",str(p1),"push","origin","main"],dict(env1,REVIEW_SKIP="t")).returncode!=0
+ assert (p1 / ".git/hooks/sib_dir/keep.txt").is_file() and (p1 / ".git/hooks/conc.txt").read_text()=="USER_CONC_EDIT\n"
+ h2=tmp_path / "h2-37";env2=dict(_ec(h2),WB_INSTALL_TX_ID="tx37");p2=h2 / "code/p2";p2.parent.mkdir(parents=True,exist_ok=True);_g(real_git,tmp_path,env2,"init","-q","-b","main",str(p2));_stub(p2 / ".git/hooks/push-to-checkout","#!/bin/sh\nexit 0\n")
+ assert _run_t([str(REPO / "install.sh")],env2).returncode==0;(p2 / ".git/config.lock").write_text("lk\n")
+ assert _run_t([str(REPO / "install.sh"),"check"],dict(env2,WB_SIMULATE_CHECK_FAIL="1")).returncode!=0
+ pend2=h2 / ".cache/factorio-workbench/install-tx/pending.json";assert pend2.is_file()
+ assert _run_t([str(REPO / "install.sh"),"uninstall"],_ec(h2)).returncode!=0 and pend2.is_file() and (h2 / ".local/bin/wb-git-pre-push").is_file()
+ (p2 / ".git/config.lock").unlink();assert _run_t([str(REPO / "install.sh"),"check"],_ec(h2)).returncode!=0 and not pend2.exists()
+ h_cr=tmp_path / "h-crash37";env_cr=_ec(h_cr);(h_cr / ".gemini").mkdir(parents=True);(h_cr / ".gemini/GEMINI.md").write_text("# Pre-crash user notes\n")
+ r_kill=subprocess.run(["python3","-c",f"import os,sys;sys.path.insert(0,{str(REPO)!r});import install;(os.environ.update({{'WB_SKIP_VAULT_SEED':'1'}}));install.run_install_with_rollback(install.argparse.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False),_before_replace_hook=lambda _d:(open({str(h_cr / '.gemini/GEMINI.md')!r},'w').write('# Partial crash\\n'),os._exit(99)))"],env=env_cr,capture_output=True)
+ assert r_kill.returncode==99 and (h_cr / ".cache/factorio-workbench/install-tx/pending.json").is_file()
+ assert _run_t([str(REPO / "install.sh"),"check"],env_cr).returncode!=0
+ assert (h_cr / ".gemini/GEMINI.md").read_text()=="# Pre-crash user notes\n"
+ sh_hd=tmp_path / "shared-ext-hd";sh_hd.mkdir();_stub(sh_hd / "pre-push","#!/bin/sh\nexit 0\n");ps1=tmp_path / "ps1";ps2=tmp_path / "ps2"
+ for ps in (ps1,ps2):
+  _g(real_git,tmp_path,env1,"init","-q","-b","main",str(ps));_g(real_git,ps,env1,"config","--local","core.hooksPath",str(sh_hd));assert _rc0([_lbin(h1,"wb-git-pre-push"),"install","--repo",str(ps)],env1)
+ assert _rc0([_lbin(h1,"wb-git-pre-push"),"uninstall","--repo",str(ps1)],env1)
+ assert _wbv37._is_active_managed_pre_push(sh_hd / "pre-push")
+ assert _rc0([_lbin(h1,"wb-git-pre-push"),"uninstall","--repo",str(ps2)],env1)
+ assert not _wbv37._is_our_managed_hook(sh_hd / "pre-push")
+ assert cr_mod._is_substantive_valid_outcome("Verdict: ISSUES\n### Blocker\n") is False
+ assert _rc0([_lbin(h1,"wb-git-pre-push"),"uninstall","--repo",str(p1)],env1);(p1 / ".git/hooks/pre-push").unlink();_push_seed(p1,env1,"main")
+ cr_bin1=_lbin(h1,"cross-review");(p1 / "a.txt").write_text("2\n");_gac(p1,env1,"c2","a.txt")
+ _stub(h1 / ".local/bin/codex","#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n### Blocker\\n'\n")
+ assert _rc0([cr_bin1,"--reviewer","codex","--kind","code","--goal","g","--repo",str(p1),"--diff","origin/main...HEAD","--round","1"],env1)
+ notes37=tmp_path / "n37.md";notes37.write_text("Fixed.\n");_stub(h1 / ".local/bin/codex","#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n- **Minor:** nit at a.txt:1\\n'\n")
+ assert _rc0([cr_bin1,"--reviewer","codex","--kind","code","--goal","g","--repo",str(p1),"--diff","origin/main...HEAD","--round","2","--notes",str(notes37)],env1)
+ assert _run_t([real_git,"-C",str(p1),"push","origin","main"],env1).returncode!=0
+ _stub(h1 / ".local/bin/codex","#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n- **Major:** real at a.txt:1\\n'\n")
+ assert _rc0([cr_bin1,"--reviewer","codex","--kind","code","--goal","g","--repo",str(p1),"--diff","origin/main...HEAD","--round","1"],env1)
+ _stub(h1 / ".local/bin/codex","#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: ISSUES\\n- **Minor:** nit at a.txt:1\\n'\n")
+ assert _rc0([cr_bin1,"--reviewer","codex","--kind","code","--goal","g","--repo",str(p1),"--diff","origin/main...HEAD","--round","2","--notes",str(notes37)],env1)
+ (p1 / "a.txt").write_text("3\n");_gac(p1,env1,"c3","a.txt")
+ assert _rc0([cr_bin1,"--reviewer","codex","--kind","code","--goal","g","--repo",str(p1),"--diff","origin/main...HEAD","--round","2","--notes",str(notes37)],env1)
+ assert _run_t([real_git,"-C",str(p1),"push","origin","main"],env1).returncode!=0
+ t_lab_dir=tmp_path / "t37";t_lab_dir.mkdir();l37=t_lab_dir / "exec-lab";l37.mkdir();_stub(l37 / "run.sh","#!/bin/sh\necho ok\n");v_ov=tmp_path / "v-override37"
+ env_ov=dict(env1,VAULT_DIR=str(v_ov),WB_TMP_DIR=str(t_lab_dir),WB_DEEP_LAB_MIN_BYTES="1")
+ assert _rc0([_lbin(h1,"wb-archive-lab"),str(l37),str(v_ov / "Plans/2026-12-27-exec-lab")],env_ov)
+ arch_sh=v_ov / "Plans/2026-12-27-exec-lab/run.sh";assert os.access(arch_sh,os.X_OK)
+ st_ok=_run_t([_lbin(h1,"wb-status"),"--deep"],env_ov);assert "exec-lab" not in st_ok.stdout
+ os.chmod(arch_sh,0o644);st_lost=_run_t([_lbin(h1,"wb-status"),"--deep"],env_ov);assert "exec-lab" in st_lost.stdout
+ sha_a=_hl37.sha256((p1 / "a.txt").read_bytes()).hexdigest();(p1 / "dup_glb_manifest.json").write_text('{"assets":[{"path":"missing.bin","sha256":"' + ("0"*64) + '"}],"assets":[{"path":"a.txt","sha256":"' + sha_a + '"}]}');_gac(p1,env1,"dup","dup_glb_manifest.json")
+ assert _wbv37.verify_committed_tree_manifests(str(p1),rev="HEAD",verify_hashes=True)["ok"] is False
+ pid_f=tmp_path / "slow-probe.pid";slow_fac=tmp_path / "slow-fac";_stub(slow_fac,f"#!/bin/sh\necho $$ > {str(pid_f)!r}\nsleep 30\n")
+ _run_t([_lbin(h1,"wb-status")],dict(env1,FACTORIO_BIN=str(slow_fac),WB_STATUS_BUDGET_MS="45"))
+ if pid_f.is_file():
+  spid=int(pid_f.read_text().strip());_t37.sleep(0.05)
+  alive=True
+  try:
+   os.kill(spid,0)
+   if ") Z " in Path(f"/proc/{spid}/stat").read_text():
+    alive=False
+  except (ProcessLookupError,FileNotFoundError):
+   alive=False
+  assert not alive,f"slow probe pid {spid} leaked after wb-status deadline!"
+ vict=tmp_path / "victim.txt";vict.write_text("SAFE\n");md37=tmp_path / "md37";md37.mkdir(mode=0o700)
+ (md37 / f".note.md.{os.getpid()}.tmp").symlink_to(vict);wbm_bin_mod._atomic_write_md(md37 / "note.md","---\nname: n\n---\nhi\n")
+ assert vict.read_text()=="SAFE\n"

@@ -2133,13 +2133,50 @@ def _is_consistent_ok(review_text: str) -> bool:
     return True
 
 
+def _has_substantive_blocker_findings(review_text: str) -> bool:
+    in_sec = False
+    sec_lines: List[str] = []
+    for raw_ln in (review_text or "").splitlines():
+        ln = raw_ln.strip()
+        m_head = _BLOCKER_HEADING_RX.match(raw_ln)
+        if m_head:
+            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                return True
+            inline_tail = (m_head.group(1) or m_head.group(2) or "").strip()
+            if inline_tail and not _NONE_TEXT_RX.match(inline_tail):
+                return True
+            in_sec = True
+            sec_lines = [inline_tail] if inline_tail else []
+            continue
+        if _BARE_BLOCKER_HEADER_RX.match(raw_ln):
+            if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                return True
+            in_sec = True
+            sec_lines = []
+            continue
+        if in_sec:
+            if _OTHER_HEADING_RX.match(raw_ln):
+                if sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+                    return True
+                in_sec = False
+                sec_lines = []
+            elif ln:
+                sec_lines.append(ln)
+        m_in = _INLINE_BLOCKER_RX.match(raw_ln)
+        if m_in and not _NONE_TEXT_RX.match(m_in.group(1)):
+            return True
+    if in_sec and sec_lines and not all(_NONE_TEXT_RX.match(x) for x in sec_lines):
+        return True
+    return False
+
+
 def _has_substantive_issues_body(review_text: str) -> bool:
     text = review_text or ""
     non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if len(non_empty) < 2:
         return False
     body_after_verdict = NL.join(non_empty[1:])
-    return _has_unresolved_blocker(body_after_verdict) or _has_non_blocker_findings(body_after_verdict)
+    return _has_substantive_blocker_findings(body_after_verdict) or _has_non_blocker_findings(body_after_verdict)
 
 
 def _resolve_checkout_series(repo: str) -> Tuple[str, str]:
@@ -2398,7 +2435,7 @@ def _is_substantive_valid_outcome(review_text: str) -> bool:
     if vk == "ok":
         return _is_consistent_ok(review_text)
     if vk == "issues":
-        return _has_substantive_issues_body(review_text) or _has_unresolved_blocker(review_text)
+        return _has_substantive_issues_body(review_text)
     return False
 
 
@@ -2494,6 +2531,15 @@ def write_marker(
                 round_num=round_num,
                 now=now_ts,
             )
+        if int(round_num) >= 2 and verdict in ("ok", "adjudicated_ok") and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
+            rec_key2 = _prior_round_receipt_key(
+                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
+            )
+            rec_path2 = os.path.join(state, "rounds-r1", rec_key2 + ".json")
+            try:
+                os.unlink(rec_path2)
+            except FileNotFoundError:
+                pass
         last_path = os.path.join(state, "last-review.md")
         tmp_md = f"{last_path}.{os.getpid()}.tmp"
         with open(tmp_md, "w", encoding="utf-8") as f:

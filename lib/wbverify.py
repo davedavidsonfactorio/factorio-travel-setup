@@ -280,8 +280,15 @@ def verify_committed_tree_manifests(repo:str,rev:str="HEAD",verify_hashes:bool=F
      else:
       path_only_assets+=1
   elif mkind=="json_manifest":
+   def _no_dup_pairs(pairs:List[Tuple[str,Any]])->Dict[str,Any]:
+    obj:Dict[str,Any]={}
+    for k_p,v_p in pairs:
+     if k_p in obj:
+      raise ValueError(f"duplicate JSON key {k_p!r}")
+     obj[k_p]=v_p
+    return obj
    try:
-    doc=json.loads(text)
+    doc=json.loads(text,object_pairs_hook=_no_dup_pairs)
    except ValueError as exc:
     errors.append(f"{tree_path}: invalid JSON: {exc}");continue
    if not isinstance(doc,dict):
@@ -1451,11 +1458,22 @@ def _uninstall_repo_pre_push_hook_locked(repo:str | Path,hooks_dir:Path,dry:bool
  rp_chk,gd_chk=_canonical_repo_and_git_dir(repo);is_registered=_is_hooks_dir_registered_for_repo(gd_chk,rp_chk,hooks_dir,wt_git_dir=eff_wt_gd,_locked=_registry_locked,);is_admin_dir=bool(gd_chk and _is_git_admin_managed_hooks_dir(gd_chk,hooks_dir,wt_git_dir=eff_wt_gd))
  if verified_doc is None and not is_registered and not is_admin_dir:
   return False
- removed=uninstall_pre_push_hook_at(hooks_dir,dry=dry,recorded_chained=eff_recorded_chained,)
+ shared_other_consumer=False
+ if not is_admin_dir:
+  reg_p_sh=_repo_hooks_registry_path()
+  if reg_p_sh.is_file() and not reg_p_sh.is_symlink():
+   hd_real_sh=os.path.realpath(hooks_dir);wt_real_sh=os.path.realpath(eff_wt_gd) if eff_wt_gd else "";self_keys={k for k in (gd_chk,rp_chk,wt_real_sh,os.path.realpath(str(repo))) if k}
+   for e_sh in _load_repo_hooks_registry_strict(reg_p_sh):
+    if e_sh.get("hooks_dir")!=hd_real_sh:
+     continue
+    e_sh_keys={e_sh.get("git_dir") or "",e_sh.get("repo") or "",e_sh.get("worktree_git_dir") or ""}
+    if not (e_sh_keys & self_keys):
+     shared_other_consumer=True;break
+ removed=False if shared_other_consumer else uninstall_pre_push_hook_at(hooks_dir,dry=dry,recorded_chained=eff_recorded_chained,)
  if not dry:
   if verified_doc is not None and meta_file.is_file() and not meta_file.is_symlink():
    meta_file.unlink(missing_ok=True)
-  if is_external_dispatcher and hooks_dir.is_dir() and not hooks_dir.is_symlink():
+  if is_external_dispatcher and not shared_other_consumer and hooks_dir.is_dir() and not hooks_dir.is_symlink():
    for child in list(hooks_dir.iterdir()):
     if _is_our_managed_hook(child):
      try:
@@ -1467,7 +1485,7 @@ def _uninstall_repo_pre_push_hook_locked(repo:str | Path,hooks_dir:Path,dry:bool
    except OSError:
     pass
   _unrecord_repo_hook_install(repo,hooks_dir,_locked=_registry_locked,worktree_git_dir=eff_wt_gd)
- return bool(removed or restored_cfg)
+ return bool(removed or restored_cfg or shared_other_consumer)
 def managed_git_hooks_dir(share_dir:Optional[Path]=None) -> Path:
  if share_dir is not None:
   return share_dir / "git-hooks"
@@ -2090,13 +2108,22 @@ def discover_chained_pre_push_hooks(repo:str,invoked_hook:Optional[str]=None) ->
 def _invoke_chained_hook_preserving_basename(ch:Path,hook_cli_args:List[str],stdin_bytes:bytes,repo:str,env:Optional[Dict[str,str]],) -> int:
  if ch.name=="pre-push":
   r=subprocess.run([str(ch)] + list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env);return r.returncode
+ try:
+  with open(ch,"rb") as hf:
+   sample_b=hf.read(65536)
+ except OSError:
+  sample_b=b""
+ if sample_b.startswith(b"\x7fELF"):
+  r=subprocess.run([str(ch.parent / "pre-push")] + list(hook_cli_args),executable=str(ch),input=stdin_bytes,cwd=repo,env=env);return r.returncode
+ if b"basename" not in sample_b and b"argv[0]" not in sample_b:
+  r=subprocess.run([str(ch)] + list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env);return r.returncode
  src_dir=ch.parent.resolve();exec_root=wbconf.state_dir("hook-exec");os.chmod(exec_root,0o700);anc_chain:List[Path]=[];cur_a=src_dir
  for _ in range(4):
   anc_chain.append(cur_a)
   if cur_a.parent==cur_a:
    break
   cur_a=cur_a.parent
- anc_chain.reverse();tmp_sys=Path(tempfile.gettempdir()).resolve();seeded_links:Dict[str,str]={}
+ anc_chain.reverse();tmp_sys=Path(tempfile.gettempdir()).resolve();seeded_names:Set[str]=set()
  with tempfile.TemporaryDirectory(prefix=".run-",dir=exec_root) as root_raw:
   root_dir=Path(root_raw);os.chmod(root_dir,0o700);cur_disp=root_dir
   for idx_a,real_anc in enumerate(anc_chain):
@@ -2113,38 +2140,29 @@ def _invoke_chained_hook_preserving_basename(ch:Path,hook_cli_args:List[str],std
      if not lnk.exists() and not lnk.is_symlink():
       tgt_s=str(ent.resolve()) if not ent.is_symlink() else os.path.abspath(str(ent));lnk.symlink_to(tgt_s)
       if real_anc==src_dir:
-       seeded_links[ent.name]=tgt_s
+       seeded_names.add(ent.name)
    except OSError:
     pass
   disp_dir=cur_disp;exec_target=disp_dir / "pre-push";exec_target.symlink_to(os.path.abspath(str(ch)))
-  try:
-   r=subprocess.run([str(exec_target)] + list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env);return r.returncode
-  finally:
+  r=subprocess.run([str(exec_target)] + list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env)
+  if r.returncode==0:
    try:
-    for s_nm in list(seeded_links):
-     if not os.path.lexists(disp_dir / s_nm) and os.path.lexists(src_dir / s_nm):
-      _p_rm=src_dir / s_nm
-      if _p_rm.is_dir() and not _p_rm.is_symlink():
-       shutil.rmtree(_p_rm)
-      else:
-       _p_rm.unlink(missing_ok=True)
     for created in list(disp_dir.iterdir()):
-     if created.name=="pre-push" or created.name.startswith(("pre-push.wb-chained",".pre-push.")):
-      continue
-     if created.name in seeded_links and created.is_symlink() and os.readlink(created)==seeded_links[created.name]:
+     if created.name in seeded_names or created.name=="pre-push" or created.name.startswith(("pre-push.wb-chained",".pre-push.")) or created.is_symlink() or not created.is_file():
       continue
      dst_sib=src_dir / created.name
-     if created.is_file() and not created.is_symlink():
-      tfd_s,tmp_sib=tempfile.mkstemp(prefix=f".{created.name}.",suffix=".tmp",dir=str(src_dir));os.close(tfd_s);shutil.copy2(created,tmp_sib);os.replace(tmp_sib,dst_sib)
-     else:
-      if os.path.lexists(dst_sib):
-       if dst_sib.is_dir() and not dst_sib.is_symlink():
-        shutil.rmtree(dst_sib)
-       else:
-        dst_sib.unlink(missing_ok=True)
-      shutil.move(str(created),str(dst_sib))
+     if not os.path.lexists(dst_sib):
+      try:
+       nfd=os.open(str(dst_sib),os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os,"O_NOFOLLOW",0),created.lstat().st_mode & 0o777)
+       try:
+        wbconf.write_all_bytes(nfd,created.read_bytes());os.fsync(nfd)
+       finally:
+        os.close(nfd)
+      except OSError:
+       pass
    except OSError:
     pass
+  return r.returncode
 def run_pre_push_with_chaining(repo:str,hook_cli_args:List[str],stdin_bytes:bytes,invoked_hook:Optional[str]=None,env:Optional[Dict[str,str]]=None,) -> Tuple[int,List[str]]:
  wb_rc,messages=evaluate_workbench_pre_push(repo,stdin_bytes,env=env)
  if wb_rc!=0:

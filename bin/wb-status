@@ -68,6 +68,49 @@ class _Deadline:
 
 
 _CACHE_LOCK = threading.Lock()
+_PROBE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROBE_PROCS: Set[subprocess.Popen] = set()
+
+
+def _terminate_probe_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, 9)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=0.1)
+    except subprocess.SubprocessError:
+        pass
+
+
+def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    with _PROBE_PROCS_LOCK:
+        _ACTIVE_PROBE_PROCS.add(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", err or ""
+    except BaseException:
+        _terminate_probe_proc(proc)
+        raise
+    finally:
+        with _PROBE_PROCS_LOCK:
+            _ACTIVE_PROBE_PROCS.discard(proc)
 
 
 def _run_daemon_tasks(
@@ -75,7 +118,7 @@ def _run_daemon_tasks(
     timeout_s: float,
     max_workers: int = 6,
 ) -> Tuple[Dict[Any, Any], Set[Any]]:
-    """Run callables concurrently on bounded daemon threads, stopping dispatch once timeout expires."""
+    """Run callables concurrently on bounded daemon threads, terminating any outstanding probe subprocesses on deadline."""
     if not tasks:
         return {}, set()
     results: Dict[Any, Any] = {}
@@ -115,10 +158,16 @@ def _run_daemon_tasks(
     for _ in range(n_threads):
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
-    all_done.wait(timeout=max(0.001, timeout_s))
+    finished_all = all_done.wait(timeout=max(0.001, timeout_s))
     with lock:
         closed[0] = True
-        return dict(results), set(done_keys)
+        snap_res, snap_done = dict(results), set(done_keys)
+    if not finished_all:
+        with _PROBE_PROCS_LOCK:
+            lingering = list(_ACTIVE_PROBE_PROCS)
+        for lproc in lingering:
+            _terminate_probe_proc(lproc)
+    return snap_res, snap_done
 
 
 def _fast_git_common_dir(path: str | Path) -> Optional[str]:
@@ -208,13 +257,13 @@ def _run_line_checked(cmd: List[str], timeout: float = 2.0) -> Tuple[Optional[in
     if run_cmd and run_cmd[0] == "git" and "--no-replace-objects" not in run_cmd:
         run_cmd.insert(1, "--no-replace-objects")
     try:
-        r = subprocess.run(run_cmd, capture_output=True, text=True, env=_no_replace_git_env(), timeout=timeout)
+        rc, out_s, _err_s = _run_tracked_probe(run_cmd, timeout=timeout, env=_no_replace_git_env())
         first = ""
-        for ln in (r.stdout or "").splitlines():
+        for ln in out_s.splitlines():
             if ln.strip():
                 first = ln.strip()
                 break
-        return r.returncode, first, False
+        return rc, first, False
     except subprocess.TimeoutExpired:
         return None, "", True
     except (OSError, subprocess.SubprocessError):
@@ -254,8 +303,8 @@ def _cached_orca_status(probes: Dict[str, Any], dirty_flag: List[bool], dl: _Dea
         if dl.expired():
             return None
         try:
-            r = subprocess.run([cand, "--help"], capture_output=True, text=True, timeout=dl.remaining(dl.tool_cap(3.0)))
-            out_low = ((r.stdout or "") + (r.stderr or "")).lower()
+            _rc_o, out_o, err_o = _run_tracked_probe([cand, "--help"], timeout=dl.remaining(dl.tool_cap(3.0)))
+            out_low = (out_o + err_o).lower()
             val = "worktree" in out_low or "agent-context" in out_low
             probes[key] = val
             dirty_flag[0] = True
@@ -987,9 +1036,9 @@ def _orca_worktree_items(
     prev_ts = float(cache_entry.get("ts") or 0.0) if isinstance(cache_entry, dict) else 0.0
     existing_items = cache_entry.get("items") if isinstance(cache_entry, dict) and isinstance(cache_entry.get("items"), list) else []
     try:
-        r = subprocess.run([cli, "worktree", "list", "--json"], timeout=timeout_s, capture_output=True, text=True)
-        if r.returncode == 0:
-            parsed = json.loads(r.stdout)
+        rc_ow, out_ow, _err_ow = _run_tracked_probe([cli, "worktree", "list", "--json"], timeout=timeout_s)
+        if rc_ow == 0:
+            parsed = json.loads(out_ow)
             res_obj = parsed.get("result") if isinstance(parsed, dict) else None
             items = res_obj.get("worktrees") if isinstance(res_obj, dict) else None
             if isinstance(items, list):
@@ -1491,11 +1540,11 @@ def section_triage_and_worktrees(
     return out_lines
 
 
-def _lab_eligible_inventory(lab_root: Path) -> Optional[Dict[str, Tuple[int, str]]]:
-    """Return `{rel_path: (size, sha256)}` for eligible regular files in a `/tmp/*lab*` directory."""
+def _lab_eligible_inventory(lab_root: Path) -> Optional[Dict[str, Tuple[int, str, bool]]]:
+    """Return `{rel_path: (size, sha256, is_executable)}` for eligible regular files in a `/tmp/*lab*` directory."""
     excluded_dirs = {"target", "node_modules", "__pycache__", ".venv"}
     excluded_suffixes = (".exr", ".npy", ".blend1", ".tmp")
-    inv: Dict[str, Tuple[int, str]] = {}
+    inv: Dict[str, Tuple[int, str, bool]] = {}
     walk_failed = [False]
 
     def _on_err(_exc: OSError) -> None:
@@ -1530,7 +1579,7 @@ def _lab_eligible_inventory(lab_root: Path) -> Optional[Dict[str, Tuple[int, str
                 sha = wbclean._sha256_regular_file(fp)
                 if not sha:
                     return None
-                inv[fp.relative_to(lab_root).as_posix()] = (st.st_size, sha)
+                inv[fp.relative_to(lab_root).as_posix()] = (st.st_size, sha, bool(st.st_mode & 0o111))
         return None if walk_failed[0] else inv
     except OSError:
         return None
@@ -1541,9 +1590,10 @@ def section_deep_tmp_labs(cfg: dict) -> List[str]:
 
     tmp_root = Path(os.path.expanduser(os.environ.get("WB_TMP_DIR") or "/tmp"))
     min_bytes = int(os.environ.get("WB_DEEP_LAB_MIN_BYTES") or str(DEEP_LAB_MIN_BYTES))
-    vault_plans = Path(os.path.expanduser(cfg["vault_dir"])) / "Plans"
+    vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or str(cfg.get("vault_dir") or "~/vault"))
+    vault_plans = Path(vault_dir) / "Plans"
     audit_errors: List[str] = []
-    valid_archives: List[Tuple[str, str, Dict[str, Tuple[int, str]]]] = []
+    valid_archives: List[Tuple[str, str, Dict[str, Tuple[int, str, bool]]]] = []
     if vault_plans.is_symlink():
         audit_errors.append(f"symlinked vault Plans dir: {vault_plans}")
     elif vault_plans.is_dir():
@@ -1566,7 +1616,7 @@ def section_deep_tmp_labs(cfg: dict) -> List[str]:
                     assets = mdoc.get("assets") if isinstance(mdoc, dict) else None
                     if not isinstance(assets, list) or not assets:
                         continue
-                    amap: Dict[str, Tuple[int, str]] = {}
+                    amap: Dict[str, Tuple[int, str, bool]] = {}
                     valid = True
                     for item in assets:
                         if not isinstance(item, dict):
@@ -1588,7 +1638,12 @@ def section_deep_tmp_labs(cfg: dict) -> List[str]:
                         if has_sym_a or not af.is_file() or wbclean._sha256_regular_file(af) != sha:
                             valid = False
                             break
-                        amap[rel] = (af.lstat().st_size, sha)
+                        af_st = af.lstat()
+                        af_exec = bool(af_st.st_mode & 0o111)
+                        if "executable" in item and bool(item["executable"]) != af_exec:
+                            valid = False
+                            break
+                        amap[rel] = (af_st.st_size, sha, af_exec)
                     if valid and amap:
                         sb = str(mdoc.get("source_basename") or "").strip().lower()
                         valid_archives.append((e.name.lower(), sb, amap))

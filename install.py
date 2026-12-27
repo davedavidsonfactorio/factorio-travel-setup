@@ -1696,10 +1696,11 @@ def _clear_pending_rollback_unlocked(tx_dir: Path) -> None:
 def _save_pending_rollback_bundle(
     tx_dir: Path,
     snapshot: dict,
-    post_snapshot: dict,
+    post_snapshot: Optional[dict],
     journal: dict,
     tx_id: str = "",
     rollback_incomplete: bool = False,
+    install_in_progress: bool = False,
 ) -> None:
     bp = tx_dir / "pending.json"
     enc_post_states = {
@@ -1713,8 +1714,9 @@ def _save_pending_rollback_bundle(
         "ppid": os.getppid(),
         "tx_id": tx_id or "rollback-recovery",
         "rollback_incomplete": bool(rollback_incomplete),
+        "install_in_progress": bool(install_in_progress),
         "snapshot": _serialize_inventory_json(snapshot),
-        "post_snapshot": _serialize_inventory_json(post_snapshot),
+        "post_snapshot": _serialize_inventory_json(post_snapshot) if isinstance(post_snapshot, dict) else None,
         "journal": {
             "seeded_files": {os.path.abspath(str(k)): v for k, v in (journal.get("seeded_files") or {}).items()},
             "post_states": enc_post_states,
@@ -1761,7 +1763,8 @@ def _peek_pending_rollback_unlocked(
         if not isinstance(doc, dict):
             bp.unlink(missing_ok=True)
             return None
-        is_rb_inc = bool(doc.get("rollback_incomplete"))
+        is_in_prog = bool(doc.get("install_in_progress"))
+        is_rb_inc = bool(doc.get("rollback_incomplete")) or is_in_prog
         if not is_rb_inc and (time.time() - float(doc.get("ts") or 0.0)) > max_age_s:
             bp.unlink(missing_ok=True)
             return None
@@ -1780,16 +1783,20 @@ def _peek_pending_rollback_unlocked(
             k: _decode_snap_json(v)
             for k, v in ((raw_j.get("post_states") or {}).items())
         }
+        j_out: dict = {
+            "seeded_files": (raw_j.get("seeded_files") or {}) if not is_in_prog else None,
+            "preserved_repos": list(raw_j.get("preserved_repos") or []),
+        }
+        if not is_in_prog:
+            j_out["post_states"] = dec_post_states
+        raw_ps = doc.get("post_snapshot")
         return {
             "tx_id": saved_tx,
             "rollback_incomplete": is_rb_inc,
+            "install_in_progress": is_in_prog,
             "snapshot": _deserialize_inventory_json(doc["snapshot"]),
-            "post_snapshot": _deserialize_inventory_json(doc["post_snapshot"]),
-            "journal": {
-                "seeded_files": raw_j.get("seeded_files") or {},
-                "post_states": dec_post_states,
-                "preserved_repos": list(raw_j.get("preserved_repos") or []),
-            },
+            "post_snapshot": (_deserialize_inventory_json(raw_ps) if (isinstance(raw_ps, dict) and not is_in_prog) else None),
+            "journal": j_out,
         }
     except Exception:
         bp.unlink(missing_ok=True)
@@ -1837,6 +1844,12 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
         post_states: Dict[str, dict] = {}
         journal: dict = {"seeded_files": {}, "post_states": post_states}
         post_snapshot: Optional[dict] = None
+        tx_id = str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "").strip()
+        # Persist pre-install recovery snapshot BEFORE the first mutation so SIGKILL / power loss is recoverable via `./install.sh check`!
+        _save_pending_rollback_bundle(
+            tx_dir, snapshot, None, journal,
+            tx_id=tx_id or "in-progress-install", rollback_incomplete=True, install_in_progress=True,
+        )
         _ACTIVE_POST_STATES = post_states
         _ACTIVE_PRE_SNAPSHOT = {os.path.abspath(str(p)): s for p, s in (snapshot.get("managed") or [])}
         _ACTIVE_BEFORE_REPLACE_HOOK = _before_replace_hook
@@ -1848,15 +1861,16 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             if rc != 0:
                 print(f"ERROR: install failed (exit {rc}); rolling back full managed-file inventory.", file=sys.stderr)
                 rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=None)
-                if not rb_ok:
+                if rb_ok:
+                    _clear_pending_rollback_unlocked(tx_dir)
+                else:
                     _save_pending_rollback_bundle(
                         tx_dir, snapshot, snapshot_managed_inventory(enable_systemd=enable_sys), journal,
-                        tx_id=str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "rollback-recovery").strip(),
+                        tx_id=tx_id or "rollback-recovery",
                         rollback_incomplete=True,
                     )
                 return rc
             post_snapshot = snapshot_managed_inventory(enable_systemd=enable_sys)
-            tx_id = str(getattr(args, "tx_id", None) or os.environ.get("WB_INSTALL_TX_ID") or "").strip()
             explicit_check = bool(getattr(args, "check_after", False))
             if explicit_check or not tx_id:
                 chk_rc = cmd_check(args, quiet_fast=not explicit_check)
@@ -1866,12 +1880,15 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
                         file=sys.stderr,
                     )
                     rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
-                    if not rb_ok:
+                    if rb_ok:
+                        _clear_pending_rollback_unlocked(tx_dir)
+                    else:
                         _save_pending_rollback_bundle(
                             tx_dir, snapshot, post_snapshot, journal,
                             tx_id=tx_id or "rollback-recovery", rollback_incomplete=True,
                         )
                     return chk_rc
+                _clear_pending_rollback_unlocked(tx_dir)
             else:
                 _save_pending_rollback_bundle(tx_dir, snapshot, post_snapshot, journal, tx_id=tx_id)
             return 0
@@ -1883,11 +1900,15 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             if code != 0:
                 print(f"ERROR: install exited ({code}); rolling back full managed-file inventory.", file=sys.stderr)
                 rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
-                if not rb_ok:
+                if rb_ok:
+                    _clear_pending_rollback_unlocked(tx_dir)
+                else:
                     _save_pending_rollback_bundle(
                         tx_dir, snapshot, post_snapshot or snapshot_managed_inventory(enable_systemd=enable_sys), journal,
                         tx_id="rollback-recovery", rollback_incomplete=True,
                     )
+            else:
+                _clear_pending_rollback_unlocked(tx_dir)
             raise
         except BaseException as exc:
             _ACTIVE_POST_STATES = None
@@ -1895,7 +1916,9 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             _ACTIVE_BEFORE_REPLACE_HOOK = None
             print(f"ERROR: install interrupted/failed ({exc}); rolling back full managed-file inventory.", file=sys.stderr)
             rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
-            if not rb_ok:
+            if rb_ok:
+                _clear_pending_rollback_unlocked(tx_dir)
+            else:
                 _save_pending_rollback_bundle(
                     tx_dir, snapshot, post_snapshot or snapshot_managed_inventory(enable_systemd=enable_sys), journal,
                     tx_id="rollback-recovery", rollback_incomplete=True,
@@ -1981,8 +2004,32 @@ def main(argv: List[str]) -> int:
             return rc
     if args.action == "uninstall":
         with _hold_tx_lock() as tx_dir:
-            _clear_pending_rollback_unlocked(tx_dir)
-            return cmd_uninstall(args)
+            pending_u = _peek_pending_rollback_unlocked(tx_dir, req_tx_id="")
+            if pending_u is not None and pending_u.get("rollback_incomplete"):
+                rb_ok = restore_managed_inventory(
+                    pending_u["snapshot"], journal=pending_u.get("journal"), post_snapshot=pending_u.get("post_snapshot"),
+                )
+                if not rb_ok:
+                    _save_pending_rollback_bundle(
+                        tx_dir, pending_u["snapshot"], pending_u["post_snapshot"], pending_u["journal"],
+                        tx_id=pending_u.get("tx_id") or "rollback-recovery",
+                        rollback_incomplete=True,
+                        install_in_progress=bool(pending_u.get("install_in_progress")),
+                    )
+                    print(
+                        "ERROR: cannot uninstall while incomplete rollback recovery is blocked; "
+                        "resolve repository lock/conflict and run './install.sh check' first.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _clear_pending_rollback_unlocked(tx_dir)
+                if not install_paths()["manifest"].exists():
+                    print("Completed pending rollback recovery; workbench uninstalled.")
+                    return 0
+            un_rc = cmd_uninstall(args)
+            if un_rc == 0:
+                _clear_pending_rollback_unlocked(tx_dir)
+            return un_rc
     return run_install_with_rollback(args)
 
 

@@ -551,7 +551,8 @@ def open_cache(
     fp = _fingerprint(memory_dir, today)
     if fp is None:
         return load_memories(memory_dir, today), None
-    tmp = f"{cache_path}.{os.getpid()}.tmp"
+    import tempfile as _tf
+    tmp = ""
 
     def _tighten_sqlite_perms(base_db: str) -> None:
         for suf in ("", "-wal", "-shm", "-journal"):
@@ -582,7 +583,7 @@ def open_cache(
             if db is not None:
                 db.close()
         memories = load_memories(memory_dir, today)
-        tfd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+        tfd, tmp = _tf.mkstemp(prefix=".fts-cache.", suffix=".tmp", dir=cache_dir)
         try:
             os.fchmod(tfd, 0o600)
         finally:
@@ -743,21 +744,26 @@ def sync_memory_index_unlocked(memory_dir: str, today: Optional[datetime.date] =
         desc = f" - {m.description}" if m.description else ""
         lines.append(f"- [{m.name}]({fname}) (`{scope_tag}`, {m.type or 'feedback'}){desc}")
     idx_path = os.path.join(memory_dir, "MEMORY.md")
-    tmp = f"{idx_path}.{os.getpid()}.tmp"
+    import tempfile as _tf
+    fd, tmp = _tf.mkstemp(prefix=".MEMORY.md.", suffix=".tmp", dir=memory_dir)
     payload = (NL.join(lines) + NL).encode("utf-8")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        total = len(payload)
-        off = 0
-        while off < total:
-            n = os.write(fd, payload[off:])
-            if n <= 0:
-                raise OSError("short write in sync_memory_index")
-            off += n
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, 0o600)
+            total = len(payload)
+            off = 0
+            while off < total:
+                n = os.write(fd, payload[off:])
+                if n <= 0:
+                    raise OSError("short write in sync_memory_index")
+                off += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, idx_path)
     finally:
-        os.close(fd)
-    os.replace(tmp, idx_path)
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
     return idx_path
 
 
