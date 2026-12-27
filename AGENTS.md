@@ -41,4 +41,4 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 - Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/tmp labs).
 - Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
 - Save project-scoped local memories via `wb-memory add` (`memory-stale` checks drift).
-- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits to `## Corrections log`.
+- Before drafting external text under your name, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits in `## Corrections log`.
