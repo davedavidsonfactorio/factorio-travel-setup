@@ -45,14 +45,12 @@ def _kill_probe_proc_now(proc:subprocess.Popen,pgid:Optional[int]=None) ->None:
   elif proc.poll()is None:proc.kill()
  except OSError:
   if proc.poll()is None:
-   try:
-    proc.kill()
+   try:proc.kill()
    except OSError:pass
 
 def _terminate_probe_proc(proc:subprocess.Popen,pgid:Optional[int]=None) ->None:
  _kill_probe_proc_now(proc,pgid)
- try:
-  proc.wait(timeout=0.03)
+ try:proc.wait(timeout=0.03)
  except subprocess.SubprocessError:pass
 
 def _terminate_probe_procs_batch(entries:List[Tuple[subprocess.Popen,int]],reap_budget_s:float=0.03) ->None:
@@ -63,8 +61,7 @@ def _terminate_probe_procs_batch(entries:List[Tuple[subprocess.Popen,int]],reap_
   if proc.poll()is not None:continue
   rem=deadline-time.perf_counter()
   if rem<=0:proc.poll();continue
-  try:
-   proc.wait(timeout=rem)
+  try:proc.wait(timeout=rem)
   except subprocess.SubprocessError:pass
 
 def _run_tracked_probe(cmd:List[str],timeout:float,env:Optional[Dict[str,str]]=None) ->Tuple[int,str,str]:
@@ -80,13 +77,11 @@ def _run_tracked_probe(cmd:List[str],timeout:float,env:Optional[Dict[str,str]]=N
    else:
     for g in groups:g.entries.add(entry)
   if cancelled_after_spawn:_terminate_probe_proc(proc,pgid);raise subprocess.TimeoutExpired(cmd,timeout)
- try:
-  out,err=proc.communicate(timeout=timeout);return(proc.returncode,out or '',err or '')
+ try:out,err=proc.communicate(timeout=timeout);return(proc.returncode,out or '',err or '')
  except BaseException:_terminate_probe_proc(proc,pgid);raise
  finally:
   if hasattr(os,'killpg')and pgid>0:
-   try:
-    os.killpg(pgid,0);os.killpg(pgid,9)
+   try:os.killpg(pgid,0);os.killpg(pgid,9)
    except OSError:pass
   if groups:
    with _PROBE_PROCS_LOCK:
@@ -104,8 +99,7 @@ def _run_daemon_tasks(tasks:Dict[Any,Callable[[],Any]],timeout_s:float,max_worke
     if closed[0]or grp_cancelled or time.perf_counter() >=worker_deadline or(cursor[0] >=len(items)):return
     idx=cursor[0];cursor[0] =idx+1
    k,fn=items[idx];val=None;ok=False
-   try:
-    val=fn();ok=True
+   try:val=fn();ok=True
    except Exception:ok=False
    with lock:
     if not closed[0]and ok:results[k] =val;done_keys.add(k)
@@ -131,8 +125,7 @@ def _fast_git_common_dir(path:str|Path) ->Optional[str]:
   dot_git=os.path.join(cur,'.git')
   if os.path.isdir(dot_git)and(not os.path.islink(dot_git)):return os.path.realpath(dot_git)
   if os.path.isfile(dot_git):
-   try:
-    first=open(dot_git,encoding='utf-8',errors='replace').readline().strip()
+   try:first=open(dot_git,encoding='utf-8',errors='replace').readline().strip()
    except OSError:first=''
    if first.startswith('gitdir:'):
     raw_gd=first[len('gitdir:'):].strip();gitdir=os.path.realpath(raw_gd if os.path.isabs(raw_gd)else os.path.join(cur,raw_gd));commondir_f=os.path.join(gitdir,'commondir')
@@ -146,7 +139,7 @@ def _fast_git_common_dir(path:str|Path) ->Optional[str]:
   if parent==cur:return None
   cur=parent
 
-def _probe_cache_path() ->str:
+def _probe_cache_path()->str:
  return os.path.join(wbconf.state_dir('wb-status'),'probes.json')
 
 def _load_json_dict(path:str) ->Dict[str,Any]:
@@ -174,7 +167,7 @@ def _exe_fingerprint(path:str,snap_root:str='/snap') ->str:
   return f'{real}:{st.st_mtime_ns}:{st.st_size}{extra}'
  except OSError:return path
 
-def _no_replace_git_env() ->Dict[str,str]:
+def _no_replace_git_env()->Dict[str,str]:
  env={k:v for k,v in os.environ.items()if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env['GIT_NO_REPLACE_OBJECTS']='1';return env
 
 def _run_line_checked(cmd:List[str],timeout:float=2.0) ->Tuple[Optional[int],str,bool]:
@@ -203,8 +196,7 @@ def _cached_orca_status(probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline)
    if isinstance(cached,bool):return cached
    if isinstance(cached,dict)and now_s-float(cached.get('deferred_ts')or 0) <60.0:return None
   if dl.expired():return None
-  try:
-   _rc_o,out_o,err_o=_run_tracked_probe([cand,'--help'],timeout=dl.remaining(dl.tool_cap(3.0)));out_low= (out_o+err_o).lower();val='worktree' in out_low or 'agent-context' in out_low;probes[key] =val;dirty_flag[0] =True;return val
+  try:_rc_o,out_o,err_o=_run_tracked_probe([cand,'--help'],timeout=dl.remaining(dl.tool_cap(3.0)));out_low= (out_o+err_o).lower();val='worktree' in out_low or 'agent-context' in out_low;probes[key] =val;dirty_flag[0] =True;return val
   except subprocess.TimeoutExpired:probes[key] = {'deferred_ts':now_s};dirty_flag[0] =True;return None
   except(OSError,subprocess.SubprocessError):return False
  h=Path(os.path.expanduser('~'));which_orca=shutil.which('orca');saw_non_ide=False;shadowed=False
@@ -434,8 +426,7 @@ def _read_refs_pure_python(common_dir:str,commit_trees:Dict[str,str],dl:Optional
     if fn.endswith('.lock'):continue
     fp=os.path.join(dirpath,fn)
     if os.path.islink(fp)or not os.path.isfile(fp):return None
-    try:
-     val=open(fp,encoding='utf-8',errors='replace').readline().strip()
+    try:val=open(fp,encoding='utf-8',errors='replace').readline().strip()
     except OSError:return None
     rname=f'{prefix_str}/{fn}' if rel_dir=='.' else f"{prefix_str}/{rel_dir.replace(os.sep,'/')}/{fn}"
     if val.startswith('ref:'):
@@ -477,8 +468,7 @@ def _collect_common_refs(common_dir:str,timeout:float,commit_trees:Optional[Dict
 
 def _read_checkout_head(checkout_path:str,common_dir:str,refs:Dict[str,Tuple[str,str]]) ->Tuple[str,str,bool]:
  gitdir=_resolve_gitdir(checkout_path)or common_dir;head_file=os.path.join(gitdir,'HEAD')
- try:
-  raw=open(head_file,encoding='utf-8',errors='replace').readline().strip()
+ try:raw=open(head_file,encoding='utf-8',errors='replace').readline().strip()
  except OSError:return('','',False)
  if raw.startswith('ref:'):full_ref=raw[4:].strip();short=full_ref[len('refs/heads/'):]if full_ref.startswith('refs/heads/')else full_ref;oid=refs.get(full_ref, ('',''))[0];return(short,oid,False)
  if re.fullmatch('[0-9a-fA-F]{40,64}',raw):return('',raw,True)

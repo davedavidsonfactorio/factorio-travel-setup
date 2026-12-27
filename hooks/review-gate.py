@@ -310,17 +310,22 @@ def handle(event):
   if not common_dir:return{'decision':'deny','reason':f'Working directory {cwd!r} is not a Git repository; cannot verify PR review coverage.'}
   git_env=dict(os.environ,GIT_NO_REPLACE_OBJECTS='1')
   for k in wbconf._GIT_CONTEXT_ENV_KEYS:git_env.pop(k,None)
+  rem_deadline=time.monotonic()+5.0
+  def _rem_to(cap:float=2.0)->float:
+   rem_s=rem_deadline-time.monotonic()
+   if rem_s<=0:raise subprocess.TimeoutExpired('git',0)
+   return min(cap,rem_s)
   try:
-   hr=subprocess.run(['git','--no-replace-objects','-C',cwd,'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=git_env,timeout=2.0);head_oid=hr.stdout.strip()if hr.returncode==0 else ''
+   hr=subprocess.run(['git','--no-replace-objects','-C',cwd,'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));head_oid=hr.stdout.strip()if hr.returncode==0 else ''
   except(OSError,subprocess.SubprocessError):head_oid=''
   try:
-   rem_r=subprocess.run(['git','--no-replace-objects','-C',cwd,'remote'],capture_output=True,text=True,env=git_env,timeout=2.0);remotes= [ln.strip()for ln in rem_r.stdout.splitlines()if ln.strip()]if rem_r.returncode==0 else[]
+   rem_r=subprocess.run(['git','--no-replace-objects','-C',cwd,'remote'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));remotes= [ln.strip()for ln in rem_r.stdout.splitlines()if ln.strip()]if rem_r.returncode==0 else[]
   except(OSError,subprocess.SubprocessError):remotes= []
   base_remote='origin';gh_resolved_remotes:List[str]=[]
   if len(remotes) >1:
    base_remotes:List[str] = []
    try:
-    ghr=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get-regexp','^remote\\..*\\.gh-resolved$'],capture_output=True,text=True,env=git_env,timeout=2.0)
+    ghr=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get-regexp','^remote\\..*\\.gh-resolved$'],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0))
     if ghr.returncode==0:
      for ln in ghr.stdout.splitlines():
       parts_r=ln.strip().split(None,1)
@@ -341,14 +346,15 @@ def handle(event):
 
   def _get_git_cfg(cfg_key:str) ->str:
    try:
-    cr=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get',cfg_key],capture_output=True,text=True,env=git_env,timeout=2.0);return cr.stdout.strip()if cr.returncode==0 else ''
+    cr=subprocess.run(['git','--no-replace-objects','-C',cwd,'config','--get',cfg_key],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));return cr.stdout.strip()if cr.returncode==0 else ''
    except(OSError,subprocess.SubprocessError):return ''
 
   def _query_remote_urls(rem_name:str) ->Tuple[Optional[List[str]],str]:
    urls:List[str] = []
    for extra_f in([], ['--push']):
     try:
-     ur=subprocess.run(['git','--no-replace-objects','-C',cwd,'remote','get-url'] +extra_f+ ['--all',rem_name],capture_output=True,text=True,env=git_env,timeout=2.0);u_list= [ln.strip()for ln in ur.stdout.splitlines()if ln.strip()]if ur.returncode==0 else[]
+     ur=subprocess.run(['git','--no-replace-objects','-C',cwd,'remote','get-url'] +extra_f+ ['--all',rem_name],capture_output=True,text=True,env=git_env,timeout=_rem_to(2.0));u_list= [ln.strip()for ln in ur.stdout.splitlines()if ln.strip()]if ur.returncode==0 else[]
+    except subprocess.TimeoutExpired:return(None,f"Timed out resolving URL for remote `{rem_name}` (5s PR gate budget); verify remote config or use `REVIEW_SKIP='<reason>'`.")
     except(OSError,subprocess.SubprocessError):u_list= []
     if not u_list:return(None,f"Cannot resolve URL for remote `{rem_name}`; configure remote URL or use `REVIEW_SKIP='<reason>'`.")
     if len(set(u_list)) >1:return(None,f'Remote `{rem_name}` configures multiple distinct push/fetch URLs; cannot unambiguously verify PR head.')
@@ -365,11 +371,6 @@ def handle(event):
   head_remotes:List[str]=[]
   for r_cand in[push_rem_override,track_remote if track_remote!='.' else '',base_remote]+gh_resolved_remotes:
    if r_cand and r_cand in remotes and r_cand not in head_remotes:head_remotes.append(r_cand)
-  rem_deadline=time.monotonic()+5.0
-  def _rem_to(cap:float=2.5)->float:
-   rem_s=rem_deadline-time.monotonic()
-   if rem_s<=0:raise subprocess.TimeoutExpired('git',0)
-   return min(cap,rem_s)
   published_matches:List[Tuple[str,str]] = []
   for rem_chk in head_remotes:
    r_urls,r_uerr=_query_remote_urls(rem_chk)

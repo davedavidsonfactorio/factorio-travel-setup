@@ -59,25 +59,21 @@ def project_bloat_info(path:str|Path,text:Optional[str]=None,max_sync_parse_byte
  return None
 def _parse_start_here_blocks(body_lines:List[str],base_lineno:int,)->Tuple[Optional[str],List[Tuple[str,str]],Optional[str]]:
  is_fenced,unclosed=annotate_fences(body_lines)
- if unclosed:
-  return None,[],"unclosed code fence inside '## Next session (start here)'"
+ if unclosed:return None,[],"unclosed code fence inside '## Next session (start here)'"
  style:Optional[str]=None;blocks:List[Tuple[str,List[str]]]=[];cur_date:Optional[str]=None;cur_lines:List[str]=[]
  for offset,(ln,fenced)in enumerate(zip(body_lines,is_fenced),1):
   lineno=base_lineno+offset;stripped=ln.rstrip("\r\n")
   if fenced:
-   if cur_date is None:
-    return None,[],f"line {lineno}: code fence appears before first dated block in '## Next session (start here)'"
+   if cur_date is None:return None,[],f"line {lineno}: code fence appears before first dated block in '## Next session (start here)'"
    cur_lines.append(ln);continue
   if not stripped.strip():
    if cur_date is not None:cur_lines.append(ln)
    continue
   m_sub=_SUBHEAD_BLOCK_RX.match(stripped);m_bul=_TOP_BULLET_DATED_RX.match(stripped)
   if m_sub:
-   if style=="bullet":
-    return None,[],f"line {lineno}: mixed '###' subheading with dated list items in '## Next session (start here)'"
+   if style=="bullet":return None,[],f"line {lineno}: mixed '###' subheading with dated list items in '## Next session (start here)'"
    dates=[d for d in _ISO_DATE_RX.findall(m_sub.group(1))if _is_valid_iso_date(d)]
-   if not dates:
-    return None,[],f"line {lineno}: undated '###' subheading in '## Next session (start here)': {stripped[:80]!r}"
+   if not dates:return None,[],f"line {lineno}: undated '###' subheading in '## Next session (start here)': {stripped[:80]!r}"
    style="subheading"
    if cur_date is not None:blocks.append((cur_date,cur_lines))
    cur_date=dates[0];cur_lines=[ln];continue
@@ -88,11 +84,9 @@ def _parse_start_here_blocks(body_lines:List[str],base_lineno:int,)->Tuple[Optio
    style="bullet"
    if cur_date is not None:blocks.append((cur_date,cur_lines))
    cur_date=d_str;cur_lines=[ln];continue
-  if cur_date is None:
-   return None,[],f"line {lineno}: undated leading content in '## Next session (start here)': {stripped[:80]!r}"
+  if cur_date is None:return None,[],f"line {lineno}: undated leading content in '## Next session (start here)': {stripped[:80]!r}"
   if style=="bullet":
-   if not(stripped.startswith(" ")or stripped.startswith("\t")):
-    return(None,[],f"line {lineno}: undated top-level item in '## Next session (start here)': {stripped[:80]!r}",)
+   if not(stripped.startswith(" ")or stripped.startswith("\t")):return(None,[],f"line {lineno}: undated top-level item in '## Next session (start here)': {stripped[:80]!r}",)
    cur_lines.append(ln)
   else:cur_lines.append(ln)
  if cur_date is not None:blocks.append((cur_date,cur_lines))
@@ -100,8 +94,7 @@ def _parse_start_here_blocks(body_lines:List[str],base_lineno:int,)->Tuple[Optio
  normalized:List[Tuple[str,str]]=[]
  for d_str,blines in blocks:raw_block="".join(blines).strip(NL)+NL;normalized.append((d_str,raw_block))
  for i in range(len(normalized)-1):
-  if normalized[i][0]<normalized[i+1][0]:
-   return(None,[],f"chronological ambiguity in '## Next session (start here)': older date {normalized[i][0]} " f"appears above newer date {normalized[i+1][0]}",)
+  if normalized[i][0]<normalized[i+1][0]:return(None,[],f"chronological ambiguity in '## Next session (start here)': older date {normalized[i][0]} " f"appears above newer date {normalized[i+1][0]}",)
  return style,normalized,None
 def _sha256_optional_file(path:Path)->Optional[str]:
  if not path.exists():return None
@@ -157,23 +150,20 @@ def _existing_history_block_digests(existing_hist_text:Optional[str])->Tuple[set
   if head.rstrip("\r\n").strip()=="## Archived Next-Session Blocks":
    if not any(ln.strip()for ln in body):continue
    _st,parsed_blocks,err=_parse_start_here_blocks(body,lineno)
-   if err:
-    return set(),f"existing '## Archived Next-Session Blocks' is structurally ambiguous ({err})"
+   if err:return set(),f"existing '## Archived Next-Session Blocks' is structurally ambiguous ({err})"
    for _d,btxt in parsed_blocks:digests.add(hashlib.sha256(btxt.strip().encode("utf-8")).hexdigest())
  return digests,None
 def _build_updated_history(topic_name:str,existing_hist_text:Optional[str],archived_blocks:List[Tuple[str,str]],source_style:Optional[str]=None,)->Tuple[Optional[str],Optional[str]]:
  header=f"# {topic_name} - History{NL}{NL}## Archived Next-Session Blocks{NL}";base_text=existing_hist_text if(existing_hist_text and existing_hist_text.strip())else header;h_pre,h_sections,h_unclosed=split_h2_sections(base_text)
  if h_unclosed:return None,"unclosed Markdown code fence in existing History.md"
  arch_indices=[i for i,(_lno,head,_body)in enumerate(h_sections)if head.rstrip("\r\n").strip()=="## Archived Next-Session Blocks"]
- if len(arch_indices)>1:
-  return None,"multiple '## Archived Next-Session Blocks' sections in History.md"
+ if len(arch_indices)>1:return None,"multiple '## Archived Next-Session Blocks' sections in History.md"
  existing_blocks:List[Tuple[str,str]]=[]
  if len(arch_indices)==1:
   ex_lno,_ex_head,ex_body=h_sections[arch_indices[0]]
   if any(ln.strip()for ln in ex_body):
    ex_style,parsed_ex,ex_err=_parse_start_here_blocks(ex_body,ex_lno)
-   if ex_err:
-    return None,f"existing '## Archived Next-Session Blocks' is structurally ambiguous ({ex_err})"
+   if ex_err:return None,f"existing '## Archived Next-Session Blocks' is structurally ambiguous ({ex_err})"
    if parsed_ex and source_style and ex_style and ex_style!=source_style:return None,f"incompatible block styles between project page ({source_style}) and History.md ({ex_style})"
    existing_blocks=parsed_ex
  seen_digests=set();merged_blocks:List[Tuple[str,str]]=[];added_any=False
@@ -196,17 +186,14 @@ def _build_updated_history(topic_name:str,existing_hist_text:Optional[str],archi
    if idx==target_i:rebuilt.append(NL+combined_body+NL)
    else:rebuilt.append("".join(body))
   cand_hist="".join(rebuilt).rstrip(NL)+NL
- else:
-  cand_hist=base_text.rstrip(NL)+NL+NL+"## Archived Next-Session Blocks"+NL+NL+combined_body
+ else:cand_hist=base_text.rstrip(NL)+NL+NL+"## Archived Next-Session Blocks"+NL+NL+combined_body
  _cp,c_secs,c_unc=split_h2_sections(cand_hist)
  if c_unc:return None,"unclosed Markdown code fence in proposed History.md"
  for c_lno,c_head,c_body in c_secs:
   if c_head.rstrip("\r\n").strip()=="## Archived Next-Session Blocks":
    _cst,reparsed_blocks,c_err=_parse_start_here_blocks(c_body,c_lno)
-   if c_err:
-    return None,f"combined '## Archived Next-Session Blocks' would be ambiguous ({c_err})"
-   if len(reparsed_blocks)!=len(merged_blocks)or[d for d,_b in reparsed_blocks]!=[d for d,_b in merged_blocks]:
-    return None,"combined '## Archived Next-Session Blocks' failed block-boundary round-trip check"
+   if c_err:return None,f"combined '## Archived Next-Session Blocks' would be ambiguous ({c_err})"
+   if len(reparsed_blocks)!=len(merged_blocks)or[d for d,_b in reparsed_blocks]!=[d for d,_b in merged_blocks]:return None,"combined '## Archived Next-Session Blocks' failed block-boundary round-trip check"
  return cand_hist,None
 def compact_project(vault_dir:str|Path,topic:str,dry_run:bool=False,keep:int=1,_before_write_hook:Optional[Callable[[],None]]=None,_after_history_write_hook:Optional[Callable[[],None]]=None,_mid_history_stage_hook:Optional[Callable[[],None]]=None,_mid_source_stage_hook:Optional[Callable[[],None]]=None,)->Tuple[int,str]:
  projects_dir=Path(os.path.expanduser(str(vault_dir)))/"Projects"
@@ -229,10 +216,8 @@ def compact_project(vault_dir:str|Path,topic:str,dry_run:bool=False,keep:int=1,_
   preamble,sections,unclosed=split_h2_sections(src_text)
   if unclosed:return 2,f"vault-compact: structural ambiguity in {topic_path.name}: unclosed Markdown code fence"
   sh_indices=[i for i,(_lno,head,_body)in enumerate(sections)if _START_HERE_H2_RX.match(head.rstrip("\r\n"))]
-  if not sh_indices:
-   return 0,f"vault-compact: {topic_path.name}: no '## Next session (start here)' section found (nothing to do)"
-  if len(sh_indices)>1:
-   line_list=", ".join(str(sections[i][0])for i in sh_indices);return(2,f"vault-compact: structural ambiguity in {topic_path.name}: found {len(sh_indices)} " f"'## Next session (start here)' sections (lines {line_list}); aborting without changes",)
+  if not sh_indices:return 0,f"vault-compact: {topic_path.name}: no '## Next session (start here)' section found (nothing to do)"
+  if len(sh_indices)>1:line_list=", ".join(str(sections[i][0])for i in sh_indices);return(2,f"vault-compact: structural ambiguity in {topic_path.name}: found {len(sh_indices)} " f"'## Next session (start here)' sections (lines {line_list}); aborting without changes",)
   sh_idx=sh_indices[0];sh_lineno,sh_head,sh_body=sections[sh_idx];_style,blocks,ambig_err=_parse_start_here_blocks(sh_body,sh_lineno)
   if ambig_err:return 2,f"vault-compact: ambiguity in {topic_path.name}: {ambig_err}; aborting without changes"
   if len(blocks)<=1:return 0,f"vault-compact: {topic_path.name} is already compact ({len(blocks)} dated block(s))"

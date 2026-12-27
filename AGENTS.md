@@ -33,11 +33,11 @@ Lean multi-agent rules for Factorio 2.1 Lua mods and Rust/Bevy/Wesl/Blender 3D g
 
 - Edit in a fresh worktree (`orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` or `wt create <repo> <task>`); update `orca worktree set --comment "..."`.
 - Plans live in `~/vault/Plans/` (`wb-archive-lab` archives `/tmp` labs safely).
-- Push straight to `main` once green. Remove merged worktrees via `wb-rm-worktree` (guards unique `dist/`/`release/` files before `orca worktree rm` / `wt rm`); run `wb-clean` for cache hygiene.
+- Push straight to `main` (or active working branch) once green. Remove merged worktrees via `wb-rm-worktree` (guards unique `dist/`/`release/` files before `orca worktree rm`/`wt rm`); run `wb-clean` for cache hygiene.
 
 ## Vault, memory & voice (`~/vault`)
 
 - Start topics with `vault-recall <topic>` and check health via `wb-status` (`--deep` for hashes/labs).
 - Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
-- Save project-scoped local memories via `wb-memory add` (`memory-stale` checks drift).
-- Before drafting external text, read `~/vault/Projects/Voice Profile.md`, show paste-ready fenced blocks (no `>`), never post without a yes, and log edits in `## Corrections log`.
+- Save local project memories via `wb-memory add` (`memory-stale` checks drift).
+- Before drafting external text, read `~/vault/Projects/Voice Profile.md`, show fenced blocks (no `>`), never post without a yes, and log edits in `## Corrections log`.

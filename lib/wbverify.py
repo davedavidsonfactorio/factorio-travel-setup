@@ -130,13 +130,13 @@ def _read_blobs_batched(repo:str,blob_oids:List[str],timeout:float=15.0,max_blob
   if proc is not None and proc.poll()is None:
    try:proc.kill();proc.wait(timeout=1.0)
    except(OSError,subprocess.SubprocessError):pass
-def _check_regular_blob_entry(entries:Dict[str,Tuple[str,str,str]],target_path:str,context_label:str,errors:List[str],)->Optional[str]:
+def _check_regular_blob_entry(entries:Dict[str,Tuple[str,str,str]],target_path:str,context_label:str,errors:List[str])->Optional[str]:
  entry=entries.get(target_path)
- if entry is None:errors.append(f"{context_label}: referenced asset '{target_path}' is missing from committed tree " "(gitignored/untracked or staged-only)");return None
+ if entry is None:errors.append(f"{context_label}: referenced asset '{target_path}' is missing from committed tree (gitignored/untracked or staged-only)");return None
  mode,obj_type,obj_oid=entry
- if mode=="120000":errors.append(f"{context_label}: referenced asset '{target_path}' is a symlink (mode 120000); " "regular committed blob (100644/100755) required");return None
- if mode=="160000" or obj_type=="commit":errors.append(f"{context_label}: referenced asset '{target_path}' is a gitlink/submodule (mode {mode}); " "regular committed blob (100644/100755) required");return None
- if mode not in("100644","100755")or obj_type!="blob":errors.append(f"{context_label}: referenced asset '{target_path}' has unsupported git mode/type ({mode} {obj_type}); " "regular committed blob required");return None
+ if mode=='120000':errors.append(f"{context_label}: referenced asset '{target_path}' is a symlink (mode 120000); regular committed blob (100644/100755) required");return None
+ if mode=='160000' or obj_type=='commit':errors.append(f"{context_label}: referenced asset '{target_path}' is a gitlink/submodule (mode {mode}); regular committed blob (100644/100755) required");return None
+ if mode not in('100644','100755')or obj_type!='blob':errors.append(f"{context_label}: referenced asset '{target_path}' has unsupported git mode/type ({mode} {obj_type}); regular committed blob required");return None
  return obj_oid
 def _sha256_file(path:str)->Optional[str]:
  h=hashlib.sha256()
@@ -1122,8 +1122,7 @@ def _uninstall_repo_pre_push_hook_locked(repo:str|Path,hooks_dir:Path,dry:bool=F
      restored_cfg=True
   try:removed=True if(dry and not shared_other_consumer)else(False if shared_other_consumer else uninstall_pre_push_hook_at(hooks_dir,dry=False,recorded_chained=eff_recorded_chained,))
   except BaseException:
-   if restored_cfg and not dry and cur_hp and git_base:
-    subprocess.run(git_base+["config",cfg_scope,"core.hooksPath",cur_hp],check=False,capture_output=True,text=True,env=clean_env,timeout=5,)
+   if restored_cfg and not dry and cur_hp and git_base:subprocess.run(git_base+["config",cfg_scope,"core.hooksPath",cur_hp],check=False,capture_output=True,text=True,env=clean_env,timeout=5,)
    raise
   if not dry:
    if verified_doc is not None and meta_file.is_file()and not meta_file.is_symlink():meta_file.unlink(missing_ok=True)
@@ -1201,14 +1200,11 @@ def _is_active_managed_pre_push(path:Path)->bool:
  except(OSError,ValueError):return False
 def _wrapper_script(pre_push_bin:str,chained_name:str="",external_hooks_dir:str="",chained_exec:Optional[bool]=None,chained_kind:Optional[str]=None,chained_target:str="",)->str:
  _reject_control_chars_in_hook_spec(pre_push_bin,"pre-push binary path");_reject_control_chars_in_hook_spec(chained_name,"chained backup name");_reject_control_chars_in_hook_spec(external_hooks_dir,"external hooks directory");rec=chained_name if chained_name else "none";lines=["#!/bin/sh",HOOK_MARKER,f"# wb-chained-backup: {rec}",]
- if rec!="none" and chained_exec is not None:
-  lines.append(f"# wb-chained-exec: {'1' if chained_exec else '0'}")
+ if rec!="none" and chained_exec is not None:lines.append(f"# wb-chained-exec: {'1' if chained_exec else '0'}")
  if rec!="none" and chained_kind in("file","symlink"):
   lines.append(f"# wb-chained-kind: {chained_kind}")
-  if chained_kind=="symlink" and chained_target:
-   hex_t=chained_target.encode("utf-8",errors="surrogateescape").hex();lines.append(f"# wb-chained-target-hex: {hex_t}")
- if external_hooks_dir:
-  lines.append(f"# wb-chained-external-dir: {external_hooks_dir}")
+  if chained_kind=="symlink" and chained_target:hex_t=chained_target.encode("utf-8",errors="surrogateescape").hex();lines.append(f"# wb-chained-target-hex: {hex_t}")
+ if external_hooks_dir:lines.append(f"# wb-chained-external-dir: {external_hooks_dir}")
  lines.append(f'exec {shlex.quote(pre_push_bin)} run --invoked-hook "$0" -- "$@"');lines.append("");out=NL.join(lines)
  if len(out.encode("utf-8",errors="surrogateescape"))>4096:raise ValueError("generated pre-push wrapper exceeds 4096-byte budget")
  return out
@@ -1242,7 +1238,7 @@ def _read_recorded_chained_exec(path:Path)->Optional[bool]:m=_parse_managed_pre_
 def _read_recorded_external_hooks_dir(path:Path)->Optional[str]:m=_parse_managed_pre_push_wrapper_meta(path);return m["external_dir"]if m is not None else None
 def _read_recorded_chained_backup(path:Path)->Tuple[bool,Optional[Path]]:m=_parse_managed_pre_push_wrapper_meta(path);return(bool(m["has_backup"]),m["backup_path"])if m is not None else(False,None)
 def _passthrough_script(hook_name:str)->str:
- return NL.join(["#!/bin/sh",PASSTHROUGH_MARKER,'common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git rev-parse --git-common-dir 2>/dev/null || true)','[ -n "$common" ] || exit 0',f'local_hook="$common/hooks/{hook_name}"','if [ -f "$local_hook" ] && [ -x "$local_hook" ] && [ "$local_hook" != "$0" ]; then','  exec "$local_hook" "$@"','fi','exit 0',"",])
+ return NL.join(['#!/bin/sh',PASSTHROUGH_MARKER,'common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || git rev-parse --git-common-dir 2>/dev/null || true)','[ -n "$common" ] || exit 0',f'local_hook="$common/hooks/{hook_name}"','if [ -f "$local_hook" ] && [ -x "$local_hook" ] && [ "$local_hook" != "$0" ]; then','  exec "$local_hook" "$@"','fi','exit 0',''])
 def _list_chained_backups(hooks_dir:Path)->List[Path]:
  numbered:List[Tuple[int,Path]]=[]
  if not os.path.isdir(hooks_dir):return[]
@@ -1655,10 +1651,8 @@ def _invoke_chained_hook_preserving_basename(ch:Path,hook_cli_args:List[str],std
   while etoks and etoks[0]in("-S","--split-string"):etoks=etoks[1:]
   if etoks:prog_base=os.path.basename(etoks[0]);prefix_argv=[interp,"-S",*etoks]if len(etoks)>1 else[interp,etoks[0]]
  if prog_base in("sh","dash","bash","zsh","ksh","ash"):return subprocess.run([*prefix_argv,"-c",sh_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
- if prog_base=="python" or prog_base.startswith("python3"):
-  py_boot='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(os.path.realpath(p)));_f=_s.argv[0];_c=compile(open(p,"rb").read(),_f,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_d.clear();_d.update({"__name__":"__main__","__file__":_f,"__package__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
- if prog_base=="perl":
-  pl_boot='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*prefix_argv,"-e",pl_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
+ if prog_base=="python" or prog_base.startswith("python3"):py_boot='def _wb():\n import os,sys as _s;p=os.environ.pop("WB_CHAINED_HOOK_PATH");_s.argv=_s.argv[1:];rpp=os.environ.get("PYTHONPATH","");epp=bool(rpp)and("" in rpp.split(os.pathsep));pp={f(x)for x in rpp.split(os.pathsep)if x for f in(os.path.abspath,os.path.realpath)}|({"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}if epp else set());cw={"",os.getcwd(),os.path.abspath(os.getcwd()),os.path.realpath(os.getcwd())}-pp;_s.path[:]=[x for x in _s.path if x not in cw];rp=os.path.realpath(p);getattr(_s.flags,"safe_path",0)or _s.path.insert(0,os.path.dirname(rp));_c=compile(open(rp,"rb").read(),rp,"exec");_d=_s.modules["__main__"].__dict__;_b=__builtins__;_ld=_d.get("__loader__");_d.clear();_d.update({"__name__":"__main__","__file__":rp,"__package__":None,"__spec__":None,"__loader__":_ld,"__cached__":None,"__builtins__":_b});return _c,_d\nexec(*_wb())';return subprocess.run([*prefix_argv,"-c",py_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
+ if prog_base=="perl":pl_boot='my $p=delete $ENV{WB_CHAINED_HOOK_PATH}; $0=shift @ARGV; my $r=do $p; die $@ if $@; die $! unless defined $r;';return subprocess.run([*prefix_argv,"-e",pl_boot,orig_pp]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=child_env).returncode
  return subprocess.run([str(ch)]+list(hook_cli_args),input=stdin_bytes,cwd=repo,env=env).returncode
 def run_pre_push_with_chaining(repo:str,hook_cli_args:List[str],stdin_bytes:bytes,invoked_hook:Optional[str]=None,env:Optional[Dict[str,str]]=None,)->Tuple[int,List[str]]:
  wb_rc,messages=evaluate_workbench_pre_push(repo,stdin_bytes,env=env)

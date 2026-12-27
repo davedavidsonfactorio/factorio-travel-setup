@@ -99,4 +99,4 @@ Re-run `./install.sh` after cloning the lab by hand.
 - `blender-gpu-check` — verify NVIDIA driver & Cycles OptiX/CUDA backend
 - `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wb-rm-worktree my-feature`
 - `memory-stale` — check stale/undated memories and `MEMORY.md` bloat
-- `hook-timings` — inspect hook p50/p95 latency
+- `hook-timings` — inspect hook p50/p95 latency (`pytest -q -k test_fast_` runs the `< 5s` inner-loop subsystem tests)
