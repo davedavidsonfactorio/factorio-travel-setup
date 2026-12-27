@@ -1245,7 +1245,9 @@ def clean_dev_caches(
                     try:
                         tx_doc = json.loads(tx_pending.read_text(encoding="utf-8"))
                         tx_ts = float(tx_doc.get("ts") or 0.0) if isinstance(tx_doc, dict) else 0.0
-                        if not isinstance(tx_doc, dict) or not str(tx_doc.get("tx_id") or "").strip() or (check_now - tx_ts > 300.0):
+                        if isinstance(tx_doc, dict) and tx_doc.get("rollback_incomplete") is True:
+                            stale_tx = False
+                        elif not isinstance(tx_doc, dict) or not str(tx_doc.get("tx_id") or "").strip() or (check_now - tx_ts > 300.0):
                             stale_tx = True
                     except (OSError, ValueError, TypeError):
                         stale_tx = True

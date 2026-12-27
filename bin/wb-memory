@@ -65,8 +65,7 @@ def cmd_add(args: argparse.Namespace) -> int:
  desc = (args.description or "").strip()
  if not desc:
   desc = f"Tags: {tags}" if tags else body.splitlines()[0][:120]
- today_s = datetime.date.today().isoformat(); prefix = args.type if args.type in wbmemory.TYPE_PREFIXES else "feedback"; proj_prefix = (project_id.split("-")[0] + "_") if project_id else "global_"; base_stem = f"{prefix}_{proj_prefix}{_slugify(title)}"; content = _build_memory_markdown(name=title, description=desc, mem_type=prefix, scope=scope, project_id=project_id, tags=tags, triggers=(args.triggers or "").strip(), verified_date=today_s, body=body,)
- sec_err = wbconf.scan_text_secrets("memory note", content)
+ today_s = datetime.date.today().isoformat(); prefix = args.type if args.type in wbmemory.TYPE_PREFIXES else "feedback"; proj_prefix = (project_id.split("-")[0] + "_") if project_id else "global_"; base_stem = f"{prefix}_{proj_prefix}{_slugify(title)}"; content = _build_memory_markdown(name=title, description=desc, mem_type=prefix, scope=scope, project_id=project_id, tags=tags, triggers=(args.triggers or "").strip(), verified_date=today_s, body=body,); sec_err = wbconf.scan_text_secrets("memory note", content)
  if sec_err:
   print(f"wb-memory add: {sec_err}", file=sys.stderr); return 3
  with wbmemory.hold_memory_lock(mem_dir):
@@ -89,7 +88,6 @@ def cmd_list(args: argparse.Namespace) -> int:
 def _claude_slug_for_path(p: Path | str) -> str:
  return re.sub(r"[^A-Za-z0-9]", "-", str(p))
 def _find_existing_paths_matching_claude_slug(slug: str) -> List[Path]:
- """Exact prefix-DFS returning all existing filesystem paths whose lossy Claude slug equals `slug`."""
  if not slug.startswith("-") or len(slug) < 2:
   return []
  found: List[Path] = []; n = len(slug)
@@ -115,10 +113,6 @@ def _find_existing_paths_matching_claude_slug(slug: str) -> List[Path]:
    return
  _walk(os.sep, 0); return found
 def _extract_claude_transcript_cwds(slug_dir: Path) -> Tuple[List[str], Optional[str]]:
- """Extract all independent original `"cwd"` / `"projectPath"` / `"originalPath"` paths from `slug_dir/*.jsonl` and `sessions-index.json`.
-
-    Returns `(cwds, incomplete_scan_error_or_None)`. Fails closed if any provenance file or symlink cannot be cleanly read.
-    """
  cwds: List[str] = []; seen = set()
  def _add_path(val: object) -> None:
   if isinstance(val, str) and val and val not in seen:
@@ -189,15 +183,11 @@ def _extract_claude_transcript_cwds(slug_dir: Path) -> Tuple[List[str], Optional
     return [], f"unreadable transcript {nm} in {slug_dir.name}: {type(exc).__name__}"
  return cwds, None
 def _is_repo_or_worktree_root(sub: Path) -> bool:
- """Require `sub` itself to carry a `.git` repo directory, validated `.git` worktree file, or bare-repo markers."""; dot_git = sub / ".git"
+ dot_git = sub / ".git"
  if os.path.lexists(dot_git):
   return bool(wbmemory.fast_git_common_dir(sub))
  return ((sub / "HEAD").is_file() and not (sub / "HEAD").is_symlink() and (sub / "objects").is_dir() and not (sub / "objects").is_symlink() and (sub / "refs").is_dir() and not (sub / "refs").is_symlink())
 def _discover_allowed_code_dir_slugs(code_dir: Path) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, List[str]]]:
- """Map legacy Claude project slugs strictly for recognized Git repositories/worktrees under `code_dir`.
-
-    Returns `(unambiguous_map, ambiguous_collisions)` so `foo-bar` vs `foo_bar` slug collisions never cross projects.
-    """
  candidates: Dict[str, List[Tuple[str, str]]] = {}
  if not code_dir.is_dir() or code_dir.is_symlink():
   return {}, {}
@@ -358,10 +348,7 @@ def cmd_import(args: argparse.Namespace) -> int:
    wbmemory.sync_memory_index_unlocked(str(mem_dir)); print(f"Imported {imported_n} memory file(s) into {mem_dir} (originals left untouched).")
  return 0
 def main(argv: List[str]) -> int:
- ap = argparse.ArgumentParser(description="Manage private project-scoped workbench memories."); sub = ap.add_subparsers(dest="cmd", required=True); p_add = sub.add_parser("add", help="Add a project-scoped (or --global) memory"); p_add.add_argument("title", help="Short memory title"); p_add.add_argument("--tags", default="", help="Comma-separated search tags"); p_add.add_argument("--body", default=None, help="Memory body (or pipe via stdin)")
- p_add.add_argument("--description", default="", help="One-line summary"); p_add.add_argument("--type", default="feedback", choices=wbmemory.TYPE_PREFIXES); p_add.add_argument("--triggers", default="", help="Optional shell command trigger regex"); p_add.add_argument("--cwd", default=None, help="Project directory (defaults to current working directory)"); p_add.add_argument("--global", dest="is_global", action="store_true", help="Opt-in global memory across recognized repos")
- p_add.set_defaults(fn=cmd_add); p_ls = sub.add_parser("list", help="List memories matching current project (+ global)"); p_ls.add_argument("--cwd", default=None); p_ls.add_argument("--all", action="store_true", help="List all memories across all projects"); p_ls.set_defaults(fn=cmd_list); p_imp = sub.add_parser("import", help="Preview or import legacy ~/.claude memories for code_dir projects"); grp = p_imp.add_mutually_exclusive_group(); grp.add_argument("--preview", action="store_true", help="Dry-run preview (default)"); grp.add_argument("--apply", action="store_true", help="Write imported memories to canonical store"); p_imp.add_argument("--claude-dir", default=None, help="Override ~/.claude/projects path"); p_imp.add_argument("--code-dir", default=None, help="Override code_dir filter")
- p_imp.add_argument("--include-legacy-root-global", action="store_true", help="Opt-in import of root code_dir legacy memory folder as global scope",); p_imp.add_argument("--map", dest="slug_maps", action="append", default=[], help="Explicitly map an ambiguous legacy Claude slug to a repository (<slug>=<repo-dir>)",); p_imp.set_defaults(fn=cmd_import); norm_argv: List[str] = []; idx_a = 0
+ ap = argparse.ArgumentParser(description="Manage private project-scoped workbench memories."); sub = ap.add_subparsers(dest="cmd", required=True); p_add = sub.add_parser("add", help="Add a project-scoped (or --global) memory"); p_add.add_argument("title", help="Short memory title"); p_add.add_argument("--tags", default="", help="Comma-separated search tags"); p_add.add_argument("--body", default=None, help="Memory body (or pipe via stdin)"); p_add.add_argument("--description", default="", help="One-line summary"); p_add.add_argument("--type", default="feedback", choices=wbmemory.TYPE_PREFIXES); p_add.add_argument("--triggers", default="", help="Optional shell command trigger regex"); p_add.add_argument("--cwd", default=None, help="Project directory (defaults to current working directory)"); p_add.add_argument("--global", dest="is_global", action="store_true", help="Opt-in global memory across recognized repos"); p_add.set_defaults(fn=cmd_add); p_ls = sub.add_parser("list", help="List memories matching current project (+ global)"); p_ls.add_argument("--cwd", default=None); p_ls.add_argument("--all", action="store_true", help="List all memories across all projects"); p_ls.set_defaults(fn=cmd_list); p_imp = sub.add_parser("import", help="Preview or import legacy ~/.claude memories for code_dir projects"); grp = p_imp.add_mutually_exclusive_group(); grp.add_argument("--preview", action="store_true", help="Dry-run preview (default)"); grp.add_argument("--apply", action="store_true", help="Write imported memories to canonical store"); p_imp.add_argument("--claude-dir", default=None, help="Override ~/.claude/projects path"); p_imp.add_argument("--code-dir", default=None, help="Override code_dir filter"); p_imp.add_argument("--include-legacy-root-global", action="store_true", help="Opt-in import of root code_dir legacy memory folder as global scope",); p_imp.add_argument("--map", dest="slug_maps", action="append", default=[], help="Explicitly map an ambiguous legacy Claude slug to a repository (<slug>=<repo-dir>)",); p_imp.set_defaults(fn=cmd_import); norm_argv: List[str] = []; idx_a = 0
  while idx_a < len(argv):
   if argv[idx_a] == "--map" and idx_a + 1 < len(argv) and "=" in argv[idx_a + 1]:
    norm_argv.append(f"--map={argv[idx_a + 1]}"); idx_a += 2; continue

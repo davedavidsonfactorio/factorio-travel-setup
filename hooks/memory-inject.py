@@ -74,10 +74,17 @@ def decide(event, cfg, state, now):
     if not raw.strip():
         return None
 
-    eff_cwd = event.get("cwd") or os.getcwd()
-    active_proj = wbmemory.canonical_project_id(eff_cwd)
+    raw_cwd = event.get("cwd")
+    has_cwd_field = bool(event["cwd_present"]) if "cwd_present" in event else ("cwd" in event)
+    eff_cwd = raw_cwd.strip() if (isinstance(raw_cwd, str) and os.path.isabs(raw_cwd.strip())) else ""
+    active_proj = wbmemory.canonical_project_id(eff_cwd) if eff_cwd else ""
+    allow_untagged = (os.environ.get("WB_ALLOW_UNTAGGED_MEMORIES") == "1") or bool(cfg.get("allow_untagged_legacy_memories"))
+    untagged_fallback_only = False
     if not active_proj:
-        return None
+        if allow_untagged and not has_cwd_field:
+            untagged_fallback_only = True
+        else:
+            return None
 
     mem_dir = wbconf.memory_dir(cfg)
     try:
@@ -93,8 +100,6 @@ def decide(event, cfg, state, now):
     except (OSError, ValueError):
         return None
 
-    allow_untagged = (os.environ.get("WB_ALLOW_UNTAGGED_MEMORIES") == "1") or bool(cfg.get("allow_untagged_legacy_memories"))
-
     session = _session(event)
     with _locked(state, session):
         started = time.monotonic()
@@ -102,7 +107,10 @@ def decide(event, cfg, state, now):
         already = _read_state(path)
         cache_path = os.path.join(state, "fts-cache.sqlite")
         all_memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
-        memories = wbmemory.filter_for_project(all_memories, active_proj, allow_untagged_legacy=allow_untagged)
+        if untagged_fallback_only:
+            memories = [m for m in all_memories if not m.project and (not m.scope or m.scope == "global")]
+        else:
+            memories = wbmemory.filter_for_project(all_memories, active_proj, allow_untagged_legacy=allow_untagged)
         try:
             if not memories:
                 return None

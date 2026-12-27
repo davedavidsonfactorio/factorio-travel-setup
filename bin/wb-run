@@ -12,10 +12,7 @@ Usage:
   wb-run bevy-lavapipe [--timeout SEC] [--] <cmd...>
   wb-run bevy-vulkan [--timeout SEC] [--] <cmd...>
 """
-from __future__ import annotations; from collections import deque; import glob; import json; import math; import os; import platform; import re; import shutil; import signal; import stat; import subprocess; import sys; import tempfile; import time; from typing import Dict, Iterable, List, Optional, Tuple; NL = chr(10); MAX_PRINT_LINES = 140; _OWNED_LOG_NAME_RX = re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$")
-ANSI_RX = re.compile(r"\x1b\[[0-9;]*[A-Za-z]"); CONFLICTING_GPU_ENV_KEYS = ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "WGPU_ADAPTER_NAME", "WGPU_BACKEND", "WGPU_POWER_PREFERENCE",); SOFTWARE_TOKENS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader", "warppipe"); LAVAPIPE_TOKENS = ("llvmpipe", "lavapipe"); _ENUMERATION_PREFIX_RX = re.compile(r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core)\b", re.IGNORECASE,)
-_POSITIVE_SELECTION_PREFIX_RX = re.compile(r"(?:\bbevy_render::renderer\b|\bselected[_ ]adapter\b|\busing[_ ]adapter\b)", re.IGNORECASE,); _ADAPTER_INFO_RX = re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}"); _SELECTED_KV_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$", re.IGNORECASE); _SELECTED_KV_HEAD_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*", re.IGNORECASE); _CARGO_GREEN_NOISE_RX = re.compile(r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|" r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|" r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)")
-_DIAG_START_RX = re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)"); _DIAG_CONT_RX = re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)"); _TEST_SUMMARY_RX = re.compile(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"); _BEVY_KEEP_RX = re.compile(r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)", re.IGNORECASE,)
+from __future__ import annotations; from collections import deque; import glob; import json; import math; import os; import platform; import re; import shutil; import signal; import stat; import subprocess; import sys; import tempfile; import time; from typing import Dict, Iterable, List, Optional, Tuple; NL = chr(10); MAX_PRINT_LINES = 140; _OWNED_LOG_NAME_RX = re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$"); ANSI_RX = re.compile(r"\x1b\[[0-9;]*[A-Za-z]"); CONFLICTING_GPU_ENV_KEYS = ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "LIBGL_ALWAYS_SOFTWARE", "MESA_LOADER_DRIVER_OVERRIDE", "WGPU_ADAPTER_NAME", "WGPU_BACKEND", "WGPU_POWER_PREFERENCE",); SOFTWARE_TOKENS = ("llvmpipe", "lavapipe", "softpipe", "swiftshader", "warppipe"); LAVAPIPE_TOKENS = ("llvmpipe", "lavapipe"); _ENUMERATION_PREFIX_RX = re.compile(r"\b(?:enumerat\w*|candidate|available|skipping|rejected|probing|wgpu_hal|wgpu_core)\b", re.IGNORECASE,); _POSITIVE_SELECTION_PREFIX_RX = re.compile(r"(?:\bbevy_render::renderer\b|\bselected[_ ]adapter\b|\busing[_ ]adapter\b)", re.IGNORECASE,); _ADAPTER_INFO_RX = re.compile(r"AdapterInfo\s*\{\s*([^}]+)\}"); _SELECTED_KV_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*(.+)$", re.IGNORECASE); _SELECTED_KV_HEAD_RX = re.compile(r"\bselected[_ ]adapter\s*[:=]\s*", re.IGNORECASE); _CARGO_GREEN_NOISE_RX = re.compile(r"^\s*(?:Compiling|Checking|Downloading|Downloaded|Fresh|Locking|Updating|Blocking waiting for file lock|" r"Finished\s+`\S+`\s+profile|Running\s+(?:unittests|`[^`]+`|\S+\.rs)|Doc-tests\s+\S+|" r"running\s+\d+\s+tests?\s*$|test\s+\S+\s+\.\.\.\s+(?:ok|ignored)\s*$)"); _DIAG_START_RX = re.compile(r"^\s*(?:error(?:\[[A-Z0-9]+\])?:|warning(?:\[[A-Z0-9_-]+\])?:)"); _DIAG_CONT_RX = re.compile(r"^\s*(?:-->|\d*\s*\||=|\.\.\.)"); _TEST_SUMMARY_RX = re.compile(r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"); _BEVY_KEEP_RX = re.compile(r"(PASS|FAIL|ERROR|WARN|panic|thread\s+'|SMOKE_READY|FRAME_|FPS|UPS|ms\b|Benchmark|Traceback|AdapterInfo|selected_adapter)", re.IGNORECASE,)
 def _effective_nproc() -> int:
  if hasattr(os, "sched_getaffinity"):
   try:
@@ -53,7 +50,6 @@ def log_dir() -> str:
    return cand
  return tempfile.mkdtemp(prefix=f"wb-logs-{uid}-")
 def prune_logs(d: str, max_age_s: int = 86400, keep_recent: int = 40) -> None:
- """Prune only `wb-run`-generated `.log` files (`<subcmd>-YYYYMMDD-HHMMSS-*.log`), leaving unrelated user logs untouched."""
  try:
   entries = []
   for name in os.listdir(d):
@@ -148,7 +144,7 @@ def _pgid_has_live_members(pgid: int) -> bool:
  except OSError:
   return True
 def _terminate_process_group(pgid: int, proc: subprocess.Popen, grace_s: float = 1.5) -> None:
- """Send SIGTERM to process group `pgid` and escalate to SIGKILL if ANY group member (even after launcher exit) survives."""; _kill_group(proc, signal.SIGTERM); deadline = time.monotonic() + max(0.1, grace_s)
+ _kill_group(proc, signal.SIGTERM); deadline = time.monotonic() + max(0.1, grace_s)
  while time.monotonic() < deadline:
   if proc.poll() is None:
    try:
@@ -169,7 +165,7 @@ def _terminate_process_group(pgid: int, proc: subprocess.Popen, grace_s: float =
   except subprocess.TimeoutExpired:
    pass
 def run_process_group_to_log(cmd: List[str], env: dict, timeout_s: float, log_path: str, log_fd: Optional[int] = None,) -> Tuple[int, bool]:
- """Stream subprocess stdout+stderr directly into `log_fd` (or `log_path`) without reopening by pathname or buffering in RAM."""; proc: Optional[subprocess.Popen] = None; pgid = 0; sig_count = [0]; received_sig = [0]
+ proc: Optional[subprocess.Popen] = None; pgid = 0; sig_count = [0]; received_sig = [0]
  def _forward(signum, _frame):
   sig_count[0] += 1; received_sig[0] = signum
   if proc is None:
@@ -221,7 +217,7 @@ def run_process_group_to_log(cmd: List[str], env: dict, timeout_s: float, log_pa
     pass
   signal.signal(signal.SIGINT, prev_int if prev_int is not None else signal.SIG_DFL); signal.signal(signal.SIGTERM, prev_term if prev_term is not None else signal.SIG_DFL)
 def _iter_log_lines(log_source: str | int, max_line_chars: int = 8192) -> Iterable[str]:
- """Stream log lines from open `log_fd` or `log_path` with bounded per-line allocation (`max_line_chars`)."""; read_step = 32768
+ read_step = 32768
  if isinstance(log_source, int):
   os.lseek(log_source, 0, os.SEEK_SET); stream = os.fdopen(os.dup(log_source), encoding="utf-8", errors="replace")
  else:
@@ -251,7 +247,7 @@ def _iter_log_lines(log_source: str | int, max_line_chars: int = 8192) -> Iterab
    kept = kept.rstrip("\r\n"); yield (kept + " ...[truncated]") if was_truncated else kept
 _ADAPTER_BOUNDARY_HEAD_RX = re.compile(r"(?:AdapterInfo|\bselected[_ ]adapter\b|\busing[_ ]adapter\b|\badapter_selected\b)", re.IGNORECASE,)
 def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536) -> Iterable[str]:
- """Stream 100% of every log line in bounded O(1) memory for adapter verification (never splitting declarations or oversized JSON)."""; read_step = 32768; max_json_chars = 262144; eff_window = max(16384, int(window_chars))
+ read_step = 32768; max_json_chars = 262144; eff_window = max(16384, int(window_chars))
  if isinstance(log_source, int):
   os.lseek(log_source, 0, os.SEEK_SET); stream = os.fdopen(os.dup(log_source), encoding="utf-8", errors="replace")
  else:
@@ -323,7 +319,7 @@ def _iter_log_lines_for_adapter(log_source: str | int, window_chars: int = 65536
       line_has_positive_sel = True
     yield emit_seg; rem_tail = buf[cut:]; buf = ("bevy_render::renderer: " + rem_tail) if line_has_positive_sel else rem_tail
 def filter_cargo_lines(lines: Iterable[str]) -> Tuple[List[str], Dict[str, int], List[str], int]:
- """Stream-filter Cargo lines with separate bounded collections for ordinary warnings vs critical errors/panics."""; ordinary_lines: List[str] = []; critical_lines: deque = deque(maxlen=MAX_PRINT_LINES); kept_total = 0; tail = deque(maxlen=40); totals = {"suites": 0, "passed": 0, "failed": 0, "ignored": 0}; in_diag = False; in_error_diag = False; in_failures = False
+ ordinary_lines: List[str] = []; critical_lines: deque = deque(maxlen=MAX_PRINT_LINES); kept_total = 0; tail = deque(maxlen=40); totals = {"suites": 0, "passed": 0, "failed": 0, "ignored": 0}; in_diag = False; in_error_diag = False; in_failures = False
  def _keep(ln: str, critical: bool = False) -> None:
   nonlocal kept_total; kept_total += 1
   if critical:
@@ -365,7 +361,7 @@ def _parse_adapter_struct_fields(body: str) -> Dict[str, str]:
 def _adapter_identity_key(rec: Dict[str, str]) -> Tuple[str, str, str, str, str]:
  return (rec.get("name", "").strip().lower(), rec.get("device_type", "").strip().lower(), rec.get("backend", "").strip().lower(), rec.get("driver", "").strip().lower(), rec.get("driver_info", "").strip().lower(),)
 def extract_selected_adapter_records_from_lines(lines: Iterable[str]) -> List[Dict[str, str]]:
- """Parse structured single-record selected-adapter lines with O(1) retention (first record + first distinct conflict)."""; records: List[Dict[str, str]] = []; seen_keys = set()
+ records: List[Dict[str, str]] = []; seen_keys = set()
  def _remember(rec: Dict[str, str]) -> bool:
   key = _adapter_identity_key(rec)
   if key not in seen_keys:

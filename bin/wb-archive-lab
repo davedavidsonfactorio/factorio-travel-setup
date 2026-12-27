@@ -37,18 +37,28 @@ def _open_dir_nofollow(name: str, parent_fd: Optional[int] = None) -> int:
  except BaseException:
   os.close(fd); raise
 def _open_rel_regular_from_root_fd(root_fd: int, rel_path: str, expected_id: Tuple[int, int],) -> int:
- parts = rel_path.split("/"); cur_fd = root_fd; opened_dirs: List[int] = []
+ parts = rel_path.split("/"); cur_fd = root_fd; opened_dirs: List[int] = []; root_dev = os.fstat(root_fd).st_dev; root_mnt, _ = _linux_statx_mnt_info(root_fd, "")
+ if platform.system() == "Linux" and root_mnt is None:
+  raise OSError("cannot verify source mount identity via statx")
  try:
   for seg in parts[:-1]:
-   nxt = _open_dir_nofollow(seg, parent_fd=cur_fd); opened_dirs.append(nxt); cur_fd = nxt
+   if _is_dirfd_mount_crossing(cur_fd, seg, root_dev, root_mnt):
+    raise OSError(f"refused nested mountpoint while opening {rel_path}")
+   nxt = _open_dir_nofollow(seg, parent_fd=cur_fd); opened_dirs.append(nxt); cur_fd = nxt; n_mnt, n_root = _linux_statx_mnt_info(cur_fd, "")
+   if n_root or os.fstat(cur_fd).st_dev != root_dev or (platform.system() == "Linux" and (n_mnt is None or n_mnt != root_mnt)):
+    raise OSError(f"refused nested mountpoint while opening {rel_path}")
+  if _is_dirfd_mount_crossing(cur_fd, parts[-1], root_dev, root_mnt):
+   raise OSError(f"refused mounted file while opening {rel_path}")
   flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
   if hasattr(os, "O_NOFOLLOW"):
    flags |= os.O_NOFOLLOW
   ffd = os.open(parts[-1], flags, dir_fd=cur_fd)
   try:
-   st = os.fstat(ffd)
+   st = os.fstat(ffd); f_mnt, f_root = _linux_statx_mnt_info(ffd, "")
    if not stat.S_ISREG(st.st_mode):
     raise OSError(f"not a regular file: {rel_path}")
+   if f_root or st.st_dev != root_dev or (platform.system() == "Linux" and (f_mnt is None or f_mnt != root_mnt)):
+    raise OSError(f"refused mounted source file: {rel_path}")
    if (st.st_dev, st.st_ino) != expected_id:
     raise OSError(f"source file inode changed concurrently during archiving: {rel_path}")
    return ffd
@@ -314,8 +324,7 @@ class _SecretRefusedError(Exception):
 class _ConcurrentMutationError(Exception):
  pass
 def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None, _before_publish_hook: Optional[Callable[[], None]] = None, _during_final_recheck_hook: Optional[Callable[[], None]] = None, _before_cleanup_hook: Optional[Callable[[], None]] = None,) -> int:
- ap = argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/."); ap.add_argument("src", help="Source lab directory"); ap.add_argument("dest", help="Destination archive directory (inside VAULT_DIR/Plans unless --allow-dest)"); ap.add_argument("--dry-run", action="store_true", help="Validate, scrub secrets, and preview without writing"); ap.add_argument("--overwrite", action="store_true", help="Allow replacing an existing non-empty destination"); ap.add_argument("--allow-dest", action="store_true", help="Allow destination outside VAULT_DIR/Plans"); args = ap.parse_args(argv); cfg = wbconf.load(); vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or cfg["vault_dir"]); plans_real = os.path.realpath(os.path.join(vault_dir, "Plans"))
- src_raw = Path(os.path.expanduser(args.src))
+ ap = argparse.ArgumentParser(description="Safely archive a /tmp research/art lab into ~/vault/Plans/."); ap.add_argument("src", help="Source lab directory"); ap.add_argument("dest", help="Destination archive directory (inside VAULT_DIR/Plans unless --allow-dest)"); ap.add_argument("--dry-run", action="store_true", help="Validate, scrub secrets, and preview without writing"); ap.add_argument("--overwrite", action="store_true", help="Allow replacing an existing non-empty destination"); ap.add_argument("--allow-dest", action="store_true", help="Allow destination outside VAULT_DIR/Plans"); args = ap.parse_args(argv); cfg = wbconf.load(); vault_dir = os.path.expanduser(os.environ.get("VAULT_DIR") or cfg["vault_dir"]); plans_real = os.path.realpath(os.path.join(vault_dir, "Plans")); src_raw = Path(os.path.expanduser(args.src))
  if src_raw.is_symlink() or _has_symlink_ancestor(src_raw):
   print(f"wb-archive-lab: refused symlinked source path: {args.src}", file=sys.stderr); return 2
  if not src_raw.is_dir():
@@ -361,7 +370,9 @@ def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None,
  except OSError as exc:
   print(f"wb-archive-lab: cannot open source directory {src_real}: {exc}", file=sys.stderr); return 2
  def _collect_eligible_source_tree(start_fd: int) -> Tuple[Optional[str], List[Tuple[str, Tuple[int, int], int, int, int]], int]:
-  acc: List[Tuple[str, Tuple[int, int], int, int, int]] = []; excl = 0
+  acc: List[Tuple[str, Tuple[int, int], int, int, int]] = []; excl = 0; src_dev = os.fstat(start_fd).st_dev; src_mnt, _ = _linux_statx_mnt_info(start_fd, "")
+  if platform.system() == "Linux" and src_mnt is None:
+   return "cannot verify source mount identity via statx", [], 0
   def _inspect_fd_tree(dir_fd: int, rel_prefix: str) -> Optional[str]:
    nonlocal excl
    try:
@@ -382,6 +393,8 @@ def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None,
       excl += 1; continue
      if name.startswith("."):
       return f"refused hidden dot-directory: {rel_entry}"
+     if _is_dirfd_mount_crossing(dir_fd, name, src_dev, src_mnt):
+      return f"refused nested mountpoint in source directory: {rel_entry}"
      subdirs.append((name, rel_entry))
     elif stat.S_ISREG(est.st_mode):
      if name.lower().endswith(EXCLUDED_SUFFIXES):
@@ -390,6 +403,8 @@ def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None,
       return f"refused hidden dotfile: {rel_entry}"
      if rel_entry == "ARCHIVE_MANIFEST.json":
       continue
+     if _is_dirfd_mount_crossing(dir_fd, name, src_dev, src_mnt):
+      return f"refused mounted file in source directory: {rel_entry}"
      if wbverify.normalize_manifest_relpath(rel_entry) != rel_entry:
       return f"refused non-portable or unsafe manifest path: {rel_entry!r}"
      acc.append((rel_entry, (est.st_dev, est.st_ino), est.st_size, est.st_mtime_ns, est.st_ctime_ns))
@@ -401,6 +416,9 @@ def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None,
     except OSError as exc:
      return f"cannot open directory {rel_d}: {exc}"
     try:
+     c_mnt_s, c_root_s = _linux_statx_mnt_info(child_fd, "")
+     if c_root_s or os.fstat(child_fd).st_dev != src_dev or (platform.system() == "Linux" and (c_mnt_s is None or c_mnt_s != src_mnt)):
+      return f"refused nested mountpoint in source directory: {rel_d}"
      err_sub = _inspect_fd_tree(child_fd, rel_d)
      if err_sub:
       return err_sub
@@ -505,8 +523,7 @@ def main(argv: List[str], _after_scan_hook: Optional[Callable[[], None]] = None,
     if (staged_sha, written) != first_pass_meta.get(rel_f):
      raise _ConcurrentMutationError(f"source file modified concurrently between scan and staging: {rel_f}")
     manifest_files.append(rel_f); manifest_assets.append({"path": rel_f, "sha256": staged_sha, "bytes": written})
-   total_bytes = sum(a["bytes"] for a in manifest_assets); manifest_doc = {"schema_version": 1, "source_basename": os.path.basename(src_real), "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "total_files": len(manifest_files), "total_bytes": total_bytes, "excluded_items": excluded_count, "files": manifest_files, "assets": manifest_assets,}; manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
-   manifest_sha = hashlib.sha256(manifest_bytes).hexdigest(); mtmp_nm = f".ARCHIVE_MANIFEST.{os.getpid()}.{time.monotonic_ns()}.tmp"; mfd = os.open(mtmp_nm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=stage_dir_fd); mpub = False
+   total_bytes = sum(a["bytes"] for a in manifest_assets); manifest_doc = {"schema_version": 1, "source_basename": os.path.basename(src_real), "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "total_files": len(manifest_files), "total_bytes": total_bytes, "excluded_items": excluded_count, "files": manifest_files, "assets": manifest_assets,}; manifest_bytes = (json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"); manifest_sha = hashlib.sha256(manifest_bytes).hexdigest(); mtmp_nm = f".ARCHIVE_MANIFEST.{os.getpid()}.{time.monotonic_ns()}.tmp"; mfd = os.open(mtmp_nm, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=stage_dir_fd); mpub = False
    try:
     try:
      wbconf.write_all_bytes(mfd, manifest_bytes); os.fsync(mfd)

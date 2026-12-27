@@ -37,8 +37,7 @@ def _checkout_identity_snapshot(wt_path: Path) -> Optional[Tuple[int, int, str, 
   first = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
   if not first.startswith("gitdir:"):
    return None
-  raw_gd = first[len("gitdir:"):].strip(); gitdir = os.path.realpath(raw_gd if os.path.isabs(raw_gd) else os.path.join(str(wt_path), raw_gd)); head_f = os.path.join(gitdir, "HEAD"); head_raw = open(head_f, encoding="utf-8", errors="replace").readline().strip() if os.path.isfile(head_f) else ""; hr = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], capture_output=True, text=True, timeout=5,)
-  head_oid = hr.stdout.strip() if hr.returncode == 0 else ""; return (st.st_dev, st.st_ino, gitdir, head_raw, head_oid)
+  raw_gd = first[len("gitdir:"):].strip(); gitdir = os.path.realpath(raw_gd if os.path.isabs(raw_gd) else os.path.join(str(wt_path), raw_gd)); head_f = os.path.join(gitdir, "HEAD"); head_raw = open(head_f, encoding="utf-8", errors="replace").readline().strip() if os.path.isfile(head_f) else ""; hr = subprocess.run(["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], capture_output=True, text=True, timeout=5,); head_oid = hr.stdout.strip() if hr.returncode == 0 else ""; return (st.st_dev, st.st_ino, gitdir, head_raw, head_oid)
  except (OSError, subprocess.SubprocessError, IndexError):
   return None
 def _resolve_target(selector: str) -> Tuple[Optional[Path], str, str, Optional[str]]:
@@ -95,8 +94,7 @@ def _resolve_target(selector: str) -> Tuple[Optional[Path], str, str, Optional[s
    return p, "git", str(p), None
  return None, "", "", f"worktree not found for selector {selector!r}"
 def main(argv: List[str]) -> int:
- ap = argparse.ArgumentParser(description="Safely remove an Orca or wt worktree after verifying dist/ & release/ artifacts."); ap.add_argument("target", nargs="?", default=None, help="Worktree selector (id:..., path:..., task name, or path)"); ap.add_argument("--worktree", dest="worktree_opt", default=None, help="Orca-compatible --worktree selector"); ap.add_argument("--preserve-dist", default=None, help="Destination directory to copy unique dist/ & release/ files before removal")
- ap.add_argument("-d", "--delete-branch", action="store_true", help="Also delete the worktree's branch"); ap.add_argument("--force", action="store_true", help="Pass --force to underlying worktree rm (never bypasses dist/ guard)"); ap.add_argument("--dry-run", action="store_true", help="Inspect dist/ & preview removal without deleting anything"); args = ap.parse_args(argv); selector = args.worktree_opt or args.target
+ ap = argparse.ArgumentParser(description="Safely remove an Orca or wt worktree after verifying dist/ & release/ artifacts."); ap.add_argument("target", nargs="?", default=None, help="Worktree selector (id:..., path:..., task name, or path)"); ap.add_argument("--worktree", dest="worktree_opt", default=None, help="Orca-compatible --worktree selector"); ap.add_argument("--preserve-dist", default=None, help="Destination directory to copy unique dist/ & release/ files before removal"); ap.add_argument("-d", "--delete-branch", action="store_true", help="Also delete the worktree's branch"); ap.add_argument("--force", action="store_true", help="Pass --force to underlying worktree rm (never bypasses dist/ guard)"); ap.add_argument("--dry-run", action="store_true", help="Inspect dist/ & preview removal without deleting anything"); args = ap.parse_args(argv); selector = args.worktree_opt or args.target
  if not selector:
   ap.error("provide a worktree selector (positional or --worktree)")
  wt_path, backend, backend_sel, err = _resolve_target(selector)

@@ -7,8 +7,7 @@ try:
  import fcntl
 except ImportError:
  fcntl = None
-import wbconf; import wbclean; NL = chr(10); BLOAT_MAX_BYTES = 25 * 1024; BLOAT_MAX_START_HERE_LINES = 45; _OPEN_FENCE_RX = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$"); _H2_RX = re.compile(r"^## (?!#)(.+)$"); _START_HERE_H2_RX = re.compile(r"^##\s+Next session \(start here\)(?:\s|\(|$)", re.IGNORECASE); _SUBHEAD_BLOCK_RX = re.compile(r"^### (?!#)(.*)$"); _TOP_BULLET_DATED_RX = re.compile(r"^-\s+(?:\*\*|__|`)*\s*(20\d\d-\d\d-\d\d)\b")
-_ISO_DATE_RX = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
+import wbconf; import wbclean; NL = chr(10); BLOAT_MAX_BYTES = 25 * 1024; BLOAT_MAX_START_HERE_LINES = 45; _OPEN_FENCE_RX = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$"); _H2_RX = re.compile(r"^## (?!#)(.+)$"); _START_HERE_H2_RX = re.compile(r"^##\s+Next session \(start here\)(?:\s|\(|$)", re.IGNORECASE); _SUBHEAD_BLOCK_RX = re.compile(r"^### (?!#)(.*)$"); _TOP_BULLET_DATED_RX = re.compile(r"^-\s+(?:\*\*|__|`)*\s*(20\d\d-\d\d-\d\d)\b"); _ISO_DATE_RX = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
 def _is_valid_iso_date(s: str) -> bool:
  try:
   datetime.date.fromisoformat(s); return True

@@ -850,9 +850,9 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}; aborting before global core.hooksPath activation")
             if os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks"):
                 was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
-                wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
                 if not args.dry_run:
                     preserved_list.append([str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)])
+                wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
 
     git_hooks_state = wbverify.install_global_git_hooks(
         home(), p["share"], str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run, on_mutated=_record_post_state,
@@ -1761,7 +1761,8 @@ def _peek_pending_rollback_unlocked(
         if not isinstance(doc, dict):
             bp.unlink(missing_ok=True)
             return None
-        if (time.time() - float(doc.get("ts") or 0.0)) > max_age_s:
+        is_rb_inc = bool(doc.get("rollback_incomplete"))
+        if not is_rb_inc and (time.time() - float(doc.get("ts") or 0.0)) > max_age_s:
             bp.unlink(missing_ok=True)
             return None
         if doc.get("home") != os.path.realpath(str(home())):
@@ -1772,7 +1773,6 @@ def _peek_pending_rollback_unlocked(
             return None
         if doc.get("repo_real") and doc.get("repo_real") != os.path.realpath(str(REPO)):
             return None
-        is_rb_inc = bool(doc.get("rollback_incomplete"))
         if saved_tx != req_tx_id and not (is_rb_inc and not req_tx_id):
             return None
         raw_j = doc.get("journal") or {}
@@ -1808,6 +1808,7 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
         bp_live = tx_dir / "pending.json"
         if bp_live.is_file() and not bp_live.is_symlink():
             live_tx = ""
+            rb_inc_live = False
             try:
                 st_b = bp_live.lstat()
                 if not hasattr(os, "getuid") or st_b.st_uid == os.getuid():
@@ -1816,15 +1817,17 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
                         isinstance(bdoc, dict)
                         and bdoc.get("home") == os.path.realpath(str(home()))
                         and str(bdoc.get("tx_id") or "").strip()
-                        and 0.0 <= (time.time() - float(bdoc.get("ts") or 0.0)) <= 300.0
                     ):
-                        live_tx = str(bdoc.get("tx_id") or "").strip()
+                        rb_inc_live = bool(bdoc.get("rollback_incomplete"))
+                        if rb_inc_live or 0.0 <= (time.time() - float(bdoc.get("ts") or 0.0)) <= 300.0:
+                            live_tx = str(bdoc.get("tx_id") or "").strip()
             except Exception:
                 live_tx = ""
             if live_tx:
+                msg_kind = "incomplete rollback recovery" if rb_inc_live else "paired install transaction"
                 print(
-                    f"ERROR: paired install transaction {live_tx!r} is still awaiting './install.sh check'; "
-                    "complete that check before starting another installation.",
+                    f"ERROR: {msg_kind} {live_tx!r} is still awaiting './install.sh check'; "
+                    "complete recovery/check before starting another installation.",
                     file=sys.stderr,
                 )
                 return 1
