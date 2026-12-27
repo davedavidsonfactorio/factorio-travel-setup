@@ -3410,3 +3410,71 @@ def test_round40_codex_final_signoff(tmp_path: Path):
  slow_p = tmp_path / 'slow6';_stub(slow_p, '#!/bin/sh\nsleep 30\n');t_p0 = _t40.perf_counter()
  wbs_mod._run_daemon_tasks({i: (lambda: wbs_mod._run_tracked_probe([str(slow_p)], timeout=5.0)) for i in range(6)}, timeout_s=0.05, max_workers=6)
  assert (_t40.perf_counter() - t_p0) < 0.25
+
+def test_round41_codex_final_signoff(tmp_path: Path):
+ import shutil as _sh41, sys as _sys, time as _t41
+ for sp41 in (str(REPO), str(REPO / 'lib')):
+  if sp41 not in _sys.path:_sys.path.insert(0, sp41)
+ import wbverify as _wbv41
+ arch_mod = _load_script('arch_r41', REPO / 'bin' / 'wb-archive-lab');wbrun_mod = _load_script('wbr_r41', REPO / 'bin' / 'wb-run');wbs_mod = _load_script('wbs_r41', REPO / 'bin' / 'wb-status');real_git = REAL_GIT
+ ext_sk = tmp_path / 'ext-shared-skills';(ext_sk / 'cross-review').mkdir(parents=True);(ext_sk / 'cross-review/SKILL.md').write_text('EXTERNAL_UNTOUCHED\n');orig_ext_ino = (ext_sk / 'cross-review/SKILL.md').lstat().st_ino
+ h_sym = tmp_path / 'h-sym41';(h_sym / '.agents').mkdir(parents=True);(h_sym / '.agents/skills').symlink_to(ext_sk)
+ assert _run_t([str(REPO / 'install.sh')], _ec(h_sym)).returncode != 0
+ assert _run_t([str(REPO / 'install.sh'), '--dry-run'], _ec(h_sym)).returncode != 0
+ assert (ext_sk / 'cross-review/SKILL.md').read_text() == 'EXTERNAL_UNTOUCHED\n' and (ext_sk / 'cross-review/SKILL.md').lstat().st_ino == orig_ext_ino
+ h2 = tmp_path / 'h2-41';e2 = _ec(h2);_inst_ok(e2);mg_gh2 = h2 / '.local/share/factorio-workbench/git-hooks';_sh41.rmtree(mg_gh2)
+ assert _run_t([str(REPO / 'install.sh')], dict(e2, WB_SIMULATE_INSTALL_FAIL='mid')).returncode != 0
+ assert _run_t([real_git, 'config', '--file', str(h2 / '.gitconfig'), '--get', 'core.hooksPath'], e2).stdout.strip() == str(mg_gh2)
+ valid_hw = 'INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA RTX", device_type: DiscreteGpu, driver: "NVIDIA", backend: Vulkan }'
+ recs_tr = wbrun_mod.extract_selected_adapter_records('{"event":"selected_adapter","name":"llvmpipe"\n' + valid_hw)
+ assert wbrun_mod.verify_adapter_records('bevy-vulkan', recs_tr)[0] is False
+ h4a = tmp_path / 'h4a-41';e4a = _ec(h4a);_inst_ok(e4a);p4a = h4a / 'code/p4a';_g(real_git, tmp_path, e4a, 'init', '-q', '-b', 'main', str(p4a))
+ assert _rc0([_lbin(h4a, 'wb-git-pre-push'), 'uninstall', '--repo', str(p4a), '--global'], e4a)
+ assert _run_t([real_git, 'config', '--file', str(h4a / '.gitconfig'), '--get', 'core.hooksPath'], e4a).returncode != 0
+ assert not (h4a / '.local/share/factorio-workbench/git-hooks/pre-push').exists()
+ h4b = tmp_path / 'h4b-41';e4b = _ec(h4b);cgh4b = tmp_path / 'custom-gh4b';cgh4b.mkdir();_stub(cgh4b / 'pre-push', '#!/bin/sh\necho CUSTOM_GLOBAL_4B\n')
+ h4b.mkdir(parents=True, exist_ok=True);_g(real_git, tmp_path, e4b, 'config', '--file', str(h4b / '.gitconfig'), 'core.hooksPath', str(cgh4b));_inst_ok(e4b)
+ assert _wbv41._is_active_managed_pre_push(cgh4b / 'pre-push')
+ p4b = h4b / 'code/p4b';_g(real_git, tmp_path, e4b, 'init', '-q', '-b', 'main', str(p4b))
+ assert _rc0([_lbin(h4b, 'wb-git-pre-push'), 'uninstall', '--repo', str(p4b), '--global'], e4b)
+ assert 'CUSTOM_GLOBAL_4B' in (cgh4b / 'pre-push').read_text()
+ assert _run_t([real_git, 'config', '--file', str(h4b / '.gitconfig'), '--get', 'core.hooksPath'], e4b).stdout.strip() == str(cgh4b)
+ _inst_ok(e4a);_stub_cdx_ok(h4a);b5 = tmp_path / 'b5-41.git';_init_bare(b5, e4a);rc5 = h4a / 'code/rc5';rp5 = h4a / 'code/rp5'
+ for rx, txt in ((rc5, 'pub fn clean(){}\n'), (rp5, 'pub fn poison(){}\n')):
+  _g(real_git, tmp_path, e4a, 'init', '-q', '-b', 'main', str(rx));_setup_repo_cfg(rx, b5, e4a);(rx / 'lib.rs').write_text(txt);_gac(rx, e4a, 'c1', '.')
+ _push_seed(rc5, e4a, 'main');(rc5 / 'lib.rs').write_text('pub fn clean2(){}\n');_gac(rc5, e4a, 'c2', 'lib.rs')
+ tok41 = 'ghp_' + ('P' * 32);(rp5 / 'lib.rs').write_text(f'// {tok41}\n');_gac(rp5, e4a, 'p2', 'lib.rs')
+ env_git_poison = dict(e4a, GIT_DIR=str(rp5 / '.git'), GIT_WORK_TREE=str(rp5), GIT_COMMON_DIR=str(rp5 / '.git'), GIT_INDEX_FILE=str(rp5 / '.git/index'))
+ assert _rc0([_lbin(h4a, 'cross-review'), '--reviewer', 'codex', '--kind', 'code', '--goal', 'g', '--repo', str(rc5), '--diff', 'origin/main...HEAD'], env_git_poison)
+ assert _rc0([real_git, '-C', str(rc5), 'push', 'origin', 'main'], e4a)
+ h6 = tmp_path / 'h6-41';e6 = _ec(h6);sc_bin = tmp_path / 'sc-bin41';sc_bin.mkdir();sc_state = tmp_path / 'sc-st41';sc_state.mkdir()
+ _stub(sc_bin / 'systemctl', f"#!/usr/bin/env python3\nimport os, sys, pathlib\nst = pathlib.Path({str(sc_state)!r})\nargs = [a for a in sys.argv[1:] if a != '--user']\ncmd = args[0] if args else ''\nunits = args[1:]\nif os.environ.get('FAIL_SC_ROLLBACK') == '1' and cmd in ('disable', 'stop'): sys.exit(1)\nif cmd in ('is-enabled', 'is-active'): sys.exit(0 if (st / f'{{units[0]}}.{{cmd}}').exists() else 1)\nif cmd == 'enable':\n for u in units:\n  (st / f'{{u}}.is-enabled').write_text('1')\n  if '--now' in units or '--now' in sys.argv: (st / f'{{u}}.is-active').write_text('1')\nif cmd == 'disable':\n for u in units: (st / f'{{u}}.is-enabled').unlink(missing_ok=True)\nif cmd == 'start':\n for u in units: (st / f'{{u}}.is-active').write_text('1')\nif cmd == 'stop':\n for u in units: (st / f'{{u}}.is-active').unlink(missing_ok=True)\nsys.exit(0)\n")
+ e6s = dict(e6, PATH=f"{sc_bin}:{e6['PATH']}", WB_SIMULATE_CHECK_FAIL='1', FAIL_SC_ROLLBACK='1')
+ assert _run_t([str(REPO / 'install.sh'), '--systemd', '--check-after'], e6s).returncode != 0
+ pend6 = h6 / '.cache/factorio-workbench/install-tx/pending.json';assert pend6.is_file() and json.loads(pend6.read_text()).get('rollback_incomplete') is True
+ v7 = tmp_path / 'v7-41';(v7 / 'Plans').mkdir(parents=True);(v7 / '.wb-archive-stage').mkdir(mode=0o700)
+ hijack7 = tmp_path / 'hijacked-outside41.txt';(v7 / '.wb-archive-stage/.gitignore').symlink_to(hijack7)
+ st7_sym = tmp_path / 'st7-sym';st7_real = tmp_path / 'st7-real';st7_real.mkdir();st7_sym.symlink_to(st7_real);(h_sym / '.cache').symlink_to(st7_real)
+ s7 = tmp_path / 's7-lab';s7.mkdir();(s7 / 'ok.md').write_text('# ok\n')
+ old_e7 = {k: os.environ.get(k) for k in ('HOME', 'VAULT_DIR', 'FACTORIO_WB_STATE', 'TMPDIR')}
+ os.environ.update({'HOME': str(h_sym), 'VAULT_DIR': str(v7), 'FACTORIO_WB_STATE': str(st7_sym), 'TMPDIR': str(st7_sym)})
+ try:
+  rc7 = arch_mod.main([str(s7), str(v7 / 'Plans/2026-12-27-s7')])
+ finally:
+  for k7, val7 in old_e7.items():
+   if val7 is None:os.environ.pop(k7, None)
+   else:os.environ[k7] = val7
+ assert rc7 == 2 and not hijack7.exists()
+ pid_f8 = tmp_path / 'bg8.pid';bg_sh8 = tmp_path / 'spawn-bg8.sh'
+ _stub(bg_sh8, f'#!/bin/sh\npython3 -c "import time; time.sleep(30)" </dev/null >/dev/null 2>&1 &\necho $! > {str(pid_f8)!r}\necho ok\n')
+ rc8, out8, _ = wbs_mod._run_tracked_probe([str(bg_sh8)], timeout=2.0)
+ assert rc8 == 0 and out8.strip() == 'ok'
+ _t41.sleep(0.05);bg_pid8 = int(pid_f8.read_text().strip())
+ alive8 = False
+ try:
+  os.kill(bg_pid8, 0)
+  st8 = Path(f'/proc/{bg_pid8}/stat')
+  if st8.exists() and ') Z ' not in st8.read_text(encoding='utf-8', errors='replace'):alive8 = True
+ except ProcessLookupError:
+  alive8 = False
+ assert not alive8, f'redirected probe grandchild {bg_pid8} survived!'

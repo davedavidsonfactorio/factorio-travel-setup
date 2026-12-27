@@ -1545,6 +1545,28 @@ def uninstall_global_git_hooks(home_dir:Path,share_dir:Path,state_entry:Optional
      except OSError:pass
    try:gdir.rmdir()
    except OSError:pass
+def uninstall_global_pre_push_cli(hooks_dir:Path,dry:bool=False)->bool:
+ h=Path(os.path.expanduser("~"));sh=Path(os.path.expanduser("~/.local/share/factorio-workbench"));gdir=managed_git_hooks_dir(sh);manifest_p=sh/"manifest.json";state_entry:Optional[Dict[str,Any]]=None
+ if manifest_p.is_file()and not manifest_p.is_symlink():
+  try:
+   mdoc=json.loads(manifest_p.read_text(encoding="utf-8"))
+   if isinstance(mdoc,dict)and isinstance(mdoc.get("git_hooks"),dict):state_entry=mdoc["git_hooks"]
+  except(OSError,ValueError):pass
+ wrapped_entries=_load_tracked_global_wrapped_entries(sh);gitconfig=h/".gitconfig";git_env=_git_env_for_home(h);points_to_gdir=False
+ if gitconfig.exists()or gitconfig.is_symlink():
+  raw_cur=_git_config_get_strict(["git","config","--file",str(gitconfig),"--get","core.hooksPath"],git_env);cur=os.path.expanduser(raw_cur)if raw_cur else ""
+  if cur and os.path.realpath(cur)==os.path.realpath(gdir):points_to_gdir=True
+ has_gdir_mgd=bool(gdir.is_dir()and any(_is_our_managed_hook(c)for c in gdir.iterdir()));has_hd_mgd=_is_our_managed_pre_push_wrapper(hooks_dir/"pre-push");had_work=bool(points_to_gdir or has_gdir_mgd or wrapped_entries or has_hd_mgd)
+ if dry:
+  for we in wrapped_entries:
+   wp=Path(we["hooks_dir"])
+   if wp.is_dir():uninstall_pre_push_hook_at(wp,dry=True,recorded_chained=we.get("chained_backup"))
+  if gdir.is_dir():uninstall_pre_push_hook_at(gdir,dry=True)
+  if has_hd_mgd and os.path.realpath(hooks_dir)!=os.path.realpath(gdir):uninstall_pre_push_hook_at(hooks_dir,dry=True)
+  return had_work
+ uninstall_global_git_hooks(h,sh,state_entry)
+ if _is_our_managed_pre_push_wrapper(hooks_dir/"pre-push"):uninstall_pre_push_hook_at(hooks_dir,dry=False)
+ return had_work
 def _verify_and_discover_chained_pre_push_hooks(repo:str,invoked_hook:Optional[str]=None,)->Tuple[List[Path],Optional[str]]:
  candidates:List[Path]=[];invoked_real=os.path.realpath(invoked_hook)if invoked_hook else "";delegate_to_repo_local=True
  def _resolve_ext_hook_spec(spec_s:str)->Path:

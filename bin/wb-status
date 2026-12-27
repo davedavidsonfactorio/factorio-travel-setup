@@ -100,6 +100,11 @@ def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, s
  except BaseException:
   _terminate_probe_proc(proc, pgid);raise
  finally:
+  if hasattr(os, 'killpg') and pgid > 0:
+   try:
+    os.killpg(pgid, 0);os.killpg(pgid, 9)
+   except OSError:
+    pass
   if groups:
    with _PROBE_PROCS_LOCK:
     for g in groups:

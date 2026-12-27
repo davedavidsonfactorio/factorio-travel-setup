@@ -44,10 +44,11 @@ def main(argv: List[str]) -> int:
    except (OSError, RuntimeError) as exc:
     print(f'wb-git-pre-push: {exc}', file=sys.stderr);return 2
    note = f" (chained {info['chained']})" if info.get('chained') else '';prefix = '[dry-run] Would install' if args.dry_run else 'Installed';print(f"{prefix} workbench pre-push hook at {info['hook']}{note}");return 0
-  if not args.allow_global and wbverify.is_inherited_global_hooks_dir(repo, hooks_dir):
+  is_inh_global = wbverify.is_inherited_global_hooks_dir(repo, hooks_dir)
+  if not args.allow_global and is_inh_global:
    print(f'wb-git-pre-push: refusing repository-scoped uninstall on globally inherited core.hooksPath ({hooks_dir}); pass --global or run `./install.sh uninstall` to modify global hooks.', file=sys.stderr);return 2
   try:
-   removed = wbverify.uninstall_repo_pre_push_hook(repo, hooks_dir, dry=args.dry_run)
+   removed = wbverify.uninstall_global_pre_push_cli(hooks_dir, dry=args.dry_run) if (args.allow_global and is_inh_global) else wbverify.uninstall_repo_pre_push_hook(repo, hooks_dir, dry=args.dry_run)
   except RuntimeError as exc:
    print(f'wb-git-pre-push: {exc}', file=sys.stderr);return 1
   prefix = '[dry-run] Would restore/remove' if args.dry_run else 'Restored/removed';print(f"{(prefix if removed else 'No managed')} pre-push hook in {hooks_dir}");return 0

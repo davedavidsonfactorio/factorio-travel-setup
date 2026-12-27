@@ -279,7 +279,7 @@ def extract_selected_adapter_records_from_lines(lines:Iterable[str])->List[Dict[
    _remember({"name":"<truncated-adapter-line>","device_type":"Truncated","backend":"Unknown","driver":"","driver_info":"",})
    if len(records)>=2:break
    continue
-  if clean.startswith("{")and clean.endswith("}"):
+  if clean.startswith("{"):
    try:
     obj=json.loads(clean,object_pairs_hook=_no_dup_json_pairs)
     if isinstance(obj,dict):

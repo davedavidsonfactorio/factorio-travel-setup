@@ -352,14 +352,22 @@ def main(argv:List[str],_after_scan_hook:Optional[Callable[[],None]]=None,_befor
    for ext_base in(Path(wbconf.state_dir("archive-stage")),Path(os.path.expanduser("~"))/".cache"/"factorio-workbench"/"archive-stage",vault_stage_cand,Path(tempfile.gettempdir())):
     try:
      ext_base.mkdir(parents=True,mode=0o700,exist_ok=True)
-     if(not ext_base.is_symlink()and not _has_symlink_ancestor(ext_base)and ext_base.stat().st_dev==dp_stat.st_dev and ext_base.lstat().st_uid==os.getuid()):
-      if ext_base==vault_stage_cand and not(ext_base/".gitignore").exists():
-       try:(ext_base/".gitignore").write_text("*\n",encoding="utf-8")
-       except OSError:pass
-      stage_base=ext_base;break
+     if(not ext_base.is_symlink()and not _has_symlink_ancestor(ext_base)and ext_base.stat().st_dev==dp_stat.st_dev and ext_base.lstat().st_uid==os.getuid()):stage_base=ext_base;break
     except OSError:continue
    stage_parent_fd=_open_dir_nofollow(str(stage_base))
    if not os.path.samestat(os.fstat(stage_parent_fd),os.lstat(stage_base)):raise _ConcurrentMutationError(f"staging parent replaced concurrently: {stage_base}")
+   if stage_base==vault_stage_cand:
+    try:
+     gi_st=os.stat(".gitignore",dir_fd=stage_parent_fd,follow_symlinks=False)
+     if stat.S_ISLNK(gi_st.st_mode)or not stat.S_ISREG(gi_st.st_mode):raise _ConcurrentMutationError(f"refused non-regular .gitignore in staging directory: {stage_base/'.gitignore'}")
+    except FileNotFoundError:
+     try:
+      gfd=os.open(".gitignore",os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600,dir_fd=stage_parent_fd)
+      try:wbconf.write_all_bytes(gfd,b"*\n");os.fsync(gfd)
+      finally:os.close(gfd)
+     except FileExistsError:
+      gi_st2=os.stat(".gitignore",dir_fd=stage_parent_fd,follow_symlinks=False)
+      if stat.S_ISLNK(gi_st2.st_mode)or not stat.S_ISREG(gi_st2.st_mode):raise _ConcurrentMutationError(f"refused non-regular .gitignore in staging directory: {stage_base/'.gitignore'}")
    stage_dir=Path(tempfile.mkdtemp(prefix=f".{leaf_name}.wb-stage-",dir=str(stage_base)));stage_leaf=stage_dir.name;stage_dir_fd=_open_dir_nofollow(stage_leaf,parent_fd=stage_parent_fd);os.fchmod(stage_dir_fd,0o700);st_init=os.fstat(stage_dir_fd);orig_stage_id=(st_init.st_dev,st_init.st_ino)
    if not _stage_identity_intact():preserve_stage_on_err=True;raise _ConcurrentMutationError(f"staging directory replaced concurrently during creation: {stage_dir}")
    manifest_assets:List[Dict[str,Any]]=[];manifest_files:List[str]=[]

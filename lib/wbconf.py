@@ -574,7 +574,7 @@ def atomic_write_json(path: str | Path, data: Any, fsync_parent: bool = True) ->
    os.unlink(tmp)
 
 
-_GIT_CONTEXT_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")
+_GIT_CONTEXT_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CEILING_DIRECTORIES")
 
 
 def git_common_dir(repo_path: str | Path, timeout: float = 5.0) -> Optional[str]:

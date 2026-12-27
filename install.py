@@ -690,7 +690,48 @@ def _any_hook_present(doc: dict, entries: List[tuple]) -> bool:
     return False
 
 
+def _validate_install_destination_roots(enable_systemd: bool = False, harnesses_arg: Optional[str] = None) -> None:
+    p = install_paths()
+    h = home()
+    cfg = _load_json(p["config"]) if (p["config"].is_file() and not p["config"].is_symlink()) else dict(wbconf.DEFAULTS)
+    harnesses = (
+        [x.strip().lower() for x in harnesses_arg.split(",") if x.strip()]
+        if harnesses_arg
+        else (cfg.get("harnesses") or list(DEFAULT_HARNESSES))
+    )
+    cd = codex_dir(cfg)
+    gd = gemini_dir(cfg)
+    ad = antigravity_dir()
+    roots = [
+        p["config"].parent,
+        p["share"],
+        p["lib"],
+        p["hooks"],
+        p["bin"],
+        h / ".agents",
+        p["agents_skills"],
+        h / ".claude",
+        p["claude_skills"],
+        ad,
+        ad / "config",
+        ad / "config" / "skills",
+        cd,
+        gd,
+    ]
+    if "gemini" in harnesses and gd.parent.resolve() != h.resolve():
+        roots.append(gd / "skills")
+    if enable_systemd:
+        roots.extend([h / ".config", h / ".config" / "systemd", p["systemd_user"]])
+    for rcand in roots:
+        if rcand.is_symlink():
+            raise RuntimeError(f"refused writing through symlinked install destination root: {rcand}")
+
+
 def cmd_install(args, journal: dict | None = None) -> int:
+    _validate_install_destination_roots(
+        enable_systemd=bool(getattr(args, "systemd", False)),
+        harnesses_arg=getattr(args, "harnesses", None),
+    )
     p = install_paths()
     if not p["config"].exists():
         _place(REPO / "config.example.json", p["config"], symlink=False, executable=False, dry=args.dry_run)
@@ -1437,20 +1478,22 @@ def _snapshot_systemd_timers(enable_systemd: bool) -> Dict[str, Tuple[bool, bool
   en = subprocess.run(['systemctl', '--user', 'is-enabled', unit], capture_output=True).returncode == 0;ac = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True).returncode == 0;states[unit] = (en, ac)
  return states
 
-def _restore_systemd_timers(timer_states: Dict[str, Tuple[bool, bool]]) -> None:
- if not timer_states or platform.system() != 'Linux' or (not shutil.which('systemctl')):
-  return
- subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False, capture_output=True)
+def _restore_systemd_timers(timer_states: Dict[str, Tuple[bool, bool]]) -> bool:
+ if not timer_states:
+  return True
+ if platform.system() != 'Linux' or (not shutil.which('systemctl')):
+  return False
+ ok = subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False, capture_output=True).returncode == 0
  for unit, (was_enabled, was_active) in timer_states.items():
-  if not was_enabled:
-   subprocess.run(['systemctl', '--user', 'disable', unit], check=False, capture_output=True)
-  else:
-   subprocess.run(['systemctl', '--user', 'enable', unit], check=False, capture_output=True)
-  if not was_active:
-   subprocess.run(['systemctl', '--user', 'stop', unit], check=False, capture_output=True)
-  else:
-   subprocess.run(['systemctl', '--user', 'start', unit], check=False, capture_output=True)
- subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False, capture_output=True)
+  r_en = subprocess.run(['systemctl', '--user', 'enable' if was_enabled else 'disable', unit], check=False, capture_output=True)
+  r_ac = subprocess.run(['systemctl', '--user', 'start' if was_active else 'stop', unit], check=False, capture_output=True)
+  now_en = subprocess.run(['systemctl', '--user', 'is-enabled', unit], capture_output=True).returncode == 0
+  now_ac = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True).returncode == 0
+  if r_en.returncode != 0 or r_ac.returncode != 0 or now_en != bool(was_enabled) or now_ac != bool(was_active):
+   ok = False
+ if subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False, capture_output=True).returncode != 0:
+  ok = False
+ return ok
 
 def snapshot_managed_inventory(enable_systemd: bool=False) -> dict:
  seed_files, create_dirs = _seeded_user_paths();return {'managed': [(path, _snapshot_single_path(path)) for path in managed_inventory_paths()], 'absent_seed_files': [fp for fp in seed_files if not fp.exists() and (not fp.is_symlink())], 'absent_dirs': [dp for dp in create_dirs if not dp.exists() and (not dp.is_symlink())], 'systemd_timers': _snapshot_systemd_timers(enable_systemd)}
@@ -1617,7 +1660,7 @@ def restore_managed_inventory(snapshot, journal: dict | None=None, post_snapshot
   if abs_po in displaced_map and os.path.lexists(displaced_map[abs_po]) and (_snapshot_single_path(p_obj) == snap):
    _remove_existing_path(Path(displaced_map[abs_po]))
  h_dir = home();gcfg = h_dir / '.gitconfig';managed_gh = wbverify.managed_git_hooks_dir(ip['share']);has_gh_intent = bool(isinstance(journal, dict) and journal.get('global_hookspath'));gcfg_pre = pre_snap_by_abs.get(os.path.abspath(str(gcfg)));gcfg_matches_pre = bool(gcfg_pre is not None and _snapshot_single_path(gcfg) == gcfg_pre)
- if gcfg.is_file() and (not gcfg.is_symlink()) and (not gcfg_matches_pre or not managed_gh.exists()) and (not managed_gh.exists() or has_gh_intent):
+ if has_gh_intent and (not gcfg_matches_pre) and gcfg.is_file() and (not gcfg.is_symlink()):
   try:
    git_env = dict(os.environ, HOME=str(h_dir));r_hp = subprocess.run(['git', 'config', '--file', str(gcfg), '--get', 'core.hooksPath'], capture_output=True, text=True, env=git_env, timeout=3);cur_hp = os.path.expanduser(r_hp.stdout.strip()) if r_hp.returncode == 0 and r_hp.stdout.strip() else ''
    if cur_hp and os.path.realpath(cur_hp) == os.path.realpath(managed_gh):
@@ -1651,7 +1694,10 @@ def restore_managed_inventory(snapshot, journal: dict | None=None, post_snapshot
     dp_obj.rmdir()
    except OSError:
     pass
- _restore_systemd_timers(snapshot.get('systemd_timers') or {});return len(failed_preserved) == 0
+ timers_ok = _restore_systemd_timers(snapshot.get('systemd_timers') or {})
+ if not timers_ok:
+  print('ERROR: rollback failed restoring systemd user timer states; retaining recovery bundle for retry.', file=sys.stderr)
+ return len(failed_preserved) == 0 and timers_ok
 
 def _encode_snap_json(snap: dict) -> dict:
  out = {'kind': snap['kind']}
@@ -1866,6 +1912,10 @@ def _has_foreign_incomplete_recovery_unlocked(tx_dir: Path) -> Optional[str]:
 
 def run_install_with_rollback(args, _before_replace_hook=None) -> int:
  global _ACTIVE_POST_STATES, _ACTIVE_DISPLACED_BACKUPS, _ACTIVE_PRE_SNAPSHOT, _ACTIVE_BEFORE_REPLACE_HOOK, _ACTIVE_JOURNAL_WAL_PATH
+ try:
+  _validate_install_destination_roots(enable_systemd=bool(getattr(args, 'systemd', False)), harnesses_arg=getattr(args, 'harnesses', None))
+ except RuntimeError as exc:
+  print(f'ERROR: {exc}', file=sys.stderr);return 1
  if getattr(args, 'dry_run', False):
   return cmd_install(args)
  if getattr(args, 'harnesses', None):

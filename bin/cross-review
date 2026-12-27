@@ -31,7 +31,7 @@ for p in (
 
 import wbconf
 
-MAX_CHARS = 1_045_000
+MAX_CHARS = 1_085_000
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
@@ -458,7 +458,7 @@ def _repo_empty_tree_and_zero_oid(repo: str, sample_oid: str='') -> Tuple[str, s
 
 
 def _git_no_replace_env() -> dict:
- env = dict(os.environ);env['GIT_NO_REPLACE_OBJECTS'] = '1';env['LC_ALL'] = 'C';env['LANG'] = 'C';env.pop('LANGUAGE', None)
+ env = {k: v for k, v in os.environ.items() if k not in wbconf._GIT_CONTEXT_ENV_KEYS};env['GIT_NO_REPLACE_OBJECTS'] = '1';env['LC_ALL'] = 'C';env['LANG'] = 'C';env.pop('LANGUAGE', None)
  for k in ('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS'):
   env.pop(k, None)
  return env
