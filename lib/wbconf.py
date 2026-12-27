@@ -551,21 +551,27 @@ def write_all_bytes(fd: int, data: bytes) -> None:
 
 
 def atomic_write_json(path: str | Path, data: Any, fsync_parent: bool = True) -> None:
+    import tempfile as _tf
+
     p = os.fspath(path)
     parent = os.path.dirname(p)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{p}.{os.getpid()}.{int(time.monotonic_ns() % 1_000_000_000)}.tmp"
     payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp = _tf.mkstemp(prefix=f".{os.path.basename(p)}.", suffix=".tmp", dir=parent or ".")
     try:
-        write_all_bytes(fd, payload)
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, 0o600)
+            write_all_bytes(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, p)
+        if fsync_parent and parent:
+            fsync_dir(parent)
     finally:
-        os.close(fd)
-    os.replace(tmp, p)
-    if fsync_parent and parent:
-        fsync_dir(parent)
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 _GIT_CONTEXT_ENV_KEYS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX")

@@ -4,7 +4,7 @@ Antigravity CLI (agy: Gemini + Claude Opus 5.5) and Codex CLI, or optionally Cla
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import os
 import re
@@ -2286,6 +2286,31 @@ def _prior_round_receipt_key(
     return _hl.sha256(raw_k.encode("utf-8", errors="surrogateescape")).hexdigest()
 
 
+@contextmanager
+def _hold_round_series_lock(kind: str, common_dir: str, files: List[str], repo: str = ""):
+    state = wbconf.state_dir("cross-review")
+    rounds_dir = os.path.join(state, "rounds-r1")
+    os.makedirs(rounds_dir, exist_ok=True)
+    co_root, br_nm = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
+    rkey = _prior_round_receipt_key(kind, common_dir, files, checkout_root=co_root, branch_name=br_nm)
+    lock_p = os.path.join(rounds_dir, f".{rkey}.lock")
+    fd = os.open(lock_p, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if wbconf.fcntl is not None:
+            wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_EX)
+        yield rkey
+    finally:
+        if wbconf.fcntl is not None:
+            try:
+                wbconf.fcntl.flock(fd, wbconf.fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _has_prior_round1_evidence(
     kind: str,
     common_dir: str,
@@ -2509,6 +2534,12 @@ def write_marker(
             kind != "code"
             or bool(common_dir and checkout_root and base_oid and target_commit_oid and base_oid != target_commit_oid and target_tree_oid)
         )
+        if int(round_num) >= 2 and verdict == "adjudicated_ok" and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
+            rec_key2 = _prior_round_receipt_key(
+                kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
+            )
+            rec_path2 = os.path.join(state, "rounds-r1", rec_key2 + ".json")
+            os.unlink(rec_path2)
         if int(round_num) == 1 and opposite_family_ok is True and valid_review and not was_truncated and code_r1_complete:
             rounds_dir = os.path.join(state, "rounds-r1")
             os.makedirs(rounds_dir, exist_ok=True)
@@ -2531,13 +2562,12 @@ def write_marker(
                 round_num=round_num,
                 now=now_ts,
             )
-        if int(round_num) >= 2 and verdict in ("ok", "adjudicated_ok") and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
-            rec_key2 = _prior_round_receipt_key(
+        if int(round_num) >= 2 and verdict == "ok" and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
+            rec_key_ok = _prior_round_receipt_key(
                 kind, common_dir, files, checkout_root=checkout_root, branch_name=branch_name,
             )
-            rec_path2 = os.path.join(state, "rounds-r1", rec_key2 + ".json")
             try:
-                os.unlink(rec_path2)
+                os.unlink(os.path.join(state, "rounds-r1", rec_key_ok + ".json"))
             except FileNotFoundError:
                 pass
         last_path = os.path.join(state, "last-review.md")
@@ -2736,45 +2766,47 @@ def main(argv: List[str]) -> int:
 
     ttl_cfg = float(cfg.get("review_ttl_minutes") or 45.0)
     repo_arg = os.path.expanduser(args.repo) if args.diff else ""
-    r2_eligible = (
-        args.round >= 2
-        and not standalone_probe
-        and _has_prior_round1_evidence(
-            args.kind,
-            common_dir,
-            base_oid,
-            args.file,
-            args.notes,
-            ttl_minutes=ttl_cfg,
-            repo=repo_arg,
-            target_commit_oid=target_commit_oid,
-            target_tree_oid=target_tree_oid,
-            was_truncated=was_truncated,
-        )
-    )
-    verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
-        ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible,
-    )
     all_valid_review = bool(ok_outcomes) and all(_is_substantive_valid_outcome(o.text) for o in ok_outcomes)
     saved = None
-    if not standalone_probe:
-        saved = write_marker(
-            args.file,
-            ok_label,
-            args.kind,
-            combined_text,
-            round_num=args.round,
-            verdict=verdict_tag,
-            has_blockers=has_blockers,
-            opposite_family_ok=opposite_ok,
-            common_dir=common_dir,
-            base_oid=base_oid,
-            target_commit_oid=target_commit_oid,
-            target_tree_oid=target_tree_oid,
-            repo=repo_arg,
-            was_truncated=was_truncated,
-            valid_review=all_valid_review,
+    series_lock_ctx = nullcontext() if standalone_probe else _hold_round_series_lock(args.kind, common_dir, args.file, repo=repo_arg)
+    with series_lock_ctx:
+        r2_eligible = (
+            args.round >= 2
+            and not standalone_probe
+            and _has_prior_round1_evidence(
+                args.kind,
+                common_dir,
+                base_oid,
+                args.file,
+                args.notes,
+                ttl_minutes=ttl_cfg,
+                repo=repo_arg,
+                target_commit_oid=target_commit_oid,
+                target_tree_oid=target_tree_oid,
+                was_truncated=was_truncated,
+            )
         )
+        verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
+            ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible,
+        )
+        if not standalone_probe:
+            saved = write_marker(
+                args.file,
+                ok_label,
+                args.kind,
+                combined_text,
+                round_num=args.round,
+                verdict=verdict_tag,
+                has_blockers=has_blockers,
+                opposite_family_ok=opposite_ok,
+                common_dir=common_dir,
+                base_oid=base_oid,
+                target_commit_oid=target_commit_oid,
+                target_tree_oid=target_tree_oid,
+                repo=repo_arg,
+                was_truncated=was_truncated,
+                valid_review=all_valid_review,
+            )
     print(combined_text.strip())
     saved_label = saved if saved else "not-saved"
     print(

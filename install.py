@@ -94,12 +94,53 @@ def gemini_dir(cfg: dict) -> Path:
 _ACTIVE_POST_STATES: Optional[Dict[str, dict]] = None
 _ACTIVE_PRE_SNAPSHOT: Optional[Dict[str, dict]] = None
 _ACTIVE_BEFORE_REPLACE_HOOK = None
+_ACTIVE_JOURNAL_WAL_PATH: Optional[Path] = None
+
+
+_FSYNC_SHARED_BASENAMES = frozenset({
+    ".gitconfig", "config", "GEMINI.md", "AGENTS.md", "CLAUDE.md",
+    "settings.json", "hooks.json", "config.toml", ".gitignore", "config.json",
+})
+
+
+def _append_journal_wal(entry: dict, fsync_disk: bool = False) -> None:
+    if _ACTIVE_JOURNAL_WAL_PATH is None:
+        return
+    line_b = (json.dumps(entry) + NL).encode("utf-8")
+    fd = os.open(
+        str(_ACTIVE_JOURNAL_WAL_PATH),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        wbconf.write_all_bytes(fd, line_b)
+        if fsync_disk:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _record_mutation_intent(path: Path, expected_snap: dict) -> None:
+    ap = os.path.abspath(str(path))
+    if _ACTIVE_POST_STATES is not None:
+        _ACTIVE_POST_STATES[ap] = expected_snap
+    _append_journal_wal(
+        {"op": "post", "path": ap, "snap": _encode_snap_json(expected_snap)},
+        fsync_disk=(os.path.basename(ap) in _FSYNC_SHARED_BASENAMES),
+    )
 
 
 def _record_post_state(path: Path) -> None:
     if _ACTIVE_POST_STATES is not None:
         ap = os.path.abspath(str(path))
-        _ACTIVE_POST_STATES[ap] = _snapshot_single_path(Path(ap))
+        snap = _snapshot_single_path(Path(ap))
+        prev = _ACTIVE_POST_STATES.get(ap)
+        _ACTIVE_POST_STATES[ap] = snap
+        if prev != snap:
+            _append_journal_wal(
+                {"op": "post", "path": ap, "snap": _encode_snap_json(snap)},
+                fsync_disk=(os.path.basename(ap) in _FSYNC_SHARED_BASENAMES),
+            )
 
 
 def _assert_shared_config_unchanged(path: Path) -> None:
@@ -144,6 +185,7 @@ def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> 
                 try:
                     if sim_fail == "symlink_swap":
                         raise OSError("Simulated symlink swap failure after moving directory aside")
+                    _record_mutation_intent(dst, _snapshot_single_path(tmp_link))
                     os.replace(tmp_link, dst)
                     _record_post_state(dst)
                 except BaseException:
@@ -153,6 +195,7 @@ def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> 
                 if old_dir.exists() or old_dir.is_symlink():
                     _remove_existing_path(old_dir)
             else:
+                _record_mutation_intent(dst, _snapshot_single_path(tmp_link))
                 os.replace(tmp_link, dst)
                 _record_post_state(dst)
         finally:
@@ -177,6 +220,7 @@ def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> 
             try:
                 if sim_fail == "swap_after_move":
                     raise OSError("Simulated swap failure after moving dst aside")
+                _record_mutation_intent(dst, _snapshot_single_path(tmp_dir))
                 os.replace(tmp_dir, dst)
                 _record_post_state(dst)
             except BaseException:
@@ -205,6 +249,7 @@ def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> 
                 _remove_existing_path(old_dir)
             os.replace(dst, old_dir)
             try:
+                _record_mutation_intent(dst, _snapshot_single_path(tmp_file))
                 os.replace(tmp_file, dst)
                 _record_post_state(dst)
             except BaseException:
@@ -212,6 +257,7 @@ def _place(src: Path, dst: Path, symlink: bool, executable: bool, dry: bool) -> 
                 raise
             _remove_existing_path(old_dir)
         else:
+            _record_mutation_intent(dst, _snapshot_single_path(tmp_file))
             os.replace(tmp_file, dst)
             _record_post_state(dst)
     finally:
@@ -262,6 +308,7 @@ def _upsert_block(path: Path, body: str, dry: bool) -> None:
         if path.is_symlink():
             raise RuntimeError(f"refusing to write through symlinked configuration file: {path}")
         _assert_shared_config_unchanged(path)
+        _record_mutation_intent(path, _snapshot_single_path(tmp))
         os.replace(tmp, path)
         _record_post_state(path)
     finally:
@@ -318,6 +365,7 @@ def _save_json(path: Path, data: dict, dry: bool) -> None:
         if path.is_symlink():
             raise RuntimeError(f"refusing to write through symlinked JSON configuration file: {path}")
         _assert_shared_config_unchanged(path)
+        _record_mutation_intent(path, _snapshot_single_path(tmp))
         os.replace(tmp, path)
         _record_post_state(path)
     finally:
@@ -420,9 +468,12 @@ def seed_vault(
     for rel in ("Open Threads.md", "Templates/Project.md", ".gitignore"):
         dst = vault_dir / rel
         if not dst.exists():
+            if not dry and (tmpl / rel).is_file():
+                s_sha = hashlib.sha256((tmpl / rel).read_bytes()).hexdigest()
+                if seeded_out is not None:
+                    seeded_out[Path(os.path.abspath(str(dst)))] = s_sha
+                _append_journal_wal({"op": "seed", "path": os.path.abspath(str(dst)), "sha256": s_sha}, fsync_disk=True)
             _place(tmpl / rel, dst, symlink=False, executable=False, dry=dry)
-            if not dry and seeded_out is not None and dst.is_file() and not dst.is_symlink():
-                seeded_out[Path(os.path.abspath(str(dst)))] = hashlib.sha256(dst.read_bytes()).hexdigest()
         elif rel == ".gitignore" and dst.is_file() and not dst.is_symlink():
             raw_gi = dst.read_bytes()
             gi_entries = {
@@ -452,6 +503,7 @@ def seed_vault(
                         if dst.is_symlink():
                             raise RuntimeError(f"refusing to write through symlinked vault .gitignore: {dst}")
                         _assert_shared_config_unchanged(dst)
+                        _record_mutation_intent(dst, _snapshot_single_path(gtmp))
                         os.replace(gtmp, dst)
                         _record_post_state(dst)
                     finally:
@@ -459,9 +511,13 @@ def seed_vault(
                             _remove_existing_path(gtmp)
     vp_dst = voice_profile or (vault_dir / "Projects" / "Voice Profile.md")
     if not vp_dst.exists():
-        _place(tmpl / "Projects" / "Voice Profile.md", vp_dst, symlink=False, executable=False, dry=dry)
-        if not dry and seeded_out is not None and vp_dst.is_file() and not vp_dst.is_symlink():
-            seeded_out[Path(os.path.abspath(str(vp_dst)))] = hashlib.sha256(vp_dst.read_bytes()).hexdigest()
+        vp_tmpl = tmpl / "Projects" / "Voice Profile.md"
+        if not dry and vp_tmpl.is_file():
+            vp_sha = hashlib.sha256(vp_tmpl.read_bytes()).hexdigest()
+            if seeded_out is not None:
+                seeded_out[Path(os.path.abspath(str(vp_dst)))] = vp_sha
+            _append_journal_wal({"op": "seed", "path": os.path.abspath(str(vp_dst)), "sha256": vp_sha}, fsync_disk=True)
+        _place(vp_tmpl, vp_dst, symlink=False, executable=False, dry=dry)
 
 
 VALID_HARNESSES = ("antigravity", "codex", "claude", "gemini")
@@ -851,7 +907,9 @@ def cmd_install(args, journal: dict | None = None) -> int:
             if os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks"):
                 was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
                 if not args.dry_run:
-                    preserved_list.append([str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)])
+                    p_rec = [str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed)]
+                    preserved_list.append(p_rec)
+                    _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
                 wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
 
     git_hooks_state = wbverify.install_global_git_hooks(
@@ -1688,9 +1746,10 @@ def _hold_tx_lock():
 
 
 def _clear_pending_rollback_unlocked(tx_dir: Path) -> None:
-    bp = tx_dir / "pending.json"
-    if bp.is_file() or bp.is_symlink():
-        bp.unlink(missing_ok=True)
+    for fn in ("pending.json", "journal.jsonl"):
+        bp = tx_dir / fn
+        if bp.is_file() or bp.is_symlink():
+            bp.unlink(missing_ok=True)
 
 
 def _save_pending_rollback_bundle(
@@ -1736,6 +1795,9 @@ def _save_pending_rollback_bundle(
         finally:
             os.close(fd)
         os.replace(tmp_p, bp)
+        wal_p = tx_dir / "journal.jsonl"
+        if wal_p.is_file() or wal_p.is_symlink():
+            wal_p.unlink(missing_ok=True)
         wbconf.fsync_dir(tx_dir)
     except BaseException:
         tmp_p.unlink(missing_ok=True)
@@ -1783,19 +1845,39 @@ def _peek_pending_rollback_unlocked(
             k: _decode_snap_json(v)
             for k, v in ((raw_j.get("post_states") or {}).items())
         }
+        seeded_map = dict(raw_j.get("seeded_files") or {})
+        pres_repos = list(raw_j.get("preserved_repos") or [])
+        wal_p = tx_dir / "journal.jsonl"
+        if wal_p.is_file() and not wal_p.is_symlink():
+            try:
+                for wln in wal_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not wln.strip():
+                        continue
+                    wrec = json.loads(wln)
+                    if not isinstance(wrec, dict):
+                        continue
+                    wop = wrec.get("op")
+                    if wop == "post" and isinstance(wrec.get("path"), str) and isinstance(wrec.get("snap"), dict):
+                        dec_post_states[os.path.abspath(wrec["path"])] = _decode_snap_json(wrec["snap"])
+                    elif wop == "seed" and isinstance(wrec.get("path"), str) and isinstance(wrec.get("sha256"), str):
+                        seeded_map[os.path.abspath(wrec["path"])] = wrec["sha256"]
+                    elif wop == "repo" and isinstance(wrec.get("entry"), list) and len(wrec["entry"]) >= 3:
+                        if wrec["entry"] not in pres_repos:
+                            pres_repos.append(wrec["entry"])
+            except Exception:
+                pass
         j_out: dict = {
-            "seeded_files": (raw_j.get("seeded_files") or {}) if not is_in_prog else None,
-            "preserved_repos": list(raw_j.get("preserved_repos") or []),
+            "seeded_files": seeded_map,
+            "post_states": dec_post_states,
+            "preserved_repos": pres_repos,
         }
-        if not is_in_prog:
-            j_out["post_states"] = dec_post_states
         raw_ps = doc.get("post_snapshot")
         return {
             "tx_id": saved_tx,
             "rollback_incomplete": is_rb_inc,
             "install_in_progress": is_in_prog,
             "snapshot": _deserialize_inventory_json(doc["snapshot"]),
-            "post_snapshot": (_deserialize_inventory_json(raw_ps) if (isinstance(raw_ps, dict) and not is_in_prog) else None),
+            "post_snapshot": (_deserialize_inventory_json(raw_ps) if isinstance(raw_ps, dict) else None),
             "journal": j_out,
         }
     except Exception:
@@ -1803,8 +1885,29 @@ def _peek_pending_rollback_unlocked(
         return None
 
 
+def _has_foreign_incomplete_recovery_unlocked(tx_dir: Path) -> Optional[str]:
+    bp = tx_dir / "pending.json"
+    if not bp.is_file() or bp.is_symlink():
+        return None
+    try:
+        st = bp.lstat()
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            return None
+        doc = json.loads(bp.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("home") != os.path.realpath(str(home())):
+            return None
+        if not (bool(doc.get("rollback_incomplete")) or bool(doc.get("install_in_progress"))):
+            return None
+        rr = str(doc.get("repo_real") or "")
+        if rr and rr != os.path.realpath(str(REPO)):
+            return rr
+    except Exception:
+        return None
+    return None
+
+
 def run_install_with_rollback(args, _before_replace_hook=None) -> int:
-    global _ACTIVE_POST_STATES, _ACTIVE_PRE_SNAPSHOT, _ACTIVE_BEFORE_REPLACE_HOOK
+    global _ACTIVE_POST_STATES, _ACTIVE_PRE_SNAPSHOT, _ACTIVE_BEFORE_REPLACE_HOOK, _ACTIVE_JOURNAL_WAL_PATH
     if getattr(args, "dry_run", False):
         return cmd_install(args)
     if getattr(args, "harnesses", None):
@@ -1825,7 +1928,7 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
                         and bdoc.get("home") == os.path.realpath(str(home()))
                         and str(bdoc.get("tx_id") or "").strip()
                     ):
-                        rb_inc_live = bool(bdoc.get("rollback_incomplete"))
+                        rb_inc_live = bool(bdoc.get("rollback_incomplete")) or bool(bdoc.get("install_in_progress"))
                         if rb_inc_live or 0.0 <= (time.time() - float(bdoc.get("ts") or 0.0)) <= 300.0:
                             live_tx = str(bdoc.get("tx_id") or "").strip()
             except Exception:
@@ -1853,11 +1956,13 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
         _ACTIVE_POST_STATES = post_states
         _ACTIVE_PRE_SNAPSHOT = {os.path.abspath(str(p)): s for p, s in (snapshot.get("managed") or [])}
         _ACTIVE_BEFORE_REPLACE_HOOK = _before_replace_hook
+        _ACTIVE_JOURNAL_WAL_PATH = tx_dir / "journal.jsonl"
         try:
             rc = cmd_install(args, journal=journal)
             _ACTIVE_POST_STATES = None
             _ACTIVE_PRE_SNAPSHOT = None
             _ACTIVE_BEFORE_REPLACE_HOOK = None
+            _ACTIVE_JOURNAL_WAL_PATH = None
             if rc != 0:
                 print(f"ERROR: install failed (exit {rc}); rolling back full managed-file inventory.", file=sys.stderr)
                 rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=None)
@@ -1896,6 +2001,7 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             _ACTIVE_POST_STATES = None
             _ACTIVE_PRE_SNAPSHOT = None
             _ACTIVE_BEFORE_REPLACE_HOOK = None
+            _ACTIVE_JOURNAL_WAL_PATH = None
             code = sexc.code if isinstance(sexc.code, int) else (1 if sexc.code else 0)
             if code != 0:
                 print(f"ERROR: install exited ({code}); rolling back full managed-file inventory.", file=sys.stderr)
@@ -1914,6 +2020,7 @@ def run_install_with_rollback(args, _before_replace_hook=None) -> int:
             _ACTIVE_POST_STATES = None
             _ACTIVE_PRE_SNAPSHOT = None
             _ACTIVE_BEFORE_REPLACE_HOOK = None
+            _ACTIVE_JOURNAL_WAL_PATH = None
             print(f"ERROR: install interrupted/failed ({exc}); rolling back full managed-file inventory.", file=sys.stderr)
             rb_ok = restore_managed_inventory(snapshot, journal=journal, post_snapshot=post_snapshot)
             if rb_ok:
@@ -2004,6 +2111,14 @@ def main(argv: List[str]) -> int:
             return rc
     if args.action == "uninstall":
         with _hold_tx_lock() as tx_dir:
+            foreign_rr = _has_foreign_incomplete_recovery_unlocked(tx_dir)
+            if foreign_rr is not None:
+                print(
+                    f"ERROR: incomplete rollback recovery bundle from checkout {foreign_rr!r} is pending; "
+                    f"complete './install.sh check' from {foreign_rr!r} before uninstalling.",
+                    file=sys.stderr,
+                )
+                return 1
             pending_u = _peek_pending_rollback_unlocked(tx_dir, req_tx_id="")
             if pending_u is not None and pending_u.get("rollback_incomplete"):
                 rb_ok = restore_managed_inventory(

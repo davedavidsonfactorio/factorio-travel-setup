@@ -69,22 +69,22 @@ class _Deadline:
 
 _CACHE_LOCK = threading.Lock()
 _PROBE_PROCS_LOCK = threading.Lock()
-_ACTIVE_PROBE_PROCS: Set[subprocess.Popen] = set()
+_PROBE_TASK_GROUP_LOCAL = threading.local()
 
 
-def _terminate_probe_proc(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
+def _terminate_probe_proc(proc: subprocess.Popen, pgid: Optional[int] = None) -> None:
+    eff_pgid = pgid if pgid is not None else proc.pid
     try:
-        if hasattr(os, "killpg"):
-            os.killpg(proc.pid, 9)
-        else:
+        if hasattr(os, "killpg") and eff_pgid > 0:
+            os.killpg(eff_pgid, 9)
+        elif proc.poll() is None:
             proc.kill()
     except OSError:
-        try:
-            proc.kill()
-        except OSError:
-            pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
     try:
         proc.wait(timeout=0.1)
     except subprocess.SubprocessError:
@@ -100,17 +100,22 @@ def _run_tracked_probe(cmd: List[str], timeout: float, env: Optional[Dict[str, s
         env=env,
         start_new_session=True,
     )
-    with _PROBE_PROCS_LOCK:
-        _ACTIVE_PROBE_PROCS.add(proc)
+    pgid = proc.pid
+    group_entries: Optional[Set[Tuple[subprocess.Popen, int]]] = getattr(_PROBE_TASK_GROUP_LOCAL, "entries", None)
+    entry = (proc, pgid)
+    if group_entries is not None:
+        with _PROBE_PROCS_LOCK:
+            group_entries.add(entry)
     try:
         out, err = proc.communicate(timeout=timeout)
         return proc.returncode, out or "", err or ""
     except BaseException:
-        _terminate_probe_proc(proc)
+        _terminate_probe_proc(proc, pgid)
         raise
     finally:
-        with _PROBE_PROCS_LOCK:
-            _ACTIVE_PROBE_PROCS.discard(proc)
+        if group_entries is not None:
+            with _PROBE_PROCS_LOCK:
+                group_entries.discard(entry)
 
 
 def _run_daemon_tasks(
@@ -118,7 +123,7 @@ def _run_daemon_tasks(
     timeout_s: float,
     max_workers: int = 6,
 ) -> Tuple[Dict[Any, Any], Set[Any]]:
-    """Run callables concurrently on bounded daemon threads, terminating any outstanding probe subprocesses on deadline."""
+    """Run callables concurrently on bounded daemon threads, terminating task-group probe process groups on deadline."""
     if not tasks:
         return {}, set()
     results: Dict[Any, Any] = {}
@@ -130,8 +135,11 @@ def _run_daemon_tasks(
     closed = [False]
     all_done = threading.Event()
     worker_deadline = time.perf_counter() + max(0.001, timeout_s)
+    group_entries: Set[Tuple[subprocess.Popen, int]] = set()
+    parent_entries: Optional[Set[Tuple[subprocess.Popen, int]]] = getattr(_PROBE_TASK_GROUP_LOCAL, "entries", None)
 
     def _worker() -> None:
+        _PROBE_TASK_GROUP_LOCAL.entries = group_entries
         while True:
             with lock:
                 if closed[0] or time.perf_counter() >= worker_deadline or cursor[0] >= len(items):
@@ -164,9 +172,12 @@ def _run_daemon_tasks(
         snap_res, snap_done = dict(results), set(done_keys)
     if not finished_all:
         with _PROBE_PROCS_LOCK:
-            lingering = list(_ACTIVE_PROBE_PROCS)
-        for lproc in lingering:
-            _terminate_probe_proc(lproc)
+            lingering = list(group_entries)
+        for lproc, lpgid in lingering:
+            _terminate_probe_proc(lproc, lpgid)
+    elif parent_entries is not None:
+        with _PROBE_PROCS_LOCK:
+            parent_entries.difference_update(group_entries)
     return snap_res, snap_done
 
 
@@ -446,11 +457,11 @@ def _systemd_timers_status(probes: Dict[str, Any], dirty_flag: List[bool], dl: _
     if dl.expired():
         return {"vault-backup.timer": "[deferred: use --deep]", "wb-clean.timer": "[deferred: use --deep]"}
     try:
-        r = subprocess.run(
+        _rc_sy, out_sy, _err_sy = _run_tracked_probe(
             ["systemctl", "--user", "is-active", "vault-backup.timer", "wb-clean.timer"],
-            capture_output=True, text=True, timeout=dl.remaining(0.045 if not dl.deep else 1.5),
+            timeout=dl.remaining(0.045 if not dl.deep else 1.5),
         )
-        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        lines = [ln.strip() for ln in out_sy.splitlines() if ln.strip()]
         if len(lines) >= 1:
             out["vault-backup.timer"] = lines[0]
         if len(lines) >= 2:
@@ -843,18 +854,19 @@ def _collect_common_refs(
         return None
     eff_timeout = dl.remaining(timeout) if dl is not None else timeout
     try:
-        r = subprocess.run(
+        rc_fer, out_fer, _err_fer = _run_tracked_probe(
             [
                 "git", "--no-replace-objects", "--git-dir", common_dir, "for-each-ref",
                 "--format=%(refname)\t%(objectname)\t%(tree)",
                 "refs/heads", "refs/remotes/origin",
             ],
-            capture_output=True, text=True, env=_no_replace_git_env(), timeout=eff_timeout,
+            timeout=eff_timeout,
+            env=_no_replace_git_env(),
         )
-        if r.returncode != 0:
+        if rc_fer != 0:
             return None
         refs: Dict[str, Tuple[str, str]] = {}
-        for ln in r.stdout.splitlines():
+        for ln in out_fer.splitlines():
             parts = ln.split("\t")
             if len(parts) >= 3:
                 coid, toid = parts[1].strip(), parts[2].strip()
@@ -917,12 +929,13 @@ def _resolve_merge_base(
     if mb_cache is not None and isinstance(mb_cache.get(ckey), str) and mb_cache[ckey]:
         return mb_cache[ckey]
     try:
-        r = subprocess.run(
+        rc_mb, out_mb, _err_mb = _run_tracked_probe(
             ["git", "--no-replace-objects", "--git-dir", common_dir, "merge-base", base_oid, target_oid],
-            capture_output=True, text=True, env=_no_replace_git_env(), timeout=timeout,
+            timeout=timeout,
+            env=_no_replace_git_env(),
         )
-        if r.returncode == 0 and r.stdout.strip():
-            val = r.stdout.strip()
+        if rc_mb == 0 and out_mb.strip():
+            val = out_mb.strip()
             if mb_cache is not None:
                 mb_cache[ckey] = val
                 if cache_dirty_flag is not None:
@@ -947,12 +960,13 @@ def _count_ahead(
     if ahead_cache is not None and isinstance(ahead_cache.get(ckey), int):
         return int(ahead_cache[ckey])
     try:
-        r = subprocess.run(
+        rc_ah, out_ah, _err_ah = _run_tracked_probe(
             ["git", "--no-replace-objects", "--git-dir", common_dir, "rev-list", "--count", ckey],
-            capture_output=True, text=True, env=_no_replace_git_env(), timeout=timeout,
+            timeout=timeout,
+            env=_no_replace_git_env(),
         )
-        if r.returncode == 0 and r.stdout.strip().isdigit():
-            val = int(r.stdout.strip())
+        if rc_ah == 0 and out_ah.strip().isdigit():
+            val = int(out_ah.strip())
             if ahead_cache is not None:
                 ahead_cache[ckey] = val
                 if cache_dirty_flag is not None:
@@ -978,13 +992,13 @@ def _checkout_status_counts(
     if check_ignored:
         cmd.append("--ignored=matching")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, env=_no_replace_git_env(), timeout=timeout)
-        if r.returncode != 0:
+        rc_st, out_st, _err_st = _run_tracked_probe(cmd, timeout=timeout, env=_no_replace_git_env())
+        if rc_st != 0:
             return None
         dirty = 0
         has_nondisp_ignored = False
         wp = Path(checkout_path)
-        for ln in r.stdout.splitlines():
+        for ln in out_st.splitlines():
             if not ln.strip():
                 continue
             if ln.startswith("!! "):
