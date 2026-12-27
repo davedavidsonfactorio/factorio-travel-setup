@@ -175,36 +175,34 @@ def _place(src:Path,dst:Path,symlink:bool,executable:bool,dry:bool) ->None:
  dst.parent.mkdir(parents=True,exist_ok=True);sim_fail=os.environ.get("WB_SIMULATE_WRITE_FAIL")or ""
 
  if symlink:
-  tmp_link=dst.parent/f".{dst.name}.{os.getpid()}.lnktmp"
-  if tmp_link.is_symlink()or tmp_link.exists():_remove_existing_path(tmp_link)
-  tmp_link.symlink_to(src)
+  stage_box=Path(tempfile.mkdtemp(prefix=f".{dst.name}.",suffix=".stage",dir=str(dst.parent)));tmp_link=stage_box/dst.name;tmp_link.symlink_to(src)
   try:
    if dst.is_dir()and not dst.is_symlink():
-    old_dir=dst.parent/f".{dst.name}.{os.getpid()}.old"
-    if old_dir.exists()or old_dir.is_symlink():_remove_existing_path(old_dir)
+    old_dir=dst.parent/f".{dst.name}.{os.getpid()}.{os.urandom(6).hex()}.old"
+    if os.path.lexists(old_dir):raise FileExistsError(f"refusing existing backup destination: {old_dir}")
     exp_lnk_snap=_snapshot_single_path(tmp_link);_record_displacement_intent(dst,old_dir,exp_lnk_snap);os.replace(dst,old_dir)
     try:
      if sim_fail=="symlink_swap":raise OSError("Simulated symlink swap failure after moving directory aside")
      os.replace(tmp_link,dst);_record_post_state(dst)
     except BaseException:
-     if(old_dir.exists()or old_dir.is_symlink())and not dst.exists():os.replace(old_dir,dst)
+     if os.path.lexists(old_dir)and not os.path.lexists(dst):os.replace(old_dir,dst)
      raise
-    if old_dir.exists()or old_dir.is_symlink():_remove_existing_path(old_dir)
+    _remove_existing_path(old_dir)
    else:
     _record_mutation_intent(dst,_snapshot_single_path(tmp_link));os.replace(tmp_link,dst);_record_post_state(dst)
   finally:
-   if tmp_link.is_symlink()or tmp_link.exists():_remove_existing_path(tmp_link)
+   if os.path.lexists(tmp_link):_remove_existing_path(tmp_link)
+   if os.path.lexists(stage_box):_remove_existing_path(stage_box)
   return
 
  if src.is_dir():
-  tmp_dir=dst.parent/f".{dst.name}.{os.getpid()}.dirtmp"
-  if tmp_dir.exists()or tmp_dir.is_symlink():_remove_existing_path(tmp_dir)
+  stage_box=Path(tempfile.mkdtemp(prefix=f".{dst.name}.",suffix=".stage",dir=str(dst.parent)));tmp_dir=stage_box/dst.name
   try:
    shutil.copytree(src,tmp_dir)
    if sim_fail=="copytree":raise OSError("Simulated copytree failure before swap")
-   old_dir=dst.parent/f".{dst.name}.{os.getpid()}.old"
-   if old_dir.exists()or old_dir.is_symlink():_remove_existing_path(old_dir)
-   exp_dir_snap=_snapshot_single_path(tmp_dir);had_existing=dst.exists()or dst.is_symlink()
+   old_dir=dst.parent/f".{dst.name}.{os.getpid()}.{os.urandom(6).hex()}.old"
+   if os.path.lexists(old_dir):raise FileExistsError(f"refusing existing backup destination: {old_dir}")
+   exp_dir_snap=_snapshot_single_path(tmp_dir);had_existing=os.path.lexists(dst)
    if had_existing:
     _record_displacement_intent(dst,old_dir,exp_dir_snap);os.replace(dst,old_dir)
    else:_record_mutation_intent(dst,exp_dir_snap)
@@ -212,11 +210,12 @@ def _place(src:Path,dst:Path,symlink:bool,executable:bool,dry:bool) ->None:
     if sim_fail=="swap_after_move":raise OSError("Simulated swap failure after moving dst aside")
     os.replace(tmp_dir,dst);_record_post_state(dst)
    except BaseException:
-    if had_existing and(old_dir.exists()or old_dir.is_symlink())and not dst.exists():os.replace(old_dir,dst)
+    if had_existing and os.path.lexists(old_dir)and not os.path.lexists(dst):os.replace(old_dir,dst)
     raise
-   if old_dir.exists()or old_dir.is_symlink():_remove_existing_path(old_dir)
+   if had_existing and os.path.lexists(old_dir):_remove_existing_path(old_dir)
   finally:
-   if tmp_dir.exists()or tmp_dir.is_symlink():_remove_existing_path(tmp_dir)
+   if os.path.lexists(tmp_dir):_remove_existing_path(tmp_dir)
+   if os.path.lexists(stage_box):_remove_existing_path(stage_box)
   return
 
  tfd_p,tmp_p_s=tempfile.mkstemp(prefix=f".{dst.name}.",suffix=".tmp",dir=str(dst.parent));os.close(tfd_p);tmp_file=Path(tmp_p_s)
@@ -225,13 +224,14 @@ def _place(src:Path,dst:Path,symlink:bool,executable:bool,dry:bool) ->None:
   if sim_fail=="copy2":raise OSError("Simulated copy2 failure before swap")
   if executable:tmp_file.chmod(tmp_file.stat().st_mode|stat.S_IXUSR|stat.S_IXGRP|stat.S_IXOTH)
   if dst.is_dir()and not dst.is_symlink():
-   old_dir=dst.parent/f".{dst.name}.{os.getpid()}.old"
-   if old_dir.exists()or old_dir.is_symlink():_remove_existing_path(old_dir)
+   old_dir=dst.parent/f".{dst.name}.{os.getpid()}.{os.urandom(6).hex()}.old"
+   if os.path.lexists(old_dir):raise FileExistsError(f"refusing existing backup destination: {old_dir}")
    exp_file_snap=_snapshot_single_path(tmp_file);_record_displacement_intent(dst,old_dir,exp_file_snap);os.replace(dst,old_dir)
    try:
     os.replace(tmp_file,dst);_record_post_state(dst)
    except BaseException:
-    os.replace(old_dir,dst);raise
+    if os.path.lexists(old_dir)and not os.path.lexists(dst):os.replace(old_dir,dst)
+    raise
    _remove_existing_path(old_dir)
   else:
    _record_mutation_intent(dst,_snapshot_single_path(tmp_file));os.replace(tmp_file,dst);_record_post_state(dst)
@@ -673,25 +673,17 @@ def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None)
  if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
 
 def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=()):
- skip_names={'.cache','.local','.cargo','.rustup','.npm','.nvm','.mozilla','.vscode','node_modules','target','.venv','venv','__pycache__','.tox','.mypy_cache','.pytest_cache'};b=[];f=set()
  g=[code_root,home_dir/'orca'/'workspaces',vault_dir,*[Path(os.path.expanduser(str(r)))for r in(extra_roots or())if r]]
+ if home_dir.is_dir()and(not home_dir.is_symlink()):
+  try:
+   for ch in sorted(home_dir.iterdir()):
+    if not ch.name.startswith('.')and ch.name not in wbconf.REPO_SCAN_SKIP_NAMES and ch.name!='orca' and ch.is_dir()and(not ch.is_symlink()):g.append(ch)
+  except OSError:pass
  l=os.environ.get('WB_EXTRA_REPO_ROOTS')or ''
  for h in l.split(os.pathsep):
   if h.strip():g.append(Path(os.path.expanduser(h.strip())))
- for c in g:
-  if not c.is_dir()or c.is_symlink():continue
-  _a=os.path.realpath(c)
-  for i,dirs,j in os.walk(_a,topdown=True,followlinks=False,onerror=lambda e:print(f'WARN: incomplete repository hook scan under {e.filename or _a}: {e.strerror or e}',file=sys.stderr)):
-   try:k=os.lstat(i);a=(k.st_dev,k.st_ino)
-   except OSError:dirs[:]=[];continue
-   if a in f:dirs[:]=[];continue
-   f.add(a);cur_p=Path(i)
-   if '.git' in dirs or '.git' in j:
-    if not(cur_p/'.git').is_symlink():b.append(cur_p)
-    if '.git' in dirs:dirs.remove('.git')
-   elif 'HEAD' in j and 'objects' in dirs and('refs' in dirs)and(cur_p/'HEAD').is_file():b.append(cur_p);dirs[:]=[];continue
-   dirs[:]=[d for d in sorted(dirs)if d not in skip_names and(not d.startswith('.wb-'))and(not(cur_p/d).is_symlink())]
- return b
+ repos,_=wbconf.discover_git_repos(g,include_bare=True,on_error=lambda e:print(f'WARN: incomplete repository hook scan under {e.filename or home_dir}: {e.strerror or e}',file=sys.stderr))
+ return repos
 
 
 def cmd_install(args, journal: dict | None = None) -> int:
@@ -718,7 +710,15 @@ def cmd_install(args, journal: dict | None = None) -> int:
             print(f"Note: updating harnesses {cur['harnesses']} -> {list(DEFAULT_HARNESSES)} (previous default pairing).")
             cur["harnesses"] = list(DEFAULT_HARNESSES)
             _save_json(p["config"], cur, args.dry_run)
+    req_gh_mode = getattr(args, "git_hooks", None)
+    if req_gh_mode in ("global", "repo"):
+        cur_gh = _load_json(p["config"]) if p["config"].exists() else dict(wbconf.DEFAULTS)
+        if cur_gh.get("git_hooks_mode") != req_gh_mode:
+            cur_gh["git_hooks_mode"] = req_gh_mode
+            _save_json(p["config"], cur_gh, args.dry_run)
     cfg = wbconf.load(str(p["config"]))
+    if req_gh_mode in ("global", "repo"):
+        cfg["git_hooks_mode"] = req_gh_mode
     if args.dry_run and p["config"].exists():
         cfg["harnesses"] = _load_json(p["config"]).get("harnesses") or cfg.get("harnesses")
         if getattr(args, "harnesses", None):
@@ -930,79 +930,110 @@ def cmd_install(args, journal: dict | None = None) -> int:
         if rc_gd not in seen_common:
             seen_common.add(rc_gd)
             discovered_repos.append(crepo)
-    # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
-    # (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`) BEFORE activating global `core.hooksPath`!
+    gh_mode = str(cfg.get("git_hooks_mode") or "global").strip().lower()
     preserved_list = journal.setdefault("preserved_repos", []) if isinstance(journal, dict) else []
-    for crepo in discovered_repos:
-        c_gd_raw = wbconf.git_common_dir(str(crepo))
-        if not c_gd_raw:
-            raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
-        c_gd = os.path.realpath(c_gd_raw)
-        h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
-        if h_pre_diag["indeterminate"]:
-            raise RuntimeError(f"indeterminate local Git hooks inspection in {crepo}; aborting before global core.hooksPath activation")
-        if h_pre_diag["shadowed_special_hooks"] and not h_pre_diag["ungated_hooks_dir"]:
+    if gh_mode == "repo":
+        if not args.dry_run:
+            prev_gh_st = (_load_json(p["manifest"]).get("git_hooks") if p["manifest"].is_file() else None)
+            wbverify.uninstall_global_git_hooks(home(), p["share"], prev_gh_st)
+        repo_installed: List[str] = []
+        for crepo in discovered_repos:
+            c_gd_raw = wbconf.git_common_dir(str(crepo))
+            if not c_gd_raw:
+                continue
+            c_gd = os.path.realpath(c_gd_raw)
+            h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
             eff_before = wbverify.resolve_effective_hooks_dir(crepo)
             if eff_before is None:
-                raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}; aborting before global core.hooksPath activation")
-            if os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks"):
-                was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
-                if not args.dry_run:
-                    clean_git_env = wbconf.scrub_git_context_env()
-                    prev_local_hp = wbverify._git_config_get_strict(
-                        ["git", "--git-dir", c_gd, "config", "--local", "--get", "core.hooksPath"], clean_git_env,
-                    ) or None
-                    meta_p_pre = Path(c_gd) / "hooks" / ".wb-preserved-hookspath.json"
-                    if meta_p_pre.is_file() and not meta_p_pre.is_symlink():
-                        try:
-                            prev_mdoc = json.loads(meta_p_pre.read_text(encoding="utf-8"))
-                            if isinstance(prev_mdoc, dict) and "previous_local_hooks_path" in prev_mdoc:
-                                prev_local_hp = prev_mdoc["previous_local_hooks_path"]
-                        except (OSError, ValueError):
-                            pass
-                    p_rec = [str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed), prev_local_hp, "--local"]
-                    preserved_list.append(p_rec)
-                    _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
+                continue
+            was_already_managed = wbverify._is_our_managed_hook(Path(eff_before) / "pre-push")
+            if not args.dry_run:
+                clean_git_env = wbconf.scrub_git_context_env()
+                prev_local_hp = wbverify._git_config_get_strict(
+                    ["git", "--git-dir", c_gd, "config", "--local", "--get", "core.hooksPath"], clean_git_env,
+                ) or None
+                p_rec = [str(crepo), str(eff_before), bool(was_already_managed), prev_local_hp, "--local"]
+                preserved_list.append(p_rec)
+                _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
+            if h_pre_diag["shadowed_special_hooks"]:
                 wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+            else:
+                wbverify.install_repo_pre_push_hook(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
+            repo_installed.append(str(crepo))
+        git_hooks_state = {"mode": "repo-scoped", "repos": repo_installed}
+    else:
+        # Preserve repositories whose native local `<common>/hooks` are currently active and carry executable special hooks
+        # (`push-to-checkout`, `proc-receive`, `fsmonitor-watchman`) BEFORE activating global `core.hooksPath`!
+        for crepo in discovered_repos:
+            c_gd_raw = wbconf.git_common_dir(str(crepo))
+            if not c_gd_raw:
+                raise RuntimeError(f"cannot resolve git_common_dir for discovered repository {crepo}; aborting before global core.hooksPath activation")
+            c_gd = os.path.realpath(c_gd_raw)
+            h_pre_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
+            if h_pre_diag["indeterminate"]:
+                raise RuntimeError(f"indeterminate local Git hooks inspection in {crepo}; aborting before global core.hooksPath activation")
+            if h_pre_diag["shadowed_special_hooks"] and not h_pre_diag["ungated_hooks_dir"]:
+                eff_before = wbverify.resolve_effective_hooks_dir(crepo)
+                if eff_before is None:
+                    raise RuntimeError(f"cannot resolve effective core.hooksPath in {crepo}; aborting before global core.hooksPath activation")
+                if os.path.realpath(eff_before) == os.path.realpath(Path(c_gd) / "hooks"):
+                    was_already_managed = wbverify._is_our_managed_hook(Path(c_gd) / "hooks" / "pre-push")
+                    if not args.dry_run:
+                        clean_git_env = wbconf.scrub_git_context_env()
+                        prev_local_hp = wbverify._git_config_get_strict(
+                            ["git", "--git-dir", c_gd, "config", "--local", "--get", "core.hooksPath"], clean_git_env,
+                        ) or None
+                        meta_p_pre = Path(c_gd) / "hooks" / ".wb-preserved-hookspath.json"
+                        if meta_p_pre.is_file() and not meta_p_pre.is_symlink():
+                            try:
+                                prev_mdoc = json.loads(meta_p_pre.read_text(encoding="utf-8"))
+                                if isinstance(prev_mdoc, dict) and "previous_local_hooks_path" in prev_mdoc:
+                                    prev_local_hp = prev_mdoc["previous_local_hooks_path"]
+                            except (OSError, ValueError):
+                                pass
+                        p_rec = [str(crepo), str(Path(c_gd) / "hooks"), bool(was_already_managed), prev_local_hp, "--local"]
+                        preserved_list.append(p_rec)
+                        _append_journal_wal({"op": "repo", "entry": p_rec}, fsync_disk=True)
+                    wbverify.preserve_local_hooks_for_repo(crepo, str(p["bin"] / "wb-git-pre-push"), dry=args.dry_run)
 
-    def _on_before_global_hp(gc_p: Path, gd_p: Path) -> None:
-        if gc_p.is_file() and not gc_p.is_symlink():
-            try:
-                r_pre_hp = subprocess.run(
-                    ["git", "config", "--file", str(gc_p), "--get", "core.hooksPath"],
-                    capture_output=True, text=True, env=dict(os.environ, HOME=str(home())), timeout=3,
+        def _on_before_global_hp(gc_p: Path, gd_p: Path) -> None:
+            if gc_p.is_file() and not gc_p.is_symlink():
+                try:
+                    r_pre_hp = subprocess.run(
+                        ["git", "config", "--file", str(gc_p), "--get", "core.hooksPath"],
+                        capture_output=True, text=True, env=dict(os.environ, HOME=str(home())), timeout=3,
+                    )
+                    cur_pre = os.path.expanduser(r_pre_hp.stdout.strip()) if (r_pre_hp.returncode == 0 and r_pre_hp.stdout.strip()) else ""
+                    if cur_pre and os.path.realpath(cur_pre) == os.path.realpath(gd_p):
+                        return
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            pair = [os.path.abspath(str(gc_p)), os.path.abspath(str(gd_p))]
+            if isinstance(journal, dict):
+                journal["global_hookspath"] = pair
+            _append_journal_wal({"op": "global_hookspath", "gitconfig": pair[0], "hooks_dir": pair[1]}, fsync_disk=True)
+
+        git_hooks_state = wbverify.install_global_git_hooks(
+            home(), p["share"], str(p["bin"] / "wb-git-pre-push"),
+            dry=args.dry_run, on_mutated=_record_post_state,
+            on_before_mutate=_record_hook_before_mutate,
+            on_before_gitconfig_hookspath=_on_before_global_hp,
+        )
+        for crepo in discovered_repos:
+            c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
+            h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
+            if h_diag["ungated_hooks_dir"]:
+                print(
+                    f"WARN: {crepo} sets local core.hooksPath ({h_diag['ungated_hooks_dir']}) without workbench pre-push; "
+                    f"run `wb-git-pre-push install --repo {crepo}` to gate protected pushes.",
+                    file=sys.stderr,
                 )
-                cur_pre = os.path.expanduser(r_pre_hp.stdout.strip()) if (r_pre_hp.returncode == 0 and r_pre_hp.stdout.strip()) else ""
-                if cur_pre and os.path.realpath(cur_pre) == os.path.realpath(gd_p):
-                    return
-            except (OSError, subprocess.SubprocessError):
-                pass
-        pair = [os.path.abspath(str(gc_p)), os.path.abspath(str(gd_p))]
-        if isinstance(journal, dict):
-            journal["global_hookspath"] = pair
-        _append_journal_wal({"op": "global_hookspath", "gitconfig": pair[0], "hooks_dir": pair[1]}, fsync_disk=True)
-
-    git_hooks_state = wbverify.install_global_git_hooks(
-        home(), p["share"], str(p["bin"] / "wb-git-pre-push"),
-        dry=args.dry_run, on_mutated=_record_post_state,
-        on_before_mutate=_record_hook_before_mutate,
-        on_before_gitconfig_hookspath=_on_before_global_hp,
-    )
-    for crepo in discovered_repos:
-        c_gd = os.path.realpath(wbconf.git_common_dir(str(crepo)) or str(crepo / ".git"))
-        h_diag = wbverify.inspect_repo_local_hooks_fast(crepo, c_gd)
-        if h_diag["ungated_hooks_dir"]:
-            print(
-                f"WARN: {crepo} sets local core.hooksPath ({h_diag['ungated_hooks_dir']}) without workbench pre-push; "
-                f"run `wb-git-pre-push install --repo {crepo}` to gate protected pushes.",
-                file=sys.stderr,
-            )
-        if h_diag["shadowed_special_hooks"]:
-            print(
-                f"WARN: {crepo} has local {', '.join(h_diag['shadowed_special_hooks'])} hook(s) shadowed by global core.hooksPath; "
-                f"run `wb-git-pre-push install --repo {crepo} --preserve-local-hooks` to keep them active.",
-                file=sys.stderr,
-            )
+            if h_diag["shadowed_special_hooks"]:
+                print(
+                    f"WARN: {crepo} has local {', '.join(h_diag['shadowed_special_hooks'])} hook(s) shadowed by global core.hooksPath; "
+                    f"run `wb-git-pre-push install --repo {crepo} --preserve-local-hooks` to keep them active.",
+                    file=sys.stderr,
+                )
 
     cargo_managed = False
     if shutil.which("cargo") or (home() / ".cargo").is_dir():
@@ -1920,7 +1951,7 @@ def run_install_with_rollback(args,_before_replace_hook=None)->int:
    return 1
 def main(argv:List[str])->int:
  ap=argparse.ArgumentParser(description='Install, check, or uninstall factorio-travel-setup.');ap.add_argument('action',nargs='?',default='install',choices=('install','check','uninstall'));ap.add_argument('--symlink',action='store_true',help='Symlink files into repo instead of copying');ap.add_argument('--systemd',action='store_true',help='Enable systemd --user vault-backup.timer on Linux');ap.add_argument('--harnesses',default=None,help='Comma-separated harnesses to save in config.json (e.g. antigravity,codex)');ap.add_argument('--dry-run',action='store_true',help='Print actions without changing anything')
- ap.add_argument('--check-after',action='store_true',help='Run `check` immediately after install and roll back full inventory on failure');ap.add_argument('--tx-id',default='',help='Optional transaction identifier pairing install and check');ap.add_argument('--read-only',action='store_true',help='Run diagnostic check without consuming or rolling back any pending install transaction');args=ap.parse_args(argv)
+ ap.add_argument('--check-after',action='store_true',help='Run `check` immediately after install and roll back full inventory on failure');ap.add_argument('--tx-id',default='',help='Optional transaction identifier pairing install and check');ap.add_argument('--read-only',action='store_true',help='Run diagnostic check without consuming or rolling back any pending install transaction');ap.add_argument('--git-hooks',choices=('global','repo'),default=None,help='Git pre-push hook scope: global core.hooksPath (default) or repo-scoped');args=ap.parse_args(argv)
  if args.dry_run and args.action!='install':
   print(f"ERROR: --dry-run is only supported for 'install' (got action {args.action!r}).",file=sys.stderr);return 2
  if args.action=='check':

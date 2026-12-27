@@ -36,6 +36,23 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     return env
 
 
+import contextlib as _ctxlib
+
+@_ctxlib.contextmanager
+def _inproc_env(env_dict: dict, extra: dict | None = None):
+    saved = dict(os.environ)
+    merged = dict(env_dict)
+    if extra:
+        merged.update(extra)
+    os.environ.clear()
+    os.environ.update(merged)
+    try:
+        yield merged
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
 AGY_STUB = NL.join([
     "#!/usr/bin/env python3",
     "import json, os, sys",
@@ -2518,7 +2535,9 @@ def test_r04_reg(tmp_path:Path):
  tp=tmp_path;import base64;import hashlib;import shutil as _sh;import sys as _sys
  if str(REPO/"lib")not in _sys.path:_sys.path.insert(0,str(REPO/"lib"))
  a=_ec(tp);c=REAL_GIT;_inst_ok(a);cr=_lbin(tp,"cross-review");i=str(tp/".local/share/factorio-workbench/hooks"/"review-gate.sh");j=_lbin(tp,"wb-archive-lab");ad=_lbin(tp,"wb-memory");g=_lbin(tp,"wb-status");_s=_lbin(tp,"wb-git-pre-push");s=tp/"origin-r4.git";b=tp/"code"/"proj-r4";b.parent.mkdir(parents=True,exist_ok=True);_init_bare(s,a);_run_ok([c,"init","-q","-b","main",str(b)],a);_setup_repo_cfg(b,s,a);(b/"lib.rs").write_text("pub fn v() -> i32 { 1 }\n");_gac(b,a,"init",".");_push_seed(b,a,"main");_t=_load_script("wbverify_r4",REPO/"lib"/"wbverify.py");(b/"SHA256SUMS").write_text("a"*64+"  missing_asset.glb\n");_gac(b,a,"missing asset sums","SHA256SUMS");ag=_run_ok([c,"-C",str(b),"rev-parse","HEAD:SHA256SUMS"],a,capture_output=True,text=True).stdout.strip();ae=_run_ok([c,"-C",str(b),"hash-object","-w","--stdin"],a,input=b"",capture_output=True).stdout.decode().strip();_g(c,b,a,"replace",ag,ae);C=_t.verify_committed_tree_manifests(str(b),rev="HEAD",verify_hashes=True);assert not C["ok"]and any("missing_asset.glb" in e for e in C["errors"]);assert _run_c([c,"-C",str(b),"push","origin","main"],dict(a,REVIEW_SKIP="test-mrep")).returncode!=0;_g(c,b,a,"reset","--hard","HEAD~1");au=_load_script("install_r4",REPO/"install.py");d=tp/"fail-stage-home";(d/".agents/skills"/"cross-review").mkdir(parents=True);h=d/".agents/skills"/"cross-review"/"SKILL.md";h.write_text("# Custom User Skill v1\n");os.chmod(h,0o640);(d/".local/bin").mkdir(parents=True);k=tp/"ext-bin-target";k.write_text("#!/bin/sh\necho orig\n");(d/".local/bin"/"wb-status").symlink_to(k);(d/".codex").mkdir(parents=True);(d/".codex"/"AGENTS.md").write_text("# Custom Codex Preface\n");os.chmod(d/".codex"/"AGENTS.md",0o600)
- for aa in("copytree","swap_after_move","copy2","upsert_write"):am=_run_t([str(REPO/"install.sh")],dict(_env(d),CODEX_HOME=str(d/".codex"),WB_SIMULATE_WRITE_FAIL=aa));assert am.returncode!=0;assert h.read_text()=="# Custom User Skill v1\n";assert(h.stat().st_mode&0o777)==0o640;assert(d/".local/bin"/"wb-status").is_symlink();assert os.readlink(d/".local/bin"/"wb-status")==str(k);assert(d/".codex"/"AGENTS.md").read_text()=="# Custom Codex Preface\n";assert((d/".codex"/"AGENTS.md").stat().st_mode&0o777)==0o600
+ pre_r4=_run_t([str(REPO/"install.sh")],dict(_env(d),CODEX_HOME=str(d/".codex")));assert pre_r4.returncode!=0 and "refusing to overwrite skill" in pre_r4.stderr and h.read_text()=="# Custom User Skill v1\n"
+ st_r4=d/".local/share/factorio-workbench/install-state.json";st_r4.parent.mkdir(parents=True,exist_ok=True);st_r4.write_text(json.dumps({"skills":[str(h.parent)],"skill_files":{str(h.parent):{"SKILL.md":hashlib.sha256(h.read_bytes()).hexdigest()}}}))
+ for aa in("copytree","swap_after_move","copy2","upsert_write"):am=_run_t([str(REPO/"install.sh")],dict(_env(d),CODEX_HOME=str(d/".codex"),WB_SIMULATE_WRITE_FAIL=aa));assert am.returncode!=0 and "Simulated" in am.stderr;assert h.read_text()=="# Custom User Skill v1\n";assert(h.stat().st_mode&0o777)==0o640;assert(d/".local/bin"/"wb-status").is_symlink();assert os.readlink(d/".local/bin"/"wb-status")==str(k);assert(d/".codex"/"AGENTS.md").read_text()=="# Custom Codex Preface\n";assert((d/".codex"/"AGENTS.md").stat().st_mode&0o777)==0o600
  _g(c,b,a,"checkout","-q","-b","feat-r4");(b/"lib.rs").write_text("pub fn v() -> i32 { 4 }\n");_g(c,b,a,"commit","-am","feat r4","-q")
  for _p in("gh pr cre'ate' --title t","g'h' p\"r\" cre'ate' --title t",f">{tp/'redir.out'} gh pr create --title t",):l=_run_t([i],a,input=json.dumps({"session_id":"r4-nm","cwd":str(b),"tool_name":"Bash","tool_input":{"command":_p}}));assert "deny" in(l.stdout+l.stderr).lower()or l.returncode==2
  _stub_cdx_ok(tp);_run_ok([cr,"--reviewer","codex","--kind","code","--goal","r4-ok","--repo",str(b),"--diff","origin/main...HEAD"],a,capture_output=True);t=_run_t([i],a,input=json.dumps({"session_id":"r4-ok","cwd":str(b),"tool_name":"Bash","tool_input":{"command":"gh pr create --title 'Clean PR' --body \"Zero-cost $0 API review\""}}));assert t.returncode==0 and t.stdout==""
@@ -3064,18 +3083,11 @@ def test_r31_reg(tmp_path:Path):
  tp=tmp_path;import sys as _sys;import time as _time31
  for S in(str(REPO),str(REPO/"lib")):
   if S not in _sys.path:_sys.path.insert(0,S)
- import install as inst_mod;import wbverify as _wbv31;j=(REPO/"README.md").read_text();assert "580 ms" in j and "380 ms" not in j;c=_ec(tp);b=REAL_GIT;o=tp/"vault";o.mkdir(parents=True,exist_ok=True);D=o/".gitignore";g=b"# latin1-\xff\xfe-note\n.obsidian/workspace.json\n";D.write_bytes(g);_inst_ok(c);r=D.read_bytes();assert r.startswith(g)and b"Projects/.vault-compact.lock\n" in r;D.write_bytes(b".obsidian/workspace.json\n");u={k:os.environ.get(k)for k in("HOME","XDG_CONFIG_HOME","XDG_DATA_HOME","CODEX_HOME","GEMINI_CLI_HOME","FACTORIO_WB_STATE")}
- for G in("HOME","XDG_CONFIG_HOME","XDG_DATA_HOME","CODEX_HOME","GEMINI_CLI_HOME"):
-  if G in c:os.environ[G]=c[G]
- os.environ["FACTORIO_WB_STATE"]=str(tp/".local/share/factorio-workbench/state")
+ import install as inst_mod;import wbverify as _wbv31;j=(REPO/"README.md").read_text();assert "580 ms" in j and "380 ms" not in j;c=_ec(tp);b=REAL_GIT;o=tp/"vault";o.mkdir(parents=True,exist_ok=True);D=o/".gitignore";g=b"# latin1-\xff\xfe-note\n.obsidian/workspace.json\n";D.write_bytes(g);_inst_ok(c);r=D.read_bytes();assert r.startswith(g)and b"Projects/.vault-compact.lock\n" in r;D.write_bytes(b".obsidian/workspace.json\n");import argparse as _ap31;K=_ap31.Namespace(action="install",symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id="",read_only=False,)
  def _conc_edit_gi(p:Path):
   if p.name==".gitignore":p.write_bytes(b".obsidian/workspace.json\nUSER_CONCURRENT_LINE\n")
- import argparse as _ap31;K=_ap31.Namespace(action="install",symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id="",read_only=False,)
- try:x=inst_mod.run_install_with_rollback(K,_before_replace_hook=_conc_edit_gi)
- finally:
-  for G,Y in u.items():
-   if Y is None:os.environ.pop(G,None)
-   else:os.environ[G]=Y
+ with _inproc_env(c,{"FACTORIO_WB_STATE":str(tp/".local/share/factorio-workbench/state")}):
+  x=inst_mod.run_install_with_rollback(K,_before_replace_hook=_conc_edit_gi)
  y,t=os.environ.get("HOME"),os.environ.get("FACTORIO_WB_STATE");assert x!=0;assert b"USER_CONCURRENT_LINE\n" in D.read_bytes();_inst_ok(c);h=_lbin(tp,"cross-review");e=_lbin(tp,"wb-git-pre-push");U=str(tp/".local/share/factorio-workbench/hooks"/"review-gate.sh");H=_load_script("arch_r31",REPO/"bin"/"wb-archive-lab");i=_load_script("cr_r31",REPO/"bin"/"cross-review");V=tp/"s31-lab";V.mkdir();(V/"new.txt").write_text("NEW_ARCHIVE\n");Q=o/"Plans"/"d31-out";Q.mkdir(parents=True);(Q/"old.txt").write_text("OLD_ARCHIVE\n");unrelated_dir=o/"Plans"/"unrelated-precious-dir";unrelated_dir.mkdir(parents=True);(unrelated_dir/"precious.txt").write_text("DO_NOT_DELETE\n");st31_dir=tp/"st31"
  def _swap_at_cleanup():st_root=st31_dir/"archive-stage";stages=[p for p in st_root.iterdir()if ".wb-stage-" in p.name];assert len(stages)==1;os.rename(stages[0],tp/"moved-old-archive31");os.rename(unrelated_dir,stages[0])
  s=os.environ.get("VAULT_DIR");os.environ["VAULT_DIR"],os.environ["HOME"],os.environ["FACTORIO_WB_STATE"]=str(o),str(tp),str(st31_dir)
@@ -3465,7 +3477,7 @@ def test_fast_r44_python_hook_mp_spawn(tmp_path):
 
 def _fast_no_orca(h):
  (h/'.local/bin').mkdir(parents=True,exist_ok=True)
- for a in('orca','orca-ide'):_stub(h/'.local/bin'/a,'#!/bin/sh\nexit 0\n')
+ for a in('orca','orca-ide','codex','blender','nvidia-smi'):_stub(h/'.local/bin'/a,'#!/bin/sh\nexit 0\n')
 
 def test_fast_r44_systemd_activation_fail_and_cargo_conc(tmp_path:Path):
  tp=tmp_path;import sys as _sys
@@ -3476,17 +3488,11 @@ def test_fast_r44_systemd_activation_fail_and_cargo_conc(tmp_path:Path):
  assert _run_t([str(REPO/'install.sh'),'--systemd'],dict(e1,PATH=f"{sc}:{e1['PATH']}")).returncode!=0
  assert not(h1/'.local/share/factorio-workbench/install-state.json').exists()
  h2=tp/'h2-44';_fast_no_orca(h2);e2=_ec(h2);(h2/'.cargo').mkdir(parents=True);a=h2/'.cargo/config.toml';a.write_text('[net]\nretry = 2\n')
- b={k:os.environ.get(k)for k in('HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','CODEX_HOME','GEMINI_CLI_HOME','FACTORIO_WB_STATE','PATH')}
- for k in('HOME','XDG_CONFIG_HOME','XDG_DATA_HOME','CODEX_HOME','GEMINI_CLI_HOME','PATH'):
-  if k in e2:os.environ[k]=e2[k]
- os.environ['FACTORIO_WB_STATE']=str(h2/'.local/share/factorio-workbench/state')
  def _conc_cargo(p:Path):
   if p.name=='config.toml':p.write_text('[net]\nretry = 99\n# USER_CARGO_EDIT\n')
- try:import argparse as _ap;c=_inst.run_install_with_rollback(_ap.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False),_before_replace_hook=_conc_cargo)
- finally:
-  for k,v in b.items():
-   if v is None:os.environ.pop(k,None)
-   else:os.environ[k]=v
+ import argparse as _ap
+ with _inproc_env(e2,{'FACTORIO_WB_STATE':str(h2/'.local/share/factorio-workbench/state')}):
+  c=_inst.run_install_with_rollback(_ap.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False),_before_replace_hook=_conc_cargo)
  assert c!=0 and 'USER_CARGO_EDIT' in a.read_text()
 
 def test_fast_r44_visual_png_validation_and_ztxt_secret(tmp_path):
@@ -3551,7 +3557,7 @@ def test_fast_r45_install_unmanaged_dir_and_systemd_states(tmp_path:Path):
  assert _run_t([str(REPO/'install.sh'),'--systemd'],dict(k,PATH=str(d))).returncode!=0
  h=b/'h3';_fast_no_orca(h);e3=_ec(h);sc=b/'sc';sc.mkdir();st=b/'st';st.mkdir();(st/'vault-backup.timer.state').write_text('enabled-runtime')
  _stub(sc/'systemctl',f"#!/usr/bin/env python3\nimport pathlib,sys\nst=pathlib.Path({str(st)!r});a=[x for x in sys.argv[1:]if x!='--user'];cmd=a[0]if a else '';rt='--runtime' in a;us=[x for x in a[1:]if not x.startswith('-')]\nif cmd=='is-enabled':\n sf=st/f'{{us[0]}}.state'\n v=sf.read_text().strip()if sf.exists()else 'disabled'\n print(v);sys.exit(0 if v.startswith('enabled')else 1)\nif cmd=='is-active':sys.exit(0 if(st/f'{{us[0]}}.act').exists()else 1)\nif cmd=='enable':\n for u in us:(st/f'{{u}}.state').write_text('enabled-runtime' if rt else 'enabled');('--now' in a)and(st/f'{{u}}.act').write_text('1')\nif cmd=='disable':\n for u in us:(st/f'{{u}}.state').unlink(missing_ok=True)\nif cmd=='stop':\n for u in us:(st/f'{{u}}.act').unlink(missing_ok=True)\nsys.exit(0)\n")
- assert _run_t([str(REPO/'install.sh'),'--systemd','--check-after'],dict(e3,PATH=f"{sc}:{e3['PATH']}",WB_SIMULATE_CHECK_FAIL='1')).returncode!=0
+ assert _run_t([str(REPO/'install.sh'),'--systemd','--check-after'],dict(e3,PATH=f"{sc}:{e3['PATH']}",WB_SIMULATE_CHECK_FAIL='1',FACTORIO_BIN='/bin/true')).returncode!=0
  assert(st/'vault-backup.timer.state').read_text()=='enabled-runtime'
 
 def test_fast_r45_visual_jpeg_gif_webp_sanitization(tmp_path:Path):
@@ -3760,12 +3766,14 @@ def test_fast_r48_source_mount_visual_isolation_webp_and_help(tmp_path):
   else:os.environ['FACTORIO_WB_STATE']=i
  g=_ec(tp);_stub(tp/'.local/bin/codex','#!/bin/sh\ncat >/dev/null\nprintf "Verdict: ISSUES\\n### Major\\n- edge contrast\\n"\n')
  c=tp/'.local/share/factorio-workbench/state/cross-review/latest.json'
- assert _rc0(['python3',str(REPO/'bin/cross-review'),'--reviewer','codex','--kind','visual','--goal','v','--image',str(p1)],g)
- e=_run_t(['python3',str(REPO/'bin/cross-review'),'--reviewer','codex','--kind','visual','--goal','v','--image',str(p2),'--round','2','--notes',str(nf)],g)
- assert e.returncode==0 and json.loads(c.read_text())['verdict']=='issues'
- p1.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'IDAT',zlib.compress(b'\x00\x05\x06\x07'))+ie)
- f=_run_t(['python3',str(REPO/'bin/cross-review'),'--reviewer','codex','--kind','visual','--goal','v','--image',str(p1),'--round','2','--notes',str(nf)],g)
- assert f.returncode==0 and json.loads(c.read_text())['verdict']=='adjudicated_ok'
+ ref_p=tp/'ref1.png';ref_b0=b'\x89PNG\r\n\x1a\n'+ih+_ch(b'IDAT',zlib.compress(b'\x00\x02\x02\x02'))+ie;ref_p.write_bytes(ref_b0)
+ with _inproc_env(g):
+  assert cr.main(['--reviewer','codex','--kind','visual','--goal','v','--ref',str(ref_p),'--image',str(p1)])==0
+  assert cr.main(['--reviewer','codex','--kind','visual','--goal','v','--ref',str(ref_p),'--image',str(p2),'--round','2','--notes',str(nf)])==0 and json.loads(c.read_text())['verdict']=='issues'
+  ref_p.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'IDAT',zlib.compress(b'\x00\x07\x07\x07'))+ie)
+  assert cr.main(['--reviewer','codex','--kind','visual','--goal','v','--ref',str(ref_p),'--image',str(p1),'--round','2','--notes',str(nf)])==0 and json.loads(c.read_text())['verdict']=='issues'
+  ref_p.write_bytes(ref_b0);p1.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+_ch(b'IDAT',zlib.compress(b'\x00\x05\x06\x07'))+ie)
+  assert cr.main(['--reviewer','codex','--kind','visual','--goal','v','--ref',str(ref_p),'--image',str(p1),'--round','2','--notes',str(nf)])==0 and json.loads(c.read_text())['verdict']=='adjudicated_ok'
  h=b'VP8X'+struct.pack('<I',10)+b'\x02\x00\x00\x00\x01\x00\x00\x01\x00\x00';l=b'VP8L\x0f\x00\x00\x00/\x01@\x00\x00\x07\x10\xf5\x8f\xfe\x07"\xa2\xff\x01\x00'
  o=tp/'anim.webp';n=b'WEBP'+h+l;o.write_bytes(b'RIFF'+struct.pack('<I',len(n))+n)
  j=False
@@ -3777,9 +3785,91 @@ def test_fast_r48_source_mount_visual_isolation_webp_and_help(tmp_path):
  b=tp/'hcli';e_cli=_ec(b);a=tp/'ghext';a.mkdir();_stub(a/'pre-push','#!/bin/sh\necho ORIG_EXT\n')
  (b/'.local/share/factorio-workbench').mkdir(parents=True);_wbv.install_pre_push_hook_at(a,str(REPO/'bin/wb-git-pre-push'))
  (b/'.local/share/factorio-workbench/install-state.json').write_text(json.dumps({'git_hooks':{'mode':'wrapped-existing','hooks_dir':str(a),'chained_backup':'pre-push.wb-chained'}}))
- k=os.environ.get('HOME');os.environ['HOME']=str(b)
- try:assert _wbv.uninstall_global_pre_push_cli(b/'.local/share/factorio-workbench/git-hooks',dry=False)is True
- finally:
-  if k is None:os.environ.pop('HOME',None)
-  else:os.environ['HOME']=k
+ with _inproc_env(e_cli):assert _wbv.uninstall_global_pre_push_cli(b/'.local/share/factorio-workbench/git-hooks',dry=False)is True
  assert 'ORIG_EXT' in(a/'pre-push').read_text()
+
+def test_fast_w1_w2_w4_slices(tmp_path):
+ tp=tmp_path;import sys as _sys
+ for sp in(str(REPO),str(REPO/'lib')):
+  if sp not in _sys.path:_sys.path.insert(0,sp)
+ import wbclean as _wbc,wbconf as _wbcf,wbverify as _wbv;cr=_load_script('cr_w1s',REPO/'bin'/'cross-review')
+ with _inproc_env(_ec(tp)):
+  _wbcf.update_quota_cooldowns({'agy:claude_gpt':{'expires_at':9999999999.0,'reason':'q'}})
+  assert 'agy:claude_gpt' in _wbcf.load_active_quota_cooldowns()and 'agy:gemini' not in _wbcf.load_active_quota_cooldowns()
+  assert cr.reviewer_pool_key('opus','antigravity','claude-opus-5-5-high')[2]=='agy:claude_gpt'
+  assert cr.reviewer_pool_key('antigravity','antigravity','gemini-3-pro')[2]=='agy:gemini'
+ doc,items,errs=_wbv.parse_archive_manifest_strict(json.dumps({'assets':[{'path':'../evil.glb','sha256':'a'*64}]}))
+ assert doc is None and errs
+ wt=tp/'w4wt';pr=tp/'w4pr';(wt/'dist').mkdir(parents=True);pr.mkdir();(wt/'.git').write_text(f"gitdir: {tp/'gdw4'}\n");(wt/'dist/pkg.zip').write_bytes(b'PK123')
+ insp=_wbc.inspect_unique_dist_artifacts(wt,primary_repo=pr)
+ assert not insp['ok']and len(insp['unique'])==1
+
+def test_fast_r49_round1_codex_findings(tmp_path):
+ tp=tmp_path;import struct,sys as _sys,zlib
+ for sp in(str(REPO),str(REPO/'lib')):
+  if sp not in _sys.path:_sys.path.insert(0,sp)
+ import install as _inst,wbconf as _wbcf,wbverify as _wbv;cr=_load_script('cr_r49',REPO/'bin'/'cross-review');rg_mod=_load_script('rg_r49',REPO/'hooks'/'review-gate.py');wbs_mod=_load_script('wbs_r49',REPO/'bin'/'wb-status')
+ prev_xdg=os.environ.get('XDG_CONFIG_HOME');os.environ['XDG_CONFIG_HOME']='/tmp/host-xdg-leak'
+ try:
+  with _inproc_env(_ec(tp)):assert 'XDG_CONFIG_HOME' not in os.environ
+  assert os.environ.get('XDG_CONFIG_HOME')=='/tmp/host-xdg-leak'
+ finally:
+  if prev_xdg is None:os.environ.pop('XDG_CONFIG_HOME',None)
+  else:os.environ['XDG_CONFIG_HOME']=prev_xdg
+ src_d=tp/'src_sk';src_d.mkdir();(src_d/'SKILL.md').write_text('NEW_SK\n');dst_p=tp/'pdir';dst_p.mkdir();dst_d=dst_p/'sk';dst_d.mkdir();(dst_d/'SKILL.md').write_text('OLD_SK\n')
+ pid_dt=dst_p/f'.sk.{os.getpid()}.dirtmp';pid_dt.mkdir();(pid_dt/'keep.txt').write_text('KEEP_DT\n')
+ pid_old=dst_p/f'.sk.{os.getpid()}.old';pid_old.mkdir();(pid_old/'keep.txt').write_text('KEEP_OLD\n')
+ _inst._place(src_d,dst_d,symlink=False,executable=False,dry=False)
+ assert(dst_d/'SKILL.md').read_text()=='NEW_SK\n' and(pid_dt/'keep.txt').read_text()=='KEEP_DT\n' and(pid_old/'keep.txt').read_text()=='KEEP_OLD\n'
+ def _ch(t,d):return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+ ih=_ch(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0));ie=_ch(b'IEND',b'');idat=_ch(b'IDAT',zlib.compress(b'\x00\x01\x02\x03'))
+ many=[]
+ for ix in range(18):
+  ip=tp/f'm_{ix}.png';ip.write_bytes(b'\x89PNG\r\n\x1a\n'+ih+idat+ie);many.append(str(ip))
+ too_many=False
+ try:cr.prepare_visual_attachments([],many)
+ except ValueError:too_many=True
+ assert too_many
+ orig_tot=getattr(cr,'MAX_TOTAL_VISUAL_BYTES',None);cr.MAX_TOTAL_VISUAL_BYTES=120
+ try:
+  tot_err=False
+  try:cr.prepare_visual_attachments([many[0]],[many[1],many[2]])
+  except ValueError:tot_err=True
+  assert tot_err
+ finally:
+  if orig_tot is not None:cr.MAX_TOTAL_VISUAL_BYTES=orig_tot
+ rg=REAL_GIT;h_rm=tp/'hrm';_fast_no_orca(h_rm);e_rm=dict(_ec(h_rm),FACTORIO_BIN='/bin/true');r_app=h_rm/'code/app';r_oth=h_rm/'projects/game';_g(rg,tp,e_rm,'init','-q','-b','main',str(r_app));_g(rg,tp,e_rm,'init','-q','-b','main',str(r_oth));_stub(r_oth/'.git/hooks/push-to-checkout','#!/bin/sh\nexit 0\n')
+ with _inproc_env(e_rm):
+  assert _inst.main(['--git-hooks','repo'])==0
+  assert _inst.main(['check'])==0
+ assert _run_t([rg,'config','--file',str(h_rm/'.gitconfig'),'--get','core.hooksPath'],e_rm).returncode!=0
+ assert _wbv._is_active_managed_pre_push(_wbv.resolve_effective_hooks_dir(r_app)/'pre-push')
+ assert _wbv._is_active_managed_pre_push(_wbv.resolve_effective_hooks_dir(r_oth)/'pre-push')and(r_oth/'.git/hooks/push-to-checkout').is_file()
+ b_up=tp/'up.git';b_or=tp/'or.git';b_f2=tp/'f2.git';_init_bare(b_up,e_rm);_init_bare(b_or,e_rm);_init_bare(b_f2,e_rm)
+ fk=tp/'fk';_g(rg,tp,e_rm,'init','-q','-b','main',str(fk));_setup_repo_cfg(fk,b_or,e_rm);_g(rg,fk,e_rm,'remote','add','upstream',str(b_up));(fk/'a.rs').write_text('fn a(){}\n');_gac(fk,e_rm,'c0','a.rs');_g(rg,fk,dict(e_rm,REVIEW_SKIP='s'),'push','-q','upstream','main');_g(rg,fk,dict(e_rm,REVIEW_SKIP='s'),'push','-q','origin','main');_g(rg,fk,e_rm,'config','remote.upstream.gh-resolved','base')
+ _g(rg,fk,e_rm,'checkout','-q','-b','feat-fk','upstream/main');(fk/'a.rs').write_text('fn unrev_remote(){}\n');_gac(fk,e_rm,'unrev','a.rs');_g(rg,fk,e_rm,'push','-q','origin','feat-fk')
+ _g(rg,fk,e_rm,'reset','--hard','upstream/main');(fk/'a.rs').write_text('fn local_rev(){}\n');_gac(fk,e_rm,'rev','a.rs');_stub_cdx_ok(h_rm)
+ fk_cd=_wbcf.git_common_dir(str(fk));fk_base=_run_t([rg,'-C',str(fk),'rev-parse','upstream/main'],e_rm).stdout.strip();fk_h1=_run_t([rg,'-C',str(fk),'rev-parse','HEAD'],e_rm).stdout.strip();fk_t1=_run_t([rg,'-C',str(fk),'rev-parse','HEAD^{tree}'],e_rm).stdout.strip()
+ with _inproc_env(e_rm):
+  _wbcf.write_code_review_marker(fk_cd,fk_t1,target_commit_oid=fk_h1,base_oid=fk_base,kind='code',verdict='ok',authorizes_push=True,has_blockers=False,reviewer='codex',round_num=1)
+  res_div=rg_mod.handle({'tool':'shell','session_id':'s49','cwd':str(fk),'command':'gh pr create --base main --title t'})
+ assert isinstance(res_div,dict)and res_div.get('decision')=='deny'and 'origin/feat-fk' in res_div.get('reason','')
+ _g(rg,fk,e_rm,'checkout','-q','-b','feat-amb','upstream/main');(fk/'a.rs').write_text('fn amb(){}\n');_gac(fk,e_rm,'amb','a.rs');_g(rg,fk,e_rm,'remote','add','fork2',str(b_f2))
+ fk_h2=_run_t([rg,'-C',str(fk),'rev-parse','HEAD'],e_rm).stdout.strip();fk_t2=_run_t([rg,'-C',str(fk),'rev-parse','HEAD^{tree}'],e_rm).stdout.strip()
+ with _inproc_env(e_rm):
+  _wbcf.write_code_review_marker(fk_cd,fk_t2,target_commit_oid=fk_h2,base_oid=fk_base,kind='code',verdict='ok',authorizes_push=True,has_blockers=False,reviewer='codex',round_num=1)
+  res_amb=rg_mod.handle({'tool':'shell','session_id':'s49','cwd':str(fk),'command':'gh pr create --base main --title t'})
+ assert isinstance(res_amb,dict)and res_amb.get('decision')=='deny'
+ _g(rg,fk,e_rm,'config','branch.feat-amb.pushRemote','origin')
+ with _inproc_env(e_rm):
+  assert rg_mod.handle({'tool':'shell','session_id':'s49','cwd':str(fk),'command':'gh pr create --base main --title t'})is None
+ b_ns=tp/'ns.git';_init_bare(b_ns,e_rm);r_ns=h_rm/'code/company/product/game';r_ns.parent.mkdir(parents=True,exist_ok=True);_g(rg,tp,e_rm,'init','-q','-b','main',str(r_ns));_setup_repo_cfg(r_ns,b_ns,e_rm);(r_ns/'x.rs').write_text('1\n');_gac(r_ns,e_rm,'c0','x.rs');_push_seed(r_ns,e_rm,'main');(r_ns/'x.rs').write_text('2\n');_gac(r_ns,e_rm,'c1','x.rs')
+ py_chk=tp/'pyhook.ok';_stub(r_ns/'.git/hooks/pre-push',f'#!/usr/bin/env -S python3 -B\nimport os, pathlib, sys\nassert pathlib.Path(__file__).name == "pre-push" and os.path.basename(sys.argv[0]) == "pre-push" and sys.dont_write_bytecode\npathlib.Path({str(py_chk)!r}).write_text("ok")\n')
+ assert _rc0([_lbin(h_rm,'wb-git-pre-push'),'install','--repo',str(r_ns)],e_rm)
+ st_fast=_run_t([_lbin(h_rm,'wb-status')],e_rm).stdout
+ with _inproc_env(e_rm):
+  st_deep='\n'.join(wbs_mod.section_triage_and_worktrees({'code_dir':str(h_rm/'code'),'git_hooks_mode':'repo','review_ttl_minutes':45},None,{},[False],wbs_mod._Deadline(wbs_mod.time.perf_counter(),5000.0,deep=True)))
+  _wbcf.write_code_review_marker(_wbcf.git_common_dir(str(r_ns)),_run_t([rg,'-C',str(r_ns),'rev-parse','HEAD^{tree}'],e_rm).stdout.strip(),target_commit_oid=_run_t([rg,'-C',str(r_ns),'rev-parse','HEAD'],e_rm).stdout.strip(),base_oid=_run_t([rg,'-C',str(r_ns),'rev-parse','origin/main'],e_rm).stdout.strip(),kind='code',verdict='ok',authorizes_push=True,has_blockers=False,reviewer='codex',round_num=1)
+ assert 'company/product/game' in st_fast and '+1 ahead of origin/main' in st_fast and 'UNGATED GLOBAL HOOKS' not in st_fast
+ assert 'company/product/game' in st_deep and '+1 ahead of origin/main' in st_deep
+ assert _rc0([rg,'-C',str(r_ns),'push','origin','main'],e_rm)and py_chk.is_file()

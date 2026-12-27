@@ -562,18 +562,27 @@ def _orca_worktree_items(cli,probes,dirty_flag,dl):
 
 def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline,prefetched_orca_items:Optional[List[Dict[str,Any]]]=None,orca_deferred:bool=False) ->List[str]:
  now_s=time.time();ttl_min=float(cfg.get('review_ttl_minutes')or 45.0);repo_timeout_cap=DEEP_REPO_TIMEOUT_S if dl.deep else float(os.environ.get('WB_STATUS_REPO_TIMEOUT_S')or DEFAULT_REPO_TIMEOUT_S);code_dir=Path(os.path.expanduser(str(cfg.get('code_dir')or '~/code')));primary_repos:List[Path] = [];discovery_deferred=False
+ extra_roots=[Path(os.path.expanduser(str(r)))for r in(cfg.get('extra_repo_roots')or[])if r]+[Path(os.path.expanduser(x.strip()))for x in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep)if x.strip()]
+ scan_roots=[code_dir,*extra_roots];code_real=os.path.realpath(code_dir)if code_dir.exists()else str(code_dir)
+ def _repo_label(rp_p:Path)->str:
+  rr=os.path.realpath(rp_p)
+  if rr.startswith(code_real+os.sep):return rr[len(code_real)+1:].replace(os.sep,'/')
+  return rp_p.name
  if dl.expired():discovery_deferred=True
- elif code_dir.is_dir()and(not code_dir.is_symlink()):
-  try:
-   with os.scandir(code_dir)as it_cd:
-    for e_cd in it_cd:
-     if dl.expired():discovery_deferred=True;break
-     if e_cd.name.startswith('.')or e_cd.is_symlink():continue
-     try:
-      if e_cd.is_dir(follow_symlinks=False)and os.path.isdir(os.path.join(e_cd.path,'.git')):primary_repos.append(Path(e_cd.path))
-     except OSError:continue
-  except OSError:pass
-  primary_repos.sort(key=lambda p:p.name)
+ else:
+  sig_parts=[]
+  for sr in scan_roots:
+   if sr.is_dir()and(not sr.is_symlink()):
+    try:sig_parts.append(f'{os.path.realpath(sr)}:{sr.stat().st_mtime_ns}')
+    except OSError:pass
+  disc_sig='|'.join(sig_parts);cached_disc=probes.get('discovered_repos')
+  if not dl.deep and isinstance(cached_disc,dict)and cached_disc.get('sig')==disc_sig and(now_s-float(cached_disc.get('ts')or 0.0))<60.0 and isinstance(cached_disc.get('paths'),list):
+   primary_repos=[Path(p_s)for p_s in cached_disc['paths']if os.path.exists(os.path.join(p_s,'.git'))]
+  else:
+   found_rp,disc_def=wbconf.discover_git_repos(scan_roots,include_bare=False,deadline_mono=None if dl.deep else dl.deadline)
+   if disc_def:discovery_deferred=True
+   primary_repos=sorted(found_rp,key=_repo_label)
+   if not disc_def:probes['discovered_repos']={'sig':disc_sig,'ts':now_s,'paths':[str(p_o)for p_o in primary_repos]};dirty_flag[0]=True
  cards_file=os.path.join(wbconf.state_dir('wt'),'cards.json');cards=_load_json_dict(cards_file);card_key_by_real:Dict[str,str] = {}
  for ck,cv in cards.items():
   if dl.expired():discovery_deferred=True;break
@@ -662,8 +671,8 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
  if global_hook_issue:repo_alerts.append(f"  - {'[global-hooks]':20} {global_hook_issue}")
  for idx_rp,rp in enumerate(primary_repos):
   if dl.expired():rem_rp=len(primary_repos) -idx_rp;repo_alerts.append(f"  - {'[deferred]':20} {rem_rp} repo(s) deferred: use --deep");break
-  rp_s=str(rp);cd=repo_common.get(rp_s,'');refs=refs_by_common.get(cd);st_tuple=status_by_path.get(rp_s)
-  if refs is None or st_tuple is None:repo_alerts.append(f'  - {rp.name:20} [deferred: use --deep]');continue
+  rp_s=str(rp);rp_lbl=_repo_label(rp);cd=repo_common.get(rp_s,'');refs=refs_by_common.get(cd);st_tuple=status_by_path.get(rp_s)
+  if refs is None or st_tuple is None:repo_alerts.append(f'  - {rp_lbl:20} [deferred: use --deep]');continue
   dirty_n,_ign=st_tuple;branch,head_oid,is_det=_read_checkout_head(rp_s,cd,refs);tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'');flags:List[str] = []
   if is_det:flags.append(f'DETACHED HEAD @ {head_oid[:8]}')
   elif not head_oid:flags.append('HEAD unknown/unborn')
@@ -693,7 +702,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if h_diag.get('ungated_hooks_dir'):flags.append(f"UNGATED HOOKS: local core.hooksPath ({h_diag['ungated_hooks_dir']}) lacks workbench pre-push (run `wb-git-pre-push install --repo {rp_s}`)")
   shadowed_hooks=h_diag.get('shadowed_special_hooks')or[]
   if shadowed_hooks:flags.append(f"SHADOWED HOOK: local {', '.join(shadowed_hooks)} shadowed by global core.hooksPath (run `wb-git-pre-push install --repo {rp_s} --preserve-local-hooks`)")
-  if flags:repo_alerts.append(f'  - {rp.name:20} '+' | '.join(flags))
+  if flags:repo_alerts.append(f'  - {rp_lbl:20} '+' | '.join(flags))
  disc_def_note=' [discovery deferred: use --deep]' if discovery_deferred else '';orca_def_note= (' [Orca query deferred: use --deep]' if orca_deferred else '') +disc_def_note;wt_lines= [f'## Worktrees ({len(cards)}){orca_def_note}']
  if not cards:wt_lines.append('  none tracked (use `wt create <repo> <task>` or `orca worktree create`)')
  else:

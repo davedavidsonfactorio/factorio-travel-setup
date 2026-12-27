@@ -33,6 +33,8 @@ import wbconf
 
 MAX_CHARS = 1_045_000
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_VISUAL_ATTACHMENTS = 16
+MAX_TOTAL_VISUAL_BYTES = 32 * 1024 * 1024
 REVIEW_TIMEOUT_S = 600
 DEFAULT_OPUS_MODEL = "claude-opus-5-5-high"
 DEFAULT_GEMINI_MODEL = "gemini-4-carbon-high"
@@ -404,7 +406,8 @@ def _validate_and_strip_image_bytes(img_bytes,ext,raw_path):
 
 def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[VisualAttachment],str]:
  if not images:raise ValueError('--kind visual requires at least one --image <candidate.png>')
- ordered_inputs:List[Tuple[str,str]] = [('REFERENCE',r)for r in refs] + [('CANDIDATE',c)for c in images];attachments:List[VisualAttachment] = [];e= ['Attached images in your current working directory (in attachment order):'];h=0
+ ordered_inputs:List[Tuple[str,str]] = [('REFERENCE',r)for r in refs] + [('CANDIDATE',c)for c in images];attachments:List[VisualAttachment] = [];e= ['Attached images in your current working directory (in attachment order):'];h=0;tot_in_b=0;tot_ret_b=0
+ if len(ordered_inputs)>MAX_VISUAL_ATTACHMENTS:raise ValueError(f'refused {len(ordered_inputs)} visual attachments (> {MAX_VISUAL_ATTACHMENTS} attachment limit)')
  for idx, (role,raw_path)in enumerate(ordered_inputs,1):
   f=os.path.expanduser(raw_path);n=os.O_RDONLY|getattr(os,'O_NOFOLLOW',0) |getattr(os,'O_NONBLOCK',0)
   try:
@@ -419,14 +422,15 @@ def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[Vis
    if not stat.S_ISREG(st.st_mode):raise ValueError(f'refused non-regular {role.lower()} image: {raw_path}')
    if st.st_size<=0:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
    if st.st_size>MAX_IMAGE_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} ({st.st_size} bytes > {MAX_IMAGE_BYTES} byte limit)')
+   if tot_in_b+st.st_size>MAX_TOTAL_VISUAL_BYTES:raise ValueError(f'aggregate visual attachment bytes exceed {MAX_TOTAL_VISUAL_BYTES} byte limit')
    chunks:List[bytes] = [];j=0
    while True:
     a=os.read(g,1024*1024)
     if not a:break
     j+=len(a)
-    if j>MAX_IMAGE_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} (> {MAX_IMAGE_BYTES} bytes)')
+    if j>MAX_IMAGE_BYTES or tot_in_b+j>MAX_TOTAL_VISUAL_BYTES:raise ValueError(f'refused oversized {role.lower()} image {raw_path} (exceeds per-image or {MAX_TOTAL_VISUAL_BYTES}-byte aggregate limit)')
     chunks.append(a)
-   b=b''.join(chunks)
+   tot_in_b+=j;b=b''.join(chunks)
   finally:os.close(g)
   if not b:raise ValueError(f'refused empty {role.lower()} image: {raw_path}')
   d=_detect_image_format(b[:16])
@@ -435,8 +439,8 @@ def prepare_visual_attachments(refs:List[str],images:List[str]) ->Tuple[List[Vis
   for o,p in((f'{role.lower()} image path',raw_path), (f'{role.lower()} image filename',k), (f'{role.lower()} image metadata',b.decode('latin-1'))):
    l=check_secrets(o,p)
    if l:raise _SecretDetectedError(l)
-  b,q,s=_validate_and_strip_image_bytes(b,d,raw_path);h+=q*s
-  if h>MAX_TOTAL_VISUAL_PIXELS:raise ValueError(f'aggregate visual attachment pixels exceed {MAX_TOTAL_VISUAL_PIXELS} pixel limit')
+  b,q,s=_validate_and_strip_image_bytes(b,d,raw_path);h+=q*s;tot_ret_b+=len(b)
+  if h>MAX_TOTAL_VISUAL_PIXELS or tot_ret_b>MAX_TOTAL_VISUAL_BYTES:raise ValueError(f'aggregate visual attachments exceed pixel ({MAX_TOTAL_VISUAL_PIXELS}) or byte ({MAX_TOTAL_VISUAL_BYTES}) limit')
   u,t=os.path.splitext(k);m=t.lower()
   if m in('.jpg','.jpeg')and d=='.jpg':final_ext=m
   else:final_ext=d
@@ -1921,11 +1925,15 @@ def _are_new_test_paths_regular_nonexec(repo,target_oid,rel_paths):
 
 def _norm_visual_items(visual_items):
  if not visual_items:return[]
- return[[str(r),os.path.realpath(os.path.expanduser(str(p)))]for r,p,*_ in visual_items]
+ out=[]
+ for it in visual_items:
+  r=str(it[0]);p=os.path.realpath(os.path.expanduser(str(it[1])));dg=str(it[2])if len(it)>2 else ''
+  out.append([r,p,dg]if r=='REFERENCE' else[r,p])
+ return out
 
 def _prior_round_receipt_key(kind,common_dir,files,checkout_root='',branch_name='',visual_items=None):
  import hashlib as _hl
- vi=_norm_visual_items(visual_items);vsfx=('\x00vis\x00'+'\x00'.join(f'{r}:{p}'for r,p in vi))if vi else ''
+ vi=_norm_visual_items(visual_items);vsfx=('\x00vis\x00'+'\x00'.join(':'.join(x)for x in vi))if vi else ''
  if common_dir:
   if checkout_root or branch_name:a=f"{os.path.realpath(common_dir)}\x00{(os.path.realpath(checkout_root)if checkout_root else '')}\x00{branch_name}\x00{kind}{vsfx}"
   else:a=f'{os.path.realpath(common_dir)}\x00{kind}{vsfx}'

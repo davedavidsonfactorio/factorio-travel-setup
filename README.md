@@ -85,7 +85,7 @@ Re-run `./install.sh` after cloning the lab by hand.
 - `wb-status [--deep]` — fast `<= 150 ms` warm session-triage cockpit (`145 ms` warm / `580 ms` cold-bootstrap deadlines; unpushed `main`, worktrees, review markers, cached manifest checks, quota pools; `--deep` hashes disk assets & scans `/tmp/*lab*`)
 - `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan ...` — quiet Cargo runner + single-record verified CPU Lavapipe (`LP_NUM_THREADS=$(nproc)`) vs discrete Vulkan GPU runner (`/tmp/wb-logs/`)
 - `cross-review --kind plan|code|doc|visual ...` — parallel opposite-family review (`--kind visual --ref <ref.png> --image <cand.png>` via `codex exec -i`; pool-keyed `quota-cooldowns.json` with `--probe-quota`)
-- `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware Git `pre-push` gate enforcing fresh `--kind code` markers and committed regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json` (auto-preserves local `push-to-checkout`/`proc-receive`/`fsmonitor-watchman` hooks; or run `wb-git-pre-push install --repo <dir> --preserve-local-hooks`)
+- `wb-verify [--repo <dir>] [--deep]` & `wb-git-pre-push` — `core.hooksPath`-aware Git `pre-push` gate enforcing fresh `--kind code` markers and committed regular-blob integrity across `SHA256SUMS*` & `*glb_manifest.json` (`./install.sh` activates global `core.hooksPath` by default while preserving discovered repos' `push-to-checkout`/`proc-receive`/`fsmonitor-watchman` hooks; pass `./install.sh --git-hooks repo` for strictly repository-scoped hook installation without global `core.hooksPath`, or run `wb-git-pre-push install --repo <dir> --preserve-local-hooks` on post-install repos using special Git hooks)
 - `wb-rm-worktree <selector> [--preserve-dist <dir>] [--delete-branch]` — safe worktree removal guarding unique `dist/` & `release/` files by SHA-256 before `orca worktree rm` / `wt rm`
 - `wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite]` — `/tmp` lab archiver (secret-scrubbed, no symlinks/dotfiles, staged SHA-256 `ARCHIVE_MANIFEST.json`)
 - `wb-memory add "<title>" --tags "..." [--global]` / `wb-memory import --preview|--apply` — private project-scoped FTS5 memory store (`~/.local/share/factorio-workbench/memory/`)
@@ -99,4 +99,4 @@ Re-run `./install.sh` after cloning the lab by hand.
 - `blender-gpu-check` — verify NVIDIA driver & Cycles OptiX/CUDA backend
 - `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wb-rm-worktree my-feature`
 - `memory-stale` — check stale/undated memories and `MEMORY.md` bloat
-- `hook-timings` — inspect hook p50/p95 latency (`pytest -q -k test_fast_` runs the `< 5s` inner-loop subsystem tests)
+- `hook-timings` — inspect hook p50/p95 latency (`pytest -q -k test_fast_` runs the `< 5s` inner-loop fast tests; target track slices via `pytest -q -k test_fast_w1`, `pytest -q -k test_fast_w3`, etc., and run full `pytest -q` once at the outer gate)

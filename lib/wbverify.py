@@ -816,7 +816,8 @@ def _install_repo_pre_push_hook_locked(repo:str|Path,pre_push_bin:str,dry:bool=F
  if not in_worktree and real_hd==os.path.realpath(expected_ext_hooks_dir)and not hooks_dir.is_symlink():
   mdoc=_load_verified_admin_preserved_meta(rp,hooks_dir,wt_git_dir=wt_git_dir)
   if(isinstance(mdoc,dict)and isinstance(mdoc.get("external_source_hooks_dir"),str)and mdoc["external_source_hooks_dir"]and mdoc.get("config_scope")in(None,cfg_scope)):existing_ext_src=mdoc["external_source_hooks_dir"]
- if not in_worktree and not existing_ext_src:
+ use_native_ext=bool(real_hd==os.path.realpath(Path(real_cd)/"hooks")and(not _is_our_managed_hook(hooks_dir/"pre-push"))and(not any((hooks_dir/sp_h).is_file()and os.access(hooks_dir/sp_h,os.X_OK)for sp_h in NON_PASSTHROUGH_SPECIAL_HOOKS)))
+ if not in_worktree and not existing_ext_src and not use_native_ext:
   was_managed=_is_our_managed_hook(hooks_dir/"pre-push");info=install_pre_push_hook_at(hooks_dir,pre_push_bin,dry=dry)
   if not dry and not is_inherited_global_hooks_dir(rp,hooks_dir):
    rec_cb=Path(info["chained"]).name if info.get("chained")else "none"
@@ -1413,6 +1414,7 @@ def resolve_global_configured_hooks_dir(home_dir:Path)->Tuple[str,Optional[Path]
  if not a:return "",None
  f=os.path.expanduser(a);return a,(Path(f)if os.path.isabs(f)else None)
 def inspect_global_pre_push_hook(home_dir:Optional[Path]=None,timeout:float=0.25)->str:
+ if str(wbconf.load().get('git_hooks_mode')or 'global').strip().lower()=='repo':return ''
  h=home_dir if home_dir is not None else Path(os.path.expanduser('~'));i=Path(os.path.expanduser(os.environ.get('XDG_CONFIG_HOME')or str(h/'.config')));b=i/'git'/'config';c=h/'.gitconfig';raw_val=None;d=False
  for a in(b,c):
   if a.is_file():

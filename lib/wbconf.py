@@ -43,6 +43,8 @@ DEFAULTS: Dict[str, Any] = {
     "inject_skip_memories": [],
     "memory_trigger_ask": False,
     "review_ttl_minutes": 45,
+    "git_hooks_mode": "global",
+    "extra_repo_roots": [],
     "opus_review_model": "claude-opus-5-5-high",
     "gemini_review_model": "gemini-4-carbon-high",
 }
@@ -654,3 +656,61 @@ def update_quota_cooldowns(updates:Dict[str,Optional[Dict[str,Any]]],now:Optiona
    if _c is None:pools.pop(_b,None)
    else:pools[_b]=dict(_c)
   atomic_write_json(path,{'pools':pools},fsync_parent=True);return pools
+
+
+REPO_SCAN_SKIP_NAMES = frozenset({
+    '.cache', '.local', '.cargo', '.rustup', '.npm', '.nvm', '.mozilla', '.vscode',
+    '.obsidian', '.config', '.gemini', '.codex', '.claude', '.agents', '.trash', 'Trash',
+    'node_modules', 'target', '.venv', 'venv', '__pycache__', '.tox', '.mypy_cache', '.pytest_cache',
+})
+
+
+def discover_git_repos(
+    roots: Iterable[Path | str],
+    include_bare: bool = False,
+    deadline_mono: Optional[float] = None,
+    on_error: Optional[Any] = None,
+) -> Tuple[List[Path], bool]:
+    out: List[Path] = []
+    seen_ino = set()
+    deferred = False
+    for r_raw in roots:
+        if deadline_mono is not None and time.perf_counter() >= deadline_mono:
+            deferred = True
+            break
+        rp = Path(os.path.expanduser(str(r_raw)))
+        if not rp.is_dir() or rp.is_symlink():
+            continue
+        r_real = os.path.realpath(rp)
+        for cur, dirs, files in os.walk(r_real, topdown=True, followlinks=False, onerror=on_error):
+            if deadline_mono is not None and time.perf_counter() >= deadline_mono:
+                deferred = True
+                dirs[:] = []
+                break
+            try:
+                st = os.lstat(cur)
+                ino_k = (st.st_dev, st.st_ino)
+            except OSError:
+                dirs[:] = []
+                continue
+            if ino_k in seen_ino:
+                dirs[:] = []
+                continue
+            seen_ino.add(ino_k)
+            cp = Path(cur)
+            if '.git' in dirs or '.git' in files:
+                if not (cp / '.git').is_symlink():
+                    out.append(cp)
+                if '.git' in dirs:
+                    dirs.remove('.git')
+            elif include_bare and 'HEAD' in files and 'objects' in dirs and 'refs' in dirs and (cp / 'HEAD').is_file():
+                out.append(cp)
+                dirs[:] = []
+                continue
+            dirs[:] = [
+                d for d in sorted(dirs)
+                if d not in REPO_SCAN_SKIP_NAMES
+                and not d.startswith('.')
+                and not (cp / d).is_symlink()
+            ]
+    return out, deferred
