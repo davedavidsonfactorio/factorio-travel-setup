@@ -432,7 +432,7 @@ def rust_commands(tier, packages, reverse, smoke):
     if tier == "static":
         return [["cargo", "check", "--all-targets"] + (["--workspace"] if smoke or not scope else scope)]
     if tier == "full":
-        return [runner]
+        return [runner + ["--workspace"]]
     if tier == "fast":
         pkg_cmds = [runner + ["--fast", "-p", pkg] for pkg in sorted(packages)]
         if smoke:
@@ -774,7 +774,7 @@ def check_pytest_selection(root, non_ignored=None):
 
     for label, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
         if re.search(
-            rb"\b(?:collect_ignore(?:_glob)?|pytest_ignore_collect|pytest_collection_modifyitems|pytest_itemcollected|pytest_collect_file|pytest_pycollect_makemodule)\b",
+            rb"\b(?:collect_ignore(?:_glob)?|pytest_plugins|pytest_(?:ignore_collect|collect_file|collect_directory|pycollect_makemodule|pycollect_makeitem|make_collect_report|collection|collection_modifyitems|itemcollected|deselected|runtestloop|runtest_protocol|runtest_call))\b",
             cf.read_bytes(),
         ):
             raise ValueError(f"{label} modifies or restricts pytest collection")
@@ -910,7 +910,9 @@ def python_commands(root, tier, paths, targets, tests, smoke, jobs):
         return full_pytest(root, tests, jobs)
     if tier == "slice":
         check_pytest_selection(root)
-    commands = [["pytest", "-q", *sorted(targets)]] if targets else []
+        commands = [["pytest", "-q", target] for target in sorted(targets)]
+    else:
+        commands = [["pytest", "-q", *sorted(targets)]] if targets else []
     if smoke:
         command = python_smoke(root, tests)
         if command == ["pytest", "-q"]:
@@ -1291,23 +1293,51 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None):
     norm_pypath = env.get("PYTHONPATH") or ""
     pypath_dirs = [p for p in norm_pypath.split(os.pathsep) if p]
     cache_key = json.dumps([
-        "py_site_dirs", *py_id, sorted(pyvenv_cfgs.items()), str(root.resolve()),
+        "py_site_dirs_v2", *py_id, sorted(pyvenv_cfgs.items()), str(root.resolve()),
         env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
         env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"), norm_pypath,
     ])
-    site_dirs = cache.get(cache_key)
-    if not isinstance(site_dirs, list):
-        code = "import json, os, sys; print(json.dumps([os.path.abspath(p) for p in sys.path if 'packages' in p]))"
+    cached_probe = cache.get(cache_key)
+    need_probe = True
+    if (
+        isinstance(cached_probe, dict)
+        and isinstance(cached_probe.get("active"), list)
+        and isinstance(cached_probe.get("candidates"), dict)
+    ):
+        cand_map = cached_probe["candidates"]
+        if all(os.path.isdir(cpath) is bool(was_dir) for cpath, was_dir in cand_map.items()):
+            need_probe = False
+    if need_probe:
+        code = (
+            "import json, os, site, sys\n"
+            "active = [os.path.abspath(p) for p in sys.path if 'packages' in p]\n"
+            "cands = list(active)\n"
+            "for fn in ('getusersitepackages', 'getsitepackages'):\n"
+            "    f = getattr(site, fn, None)\n"
+            "    if f:\n"
+            "        try:\n"
+            "            v = f()\n"
+            "            cands.extend([v] if isinstance(v, str) else list(v))\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "cand_state = {os.path.abspath(p): os.path.isdir(p) for p in cands if isinstance(p, str) and p}\n"
+            "print(json.dumps({'active': active, 'candidates': cand_state}))\n"
+        )
         try:
             raw = subprocess.check_output(
                 [py_exe, "-c", code], cwd=root, env=env, text=True, timeout=5,
             )
-            site_dirs = json.loads(raw)
+            cached_probe = json.loads(raw)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValueError(f"cannot inspect pytest interpreter site-packages ({py_exe})") from exc
-        if not isinstance(site_dirs, list):
-            raise ValueError(f"invalid site-packages list from {py_exe}")
-        cache[cache_key] = site_dirs
+        if not (
+            isinstance(cached_probe, dict)
+            and isinstance(cached_probe.get("active"), list)
+            and isinstance(cached_probe.get("candidates"), dict)
+        ):
+            raise ValueError(f"invalid site-packages payload from {py_exe}")
+        cache[cache_key] = cached_probe
+    site_dirs = cached_probe["active"]
     extra_editable_dirs = _discover_editable_and_pth_dirs([*pypath_dirs, *site_dirs])
     resolved_root = root.resolve()
     external_dists = []
@@ -1331,22 +1361,48 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None):
     return sig_obj
 
 
-def _extract_toml_path_deps(doc):
-    paths = []
-    stack = [doc]
-    while stack:
-        cur = stack.pop()
-        if isinstance(cur, dict):
-            for key, val in cur.items():
-                if key == "path" and isinstance(val, str) and val.strip():
-                    paths.append(val.strip())
-                elif isinstance(val, (dict, list)):
-                    stack.append(val)
-        elif isinstance(cur, list):
-            for item in cur:
-                if isinstance(item, (dict, list)):
-                    stack.append(item)
-    return paths
+def _extract_cargo_dep_dirs_and_target_files(doc):
+    dep_dirs = []
+    target_files = []
+    if not isinstance(doc, dict):
+        return dep_dirs, target_files
+
+    def collect_dep_table(tbl):
+        if not isinstance(tbl, dict):
+            return
+        for spec in tbl.values():
+            if isinstance(spec, dict) and isinstance(spec.get("path"), str) and spec["path"].strip():
+                dep_dirs.append(spec["path"].strip())
+
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        collect_dep_table(doc.get(key))
+    ws_tbl = doc.get("workspace")
+    if isinstance(ws_tbl, dict):
+        collect_dep_table(ws_tbl.get("dependencies"))
+    patch_tbl = doc.get("patch")
+    if isinstance(patch_tbl, dict):
+        for reg_tbl in patch_tbl.values():
+            collect_dep_table(reg_tbl)
+    target_tbl = doc.get("target")
+    if isinstance(target_tbl, dict):
+        for cfg_tbl in target_tbl.values():
+            if isinstance(cfg_tbl, dict):
+                for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                    collect_dep_table(cfg_tbl.get(key))
+
+    pkg_tbl = doc.get("package")
+    if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("build"), str) and pkg_tbl["build"].strip():
+        target_files.append(pkg_tbl["build"].strip())
+    lib_tbl = doc.get("lib")
+    if isinstance(lib_tbl, dict) and isinstance(lib_tbl.get("path"), str) and lib_tbl["path"].strip():
+        target_files.append(lib_tbl["path"].strip())
+    for list_key in ("bin", "example", "test", "bench"):
+        items = doc.get(list_key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip():
+                    target_files.append(item["path"].strip())
+    return dep_dirs, target_files
 
 
 def _collect_external_cargo_path_deps(root, cache, non_ignored=None):
@@ -1371,24 +1427,60 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None):
         except OSError as exc:
             raise ValueError(f"unreadable Cargo manifest {mpath}") from exc
         mdir = mpath.parent
-        for rel_dep in _extract_toml_path_deps(parsed):
+        dep_dirs, target_files = _extract_cargo_dep_dirs_and_target_files(parsed)
+        for rel_dep in dep_dirs:
             dep_dir = (mdir / rel_dep).resolve()
             is_inside_repo = dep_dir == resolved_root or dep_dir.is_relative_to(resolved_root)
             if not is_inside_repo:
                 if not dep_dir.is_dir():
                     raise ValueError(f"missing external Cargo path dependency: {dep_dir}")
-                dep_key = str(dep_dir)
+                dep_key = f"dir:{dep_dir}"
                 if dep_key not in external_sigs:
                     external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True)
             dep_manifest = dep_dir / "Cargo.toml"
             if dep_manifest.is_file() and dep_manifest not in visited_manifests:
                 visited_manifests.add(dep_manifest)
                 pending.append(dep_manifest)
+        for rel_file in target_files:
+            tfile = (mdir / rel_file).resolve()
+            is_inside_repo = tfile == resolved_root or tfile.is_relative_to(resolved_root)
+            if not is_inside_repo:
+                if not tfile.is_file():
+                    raise ValueError(f"missing external Cargo target file: {tfile}")
+                fkey = f"file:{tfile}"
+                if fkey not in external_sigs:
+                    external_sigs[fkey] = _cached_file_sha256(tfile, tfile.stat(), cache, direct_max=65536)
     return external_sigs
 
 
+def _collect_repo_symlink_targets(root, cache, non_ignored):
+    import stat as stat_mod
+
+    targets = {}
+    for rel in sorted(non_ignored):
+        entry = root / rel
+        if not entry.is_symlink():
+            continue
+        try:
+            st = entry.stat()
+            real_target = entry.resolve()
+        except OSError as exc:
+            raise ValueError(f"broken or unreadable repository symlink: {rel}") from exc
+        if stat_mod.S_ISREG(st.st_mode):
+            targets[rel] = f"file:{_cached_file_sha256(real_target, st, cache, direct_max=65536)}"
+        elif stat_mod.S_ISDIR(st.st_mode):
+            targets[rel] = f"dir:{_walk_package_dir_signature(real_target, cache, in_repo=False)}"
+        else:
+            raise ValueError(f"unsupported repository symlink target: {rel}")
+    return targets
+
+
 def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, return_pair=False):
+    import shlex
+
     env = normalized_repo_env(root)
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
     cache_path = state / "tool-fp-cache.json"
     cache = read_object(cache_path)
     tools = {}
@@ -1399,11 +1491,12 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         "stack": stacks[0] if len(stacks) == 1 else stacks,
         "tools": tools,
     }
+    repo_symlinks = _collect_repo_symlink_targets(root, cache, non_ignored)
+    if repo_symlinks:
+        inputs["repo_symlink_targets"] = repo_symlinks
     names = []
     wrappers = []
     if "python" in stacks:
-        if non_ignored is None:
-            non_ignored = list_non_ignored(root)
         inputs["python"] = sys.version_info[:3]
         inputs["pytest_sharded"] = pytest_sharded
         py_env_keys = (
@@ -1412,9 +1505,11 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
             "PYTHONOPTIMIZE", "PYTHONNOUSERSITE", "PYTHONUSERBASE",
             "PYTHONHOME", "VIRTUAL_ENV",
         )
-        inputs["python_env"] = {
-            k: env[k] for k in py_env_keys if k in env
-        }
+        py_env_map = {k: env[k] for k in py_env_keys if k in env}
+        norm_addopts = shlex.split(env.get("PYTEST_ADDOPTS", ""))
+        if norm_addopts:
+            py_env_map["PYTEST_ADDOPTS_TOKENS"] = norm_addopts
+        inputs["python_env"] = py_env_map
         names.append("pytest")
         files.update([*PYTEST_CONFIGS, "uv.lock"])
         files.update(p.name for p in root.glob("requirements*.txt"))
@@ -1661,9 +1756,9 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
             continue
         if not _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ignored):
             continue
-        if not clean(root) or snapshot(root) != before:
-            raise ValueError("worktree, HEAD or tree changed during verification")
         with _with_tree_receipt_lock(state, common, tree):
+            if not clean(root) or snapshot(root) != before:
+                raise ValueError("worktree, HEAD or tree changed during verification")
             wm_final = _read_valid_watermark(_watermark_path(state, common, tree))
             receipt_final = read_object(path)
         if wm_final is None or receipt_final != receipt:
@@ -1961,11 +2056,13 @@ def execute(root, state, report, args):
     alt_fp = None
     run_seq = 0
     if gated:
-        if args.extra or ("python" in report["stacks"] and os.getenv("PYTEST_ADDOPTS")):
+        if args.extra:
             reason = "runner options may restrict coverage"
         elif not before[0] or not clean(root) or snapshot(root) != before:
             reason = "uncommitted changes or HEAD changed before testing"
         else:
+            if "python" in report["stacks"]:
+                check_pytest_selection(root)
             fp_main, alt_fp = fingerprint(
                 root, report["stacks"], state, sharded, return_pair=True,
             )

@@ -322,7 +322,7 @@ esac
     monkeypatch.setenv("RUN_COUNT", "0")
     run(repo, "--fast", code=1)
     write(repo / "Cargo.toml", "# shared")
-    assert plan(repo, "--slice")["commands_run"] == [cargo]
+    assert plan(repo, "--slice")["commands_run"] == [cargo + ["--workspace"]]
     assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
 
 
@@ -1602,22 +1602,44 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
         commit(target, "init")
         return target
 
-    # 1. F1 + F5 + F7: real symlinked venv (system_site_packages=False) with explicit .pth pytest provider
+    # 1. F1 + F5 + F7 + Minor #9: real symlinked venv (system_site_packages=False) with bounded .pth pytest provider
+    import importlib.metadata as importlib_metadata
+    import sysconfig
+
     venv_dir = tmp_path / "real_symlink_venv"
     venv.EnvBuilder(system_site_packages=False, symlinks=True, with_pip=False).create(venv_dir)
     venv_py = venv_dir / "bin/python"
     assert venv_py.is_symlink()
     venv_site = next((venv_dir / "lib").glob("python*/site-packages"))
-    provider_dirs = []
-    for mod_name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging"):
+    bounded_provider = tmp_path / "bounded_pytest_provider"
+    bounded_provider.mkdir(parents=True, exist_ok=True)
+    stdlib_dir = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    for loaded_mod in list(sys.modules.values()):
+        mfile = getattr(loaded_mod, "__file__", None)
+        if not mfile:
+            continue
+        mpath = Path(mfile).resolve()
+        if mpath == stdlib_dir or mpath.is_relative_to(stdlib_dir) or "packages" not in str(mpath):
+            continue
+        top_pkg = loaded_mod.__name__.split(".")[0]
+        top_mod = sys.modules.get(top_pkg)
+        tfile = getattr(top_mod, "__file__", None) if top_mod else None
+        if not tfile:
+            continue
+        tpath = Path(tfile).resolve()
+        pkg_entry = tpath.parent if tpath.name == "__init__.py" else tpath
+        dest = bounded_provider / pkg_entry.name
+        if not dest.exists():
+            dest.symlink_to(pkg_entry)
+    for dist_name in ("pytest", "pluggy", "iniconfig", "packaging", "py"):
         try:
-            mod_obj = __import__(mod_name)
-            pdir = str(Path(mod_obj.__file__).resolve().parent.parent)
-            if pdir not in provider_dirs:
-                provider_dirs.append(pdir)
-        except ImportError:
+            dpath = Path(importlib_metadata.distribution(dist_name)._path).resolve()
+            dest = bounded_provider / dpath.name
+            if not dest.exists():
+                dest.symlink_to(dpath)
+        except Exception:
             pass
-    write(venv_site / "pytest_provider.pth", "\n".join(provider_dirs) + "\n")
+    write(venv_site / "pytest_provider.pth", str(bounded_provider) + "\n")
     venv_pytest = venv_dir / "bin/pytest"
     write(
         venv_pytest,
@@ -1967,3 +1989,163 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     assert resolved_fb == str(fac_sym_repo / "bin/factorio-link")
     assert Path(resolved_fb).is_symlink()
     monkeypatch.delenv("FACTORIO_WB_CONFIG")
+
+    # 13. t2a-split F1: pytest_pycollect_makeitem and pytest_plugins in conftest.py rejected (real pytest)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    makeitem_repo = mk_repo(tmp_path / "t2a_f1_makeitem/repo", {
+        "conftest.py": (
+            "def pytest_pycollect_makeitem(collector, name, obj):\n"
+            "    if name == 'test_hidden_fail':\n"
+            "        return []\n"
+        ),
+        "tests/test_ok.py": "def test_ok(): assert True\ndef test_hidden_fail(): assert False\n",
+    })
+    assert "conftest.py" in run(makeitem_repo, "--full", code=1)["error"]
+
+    plugins_repo = mk_repo(tmp_path / "t2a_f1_plugins/repo", {
+        "my_plugin.py": "def pytest_pycollect_makeitem(collector, name, obj): return []\n",
+        "conftest.py": 'pytest_plugins = ["my_plugin"]\n',
+        "tests/test_ok.py": "def test_ok(): assert True\n",
+    })
+    assert "conftest.py" in run(plugins_repo, "--full", code=1)["error"]
+
+    # 14. t2a-split F7: multi-module Python --slice runs per-module so an all-skipped changed module fails closed
+    skip_slice_repo = mk_repo(tmp_path / "t2a_f7_skip/repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "bin/beta": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "import pytest\n@pytest.mark.skip(reason='skip all')\ndef test_b(): pass\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    skip_base = git(skip_slice_repo, "rev-parse", "HEAD")
+    git(skip_slice_repo, "switch", "-qc", "feat-skip-mod")
+    write(skip_slice_repo / "bin/alpha", "#!/usr/bin/env python3\nprint(2)\n")
+    write(skip_slice_repo / "bin/beta", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(skip_slice_repo, "touch alpha and beta")
+    assert "no executed tests" in run(skip_slice_repo, "--slice", "--base", skip_base, code=1)["error"]
+
+    # 15. t2a-split F4: creating a previously absent PYTHONUSERBASE user site-packages directory invalidates receipt
+    ub_bin = tmp_path / "t2a_f4_ub/bin"
+    ub_bin.mkdir(parents=True, exist_ok=True)
+    ub_pytest = ub_bin / "pytest"
+    write(ub_pytest, f"#!{sys.executable}\nimport pytest, sys\nsys.exit(pytest.console_main())\n")
+    ub_pytest.chmod(0o755)
+    ubase = tmp_path / "fresh_userbase"
+    monkeypatch.setenv("PATH", f"{ub_bin}:{saved_path}")
+    monkeypatch.setenv("PYTHONUSERBASE", str(ubase))
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+    ub_repo = mk_repo(tmp_path / "t2a_f4_ub/repo", {
+        "tests/test_ub.py": "def test_u(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(ub_repo, "--full")["receipt"]
+    run(ub_repo, VERIFY)
+    user_site_str = subprocess.check_output(
+        [sys.executable, "-c", "import site; print(site.getusersitepackages())"],
+        env=dict(os.environ, PYTHONUSERBASE=str(ubase)),
+        text=True,
+    ).strip()
+    write(Path(user_site_str) / "late_user_pkg.py", "X = 1\n")
+    run(ub_repo, VERIFY, code=1)
+    monkeypatch.delenv("PYTHONUSERBASE", raising=False)
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 16. t2a-split F2: tracked symlink pointing to external test/source file fingerprints destination contents
+    ext_test_src = tmp_path / "t2a_f2_ext/shared_test.py"
+    write(ext_test_src, "def test_ext(): pass\n")
+    sym_repo = tmp_path / "t2a_f2_ext/repo"
+    sym_repo.mkdir(parents=True)
+    git(sym_repo, "init", "-q", "-b", "main")
+    git(sym_repo, "config", "user.name", "T")
+    git(sym_repo, "config", "user.email", "t@example.invalid")
+    (sym_repo / "tests").mkdir()
+    (sym_repo / "tests/test_linked.py").symlink_to(ext_test_src)
+    commit(sym_repo, "add tracked symlink test")
+    assert run(sym_repo, "--full")["receipt"]
+    run(sym_repo, VERIFY)
+    write(ext_test_src, "def test_ext(): assert False\n")
+    assert not git(sym_repo, "status", "--porcelain")
+    run(sym_repo, VERIFY, code=1)
+
+    # 17. t2a-split F6: [lib] path = "../shared/lib.rs" (file) and [package.metadata] path ignored cleanly
+    ext_lib_rs = tmp_path / "t2a_f6_cargo/shared_lib.rs"
+    write(ext_lib_rs, "pub fn v() -> i32 { 1 }\n")
+    cargo_f6_repo = mk_repo(tmp_path / "t2a_f6_cargo/crate", {
+        "Cargo.toml": (
+            '[package]\nname = "extlib"\nversion = "0.1.0"\n'
+            '[package.metadata.custom]\npath = "/nonexistent/ignored/metadata/path"\n'
+            '[lib]\npath = "../shared_lib.rs"\n'
+        ),
+    })
+    f6_c_meta = json.dumps({
+        "workspace_members": ["extlib"],
+        "packages": [{
+            "id": "extlib", "name": "extlib",
+            "manifest_path": str((cargo_f6_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f6_c_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    assert run(cargo_f6_repo, "--full")["receipt"]
+    run(cargo_f6_repo, VERIFY)
+    write(ext_lib_rs, "pub fn v() -> i32 { 2 }\n")
+    run(cargo_f6_repo, VERIFY, code=1)
+
+    # 18. t2a-split F5: checkout dirtied while verify() is blocked waiting on the SECOND (final) receipt lock
+    f5_fin_repo = mk_repo(tmp_path / "t2a_f5_finlock/repo", {
+        "tests/test_fl.py": "def test_fl(): pass\n",
+    })
+    f5_rec = run(f5_fin_repo, "--full")
+    assert f5_rec["receipt"]
+    _, f5_common = git(
+        f5_fin_repo, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    _, f5_tree = wbtest.snapshot(f5_fin_repo)
+    f5_state = Path(os.environ["FACTORIO_WB_STATE"]) / "test-receipts"
+    payload_checked = threading.Event()
+    second_lock_held = threading.Event()
+    release_second_lock = threading.Event()
+
+    def hook_payload_then_wait(*a, **kw):
+        res = orig_validate_payload(*a, **kw)
+        payload_checked.set()
+        assert second_lock_held.wait(timeout=10)
+        return res
+
+    monkeypatch.setattr(wbtest, "_validate_receipt_payload", hook_payload_then_wait)
+    fin_outcome = {}
+
+    def verifier_blocked_on_final_lock():
+        try:
+            wbtest.dispatch(
+                type("Args", (), {
+                    "repo": str(f5_fin_repo), "base": None, "jobs": 1, "extra": [],
+                    "verify_receipt": True, "min_tier": "slice", "tier": None,
+                    "dry_run": False, "json": True,
+                })()
+            )
+            fin_outcome["ok"] = True
+        except ValueError as exc:
+            fin_outcome["err"] = str(exc)
+
+    tv_fin = threading.Thread(target=verifier_blocked_on_final_lock)
+    tv_fin.start()
+    assert payload_checked.wait(timeout=10)
+    with wbtest._with_tree_receipt_lock(f5_state, os.path.realpath(f5_common), f5_tree):
+        second_lock_held.set()
+        time.sleep(0.05)
+        write(f5_fin_repo / "dirtied_during_final_lock.txt", "dirty\n")
+    tv_fin.join(timeout=15)
+    monkeypatch.setattr(wbtest, "_validate_receipt_payload", orig_validate_payload)
+    assert "ok" not in fin_outcome and "changed during verification" in fin_outcome.get("err", "")
+    (f5_fin_repo / "dirtied_during_final_lock.txt").unlink()
+
+    # 19. Minor #8: allowed PYTEST_ADDOPTS="--color=no" consistently mints & verifies fingerprinted receipts
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--color=no")
+    assert run(f5_fin_repo, "--full")["receipt"]
+    run(f5_fin_repo, VERIFY)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--color=yes")
+    run(f5_fin_repo, VERIFY, code=1)
+    monkeypatch.delenv("PYTEST_ADDOPTS")
