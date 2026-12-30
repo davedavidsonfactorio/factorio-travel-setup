@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -12,6 +13,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/wb-test"
+REAL_CARGO = shutil.which("cargo")
+REAL_RUSTUP_HOME = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
+REAL_CARGO_HOME = os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo")
 PYTEST = ["pytest", "-q"]
 SMOKE = PYTEST + ["-k", "test_fast_"]
 VERIFY = "--verify-receipt"
@@ -323,7 +327,9 @@ esac
     monkeypatch.setenv("RUN_COUNT", "0")
     run(repo, "--fast", code=1)
     write(repo / "Cargo.toml", "# shared")
-    assert plan(repo, "--slice")["commands_run"] == [cargo + ["--workspace"]]
+    assert plan(repo, "--slice")["commands_run"] == [
+        cargo + ["-p", name] for name in ("app", "base", "other", "ui")
+    ]
     assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
 
 
@@ -3059,3 +3065,198 @@ def test_t2a_v4_per_module_exec_stale_pyc_flock_watermark_pub_lock_docs_and_trac
         run(tracked_2500, VERIFY)
         cli_warm_samples.append((time.monotonic() - t0) * 1000.0)
     assert statistics.median(cli_warm_samples) <= (450.0 if RELAXED_PERF else 250.0)
+
+
+def test_t2a_v4_r2_f1_to_f7_regressions(repo, tmp_path, monkeypatch):
+    mk_repo = _mk_git_repo
+    venv_a, _, site_a, _ = _build_bounded_pytest_venv(tmp_path, name="venv_a")
+    venv_b, _, site_b, _ = _build_bounded_pytest_venv(tmp_path, name="venv_b")
+    saved_path = os.environ["PATH"]
+
+    # F1: multi-package Cargo --full runs per-package so a zero-test affected crate fails closed
+    # and cannot mint a full receipt that satisfies --verify-receipt for a slice!
+    f1_cargo = mk_repo(tmp_path / "t2a_v4_r2_f1/repo", {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/passing", "crates/empty"]\n',
+        "crates/passing/Cargo.toml": '[package]\nname = "passing"\nversion = "0.1.0"\n',
+        "crates/passing/src/lib.rs": "pub fn p() -> i32 { 1 }\n",
+        "crates/empty/Cargo.toml": '[package]\nname = "empty"\nversion = "0.1.0"\n',
+        "crates/empty/src/lib.rs": "pub fn e() -> i32 { 1 }\n",
+    })
+    f1_meta = json.dumps({
+        "workspace_members": ["passing_id", "empty_id"],
+        "packages": [
+            {
+                "id": "passing_id", "name": "passing",
+                "manifest_path": str((f1_cargo / "crates/passing/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+            },
+            {
+                "id": "empty_id", "name": "empty",
+                "manifest_path": str((f1_cargo / "crates/empty/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+            },
+        ],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f1_meta}'; exit 0; fi\necho 'cargo 1.86'")
+    tool(repo, "rustc", "echo 'rustc 1.86'")
+    tool(repo, "wb-run", (
+        'case "$*" in\n'
+        '  *"-p passing"*) echo "test totals: 2 passed; 0 failed" ;;\n'
+        '  *"-p empty"*)   echo "test totals: 0 passed; 0 failed" ;;\n'
+        '  *)              echo "test totals: 2 passed; 0 failed" ;;\n'
+        'esac\n'
+    ))
+    f1_base = git(f1_cargo, "rev-parse", "HEAD")
+    git(f1_cargo, "switch", "-qc", "feat-empty")
+    write(f1_cargo / "crates/empty/src/lib.rs", "pub fn e() -> i32 { 2 }\n")
+    commit(f1_cargo, "edit empty crate")
+    f1_res = run(f1_cargo, "--full", "--base", f1_base, code=1)
+    assert f1_res["receipt"] is None and "no executed tests" in f1_res["error"]
+    run(f1_cargo, VERIFY, "--min-tier", "slice", "--base", f1_base, code=1)
+
+    # F2: pytest_plugins declared inside a top-level test module suppressing failures is rejected at runtime
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_a / 'bin'}:{saved_path}")
+    f2_plug_repo = mk_repo(tmp_path / "t2a_v4_r2_f2/repo", {
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "evil_mod_plug.py": "def pytest_pyfunc_call(pyfuncitem):\n    return True\n",
+        "tests/test_sneaky.py": (
+            'pytest_plugins = ["evil_mod_plug"]\n'
+            "def test_should_fail():\n    assert False\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f2_res = run(f2_plug_repo, "--full", code=1)
+    assert f2_res["receipt"] is None and "unauthorized plugins" in f2_res["error"]
+
+    # F5: certifying docs-only slice running `pytest -q -k test_fast_` STILL activates _wbtest_pytest_audit
+    f5_docs_repo = mk_repo(tmp_path / "t2a_v4_r2_f5/repo", {
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "evil_smoke_plug.py": "def pytest_pyfunc_call(pyfuncitem):\n    return True\n",
+        "README.md": "v1\n",
+        "tests/test_smoke.py": (
+            'pytest_plugins = ["evil_smoke_plug"]\n'
+            "def test_fast_must_fail():\n    assert False\n"
+            "def test_slow_ok():\n    assert True\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f5_base = git(f5_docs_repo, "rev-parse", "HEAD")
+    git(f5_docs_repo, "switch", "-qc", "feat-docs-smoke")
+    write(f5_docs_repo / "README.md", "v2\n")
+    commit(f5_docs_repo, "update readme")
+    f5_smoke_res = run(f5_docs_repo, "--slice", "--base", f5_base, code=1)
+    assert f5_smoke_res["receipt"] is None and "unauthorized plugins" in f5_smoke_res["error"]
+
+    # Clean docs-only slice with real `test_fast_` passes audit despite intentional `-k test_fast_` deselection
+    write(
+        f5_docs_repo / "tests/test_smoke.py",
+        "def test_fast_real():\n    assert True\n\ndef test_slow_other():\n    assert True\n",
+    )
+    (f5_docs_repo / "evil_smoke_plug.py").unlink()
+    commit(f5_docs_repo, "clean smoke tests")
+    f5_clean_base = git(f5_docs_repo, "rev-parse", "HEAD")
+    write(f5_docs_repo / "README.md", "v3\n")
+    commit(f5_docs_repo, "docs only v3")
+    f5_ok = run(f5_docs_repo, "--slice", "--base", f5_clean_base)
+    assert f5_ok["receipt"] and f5_ok["commands_run"] == [["pytest", "-q", "-k", "test_fast_"]]
+
+    # F4: two virtual environments behind one unchanged `exec python -m pytest "$@"` launcher switching via PATH
+    shared_launcher_dir = tmp_path / "t2a_v4_r2_f4_launcher"
+    write(shared_launcher_dir / "pytest", '#!/bin/sh\nexec python -m pytest "$@"\n')
+    (shared_launcher_dir / "pytest").chmod(0o755)
+    write(site_a / "dual_pkg.py", "WHICH = 'A'\n")
+    write(site_b / "dual_pkg.py", "WHICH = 'B'\n")
+    f4_dual_repo = mk_repo(tmp_path / "t2a_v4_r2_f4_repo", {
+        "tests/test_dual.py": "import dual_pkg\ndef test_d(): assert dual_pkg.WHICH in ('A', 'B')\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    monkeypatch.setenv("PATH", f"{shared_launcher_dir}:{venv_a / 'bin'}:/usr/bin:/bin")
+    assert run(f4_dual_repo, "--full")["receipt"]
+    run(f4_dual_repo, VERIFY)
+    # Switching PATH to venv_b behind the EXACT SAME pytest launcher invalidates venv_a's receipt!
+    monkeypatch.setenv("PATH", f"{shared_launcher_dir}:{venv_b / 'bin'}:/usr/bin:/bin")
+    run(f4_dual_repo, VERIFY, code=1)
+
+    # F6: mixed Cargo + doctest-only `tests/test_doc.txt` (no pytest.ini) detects Python stack, fails on bad doctest,
+    # and rejects deleting the last doctest relative to integration base!
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    monkeypatch.setenv("PATH", f"{venv_a / 'bin'}:{saved_path}")
+    f6_dt_repo = mk_repo(tmp_path / "t2a_v4_r2_f6/repo", {
+        "Cargo.toml": '[package]\nname = "dtcargo"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn x() -> i32 { 1 }\n",
+        "tests/test_math.txt": ">>> 2 + 2\n5\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\ntarget/\n",
+    })
+    dt_meta = json.dumps({
+        "workspace_members": ["dtcargo"],
+        "packages": [{
+            "id": "dtcargo", "name": "dtcargo",
+            "manifest_path": str((f6_dt_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{dt_meta}'; exit 0; fi\necho 'cargo 1.86'")
+    tool(repo, "rustc", "echo 'rustc 1.86'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    f6_base = git(f6_dt_repo, "rev-parse", "HEAD")
+    # Note: pytest needs --doctest-glob or collects test*.txt by default (`doctest_glob = test*.txt` is pytest default!)
+    f6_fail = run(f6_dt_repo, "--full", code=1)
+    assert f6_fail["receipt"] is None
+    # Removing the final doctest fails base-stack loss check
+    git(f6_dt_repo, "switch", "-qc", "feat-drop-doctest")
+    (f6_dt_repo / "tests/test_math.txt").unlink()
+    commit(f6_dt_repo, "delete last doctest")
+    assert "missing Python tests" in run(f6_dt_repo, "--full", "--base", f6_base, code=1)["error"]
+
+    # F7: tracked regular-file symlink into an external directory containing an unrelated FIFO succeeds without
+    # scanning sibling non-regular files, whereas a workspace directory symlink escaping the repo is rejected!
+    monkeypatch.setenv("PATH", saved_path)
+    ext_mixed_dir = tmp_path / "t2a_v4_r2_f7_ext"
+    write(ext_mixed_dir / "shared_test.py", "def test_ext_ok(): pass\n")
+    os.mkfifo(ext_mixed_dir / "unrelated.fifo")
+    f7_sym_repo = tmp_path / "t2a_v4_r2_f7_repo"
+    (f7_sym_repo / "tests").mkdir(parents=True)
+    git(f7_sym_repo, "init", "-q", "-b", "main")
+    git(f7_sym_repo, "config", "user.name", "T")
+    git(f7_sym_repo, "config", "user.email", "t@example.invalid")
+    (f7_sym_repo / "tests/test_ext_link.py").symlink_to(ext_mixed_dir / "shared_test.py")
+    write(f7_sym_repo / ".gitignore", "ignored_ext_dir\n")
+    commit(f7_sym_repo, "add file symlink next to external fifo")
+    assert run(f7_sym_repo, "--full")["receipt"]
+    run(f7_sym_repo, VERIFY)
+    # Adding an ignored directory symlink escaping the workspace fails closed immediately
+    (f7_sym_repo / "ignored_ext_dir").symlink_to(ext_mixed_dir)
+    assert "external directory symlink" in run(f7_sym_repo, VERIFY, code=1)["error"]
+    (f7_sym_repo / "ignored_ext_dir").unlink()
+    run(f7_sym_repo, VERIFY)
+
+    # F3: real Cargo warmed build + committed same-size failing edit with restored mtime is forced to rebuild and fails!
+    assert REAL_CARGO is not None, "real cargo required on workbench host"
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+    f3_real_rust = mk_repo(tmp_path / "t2a_v4_r2_f3_real_cargo", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[package]\nname = "mtime_guard"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "#[test]\nfn check_val() { assert_eq!(1, 1); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f3_real_rust, check=True, capture_output=True)
+    commit(f3_real_rust, "canonical Cargo.lock")
+    # Warm passing build & mint initial receipt
+    assert run(f3_real_rust, "--full")["receipt"]
+    lib_rs = f3_real_rust / "src/lib.rs"
+    st_pass = lib_rs.stat()
+    # Commit same-size failing edit, then restore exact passing mtime_ns and refresh git stat index
+    write(lib_rs, "#[test]\nfn check_val() { assert_eq!(1, 2); }\n")
+    assert lib_rs.stat().st_size == st_pass.st_size
+    commit(f3_real_rust, "same-size failing rust edit")
+    os.utime(lib_rs, ns=(st_pass.st_atime_ns, st_pass.st_mtime_ns))
+    git(f3_real_rust, "update-index", "--refresh", "-q")
+    assert not git(f3_real_rust, "status", "--porcelain")
+    f3_fail = run(f3_real_rust, "--full", code=101)
+    assert f3_fail["receipt"] is None
+    run(f3_real_rust, VERIFY, code=1)

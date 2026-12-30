@@ -228,6 +228,11 @@ def is_pytest_module(name):
     return base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
 
 
+def is_doctest_file(name):
+    base = Path(name).name
+    return base.startswith("test") and base.endswith(".txt")
+
+
 def list_non_ignored(root):
     raw = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     return {rel for rel in raw.split("\0") if rel}
@@ -266,7 +271,7 @@ def check_base_stacks(root, base, mod, has_tests):
         for directory in sorted(lab_markers):
             if not (root / directory).is_dir():
                 raise ValueError(f"missing Factorio lab directory {directory}")
-    if not has_tests and any(is_pytest_module(name) for name in all_base_files):
+    if not has_tests and any(is_pytest_module(name) or is_doctest_file(name) for name in all_base_files):
         raise ValueError("missing Python tests present in integration base (e.g. tests/)")
 
 
@@ -278,7 +283,10 @@ def detect(root, base, non_ignored=None):
     ).is_dir()
     info = read_object(root / "info.json")
     mod = "factorio_version" in info
-    has_tests = bool(_non_ignored_python_test_modules(root, non_ignored))
+    has_tests = bool(
+        _non_ignored_python_test_modules(root, non_ignored)
+        or _non_ignored_doctests(root, non_ignored)
+    )
     if base:
         check_base_stacks(root, base, mod, has_tests)
     if mod and not lab:
@@ -504,12 +512,14 @@ def python_static(root, paths):
     return [[sys.executable, "-c", code, *sources]]
 
 
-def rust_commands(tier, packages, reverse, smoke):
+def rust_commands(tier, packages, reverse, smoke, testable_rust=None):
     runner = ["wb-run", "cargo-test"]
     scope = [arg for pkg in sorted(packages) for arg in ("-p", pkg)]
     if tier == "static":
         return [["cargo", "check", "--all-targets"] + (["--workspace"] if smoke or not scope else scope)]
     if tier == "full":
+        if testable_rust and len(testable_rust) > 1:
+            return [runner + ["-p", name] for name in sorted(testable_rust)]
         return [runner + ["--workspace"]]
     if tier == "fast":
         pkg_cmds = [runner + ["--fast", "-p", pkg] for pkg in sorted(packages)]
@@ -1073,11 +1083,15 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
         non_ignored = list_non_ignored(root)
     tests = python_tests(root, non_ignored=non_ignored) if "python" in stacks else set()
     directories, reverse, testable_rust = {}, {}, None
-    if "rust" in stacks and tier != "full":
+    if "rust" in stacks:
         try:
             directories, reverse, testable_rust = cargo_workspace(root)
-        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
-            # Missing metadata cannot justify a package-scoped run.
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            env_cur = normalized_repo_env(root)
+            cargo_bin = resolve_exec_in_repo(root, "cargo", env=env_cur)
+            if tier in {"slice", "full"} and not (cargo_bin and _is_authorized_synthetic_pytest(cargo_bin, env_cur)):
+                raise ValueError(f"cannot inspect Cargo workspace metadata: {exc}") from exc
+            # Synthetic or non-certifying fallback cannot justify a package-scoped run.
             directories = {}
             testable_rust = None
 
@@ -1143,7 +1157,7 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
     if "factorio" in stacks and (factorio or all_stacks):
         commands.extend(factorio_commands(root, lab, tier, base, docs_only, slugs))
     if "rust" in stacks and (packages or all_stacks):
-        commands.extend(rust_commands(tier, packages, reverse, smoke))
+        commands.extend(rust_commands(tier, packages, reverse, smoke, testable_rust=testable_rust))
     if "python" in stacks and (targets or all_stacks):
         commands.extend(python_commands(
             root, tier, paths, targets, tests, smoke or docs_only, jobs,
@@ -1280,7 +1294,7 @@ IN_REPO_GENERATED_DIRS = GENERATED_PACKAGE_STATE_DIRS | {
 }
 
 
-def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None):
+def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None, shared_visited_dirs=None):
     import stat as stat_mod
 
     skip_dirs = IN_REPO_GENERATED_DIRS if in_repo else GENERATED_PACKAGE_STATE_DIRS
@@ -1290,7 +1304,14 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None):
         root_st = root_path.stat()
     except OSError as exc:
         raise ValueError(f"unreadable Python package directory {pkg_dir}") from exc
-    visited_dirs = {(root_st.st_dev, root_st.st_ino)}
+    root_dkey = (root_st.st_dev, root_st.st_ino)
+    if shared_visited_dirs is not None:
+        if root_dkey in shared_visited_dirs:
+            return f"ALREADY_VISITED:{root_path}"
+        shared_visited_dirs.add(root_dkey)
+        visited_dirs = shared_visited_dirs
+    else:
+        visited_dirs = {root_dkey}
     stack = [(str(root_path), "")]
     while stack:
         cur_fs, cur_rel = stack.pop()
@@ -1320,12 +1341,25 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None):
                     raise ValueError(f"broken or unreadable symlink in package path: {entry.path}") from exc
                 entries.append(f"{rel}:L:{target_raw}")
                 if stat_mod.S_ISDIR(target_st.st_mode):
-                    dkey = (target_st.st_dev, target_st.st_ino)
-                    if dkey not in visited_dirs:
-                        visited_dirs.add(dkey)
-                        stack.append((real_target, rel))
+                    if in_repo:
+                        real_target_p = Path(real_target)
+                        if real_target_p != root_path and not real_target_p.is_relative_to(root_path):
+                            raise ValueError(
+                                f"unsupported external directory symlink in workspace: {entry.path}"
+                            )
+                        rel_inside = real_target_p.relative_to(root_path)
+                        if any(part in skip_dirs for part in rel_inside.parts):
+                            raise ValueError(
+                                f"unsupported directory symlink into excluded directory: {entry.path}"
+                            )
+                        entries.append(f"{rel}:LDIR:{rel_inside.as_posix()}")
                     else:
-                        entries.append(f"{rel}:CYCLE")
+                        dkey = (target_st.st_dev, target_st.st_ino)
+                        if dkey not in visited_dirs:
+                            visited_dirs.add(dkey)
+                            stack.append((real_target, rel))
+                        else:
+                            entries.append(f"{rel}:CYCLE")
                 elif stat_mod.S_ISREG(target_st.st_mode):
                     try:
                         fsha = _lookup_or_store_file_sha(real_target, target_st, cache, touched=touched)
@@ -1448,8 +1482,8 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         if cfg_cand.is_file():
             launcher_cfgs[os.path.abspath(str(cfg_cand))] = digest(cfg_cand.read_bytes())
     cache_key = json.dumps([
-        "py_site_probe_v3", *launcher_id, sorted(launcher_cfgs.items()),
-        env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
+        "py_site_probe_v4", *launcher_id, sorted(launcher_cfgs.items()),
+        env.get("PATH"), env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
         env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"),
     ])
     cached = cache.get(cache_key)
@@ -1560,6 +1594,7 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
     resolved_root = root.resolve()
     external_dists = []
     in_repo_pypath = []
+    shared_ext_visited = set()
     for sdir in dict.fromkeys([*pypath_dirs, *site_dirs, *extra_editable_dirs]):
         sp = Path(sdir)
         if not sp.exists() and not sp.is_symlink():
@@ -1576,7 +1611,13 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
                 rel_tag = sp_res.relative_to(resolved_root).as_posix()
                 in_repo_pypath.append([rel_tag, _walk_package_dir_signature(sp_res, cache, in_repo=True, touched=touched)])
             else:
-                external_dists.append([str(sp_res), _walk_package_dir_signature(sp_res, cache, in_repo=False, touched=touched)])
+                external_dists.append([
+                    str(sp_res),
+                    _walk_package_dir_signature(
+                        sp_res, cache, in_repo=False, touched=touched,
+                        shared_visited_dirs=shared_ext_visited,
+                    ),
+                ])
         elif stat_mod.S_ISREG(st.st_mode):
             fsha = _cached_file_sha256(sp_res, st, cache, direct_max=65536, touched=touched)
             external_dists.append([f"file:{sp_res}", fsha])
@@ -1829,9 +1870,6 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         "tools": tools,
         "workspace_tree": _walk_package_dir_signature(root, cache, in_repo=True, touched=touched),
     }
-    repo_symlinks = _collect_repo_symlink_targets(root, cache, non_ignored, touched=touched)
-    if repo_symlinks:
-        inputs["repo_symlink_targets"] = repo_symlinks
     names = []
     wrappers = []
     if "python" in stacks:
@@ -2163,7 +2201,11 @@ def executed_tests(command, line):
             return 0
         return sum(int(n) for n in re.findall(r"\b(\d+)\s+(?:passed|xpassed)\b", stripped))
     if command[0] == "wb-run":
-        match = re.match(r"test totals: (\d+) passed", cleaned)
+        stripped_wb = cleaned.strip()
+        match = (
+            re.match(r"^RESULT:\s+cargo-test\s+exit=0\b.*\bpassed=(\d+)\b", stripped_wb)
+            or re.match(r"^test totals: (\d+) passed", stripped_wb)
+        )
     elif command[:2] == ["cargo", "nextest"]:
         match = re.search(r"Summary\s+\[[^]]+\]\s+(\d+) tests? run:", cleaned)
     elif command[:2] == ["cargo", "test"]:
@@ -2229,11 +2271,46 @@ _COLLECTED = set()
 _NODE_FILE = {}
 _EXECUTED = {}
 _UNHANDLED_ASYNC = []
+_UNAUTHORIZED_PLUGINS = set()
 _ASYNC_PLUGINS = ("asyncio", "anyio", "trio", "twisted")
+
+
+def _check_plugin_allowed(name, plug, allowed_conftests):
+    if plug is None:
+        return
+    if os.environ.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") == "1":
+        return
+    if inspect.ismodule(plug):
+        mod_name = getattr(plug, "__name__", "") or ""
+        pfile = getattr(plug, "__file__", "") or ""
+        if pfile:
+            rp = str(pathlib.Path(pfile).resolve())
+            if rp in allowed_conftests:
+                return
+    else:
+        mod_name = getattr(type(plug), "__module__", "") or ""
+    if mod_name == "_pytest" or mod_name.startswith("_pytest.") or mod_name == "_wbtest_pytest_audit":
+        return
+    if name == "legacypath-tmpdir" and mod_name == "builtins":
+        return
+    _UNAUTHORIZED_PLUGINS.add(f"{name or '?'}:{mod_name or type(plug).__name__}")
+
+
+def pytest_plugin_registered(plugin, manager):
+    allowed = set(filter(None, (os.environ.get("WBTEST_ALLOWED_CONFTESTS") or "").split(os.pathsep)))
+    name = ""
+    try:
+        name = manager.get_name(plugin) or ""
+    except Exception:
+        pass
+    _check_plugin_allowed(name, plugin, allowed)
 
 
 def pytest_collection_finish(session):
     pm = session.config.pluginmanager
+    allowed = set(filter(None, (os.environ.get("WBTEST_ALLOWED_CONFTESTS") or "").split(os.pathsep)))
+    for pname, plug in pm.list_name_plugin():
+        _check_plugin_allowed(pname, plug, allowed)
     has_async_plugin = any(pm.hasplugin(name) or pm.hasplugin(f"pytest_{name}") for name in _ASYNC_PLUGINS)
     for item in session.items:
         p = getattr(item, "path", None) or getattr(item, "fspath", None)
@@ -2269,10 +2346,12 @@ def pytest_sessionfinish(session, exitstatus):
     if out:
         pathlib.Path(out).write_text(
             json.dumps({
+                "python_exe": os.path.abspath(sys.executable) if sys.executable else "",
                 "optimize": int(sys.flags.optimize),
                 "collected_files": sorted(_COLLECTED),
                 "executed_by_file": _EXECUTED,
                 "unhandled_async": _UNHANDLED_ASYNC,
+                "unauthorized_plugins": sorted(_UNAUTHORIZED_PLUGINS),
             }),
             encoding="utf-8",
         )
@@ -2281,7 +2360,7 @@ def pytest_sessionfinish(session, exitstatus):
 
 def run_command(
     root, command, as_json, parallel=False, check_deselected=False,
-    allow_zero_count=False, pytest_cache_dir=None,
+    allow_zero_count=False, pytest_cache_dir=None, certifying=False,
 ):
     """Stream diagnostics while checking summaries from runners that allow empty suites."""
     import tempfile
@@ -2299,7 +2378,9 @@ def run_command(
     extra_pytest_flags = []
     audit_tmpdir = None
     audit_json_path = None
-    is_gated_pytest = command[0] == "pytest" and (parallel or check_deselected)
+    expected_python_exe = ""
+    is_smoke_filter = command[:4] == ["pytest", "-q", "-k", "test_fast_"]
+    is_gated_pytest = command[0] == "pytest" and (parallel or check_deselected or certifying)
     if command[0] == "pytest":
         if pytest_cache_dir:
             extra_pytest_flags.extend(["-o", f"cache_dir={pytest_cache_dir}"])
@@ -2314,11 +2395,19 @@ def run_command(
             fresh_pycache.mkdir(parents=True, exist_ok=True)
             env["PYTHONPYCACHEPREFIX"] = str(fresh_pycache)
             if not (resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env)):
+                if resolved_exe:
+                    probed_rt = _probe_live_pytest_runtime(root, resolved_exe, {}, env)
+                    expected_python_exe = probed_rt.get("python_exe") or ""
+                allowed_cf = [
+                    str(cf.resolve())
+                    for cf in relevant_pytest_conftests(root).values()
+                ]
                 (audit_dir / "_wbtest_pytest_audit.py").write_text(_PYTEST_AUDIT_PLUGIN_CODE, encoding="utf-8")
                 audit_json_path = audit_dir / "audit.json"
                 cur_pp = env.get("PYTHONPATH")
                 env["PYTHONPATH"] = f"{audit_dir}{os.pathsep}{cur_pp}" if cur_pp else str(audit_dir)
                 env["WBTEST_AUDIT_JSON"] = str(audit_json_path)
+                env["WBTEST_ALLOWED_CONFTESTS"] = os.pathsep.join(allowed_cf)
                 extra_pytest_flags.extend(["-p", "_wbtest_pytest_audit"])
     head_exe = resolved_exe if resolved_exe else command[0]
     exec_command = [head_exe, *extra_pytest_flags, *command[1:]]
@@ -2396,6 +2485,17 @@ def run_command(
     if audit_doc is not None and not status:
         if int(audit_doc.get("optimize") or 0) > 0:
             raise ValueError("gated pytest runtime enabled -O optimization")
+        if expected_python_exe:
+            actual_py = str(audit_doc.get("python_exe") or "")
+            if not actual_py or os.path.realpath(actual_py) != os.path.realpath(expected_python_exe):
+                raise ValueError(
+                    f"gated pytest interpreter mismatch ({actual_py!r} != {expected_python_exe!r})"
+                )
+        if audit_doc.get("unauthorized_plugins"):
+            raise ValueError(
+                "gated pytest run loaded unauthorized plugins: "
+                + ", ".join(str(x) for x in audit_doc["unauthorized_plugins"][:5])
+            )
         if audit_doc.get("unhandled_async"):
             raise ValueError(
                 "gated pytest run skipped unawaited async test coroutines: "
@@ -2405,29 +2505,35 @@ def run_command(
         executed_by_file = audit_doc.get("executed_by_file")
         if not isinstance(executed_by_file, dict):
             executed_by_file = {}
-        explicit_targets = [arg for arg in command[2:] if not arg.startswith("-")]
-        if explicit_targets:
-            expected_files = {
-                str((root / rel).resolve())
-                for rel in explicit_targets
-                if not _is_helper_only_file(root / rel)
-            }
-        else:
-            ni = list_non_ignored(root)
-            expected_files = {
-                str((root / rel).resolve())
-                for rel in (_non_ignored_python_test_modules(root, ni) | _non_ignored_doctests(root, ni))
-                if not _is_helper_only_file(root / rel)
-            }
-        omitted = sorted(expected_files - collected_set)
-        if omitted:
-            raise ValueError("gated pytest collection omitted expected test modules: " + ", ".join(omitted))
-        unexecuted = sorted(
-            f for f in expected_files
-            if not (_is_strict_int(executed_by_file.get(f)) and executed_by_file[f] >= 1)
+        total_audit_executed = sum(
+            v for v in executed_by_file.values() if _is_strict_int(v) and v > 0
         )
-        if unexecuted:
-            raise ValueError("gated pytest run executed 0 tests in modules: " + ", ".join(unexecuted))
+        if not is_smoke_filter:
+            explicit_targets = [arg for arg in command[2:] if not arg.startswith("-")]
+            if explicit_targets:
+                expected_files = {
+                    str((root / rel).resolve())
+                    for rel in explicit_targets
+                    if not _is_helper_only_file(root / rel)
+                }
+            else:
+                ni = list_non_ignored(root)
+                expected_files = {
+                    str((root / rel).resolve())
+                    for rel in (_non_ignored_python_test_modules(root, ni) | _non_ignored_doctests(root, ni))
+                    if not _is_helper_only_file(root / rel)
+                }
+            omitted = sorted(expected_files - collected_set)
+            if omitted:
+                raise ValueError("gated pytest collection omitted expected test modules: " + ", ".join(omitted))
+            unexecuted = sorted(
+                f for f in expected_files
+                if not (_is_strict_int(executed_by_file.get(f)) and executed_by_file[f] >= 1)
+            )
+            if unexecuted:
+                raise ValueError("gated pytest run executed 0 tests in modules: " + ", ".join(unexecuted))
+        if total_audit_executed < 1:
+            raise ValueError("gated pytest audit observed 0 genuinely executed tests")
     if is_mod_load and not status:
         if not saw_mod_record and expected_mod_name and factorio_full_log:
             log_p = Path(factorio_full_log)
@@ -2683,6 +2789,61 @@ def invalidate_stale_receipts(state, common, tree, fps, finished_seq=0, active_l
                     path.unlink(missing_ok=True)
 
 
+def _prepare_fresh_cargo_local_build(root, tree_oid, fp):
+    env = normalized_repo_env(root)
+    cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
+    if not cargo_exe or _is_authorized_synthetic_pytest(cargo_exe, env):
+        return None
+    res = subprocess.run(
+        [cargo_exe, "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root, env=env, capture_output=True, text=True, check=True,
+    )
+    meta = json.loads(res.stdout)
+    target_dir = Path(meta.get("target_directory") or (root / "target"))
+    members = set(meta.get("workspace_members") or ())
+    local_pkgs = {
+        p["name"] for p in (meta.get("packages") or ())
+        if p.get("id") in members and isinstance(p.get("name"), str) and p["name"]
+    }
+    non_ignored = list_non_ignored(root)
+    manifests = [
+        (root / rel).resolve()
+        for rel in sorted(non_ignored)
+        if Path(rel).name == "Cargo.toml" and (root / rel).is_file()
+    ]
+    if (root / "Cargo.toml").is_file():
+        top_m = (root / "Cargo.toml").resolve()
+        if top_m not in manifests:
+            manifests.append(top_m)
+    visited = set(manifests)
+    pending = list(manifests)
+    while pending:
+        mpath = pending.pop()
+        parsed = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
+        pkg_tbl = parsed.get("package")
+        if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str) and pkg_tbl["name"].strip():
+            local_pkgs.add(pkg_tbl["name"].strip())
+        dep_dirs, _ = _extract_cargo_dep_dirs_and_target_files(parsed)
+        for rel_dep in dep_dirs:
+            dep_m = (mpath.parent / rel_dep / "Cargo.toml").resolve()
+            if dep_m.is_file() and dep_m not in visited:
+                visited.add(dep_m)
+                pending.append(dep_m)
+    marker_path = target_dir / ".wbtest-compiled-state.json"
+    expected_state = {"tree_oid": tree_oid, "env_fingerprint": fp}
+    if target_dir.is_dir():
+        cur_state = read_object(marker_path)
+        marker_path.unlink(missing_ok=True)
+        if cur_state != expected_state and local_pkgs:
+            clean_args = [cargo_exe, "clean"]
+            for pkg in sorted(local_pkgs):
+                clean_args.extend(["-p", pkg])
+            subprocess.run(
+                clean_args, cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+    return marker_path, expected_state
+
+
 def execute(root, state, report, args):
     start = time.monotonic()
     before = report["head_oid"], report["tree_oid"]
@@ -2706,6 +2867,7 @@ def execute(root, state, report, args):
             report["env_fingerprint"] = fp_main
             run_seq, active_lock = _allocate_run_seq(state, report["git_common_dir"], before[1])
     started_certifying = bool(gated and not reason)
+    cargo_compile_marker = None
 
     commands = report["commands_run"]
     report["executed_count"] = 0
@@ -2732,6 +2894,10 @@ def execute(root, state, report, args):
             )
 
     try:
+        if started_certifying and "rust" in report["stacks"]:
+            cargo_compile_marker = _prepare_fresh_cargo_local_build(
+                root, before[1], report["env_fingerprint"],
+            )
         for index, command in enumerate(commands):
             # The selector always puts the Python suite last, after other stacks.
             parallel = sharded and command[0] == "pytest"
@@ -2755,6 +2921,7 @@ def execute(root, state, report, args):
                     root, command, args.json,
                     check_deselected=check_desel,
                     allow_zero_count=allow_zero,
+                    certifying=started_certifying,
                 )
                 if is_rust_pkg_cmd:
                     rust_slice_executed += count
@@ -2816,6 +2983,8 @@ def execute(root, state, report, args):
                             report["timestamp"] = time.time()
                             wbconf.atomic_write_json(path, report)
                             report["receipt"] = str(path)
+                            if cargo_compile_marker is not None and cargo_compile_marker[0].parent.is_dir():
+                                wbconf.atomic_write_json(cargo_compile_marker[0], cargo_compile_marker[1])
         if integrity_lost:
             maybe_invalidate()
             report["no_receipt"] = integrity_lost
