@@ -798,6 +798,8 @@ def check_pytest_selection(root, non_ignored=None):
     py_opt = os.getenv("PYTHONOPTIMIZE", "").strip()
     if sys.flags.optimize > 0 or (py_opt and py_opt != "0"):
         raise ValueError("PYTHONOPTIMIZE disables Python assertions during gated pytest runs")
+    if os.getenv("PYTEST_PLUGINS", "").strip():
+        raise ValueError("PYTEST_PLUGINS injects external plugins during gated pytest runs")
     pytest_exe = resolve_exec_in_repo(root, "pytest")
     if pytest_exe and _pytest_executable_runs_optimized(pytest_exe):
         raise ValueError("pytest interpreter shebang enables -O optimization")
@@ -806,7 +808,7 @@ def check_pytest_selection(root, non_ignored=None):
 
     safe_flag_opts = {
         "--quiet", "--verbose", "--showlocals", "--strict-markers",
-        "--strict-config", "--strict", "--no-header", "--no-summary",
+        "--strict-config", "--strict", "--no-header",
         "--full-trace",
     }
     safe_value_opts = {
@@ -946,10 +948,10 @@ def full_pytest(root, tests, jobs, non_ignored=None, already_checked=False):
 
 def python_commands(root, tier, paths, targets, tests, smoke, jobs):
     if tier == "static":
-        if not paths:
+        if not paths or smoke:
             tracked_py = git(
                 root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                "--", "*.py", "bin/*", "hooks/*",
+                "--", "*.py", ":(glob)**/*.py", "bin/*", "hooks/*",
             )
             all_candidates = sorted(f for f in tracked_py.split("\0") if f)
             return python_static(root, all_candidates or sorted(tests))
@@ -1126,6 +1128,27 @@ def _hash_regular_file(path):
     return hasher.hexdigest()
 
 
+def _lookup_or_store_file_sha(path_str, st, cache):
+    ckey = f"fsha2:{path_str}"
+    rec = cache.get(ckey)
+    meta = [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size]
+    if isinstance(rec, list) and len(rec) == 6 and rec[:5] == meta and isinstance(rec[5], str) and rec[5]:
+        return rec[5]
+    fsha = _hash_regular_file(path_str)
+    cache[ckey] = [*meta, fsha]
+    return fsha
+
+
+def _prune_fingerprint_cache(cache, max_entries=8192):
+    stale_keys = [k for k in cache if k.startswith("fsha:") or (k.startswith("fsha2:") and not os.path.exists(k[6:]))]
+    for k in stale_keys:
+        cache.pop(k, None)
+    if len(cache) > max_entries:
+        removable = [k for k in cache if k.startswith("fsha2:")]
+        for k in removable[: len(cache) - max_entries]:
+            cache.pop(k, None)
+
+
 def _cached_file_sha256(path, st, cache, direct_max=4 * 1024 * 1024):
     import stat as stat_mod
 
@@ -1133,13 +1156,7 @@ def _cached_file_sha256(path, st, cache, direct_max=4 * 1024 * 1024):
         raise ValueError(f"cannot fingerprint non-regular file {path}")
     if st.st_size <= direct_max or cache is None:
         return _hash_regular_file(path)
-    ckey = json.dumps([
-        "file_sha256", str(path), st.st_dev, st.st_ino,
-        st.st_ctime_ns, st.st_mtime_ns, st.st_size,
-    ])
-    if not isinstance(cache.get(ckey), str) or not cache[ckey]:
-        cache[ckey] = _hash_regular_file(path)
-    return cache[ckey]
+    return _lookup_or_store_file_sha(str(path), st, cache)
 
 
 def executable_identity(exe, cache=None):
@@ -1239,25 +1256,20 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False):
                     else:
                         entries.append(f"{rel}:CYCLE")
                 elif stat_mod.S_ISREG(target_st.st_mode):
-                    ckey = f"fsha:{real_target}:{target_st.st_dev}:{target_st.st_ino}:{target_st.st_ctime_ns}:{target_st.st_mtime_ns}:{target_st.st_size}"
-                    fsha = cache.get(ckey)
-                    if not isinstance(fsha, str) or not fsha:
-                        fsha = _hash_regular_file(real_target)
-                        cache[ckey] = fsha
+                    try:
+                        fsha = _lookup_or_store_file_sha(real_target, target_st, cache)
+                    except OSError as exc:
+                        raise ValueError(f"unreadable symlink target in package path: {entry.path}") from exc
                     entries.append(f"{rel}:LT:{target_st.st_size}:{fsha}")
                 else:
                     raise ValueError(f"unsupported symlink target in package path: {entry.path}")
             else:
                 if not stat_mod.S_ISREG(st.st_mode):
                     raise ValueError(f"unsupported non-regular file in Python package path: {entry.path}")
-                ckey = f"fsha:{entry.path}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
-                fsha = cache.get(ckey)
-                if not isinstance(fsha, str) or not fsha:
-                    try:
-                        fsha = _hash_regular_file(entry.path)
-                    except OSError as exc:
-                        raise ValueError(f"unreadable Python package file {entry.path}") from exc
-                    cache[ckey] = fsha
+                try:
+                    fsha = _lookup_or_store_file_sha(entry.path, st, cache)
+                except OSError as exc:
+                    raise ValueError(f"unreadable Python package file {entry.path}") from exc
                 entries.append(f"{rel}:{st.st_size}:{fsha}")
     return digest("\n".join(entries).encode("utf-8"))
 
@@ -1576,10 +1588,10 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         inputs["python"] = sys.version_info[:3]
         inputs["pytest_sharded"] = pytest_sharded
         py_env_keys = (
-            "WB_CI_RELAXED_PERF", "PYTEST_PLUGINS",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTHONHASHSEED", "PYTHONPATH",
-            "PYTHONOPTIMIZE", "PYTHONNOUSERSITE", "PYTHONUSERBASE",
-            "PYTHONHOME", "VIRTUAL_ENV",
+            "WB_CI_RELAXED_PERF", "WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD",
+            "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+            "PYTHONHASHSEED", "PYTHONPATH", "PYTHONOPTIMIZE",
+            "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONHOME", "VIRTUAL_ENV",
         )
         py_env_map = {k: env[k] for k in py_env_keys if k in env}
         norm_addopts = shlex.split(env.get("PYTEST_ADDOPTS", ""))
@@ -1608,7 +1620,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         }
         inputs["cargo_env"] = {
             k: v for k, v in env.items()
-            if k in rust_env or k.startswith("CARGO_PROFILE_")
+            if k in rust_env or k.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_REGISTRIES_"))
         }
         for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
             override = env.get(key)
@@ -1618,6 +1630,14 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
             if not executable:
                 raise ValueError(f"missing executable for {key}: {override}")
             tools[key] = executable_identity(executable, cache)
+        for key, raw_val in sorted(env.items()):
+            if key.startswith("CARGO_TARGET_") and key.endswith(("_RUNNER", "_LINKER")) and raw_val.strip():
+                parts = shlex.split(raw_val)
+                if parts:
+                    resolved_target_tool = resolve_exec_in_repo(root, parts[0], env=env)
+                    if resolved_target_tool:
+                        tools[key] = executable_identity(resolved_target_tool, cache)
+        inputs["rust_workspace_tree"] = _walk_package_dir_signature(root, cache, in_repo=True)
         files.update(["Cargo.lock", ".cargo/config.toml", ".cargo/config", ".config/nextest.toml"])
         files.update(p.name for p in root.glob("rust-toolchain*"))
         rust_toolchains = {}
@@ -1676,6 +1696,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         if not isinstance(cache.get(key), str) or not cache[key]:
             cache[key] = tool_output(root, exe, "--version")
         tools[name] = [*identity, cache[key]]
+    _prune_fingerprint_cache(cache)
     if cache != before:
         wbconf.atomic_write_json(cache_path, cache)
     primary_fp = digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
@@ -1840,6 +1861,8 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
                 check_pytest_selection(root, non_ignored=fresh_non_ignored)
             if fingerprint(root, report["stacks"], state, sharded, non_ignored=fresh_non_ignored) != fp:
                 continue
+            if not clean(root) or snapshot(root) != before:
+                raise ValueError("worktree, HEAD or tree changed during verification")
             wm_final = _read_valid_watermark(_watermark_path(state, common, tree))
             receipt_final = read_object(path)
         if wm_final is None or receipt_final != receipt:
@@ -1905,12 +1928,38 @@ def _has_exact_factorio_mod_record(text, expected_mod_name):
     return False
 
 
-def run_command(root, command, as_json, parallel=False, check_deselected=False, allow_zero_count=False):
+def _pytest_extra_quiet_compensation(root, env):
+    import shlex
+
+    tokens = list(shlex.split(env.get("PYTEST_ADDOPTS", "")))
+    for _, cfg_path in relevant_pytest_configs(root).items():
+        try:
+            for sec in pytest_config_sections(cfg_path):
+                if "addopts" in sec:
+                    tokens.extend(_split_cfg_values(sec.get("addopts", "")))
+        except ValueError:
+            pass
+    q_count = 0
+    v_count = 0
+    for tok in tokens:
+        if tok == "--quiet":
+            q_count += 1
+        elif tok == "--verbose":
+            v_count += 1
+        elif tok.startswith("-") and not tok.startswith("--") and re.fullmatch(r"-[qvsl]+", tok):
+            q_count += tok.count("q")
+            v_count += tok.count("v")
+    return max(0, q_count - v_count)
+
+
+def run_command(
+    root, command, as_json, parallel=False, check_deselected=False,
+    allow_zero_count=False, pytest_cache_dir=None,
+):
     """Stream diagnostics while checking summaries from runners that allow empty suites."""
     env = normalized_repo_env(root)
-    if parallel:
-        # Parallel workers must not race on shared .pytest_cache entries.
-        env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
+    if command[0] == "pytest" and env.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") != "1":
+        env.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     if command[0] == "lab":
         env["FACTORIO_AGENT_LAB_DIR"] = str(root)
         if binary := factorio_binary(root):
@@ -1918,7 +1967,16 @@ def run_command(root, command, as_json, parallel=False, check_deselected=False, 
     if command[:3] == ["git", "diff", "--check"]:
         check_untracked_docs(root)
     resolved_exe = resolve_exec_in_repo(root, command[0], env=env)
-    exec_command = [resolved_exe, *command[1:]] if resolved_exe else command
+    extra_pytest_flags = []
+    if command[0] == "pytest":
+        if pytest_cache_dir:
+            extra_pytest_flags.extend(["-o", f"cache_dir={pytest_cache_dir}"])
+        if "-q" in command[1:] or "--quiet" in command[1:]:
+            q_comp = _pytest_extra_quiet_compensation(root, env)
+            if q_comp > 0:
+                extra_pytest_flags.extend(["-v"] * q_comp)
+    head_exe = resolved_exe if resolved_exe else command[0]
+    exec_command = [head_exe, *extra_pytest_flags, *command[1:]]
     stream = sys.stderr if as_json else sys.stdout
     print("+", *command, file=stream, flush=True)
     require_count = not allow_zero_count and (
@@ -2012,25 +2070,34 @@ def run_command(root, command, as_json, parallel=False, check_deselected=False, 
 def parallel_pytest(root, commands, jobs, as_json):
     """Keep at most jobs files in flight. Stop scheduling at the first failure."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    import tempfile
 
-    pending = iter(commands)
+    pending = iter(enumerate(commands))
     count = 0
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        running = set()
-        while True:
-            while len(running) < jobs:
-                command = next(pending, None)
-                if command is None:
-                    break
-                running.add(pool.submit(run_command, root, command, as_json, True))
-            if not running:
-                return 0, count
-            completed, running = wait(running, return_when=FIRST_COMPLETED)
-            for future in completed:
-                status, executed = future.result()
-                count += executed
-                if status:
-                    return status, count
+    with tempfile.TemporaryDirectory(prefix="wbtest-pytest-cache-") as cache_base:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            running = set()
+            while True:
+                while len(running) < jobs:
+                    item = next(pending, None)
+                    if item is None:
+                        break
+                    w_idx, command = item
+                    w_cache = str(Path(cache_base) / f"w{w_idx}")
+                    running.add(
+                        pool.submit(
+                            run_command, root, command, as_json, True,
+                            pytest_cache_dir=w_cache,
+                        )
+                    )
+                if not running:
+                    return 0, count
+                completed, running = wait(running, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    status, executed = future.result()
+                    count += executed
+                    if status:
+                        return status, count
 
 
 def _with_tree_receipt_lock(state, common, tree):

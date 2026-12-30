@@ -1667,7 +1667,7 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
 
     # Benchmark warm verification on real symlinked venv + real pytest interpreter
     cache_doc = json.loads((tmp_path / "state/test-receipts/tool-fp-cache.json").read_text(encoding="utf-8"))
-    cached_pkg_files = sum(1 for k in cache_doc if k.startswith("fsha:"))
+    cached_pkg_files = sum(1 for k in cache_doc if k.startswith("fsha2:"))
     assert cached_pkg_files >= 60
     warm_samples = []
     for _ in range(5):
@@ -2265,3 +2265,125 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     monkeypatch.setattr(wbtest, "_validate_receipt_payload", orig_validate_payload)
     monkeypatch.delenv("PYTHONPATH")
     assert "ok" not in fin_outcome2 and "no matching receipt" in fin_outcome2.get("err", "")
+
+    # 21. t2a-v2 Round-2 regressions (codex:F1..F7 + Minor #8)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+
+    # F1: PYTEST_PLUGINS injecting a failure-suppressing plugin is rejected (real pytest)
+    ext_plug_dir = tmp_path / "t2a_v2_f1_plug"
+    write(ext_plug_dir / "sneaky_plug.py", "def pytest_pyfunc_call(pyfuncitem):\n    return True\n")
+    plug_repo = mk_repo(tmp_path / "t2a_v2_f1_plug/repo", {
+        "tests/test_mix.py": "def test_pass(): assert True\ndef test_fail(): assert False\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    monkeypatch.setenv("PYTHONPATH", str(ext_plug_dir))
+    monkeypatch.setenv("PYTEST_PLUGINS", "sneaky_plug")
+    assert "PYTEST_PLUGINS" in run(plug_repo, "--full", code=1)["error"]
+    monkeypatch.delenv("PYTEST_PLUGINS")
+    monkeypatch.delenv("PYTHONPATH")
+
+    # F5 + F7: real-pytest --jobs 2 sharding works with built-in `cache` fixture AND PYTEST_ADDOPTS="-q" works
+    cache_shard_repo = mk_repo(tmp_path / "t2a_v2_f5_f7/repo", {
+        "tests/test_c1.py": "def test_c1(cache):\n    cache.set('k', 1)\n    assert cache.get('k', 0) == 1\n",
+        "tests/test_c2.py": "def test_c2(cache):\n    cache.set('k', 2)\n    assert cache.get('k', 0) == 2\n",
+        "tests/test_c3.py": "def test_c3(cache):\n    cache.set('k', 3)\n    assert cache.get('k', 0) == 3\n",
+        "tests/test_c4.py": "def test_c4(cache):\n    cache.set('k', 4)\n    assert cache.get('k', 0) == 4\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    shard_res = run(cache_shard_repo, "--full", "--jobs", "2")
+    assert shard_res["pytest_sharded"] and shard_res["receipt"] and shard_res["executed_count"] == 4
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-q")
+    quiet_res = run(cache_shard_repo, "--full")
+    assert quiet_res["receipt"] and quiet_res["executed_count"] == 4
+    run(cache_shard_repo, VERIFY)
+    monkeypatch.delenv("PYTEST_ADDOPTS")
+
+    # F6: missing integration base on --static compiles entire Python inventory even when untracked doc exists
+    no_base_py = mk_repo(tmp_path / "t2a_v2_f6_static/repo", {
+        "lib/broken.py": "def bad(:\n    pass\n",
+        "tests/test_ok.py": "def test_ok(): pass\n",
+    })
+    git(no_base_py, "branch", "-m", "main", "topic-only")
+    write(no_base_py / "README.md", "clean doc\n")
+    run(no_base_py, "--static", code=1)
+    monkeypatch.setenv("PATH", saved_path)
+
+    # F2 + F4: gitignored primary crate src/generated.rs and CARGO_TARGET_*_RUSTFLAGS / _RUNNER fingerprinted
+    gen_rust = mk_repo(tmp_path / "t2a_v2_f2_f4/repo", {
+        ".gitignore": "src/generated.rs\ntarget/\n",
+        "Cargo.toml": '[package]\nname = "genpkg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "mod generated;\npub fn f() -> i32 { generated::G }\n",
+    })
+    write(gen_rust / "src/generated.rs", "pub const G: i32 = 1;\n")
+    gen_meta = json.dumps({
+        "workspace_members": ["genpkg"],
+        "packages": [{
+            "id": "genpkg", "name": "genpkg",
+            "manifest_path": str((gen_rust / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{gen_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    runner_bin = tmp_path / "t2a_v2_f2_f4/custom-runner"
+    write(runner_bin, "#!/bin/sh\nexec \"$@\"\n")
+    runner_bin.chmod(0o755)
+    monkeypatch.setenv("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER", str(runner_bin))
+    assert run(gen_rust, "--full")["receipt"]
+    run(gen_rust, VERIFY)
+    write(gen_rust / "src/generated.rs", "pub const G: i32 = 2;\n")
+    assert not git(gen_rust, "status", "--porcelain")
+    run(gen_rust, VERIFY, code=1)
+    assert run(gen_rust, "--full")["receipt"]
+    monkeypatch.setenv("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", "-C debug-assertions=off")
+    run(gen_rust, VERIFY, code=1)
+    monkeypatch.delenv("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+    write(runner_bin, "#!/bin/sh\n# modified runner\nexec \"$@\"\n")
+    run(gen_rust, VERIFY, code=1)
+    monkeypatch.delenv("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER")
+
+    # F3: deterministic checkout mutation during verify()'s SECOND fingerprint fails closed
+    v_fp_repo = mk_repo(tmp_path / "t2a_v2_f3_vfp/repo", {
+        "tests/test_vfp.py": "def test_v(): pass\n",
+    })
+    assert run(v_fp_repo, "--full")["receipt"]
+    v_fp_calls = {"n": 0}
+
+    def mutating_verify_second_fp(root_arg, *a, **kw):
+        v_fp_calls["n"] += 1
+        res = orig_fp_fn(root_arg, *a, **kw)
+        if v_fp_calls["n"] == 2:
+            write(Path(root_arg) / "dirtied_during_verify_fp.txt", "dirty\n")
+        return res
+
+    monkeypatch.setattr(wbtest, "fingerprint", mutating_verify_second_fp)
+    v_fp_err = ""
+    try:
+        wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(v_fp_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": True, "min_tier": "slice", "tier": None,
+                "dry_run": False, "json": True,
+            })()
+        )
+    except ValueError as exc:
+        v_fp_err = str(exc)
+    monkeypatch.setattr(wbtest, "fingerprint", orig_fp_fn)
+    (v_fp_repo / "dirtied_during_verify_fp.txt").unlink(missing_ok=True)
+    assert "changed during verification" in v_fp_err
+
+    # Minor #8: repeated dependency updates overwrite per-pathname cache entries in place without unbounded growth
+    churn_dir = tmp_path / "t2a_v2_m8_churn"
+    churn_file = churn_dir / "dep_churn.py"
+    write(churn_file, "C = 0\n")
+    monkeypatch.setenv("PYTHONPATH", str(churn_dir))
+    run(v_fp_repo, "--full")
+    cache_file = tmp_path / "state/test-receipts/tool-fp-cache.json"
+    count_after_first = len(json.loads(cache_file.read_text(encoding="utf-8")))
+    for step in range(1, 20):
+        write(churn_file, f"C = {step}\n")
+        wbtest.fingerprint(v_fp_repo, ["python"], tmp_path / "state/test-receipts")
+    count_after_twenty = len(json.loads(cache_file.read_text(encoding="utf-8")))
+    assert count_after_twenty == count_after_first
+    monkeypatch.delenv("PYTHONPATH")
