@@ -4344,7 +4344,7 @@ def test_t2a_v7_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
             '[package]\nname = "feat_exec_pkg"\nversion = "0.1.0"\nedition = "2021"\n'
             '[features]\nit_feat = []\nalt_feat = []\n'
             '[[test]]\nname = "gated_it"\npath = "tests/gated_it.rs"\nrequired-features = ["it_feat"]\n'
-            '[[bin]]\nname = "alt_bin"\npath = "src/main.rs"\nrequired-features = ["alt_feat"]\n'
+            '[[bin]]\nname = "alt_bin"\npath = "src/main.rs"\ntest = false\nrequired-features = ["alt_feat"]\n'
         ),
         "src/lib.rs": (
             '#[cfg(all(feature = "it_feat", feature = "alt_feat"))]\n'
@@ -4432,3 +4432,221 @@ def test_t2a_v7_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
     assert f7_ok_res["receipt"]
     assert f7_ok_res["commands_run"] == [["wb-run", "cargo-test", "--workspace"]]
     assert [p.name for p in dev_target_sentinel.iterdir()] == ["keep_dev.rlib"]
+
+
+def test_t2a_v8_concurrent_cargo_lock_wrapper_nodeid_temp_ext_import_locked_metadata_and_empty_feat_target(
+    repo, tmp_path, monkeypatch
+):
+    import importlib
+    import threading
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, _, _ = _build_bounded_pytest_venv(tmp_path, name="v8_venv")
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+
+    # 1. Blocker F2: pytest wrapper appending `tests/test_alpha.py::test_passes` (omitting failing sibling
+    # in the same module without triggering `pytest_deselected`) is rejected by `invocation_args`/`effective_args`!
+    nodeid_wrap_bin = tmp_path / "v8_f2_nodeid_bin"
+    nodeid_wrap_bin.mkdir()
+    write(
+        nodeid_wrap_bin / "pytest",
+        f'#!/bin/sh\n'
+        f'if [ -n "${{WBTEST_SITE_PROBE_JSON:-}}" ] || [ "${{1:-}}" = "--version" ]; then\n'
+        f'  exec "{venv_py}" -m pytest "$@"\n'
+        f'fi\n'
+        f'exec "{venv_py}" -m pytest "$@" tests/test_alpha.py::test_passes\n',
+    )
+    (nodeid_wrap_bin / "pytest").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{nodeid_wrap_bin}:/usr/bin:/bin")
+    f2_nodeid_repo = mk_repo(tmp_path / "v8_f2_repo", {
+        "tests/test_alpha.py": (
+            "def test_passes():\n    assert True\n\n"
+            "def test_sibling_fails():\n    assert False\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f2_res = run(f2_nodeid_repo, "--full", code=1)
+    assert f2_res["receipt"] is None and (
+        "modified CLI arguments" in f2_res["error"] or "node-ID selector" in f2_res["error"]
+    )
+    run(f2_nodeid_repo, VERIFY, code=1)
+
+    # 2. Major F4: test temporarily prepending an unfingerprinted external directory (`monkeypatch.syspath_prepend`),
+    # importing a dependency, AND restoring both `sys.path` and `sys.modules` before session finish fails closed!
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:/usr/bin:/bin")
+    temp_ext_dir = tmp_path / "v8_f4_temp_ext"
+    write(temp_ext_dir / "ephemeral_dep.py", "SECRET_CONST = 77\n")
+    f4_temp_repo = mk_repo(tmp_path / "v8_f4_repo", {
+        "tests/test_temp_ext.py": (
+            "import sys\n"
+            "def test_sneaky_import(monkeypatch):\n"
+            f"    with monkeypatch.context() as m:\n"
+            f"        m.syspath_prepend({str(temp_ext_dir)!r})\n"
+            "        import ephemeral_dep\n"
+            "        assert ephemeral_dep.SECRET_CONST == 77\n"
+            "    sys.modules.pop('ephemeral_dep', None)\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f4_res = run(f4_temp_repo, "--full", code=1)
+    assert f4_res["receipt"] is None and "unfingerprinted external path" in f4_res["error"]
+
+    # Meanwhile, a test importing a freshly generated module inside its OWN pytest `tmp_path` succeeds cleanly!
+    f4_basetemp_ok = mk_repo(tmp_path / "v8_f4_basetemp_ok", {
+        "tests/test_own_tmp.py": (
+            "def test_local_tmp_mod(tmp_path, monkeypatch):\n"
+            "    (tmp_path / 'gen_local.py').write_text('V = 3\\n')\n"
+            "    monkeypatch.syspath_prepend(str(tmp_path))\n"
+            "    import gen_local\n"
+            "    assert gen_local.V == 3\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(f4_basetemp_ok, "--full")["receipt"]
+
+    # 3. Blocker F1 + Major F3 + Major F5 + Major F6 (real Cargo):
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "v8_priv_cargo_home"))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    # Major F5 + Major F3:
+    # (a) Multi-crate workspace with MISSING `Cargo.lock`: `--dry-run` MUST NOT create `Cargo.lock`,
+    # and `--slice` conservatively escalates to `full` because `--locked --all-features` cannot establish graph!
+    nolock_ws = mk_repo(tmp_path / "v8_f5_nolock_ws", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/a", "crates/b"]\n',
+        "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/a/src/lib.rs": "#[test]\nfn ta() { assert_eq!(1, 1); }\n",
+        "crates/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/b/src/lib.rs": "#[test]\nfn tb() { assert_eq!(2, 2); }\n",
+    })
+    nl_base = git(nolock_ws, "rev-parse", "HEAD")
+    git(nolock_ws, "switch", "-qc", "feat-nolock-a")
+    write(nolock_ws / "crates/a/src/lib.rs", "#[test]\nfn ta() { assert_eq!(3, 3); }\n")
+    commit(nolock_ws, "edit crate a without Cargo.lock")
+    assert not (nolock_ws / "Cargo.lock").exists()
+    nl_plan = plan(nolock_ws, "--slice", "--base", nl_base)
+    assert not (nolock_ws / "Cargo.lock").exists(), "--dry-run must never create Cargo.lock"
+    assert not git(nolock_ws, "status", "--porcelain")
+    assert nl_plan["tier"] == "full" and nl_plan["escalated_to_full"] is True
+
+    # (b) Outdated tracked `Cargo.lock`: `--dry-run` and `--verify-receipt` MUST NOT modify tracked `Cargo.lock`!
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=nolock_ws, check=True, capture_output=True)
+    commit(nolock_ws, "add Cargo.lock v0.1.0")
+    # Bump crate `b` version to 0.2.0 WITHOUT regenerating Cargo.lock so Cargo.lock is stale!
+    write(nolock_ws / "crates/b/Cargo.toml", '[package]\nname = "b"\nversion = "0.2.0"\nedition = "2021"\n')
+    commit(nolock_ws, "bump b version leaving stale Cargo.lock")
+    lock_bytes_before = (nolock_ws / "Cargo.lock").read_bytes()
+    stale_plan = plan(nolock_ws, "--slice", "--base", nl_base)
+    assert (nolock_ws / "Cargo.lock").read_bytes() == lock_bytes_before
+    assert not git(nolock_ws, "status", "--porcelain")
+    assert stale_plan["tier"] == "full"
+    run(nolock_ws, VERIFY, code=1)
+    assert (nolock_ws / "Cargo.lock").read_bytes() == lock_bytes_before
+    assert not git(nolock_ws, "status", "--porcelain")
+
+    # Major F6: passing default `[lib]` suite CANNOT conceal an empty `[[test]] required-features = ["it_feat"]`
+    # target that executed 0 tests, while `[[bin]] test = false required-features = ["bin_feat"]` compiles cleanly!
+    f6_empty_feat = mk_repo(tmp_path / "v8_f6_empty_feat", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[package]\nname = "f6_pkg"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[features]\nit_feat = []\nbin_feat = []\n'
+            '[[test]]\nname = "empty_it"\npath = "tests/empty_it.rs"\nrequired-features = ["it_feat"]\n'
+            '[[bin]]\nname = "compile_only_bin"\npath = "src/main.rs"\ntest = false\nrequired-features = ["bin_feat"]\n'
+        ),
+        "src/lib.rs": "#[test]\nfn default_passes() { assert_eq!(1, 1); }\n",
+        "src/main.rs": "fn main() {}\n",
+        "tests/empty_it.rs": "// compiles cleanly under --features it_feat, but has 0 #[test] functions!\npub fn helper() {}\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f6_empty_feat, check=True, capture_output=True)
+    commit(f6_empty_feat, "lockfile for empty feature-gated test target")
+    f6_fail = run(f6_empty_feat, "--full", code=1)
+    assert f6_fail["receipt"] is None and "empty_it" in f6_fail["error"]
+    write(f6_empty_feat / "tests/empty_it.rs", "#[test]\nfn real_gated_test() { assert_eq!(2, 2); }\n")
+    commit(f6_empty_feat, "add real test to empty_it")
+    assert run(f6_empty_feat, "--full")["receipt"]
+
+    # Blocker F1: barrier-synchronized concurrent certifications on two linked worktrees (passing wt_pass vs
+    # restored-older-mtime failing wt_fail sharing one repo-wide `cert_target_dir`) serialize cleanly via
+    # `.cert-build.lock` so wt_fail CANNOT reuse wt_pass's artifacts or corrupt package state!
+    f1_main_wt = mk_repo(tmp_path / "v8_f1_concurrent/wt_pass", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[package]\nname = "conc_pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "#[test]\nfn check_c() { assert_eq!(10, 10); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f1_main_wt, check=True, capture_output=True)
+    commit(f1_main_wt, "lockfile for concurrent worktrees")
+    pass_mtime_ns = (f1_main_wt / "src/lib.rs").stat().st_mtime_ns
+    f1_fail_wt = tmp_path / "v8_f1_concurrent/wt_fail"
+    git(f1_main_wt, "worktree", "add", "-q", "-b", "br-fail", str(f1_fail_wt), "main")
+    fail_src = f1_fail_wt / "src/lib.rs"
+    write(fail_src, "#[test]\nfn check_c() { assert_eq!(10, 99); }\n")
+    commit(f1_fail_wt, "same-size failing commit in linked worktree")
+    os.utime(fail_src, ns=(pass_mtime_ns - 5_000_000_000, pass_mtime_ns - 5_000_000_000))
+    git(f1_fail_wt, "update-index", "--refresh", "-q")
+
+    prep_lock = threading.Lock()
+    active_inside_cert_lock = 0
+    max_concurrent_inside_cert_lock = 0
+    orig_prep = wbtest._prepare_cert_cargo_target_dir
+    orig_rec_state = wbtest._record_cert_cargo_target_state
+
+    def tracked_prep(*a, **kw):
+        nonlocal active_inside_cert_lock, max_concurrent_inside_cert_lock
+        with prep_lock:
+            active_inside_cert_lock += 1
+            max_concurrent_inside_cert_lock = max(max_concurrent_inside_cert_lock, active_inside_cert_lock)
+        return orig_prep(*a, **kw)
+
+    def tracked_rec_state(*a, **kw):
+        return orig_rec_state(*a, **kw)
+
+    orig_run_c = wbtest.run_command
+
+    def tracked_run_c(root_arg, cmd_arg, *a, **kw):
+        nonlocal active_inside_cert_lock
+        try:
+            return orig_run_c(root_arg, cmd_arg, *a, **kw)
+        finally:
+            if cmd_arg[:2] == ["wb-run", "cargo-test"]:
+                with prep_lock:
+                    active_inside_cert_lock -= 1
+
+    monkeypatch.setattr(wbtest, "_prepare_cert_cargo_target_dir", tracked_prep)
+    monkeypatch.setattr(wbtest, "_record_cert_cargo_target_state", tracked_rec_state)
+    monkeypatch.setattr(wbtest, "run_command", tracked_run_c)
+    start_barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def worker_dispatch(label, wt_path):
+        start_barrier.wait(timeout=10)
+        code_out, rep_out = wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(wt_path), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "full", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+        outcomes[label] = (code_out, rep_out)
+
+    t1 = threading.Thread(target=worker_dispatch, args=("pass", f1_main_wt))
+    t2 = threading.Thread(target=worker_dispatch, args=("fail", f1_fail_wt))
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+    monkeypatch.setattr(wbtest, "_prepare_cert_cargo_target_dir", orig_prep)
+    monkeypatch.setattr(wbtest, "_record_cert_cargo_target_state", orig_rec_state)
+    monkeypatch.setattr(wbtest, "run_command", orig_run_c)
+
+    assert max_concurrent_inside_cert_lock == 1, "concurrent worktree Cargo certifications must serialize under .cert-build.lock"
+    assert outcomes["pass"][0] == 0 and outcomes["pass"][1]["receipt"]
+    assert outcomes["fail"][0] == 101 and outcomes["fail"][1]["receipt"] is None
+    run(f1_main_wt, VERIFY)
+    run(f1_fail_wt, VERIFY, code=1)

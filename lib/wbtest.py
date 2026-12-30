@@ -365,8 +365,9 @@ def _package_has_default_testable_targets(package):
 def _package_target_feature_sets(package):
     targets = package.get("targets")
     if not isinstance(targets, list) or not targets:
-        return [], []
-    testable_sets = set()
+        return {}, []
+    pkg_ident = str(package.get("name") or "").replace("-", "_")
+    testable_sets = {}
     untested_sets = set()
     for target in targets:
         if not isinstance(target, dict):
@@ -378,10 +379,12 @@ def _package_target_feature_sets(package):
         if not req:
             continue
         if _target_is_testable(target):
-            testable_sets.add(req)
+            raw_tname = target.get("name")
+            t_ident = (raw_tname.replace("-", "_") if isinstance(raw_tname, str) and raw_tname else pkg_ident)
+            testable_sets.setdefault(req, set()).add(t_ident)
         if target.get("test") is False and target.get("doctest") is not True:
             untested_sets.add(req)
-    return sorted(testable_sets), sorted(untested_sets)
+    return {k: sorted(v) for k, v in sorted(testable_sets.items())}, sorted(untested_sets)
 
 
 def _resolve_transitive_workspace_members(start_dir, directories):
@@ -486,20 +489,18 @@ def cargo_workspace(root):
     reverse = {name: set() for name in directories.values()}
     reverse_complete = (len(packages) <= 1) or _populate_reverse_from_resolve(metadata, members, reverse)
     if not is_synth and not reverse_complete:
-        for extra_flags in (("--offline", "--all-features"), ("--offline",)):
-            res_full = subprocess.run(
-                [cargo_exe, "metadata", "--format-version", "1", *extra_flags],
-                cwd=root, env=meta_env, capture_output=True,
-            )
-            if res_full.returncode == 0:
-                try:
-                    meta_full = json.loads(res_full.stdout)
-                except ValueError:
-                    meta_full = {}
-                full_members = set(meta_full.get("workspace_members") or members)
-                if _populate_reverse_from_resolve(meta_full, full_members, reverse):
-                    reverse_complete = True
-                    break
+        res_full = subprocess.run(
+            [cargo_exe, "metadata", "--format-version", "1", "--offline", "--locked", "--all-features"],
+            cwd=root, env=meta_env, capture_output=True,
+        )
+        if res_full.returncode == 0:
+            try:
+                meta_full = json.loads(res_full.stdout)
+            except ValueError:
+                meta_full = {}
+            full_members = set(meta_full.get("workspace_members") or members)
+            if _populate_reverse_from_resolve(meta_full, full_members, reverse):
+                reverse_complete = True
     for package in packages:
         for dep in package.get("dependencies") or ():
             dep_path = dep.get("path")
@@ -682,7 +683,7 @@ def rust_commands(
         for pkg in sorted(target_pkgs):
             sets = set(untested_feat_map.get(pkg) or ())
             if include_testable:
-                sets |= set(test_feat_map.get(pkg) or ())
+                sets |= set((test_feat_map.get(pkg) or {}).keys())
             for feat_tuple in sorted(sets):
                 cmds.append(["cargo", "check", "--all-targets", "-p", pkg, "--features", ",".join(feat_tuple)])
         return cmds
@@ -691,7 +692,7 @@ def rust_commands(
         cmds = []
         prefix = runner + (["--fast"] if fast else [])
         for pkg in sorted(target_pkgs):
-            for feat_tuple in sorted(test_feat_map.get(pkg) or ()):
+            for feat_tuple in sorted((test_feat_map.get(pkg) or {}).keys()):
                 cmds.append([*prefix, "-p", pkg, "--features", ",".join(feat_tuple)])
         return cmds
 
@@ -1513,7 +1514,12 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
     ws_cmds = doc_whitespace_commands(base, head_oid)
     if docs_only and tier in {"fast", "static"}:
         if return_rust_meta:
-            return tier, ws_cmds, uncovered, [], {"expected_testable": set(), "all_members": all_rust_members}
+            return tier, ws_cmds, uncovered, [], {
+                "expected_testable": set(),
+                "default_testable": set(),
+                "all_members": all_rust_members,
+                "req_feature_targets": {},
+            }
         return tier, ws_cmds, uncovered, []
 
     commands = []
@@ -1523,6 +1529,7 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
     if "factorio" in stacks and (factorio or all_stacks):
         commands.extend(factorio_commands(root, lab, tier, base, docs_only, slugs))
     expected_testable_rust = set()
+    req_feature_targets = {}
     if "rust" in stacks and (packages or all_stacks):
         commands.extend(
             rust_commands(
@@ -1534,6 +1541,10 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
                 untested_req_features=untested_req_feat_rust,
             )
         )
+        for pkg_n, feat_dict in (test_req_feat_rust or {}).items():
+            if isinstance(feat_dict, dict):
+                for ft, tids in feat_dict.items():
+                    req_feature_targets[(pkg_n, ",".join(ft))] = list(tids)
         if testable_rust is not None:
             if tier == "full":
                 expected_testable_rust = set(testable_rust)
@@ -1554,7 +1565,12 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
     if return_rust_meta:
         return (
             tier, commands, uncovered, active_testless,
-            {"expected_testable": expected_testable_rust, "all_members": all_rust_members},
+            {
+                "expected_testable": expected_testable_rust,
+                "default_testable": set(default_testable_rust or ()),
+                "all_members": all_rust_members,
+                "req_feature_targets": req_feature_targets,
+            },
         )
     return tier, commands, uncovered, active_testless
 
@@ -1927,6 +1943,17 @@ def pytest_cmdline_main(config):
             cand_cfg = base_d / "pyvenv.cfg"
             if cand_cfg.is_file():
                 cfg_paths.append(os.path.abspath(str(cand_cfg)))
+    startup_module_files = {}
+    for sm_name in ("sitecustomize", "usercustomize", "apport_python_hook"):
+        sm_obj = sys.modules.get(sm_name)
+        sm_f = getattr(sm_obj, "__file__", None) if sm_obj is not None else None
+        if isinstance(sm_f, str) and sm_f:
+            try:
+                sm_res = pathlib.Path(sm_f).resolve()
+                if sm_res.is_file():
+                    startup_module_files[str(sm_res)] = hashlib.sha256(sm_res.read_bytes()).hexdigest()
+            except OSError:
+                pass
     payload = {
         "python_exe": exe_abs,
         "sys_prefix": prefix_abs,
@@ -1936,6 +1963,7 @@ def pytest_cmdline_main(config):
         "candidates": cand_state,
         "startup_watch_dirs": watch_dirs,
         "startup_files": startup_files,
+        "startup_module_files": startup_module_files,
         "has_dynamic_startup": has_dynamic_startup,
     }
     pathlib.Path(os.environ["WBTEST_SITE_PROBE_JSON"]).write_text(
@@ -1999,7 +2027,7 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         for py_name in ("python", "python3")
     ]
     cache_key = json.dumps([
-        "py_site_probe_v7", *launcher_id, sorted(launcher_cfgs.items()),
+        "py_site_probe_v8", *launcher_id, sorted(launcher_cfgs.items()),
         str(root.resolve()), env.get("PATH"), path_py_res, env.get("VIRTUAL_ENV"),
         env.get("PYTHONHOME"), env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"),
     ])
@@ -2016,6 +2044,7 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         and isinstance(cached.get("candidates"), dict)
         and isinstance(cached.get("startup_watch_dirs"), list)
         and isinstance(cached.get("startup_files"), dict)
+        and isinstance(cached.get("startup_module_files"), dict)
     ):
         py_exe = cached["python_exe"]
         try:
@@ -2041,6 +2070,10 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
                     for cpath, was_dir in cached["candidates"].items()
                 )
                 and _scan_startup_files(cached["startup_watch_dirs"]) == cached["startup_files"]
+                and all(
+                    Path(sm_p).is_file() and digest(Path(sm_p).read_bytes()) == sm_sha
+                    for sm_p, sm_sha in cached["startup_module_files"].items()
+                )
             ):
                 if cached.get("optimize", 0) > 0:
                     raise ValueError("pytest interpreter enables -O optimization")
@@ -2105,6 +2138,7 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         "candidates": probed["candidates"],
         "startup_watch_dirs": probed.get("startup_watch_dirs") if isinstance(probed.get("startup_watch_dirs"), list) else [],
         "startup_files": probed.get("startup_files") if isinstance(probed.get("startup_files"), dict) else {},
+        "startup_module_files": probed.get("startup_module_files") if isinstance(probed.get("startup_module_files"), dict) else {},
         "has_dynamic_startup": bool(probed.get("has_dynamic_startup", True)),
     }
     if not record["has_dynamic_startup"]:
@@ -2123,11 +2157,13 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
         stub_id = executable_identity(pytest_exe, cache)
         site_dirs = []
         pyvenv_cfgs = {}
+        startup_mod_files = {}
         py_id = ["synthetic_stub", *stub_id]
     else:
         probe_rec = _probe_live_pytest_runtime(root, pytest_exe, cache, env)
         py_id = [probe_rec["python_exe"], probe_rec["sys_prefix"], *probe_rec["python_id"]]
         pyvenv_cfgs = probe_rec["pyvenv_cfgs"]
+        startup_mod_files = probe_rec.get("startup_module_files") or {}
         site_dirs = probe_rec["active"]
     extra_editable_dirs = _discover_editable_and_pth_dirs([*pypath_dirs, *site_dirs])
     resolved_root = root.resolve()
@@ -2166,6 +2202,8 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
     sig_obj = {"interpreter": py_id, "distributions": external_dists}
     if pyvenv_cfgs:
         sig_obj["pyvenv_cfgs"] = pyvenv_cfgs
+    if startup_mod_files:
+        sig_obj["startup_module_files"] = startup_mod_files
     if in_repo_pypath:
         sig_obj["in_repo_pythonpath"] = in_repo_pypath
     return sig_obj
@@ -2310,20 +2348,23 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=Non
     for cfg_patch_dir in _extract_cargo_config_patch_dirs(cargo_cfg_files):
         register_dep_dir(cfg_patch_dir)
     if cargo_exe and not _is_authorized_synthetic_pytest(cargo_exe, env):
-        res_full = subprocess.run(
-            [cargo_exe, "metadata", "--format-version", "1", "--offline"],
-            cwd=root, env=_cargo_metadata_env(root, env), capture_output=True, text=True,
-        )
-        if res_full.returncode == 0:
-            try:
-                meta_full = json.loads(res_full.stdout)
-            except ValueError:
-                meta_full = {}
-            for pkg in meta_full.get("packages") or ():
-                if pkg.get("source") is None and isinstance(pkg.get("manifest_path"), str):
-                    p_dir = Path(pkg["manifest_path"]).resolve().parent
-                    if p_dir.is_dir():
-                        register_dep_dir(p_dir)
+        meta_env = _cargo_metadata_env(root, env)
+        for extra_mflags in (("--offline", "--locked", "--all-features"), ("--offline", "--locked")):
+            res_full = subprocess.run(
+                [cargo_exe, "metadata", "--format-version", "1", *extra_mflags],
+                cwd=root, env=meta_env, capture_output=True, text=True,
+            )
+            if res_full.returncode == 0:
+                try:
+                    meta_full = json.loads(res_full.stdout)
+                except ValueError:
+                    meta_full = {}
+                for pkg in meta_full.get("packages") or ():
+                    if pkg.get("source") is None and isinstance(pkg.get("manifest_path"), str):
+                        p_dir = Path(pkg["manifest_path"]).resolve().parent
+                        if p_dir.is_dir():
+                            register_dep_dir(p_dir)
+                break
 
     while pending:
         mpath = pending.pop()
@@ -2898,7 +2939,7 @@ def _pytest_extra_quiet_compensation(root, env):
 
 
 _PYTEST_AUDIT_PLUGIN_CODE = """\
-import inspect, json, os, pathlib, sys, sysconfig
+import builtins, inspect, json, os, pathlib, sys, sysconfig
 
 _COLLECTED = set()
 _COLLECTED_NODES = set()
@@ -2910,7 +2951,38 @@ _DESELECTED_COUNT = 0
 _UNHANDLED_ASYNC = []
 _UNAUTHORIZED_PLUGINS = set()
 _INTERRUPTED = []
+_LOADED_MODULE_FILES = set()
 _ASYNC_PLUGINS = ("asyncio", "anyio", "trio", "twisted")
+_ORIG_IMPORT = builtins.__import__
+
+
+def _record_mod_file(mod_obj):
+    if mod_obj is None:
+        return
+    mf = getattr(mod_obj, "__file__", None)
+    if isinstance(mf, str) and mf:
+        _LOADED_MODULE_FILES.add(mf)
+
+
+def _snapshot_loaded_modules():
+    for m in list(sys.modules.values()):
+        _record_mod_file(m)
+
+
+def _auditing_import(name, globals=None, locals=None, fromlist=(), level=0):
+    mod = _ORIG_IMPORT(name, globals, locals, fromlist, level)
+    _record_mod_file(mod)
+    if fromlist:
+        pkg_name = getattr(mod, "__name__", "")
+        if pkg_name:
+            for sub in fromlist:
+                if isinstance(sub, str) and sub != "*":
+                    _record_mod_file(sys.modules.get(f"{pkg_name}.{sub}"))
+    return mod
+
+
+builtins.__import__ = _auditing_import
+_snapshot_loaded_modules()
 
 
 def _launcher_bin_excludes():
@@ -3044,6 +3116,7 @@ def pytest_warning_recorded(warning_message):
 
 
 def pytest_runtest_logreport(report):
+    _snapshot_loaded_modules()
     if report.outcome == "failed":
         _FAILED_REPORTS.append(f"{report.nodeid}:{report.when}")
     if report.when == "call" and report.outcome in ("passed", "failed", "skipped"):
@@ -3061,6 +3134,8 @@ def pytest_runtest_logreport(report):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    builtins.__import__ = _ORIG_IMPORT
+    _snapshot_loaded_modules()
     out = os.environ.get("WBTEST_AUDIT_JSON")
     if out:
         if getattr(session, "shouldstop", False) or getattr(session, "shouldfail", False):
@@ -3070,8 +3145,12 @@ def pytest_sessionfinish(session, exitstatus):
         excl = _excluded_sys_paths()
         self_dir = os.path.abspath(os.path.dirname(__file__))
         self_dir_res = pathlib.Path(self_dir).resolve()
-        repo_root = os.environ.get("WBTEST_REPO_ROOT") or ""
-        repo_res = pathlib.Path(repo_root).resolve() if repo_root else None
+        stdlib_dirs = []
+        for skey in ("stdlib", "platstdlib"):
+            sp = sysconfig.get_path(skey)
+            if sp:
+                stdlib_dirs.append(os.path.abspath(sp))
+                stdlib_dirs.append(os.path.realpath(sp))
         eff_imports = []
         for raw_p in sys.path:
             if not raw_p:
@@ -3081,20 +3160,36 @@ def pytest_sessionfinish(session, exitstatus):
             if ap in excl or rp in excl or ap == self_dir:
                 continue
             eff_imports.append(ap)
-        loaded_repo_files = set()
-        if repo_res is not None:
-            for mod_obj in list(sys.modules.values()):
-                mod_file = getattr(mod_obj, "__file__", None)
-                if not isinstance(mod_file, str) or not mod_file:
+        loaded_files = []
+        seen_lf = set()
+        for raw_mf in sorted(_LOADED_MODULE_FILES):
+            mf_abs = os.path.abspath(raw_mf)
+            try:
+                mf_res_p = pathlib.Path(raw_mf).resolve()
+                if mf_res_p.is_relative_to(self_dir_res):
                     continue
-                try:
-                    mf_res = pathlib.Path(mod_file).resolve()
-                except OSError:
-                    continue
-                if mf_res.is_relative_to(self_dir_res):
-                    continue
-                if mf_res.is_relative_to(repo_res):
-                    loaded_repo_files.add(str(mf_res))
+                mf_res_s = str(mf_res_p)
+            except OSError:
+                mf_res_s = mf_abs
+            if pathlib.Path(mf_abs).is_relative_to(pathlib.Path(self_dir)):
+                continue
+            pair_key = (mf_abs, mf_res_s)
+            if pair_key not in seen_lf:
+                seen_lf.add(pair_key)
+                loaded_files.append([mf_abs, mf_res_s])
+        cfg = session.config
+        inv_params = getattr(cfg, "invocation_params", None)
+        inv_args = [str(x) for x in (getattr(inv_params, "args", ()) or ())]
+        eff_args = [str(x) for x in (getattr(cfg, "args", ()) or ())]
+        tpf = getattr(cfg, "_tmp_path_factory", None)
+        bt_obj = getattr(tpf, "_basetemp", None) if tpf is not None else None
+        basetemp_str = ""
+        if bt_obj is not None:
+            try:
+                basetemp_str = str(pathlib.Path(bt_obj).resolve())
+            except OSError:
+                basetemp_str = ""
+        opt = getattr(cfg, "option", None)
         pathlib.Path(out).write_text(
             json.dumps({
                 "python_exe": os.path.abspath(sys.executable) if sys.executable else "",
@@ -3104,10 +3199,18 @@ def pytest_sessionfinish(session, exitstatus):
                 "tests_failed": int(getattr(session, "testsfailed", 0) or 0),
                 "failed_reports": _FAILED_REPORTS,
                 "deselected_count": int(_DESELECTED_COUNT),
+                "invocation_args": inv_args,
+                "effective_args": eff_args,
+                "keyword_expr": str(getattr(opt, "keyword", "") or "") if opt is not None else "",
+                "mark_expr": str(getattr(opt, "markexpr", "") or "") if opt is not None else "",
+                "collectonly": bool(getattr(opt, "collectonly", False)) if opt is not None else False,
+                "maxfail": int(getattr(opt, "maxfail", 0) or 0) if opt is not None else 0,
+                "session_basetemp": basetemp_str,
+                "stdlib_dirs": sorted(set(stdlib_dirs)),
                 "interrupted": _INTERRUPTED,
                 "unaccounted_nodes": sorted(_COLLECTED_NODES - _ACCOUNTED_NODES),
                 "effective_imports": eff_imports,
-                "loaded_repo_files": sorted(loaded_repo_files),
+                "loaded_module_files": loaded_files,
                 "collected_files": sorted(_COLLECTED),
                 "executed_by_file": _EXECUTED,
                 "unhandled_async": _UNHANDLED_ASYNC,
@@ -3169,17 +3272,19 @@ def _cargo_target_index(root, env):
     return member_names, ident_to_pkgs, src_and_ident_to_pkgs, exact_src_to_pkgs
 
 
-def _parse_wbrun_cargo_log_by_package(root, log_path, env):
+def _parse_wbrun_cargo_log_details(root, log_path, env):
     lp = Path(log_path)
     if not lp.is_file():
-        return None
+        return None, None
     try:
         raw_lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return None, None
     member_names, ident_to_pkgs, src_and_ident_to_pkgs, exact_src_to_pkgs = _cargo_target_index(root, env)
     counts = {}
+    target_counts = {}
     current_pkg = None
+    current_target_ident = None
     in_nextest = False
     for raw_ln in raw_lines:
         clean = strip_ansi(raw_ln)
@@ -3187,18 +3292,23 @@ def _parse_wbrun_cargo_log_by_package(root, log_path, env):
         if stripped.startswith("Nextest run ID "):
             in_nextest = True
             current_pkg = None
+            current_target_ident = None
             continue
         if in_nextest:
-            if m_nx := re.match(r"^\s*PASS\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?([^\s:]+)", clean):
-                nx_pkg = m_nx.group(1)
+            if m_nx := re.match(r"^\s*PASS\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?([^\s]+)", clean):
+                bin_id = m_nx.group(1)
+                nx_pkg, sep, nx_bin = bin_id.partition("::")
+                nx_t_ident = (nx_bin if sep else nx_pkg).replace("-", "_")
                 if not member_names or nx_pkg in member_names:
                     counts[nx_pkg] = counts.get(nx_pkg, 0) + 1
+                    target_counts[(nx_pkg, nx_t_ident)] = target_counts.get((nx_pkg, nx_t_ident), 0) + 1
                 continue
         if m_doc := re.match(r"^\s*Doc-tests\s+(\S+)", clean):
             in_nextest = False
             doc_ident = m_doc.group(1).strip("`").replace("-", "_")
             cands = ident_to_pkgs.get(doc_ident) or set()
             current_pkg = next(iter(cands)) if len(cands) == 1 else (doc_ident if doc_ident in member_names else None)
+            current_target_ident = doc_ident
             continue
         m_run = (
             re.match(r"^\s*Running\s+(?:unittests\s+)?(?:([^\s`(]+)\s+)?\(([^)]+)\)", clean)
@@ -3213,13 +3323,14 @@ def _parse_wbrun_cargo_log_by_package(root, log_path, env):
                 src_hint = ""
                 bin_norm = m_run.group(1).replace("\\", "/")
             current_pkg = None
+            base_bin = Path(bin_norm).name.removesuffix(".exe")
+            m_stem = re.match(r"^(.+)-[0-9a-f]{8,}$", base_bin)
+            stem_ident = (m_stem.group(1) if m_stem else base_bin).replace("-", "_")
+            current_target_ident = stem_ident
             m_bld = re.search(r"(?:^|/)build/([^/]+)/[0-9a-f]+/out/", bin_norm)
             if m_bld and (not member_names or m_bld.group(1) in member_names):
                 current_pkg = m_bld.group(1)
             else:
-                base_bin = Path(bin_norm).name.removesuffix(".exe")
-                m_stem = re.match(r"^(.+)-[0-9a-f]{8,}$", base_bin)
-                stem_ident = (m_stem.group(1) if m_stem else base_bin).replace("-", "_")
                 for cand_set in (
                     src_and_ident_to_pkgs.get((src_hint, stem_ident)) if src_hint else None,
                     exact_src_to_pkgs.get(src_hint) if src_hint else None,
@@ -3233,14 +3344,19 @@ def _parse_wbrun_cargo_log_by_package(root, log_path, env):
             n_pass = int(m_res.group(1))
             if n_pass > 0 and current_pkg:
                 counts[current_pkg] = counts.get(current_pkg, 0) + n_pass
+                if current_target_ident:
+                    t_key = (current_pkg, current_target_ident)
+                    target_counts[t_key] = target_counts.get(t_key, 0) + n_pass
             current_pkg = None
-    return counts
+            current_target_ident = None
+    return counts, target_counts
 
 
 def run_command(
     root, command, as_json, parallel=False, check_deselected=False,
     allow_zero_count=False, pytest_cache_dir=None, certifying=False,
     cargo_target_dir=None, rust_pkg_counts=None, all_rust_members=None,
+    required_feature_targets=None,
 ):
     """Stream diagnostics while checking summaries from runners that allow empty suites."""
     import tempfile
@@ -3267,6 +3383,7 @@ def run_command(
     expected_sys_prefix = ""
     expected_ext_imports = None
     expected_ext_import_dirs = None
+    expected_ext_import_files = None
     is_smoke_filter = command[:4] == ["pytest", "-q", "-k", "test_fast_"]
     is_gated_pytest = command[0] == "pytest" and certifying
     if command[0] == "pytest":
@@ -3301,14 +3418,33 @@ def run_command(
                     extra_ed = _discover_editable_and_pth_dirs(seed_imports)
                     expected_ext_imports = set()
                     expected_ext_import_dirs = set()
+                    expected_ext_import_files = set()
+                    for exe_cand in (resolved_exe, expected_python_exe):
+                        if exe_cand:
+                            expected_ext_import_files.add(Path(os.path.abspath(exe_cand)))
+                            try:
+                                expected_ext_import_files.add(Path(exe_cand).resolve())
+                            except OSError:
+                                pass
+                    for sm_p in (probed_rt.get("startup_module_files") or {}):
+                        try:
+                            expected_ext_import_files.add(Path(sm_p).resolve())
+                        except OSError:
+                            pass
                     resolved_root_pre = root.resolve()
                     for cand_imp in [*seed_imports, *extra_ed]:
-                        expected_ext_imports.add(os.path.abspath(cand_imp))
+                        cand_abs = Path(os.path.abspath(cand_imp))
+                        expected_ext_imports.add(str(cand_abs))
+                        if cand_abs != resolved_root_pre and cand_abs.is_dir():
+                            expected_ext_import_dirs.add(cand_abs)
                         try:
                             c_res = Path(cand_imp).resolve()
                             expected_ext_imports.add(str(c_res))
-                            if c_res != resolved_root_pre and c_res.is_dir():
-                                expected_ext_import_dirs.add(c_res)
+                            if c_res != resolved_root_pre:
+                                if c_res.is_dir():
+                                    expected_ext_import_dirs.add(c_res)
+                                elif c_res.is_file():
+                                    expected_ext_import_files.add(c_res)
                         except OSError:
                             pass
                 allowed_cf = [
@@ -3427,6 +3563,36 @@ def run_command(
             )
         if check_deselected:
             deselected = int(audit_doc.get("deselected_count") or 0)
+        expected_inv_args = [str(x) for x in [*extra_pytest_flags, *command[1:]]]
+        actual_inv_args = audit_doc.get("invocation_args")
+        if not isinstance(actual_inv_args, list) or [str(x) for x in actual_inv_args] != expected_inv_args:
+            raise ValueError(
+                f"gated pytest launcher modified CLI arguments ({actual_inv_args!r} != {expected_inv_args!r})"
+            )
+        eff_args = [str(x) for x in (audit_doc.get("effective_args") or ())]
+        if any("::" in a for a in eff_args):
+            raise ValueError("gated pytest collection restricted by node-ID selector: " + ", ".join(eff_args[:3]))
+        kw_expr = str(audit_doc.get("keyword_expr") or "")
+        mk_expr = str(audit_doc.get("mark_expr") or "")
+        is_coll_only = bool(audit_doc.get("collectonly"))
+        maxfail_val = int(audit_doc.get("maxfail") or 0)
+        if is_coll_only or mk_expr or maxfail_val != 0:
+            raise ValueError(
+                f"gated pytest collection restricted (mark={mk_expr!r}, collectonly={is_coll_only!r}, maxfail={maxfail_val!r})"
+            )
+        if is_smoke_filter:
+            if kw_expr != "test_fast_":
+                raise ValueError(f"gated pytest smoke keyword mismatch: {kw_expr!r}")
+        elif kw_expr:
+            raise ValueError(f"gated pytest collection restricted by keyword filter: {kw_expr!r}")
+        explicit_targets_pre = [arg for arg in command[2:] if not arg.startswith("-")]
+        if not is_smoke_filter and explicit_targets_pre:
+            exp_target_paths = {str((root / rel).resolve()) for rel in explicit_targets_pre}
+            act_target_paths = {str((root / a).resolve()) for a in eff_args}
+            if act_target_paths != exp_target_paths:
+                raise ValueError(
+                    f"gated pytest effective targets mismatch ({sorted(act_target_paths)!r} != {sorted(exp_target_paths)!r})"
+                )
         if expected_python_exe:
             actual_py = str(audit_doc.get("python_exe") or "")
             actual_prefix = str(audit_doc.get("sys_prefix") or "")
@@ -3450,18 +3616,62 @@ def run_command(
                     continue
                 if os.path.abspath(imp) not in expected_ext_imports and str(imp_res) not in expected_ext_imports:
                     raise ValueError(f"gated pytest runtime imported unfingerprinted path: {imp}")
-            for lrf in audit_doc.get("loaded_repo_files") or ():
+            stdlib_dirs_res = set()
+            for raw_sd in audit_doc.get("stdlib_dirs") or ():
                 try:
-                    lrf_res = Path(lrf).resolve()
+                    stdlib_dirs_res.add(Path(raw_sd).resolve())
                 except OSError:
+                    pass
+            bt_str = str(audit_doc.get("session_basetemp") or "")
+            bt_res = Path(bt_str).resolve() if bt_str else None
+            for lmf_entry in audit_doc.get("loaded_module_files") or ():
+                if isinstance(lmf_entry, list) and len(lmf_entry) == 2:
+                    lmf_abs_s, lmf_res_s = str(lmf_entry[0]), str(lmf_entry[1])
+                else:
+                    lmf_abs_s = lmf_res_s = str(lmf_entry)
+                lmf_abs_p = Path(os.path.abspath(lmf_abs_s))
+                try:
+                    lmf_res = Path(lmf_res_s).resolve()
+                except OSError:
+                    raise ValueError(f"gated pytest runtime loaded unreadable module path: {lmf_res_s}")
+                if bt_res is not None and (lmf_res == bt_res or lmf_res.is_relative_to(bt_res)):
                     continue
-                if _is_covered_by_workspace_tree(resolved_root, lrf_res):
-                    continue
-                if not (
-                    expected_ext_import_dirs
-                    and any(lrf_res == er or lrf_res.is_relative_to(er) for er in expected_ext_import_dirs)
+                if (
+                    "site-packages" not in lmf_res.parts
+                    and "dist-packages" not in lmf_res.parts
+                    and any(lmf_res == sd or lmf_res.is_relative_to(sd) for sd in stdlib_dirs_res)
                 ):
-                    raise ValueError(f"gated pytest runtime loaded module from unfingerprinted excluded directory: {lrf}")
+                    continue
+                in_repo_abs = lmf_abs_p == resolved_root or lmf_abs_p.is_relative_to(resolved_root)
+                in_repo_res = lmf_res == resolved_root or lmf_res.is_relative_to(resolved_root)
+                if in_repo_abs or in_repo_res:
+                    if in_repo_res and _is_covered_by_workspace_tree(resolved_root, lmf_res):
+                        continue
+                    if (
+                        expected_ext_import_dirs
+                        and any(lmf_res == er or lmf_res.is_relative_to(er) for er in expected_ext_import_dirs)
+                    ):
+                        continue
+                    raise ValueError(f"gated pytest runtime loaded module from unfingerprinted excluded directory: {lmf_res_s}")
+                in_ext_dir = bool(
+                    expected_ext_import_dirs
+                    and any(
+                        lmf_res == er or lmf_res.is_relative_to(er)
+                        or lmf_abs_p == er or lmf_abs_p.is_relative_to(er)
+                        for er in expected_ext_import_dirs
+                    )
+                )
+                in_ext_file = bool(
+                    expected_ext_import_files
+                    and any(
+                        lmf_res == ef or lmf_abs_p == ef
+                        or str(lmf_res).startswith(str(ef) + os.sep)
+                        or str(lmf_abs_p).startswith(str(ef) + os.sep)
+                        for ef in expected_ext_import_files
+                    )
+                )
+                if not (in_ext_dir or in_ext_file):
+                    raise ValueError(f"gated pytest runtime loaded module from unfingerprinted external path: {lmf_res_s}")
         if audit_doc.get("interrupted") or audit_doc.get("unaccounted_nodes"):
             unacc = audit_doc.get("unaccounted_nodes") or audit_doc.get("interrupted") or []
             raise ValueError(
@@ -3515,18 +3725,38 @@ def run_command(
         count = total_audit_executed
     if command[0] == "wb-run" and not status:
         count = wb_result_count if wb_result_count is not None else wb_totals_count
-        if isinstance(rust_pkg_counts, dict) and command[:2] == ["wb-run", "cargo-test"]:
+        if command[:2] == ["wb-run", "cargo-test"]:
             cmd_pkgs = [command[i + 1] for i, t in enumerate(command[:-1]) if t == "-p"]
-            if len(cmd_pkgs) == 1:
-                rust_pkg_counts[cmd_pkgs[0]] = rust_pkg_counts.get(cmd_pkgs[0], 0) + count
-            elif wbrun_full_log:
-                parsed_counts = _parse_wbrun_cargo_log_by_package(root, wbrun_full_log, env)
-                if parsed_counts is not None:
+            parsed_counts, parsed_target_counts = (
+                _parse_wbrun_cargo_log_details(root, wbrun_full_log, env)
+                if wbrun_full_log else (None, None)
+            )
+            if certifying and "--features" in command and len(cmd_pkgs) == 1 and required_feature_targets:
+                f_idx = command.index("--features") + 1
+                feat_csv = command[f_idx] if f_idx < len(command) else ""
+                req_tids = (required_feature_targets or {}).get((cmd_pkgs[0], feat_csv)) or []
+                if req_tids:
+                    if parsed_target_counts is None:
+                        if not (resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env)):
+                            raise ValueError(
+                                f"wb-run produced no target execution log for {cmd_pkgs[0]} (--features {feat_csv})"
+                            )
+                    else:
+                        feat_target_exec = sum(parsed_target_counts.get((cmd_pkgs[0], tid), 0) for tid in req_tids)
+                        if feat_target_exec < 1:
+                            raise ValueError(
+                                f"wb-run executed 0 tests in feature-gated targets for {cmd_pkgs[0]} "
+                                f"(--features {feat_csv}): {', '.join(req_tids)}"
+                            )
+            if isinstance(rust_pkg_counts, dict):
+                if len(cmd_pkgs) == 1:
+                    rust_pkg_counts[cmd_pkgs[0]] = rust_pkg_counts.get(cmd_pkgs[0], 0) + count
+                elif parsed_counts is not None:
                     for k_pkg, v_cnt in parsed_counts.items():
                         rust_pkg_counts[k_pkg] = rust_pkg_counts.get(k_pkg, 0) + v_cnt
-            elif "--workspace" in command and all_rust_members and len(all_rust_members) == 1:
-                only_m = next(iter(all_rust_members))
-                rust_pkg_counts[only_m] = rust_pkg_counts.get(only_m, 0) + count
+                elif "--workspace" in command and all_rust_members and len(all_rust_members) == 1:
+                    only_m = next(iter(all_rust_members))
+                    rust_pkg_counts[only_m] = rust_pkg_counts.get(only_m, 0) + count
     if is_mod_load and not status:
         if not saw_mod_record and expected_mod_name and factorio_full_log:
             log_p = Path(factorio_full_log)
@@ -3789,13 +4019,16 @@ def _local_cargo_package_closure(root, selected_pkgs, env):
     if not cargo_exe or _is_authorized_synthetic_pytest(cargo_exe, env):
         return set()
     meta_env = _cargo_metadata_env(root, env)
-    resolved_res = subprocess.run(
-        [cargo_exe, "metadata", "--format-version", "1", "--offline"],
-        cwd=root, env=meta_env, capture_output=True, text=True,
-    )
-    if resolved_res.returncode == 0:
-        meta = json.loads(resolved_res.stdout)
-    else:
+    meta = None
+    for extra_mflags in (("--offline", "--locked", "--all-features"), ("--offline", "--locked")):
+        resolved_res = subprocess.run(
+            [cargo_exe, "metadata", "--format-version", "1", *extra_mflags],
+            cwd=root, env=meta_env, capture_output=True, text=True,
+        )
+        if resolved_res.returncode == 0:
+            meta = json.loads(resolved_res.stdout)
+            break
+    if meta is None:
         res = subprocess.run(
             [cargo_exe, "metadata", "--no-deps", "--format-version", "1"],
             cwd=root, env=meta_env, capture_output=True, text=True, check=True,
@@ -3910,6 +4143,26 @@ def _local_cargo_package_closure(root, selected_pkgs, env):
     return to_clean
 
 
+def _with_cargo_cert_lock(cert_target_dir):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _ctx():
+        if cert_target_dir is None:
+            yield
+            return
+        cert_target_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = cert_target_dir / ".cert-build.lock"
+        with lock_file.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    return _ctx()
+
+
 def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected_pkgs=None):
     env = normalized_repo_env(root)
     cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
@@ -3925,7 +4178,11 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
     cur_pair = [tree_oid, fp]
     stale_pkgs = sorted(pkg for pkg in local_closure if pkg_states.get(pkg) != cur_pair)
-    if stale_pkgs and any(p.name != ".wbtest-cert-state.json" for p in cert_target_dir.iterdir()):
+    has_artifacts = any(
+        p.name not in {".wbtest-cert-state.json", ".cert-build.lock"}
+        for p in cert_target_dir.iterdir()
+    )
+    if stale_pkgs and has_artifacts:
         for pkg in stale_pkgs:
             pkg_states.pop(pkg, None)
         wbconf.atomic_write_json(state_file, {"pkg_states": pkg_states})
@@ -3993,10 +4250,15 @@ def execute(root, state, report, args, rust_meta=None):
     multi_rust_batch = len(rust_pkg_cmds) > 1
     testless_rust_set = set(report.get("testless_rust_packages") or ())
     expected_testable_rust = set((rust_meta or {}).get("expected_testable") or ())
+    default_testable_rust = set((rust_meta or {}).get("default_testable") or ())
     all_rust_members = set((rust_meta or {}).get("all_members") or ())
+    req_feature_targets = dict((rust_meta or {}).get("req_feature_targets") or {})
     rust_executed_by_pkg = {}
     rust_slice_executed = 0
-    cert_target_dir = None
+    cert_target_dir = (
+        state / "cargo-cert-targets" / digest(os.fsencode(report["git_common_dir"]))[:16]
+        if (started_certifying and runs_cargo_tests) else None
+    )
     cert_local_closure = set()
     invalidated_already = False
 
@@ -4014,135 +4276,142 @@ def execute(root, state, report, args, rust_meta=None):
             )
 
     try:
-        if started_certifying and runs_cargo_tests:
-            cert_target_dir = state / "cargo-cert-targets" / digest(os.fsencode(report["git_common_dir"]))[:16]
-            has_ws_cargo = any(
-                "--workspace" in cmd
-                for cmd in commands
-                if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "test"], ["cargo", "nextest"], ["cargo", "check"])
-            )
-            scoped_rust_pkgs = None
-            if not has_ws_cargo:
-                scoped_rust_pkgs = set()
-                for cmd in commands:
-                    if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "check"]):
-                        for i_tok, tok in enumerate(cmd[:-1]):
-                            if tok == "-p":
-                                scoped_rust_pkgs.add(cmd[i_tok + 1])
-            cert_local_closure = _prepare_cert_cargo_target_dir(
-                root, cert_target_dir, before[1], report["env_fingerprint"],
-                selected_pkgs=scoped_rust_pkgs,
-            )
-        for index, command in enumerate(commands):
-            # The selector always puts the Python suite last, after other stacks.
-            parallel = sharded and command[0] == "pytest"
-            if parallel:
-                status, count = parallel_pytest(
-                    root, commands[index:], args.jobs, args.json,
-                    certifying=started_certifying,
+        with _with_cargo_cert_lock(cert_target_dir):
+            if cert_target_dir is not None:
+                has_ws_cargo = any(
+                    "--workspace" in cmd
+                    for cmd in commands
+                    if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "test"], ["cargo", "nextest"], ["cargo", "check"])
                 )
-            else:
-                check_desel = (
-                    started_certifying
-                    and command[:4] != ["pytest", "-q", "-k", "test_fast_"]
+                scoped_rust_pkgs = None
+                if not has_ws_cargo:
+                    scoped_rust_pkgs = set()
+                    for cmd in commands:
+                        if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "check"]):
+                            for i_tok, tok in enumerate(cmd[:-1]):
+                                if tok == "-p":
+                                    scoped_rust_pkgs.add(cmd[i_tok + 1])
+                cert_local_closure = _prepare_cert_cargo_target_dir(
+                    root, cert_target_dir, before[1], report["env_fingerprint"],
+                    selected_pkgs=scoped_rust_pkgs,
                 )
-                is_rust_pkg_cmd = command in rust_pkg_cmds
-                is_wbrun_cargo = command[:2] == ["wb-run", "cargo-test"]
-                allow_zero = False
-                if is_wbrun_cargo and ("--features" in command or (started_certifying and has_feature_rust_cmds)):
-                    allow_zero = True
-                elif is_rust_pkg_cmd:
-                    if report["tier"] == "fast" and multi_rust_batch:
-                        allow_zero = True
-                    elif report["tier"] in {"slice", "full"}:
-                        pkg_idx = command.index("-p") + 1
-                        if pkg_idx < len(command) and command[pkg_idx] in testless_rust_set:
-                            allow_zero = True
-                status, count = run_command(
-                    root, command, args.json,
-                    check_deselected=check_desel,
-                    allow_zero_count=allow_zero,
-                    certifying=started_certifying,
-                    cargo_target_dir=cert_target_dir,
-                    rust_pkg_counts=rust_executed_by_pkg,
-                    all_rust_members=all_rust_members,
-                )
-                if is_rust_pkg_cmd:
-                    rust_slice_executed += count
-            report["total_runner_executions"] += count
-            report["executed_count"] += count
-            if status:
-                maybe_invalidate()
-                report["error"] = f"{command[0]} exited {status}"
-                return status, report
-            if parallel:
-                workers = len(commands) - index
-                print(f"wb-test: {count} tests executed across {workers} pytest commands",
-                      file=sys.stderr if args.json else sys.stdout)
-                break
-        if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
-            raise ValueError("wb-run reported no executed tests across affected Rust packages")
-        if started_certifying and expected_testable_rust:
-            missing_rust_pkgs = sorted(
-                pkg for pkg in expected_testable_rust
-                if rust_executed_by_pkg.get(pkg, 0) < 1
-            )
-            if missing_rust_pkgs:
-                raise ValueError(
-                    "wb-run reported no executed tests in testable Rust packages: "
-                    + ", ".join(missing_rust_pkgs)
-                )
-        if started_certifying and report["executed_count"] < 1:
-            raise ValueError("gated test run executed 0 tests")
-        report["duration_ms"] = round((time.monotonic() - start) * 1000)
-        report["timestamp"] = time.time()
-        if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
-            report["synthetic_runners"] = True
-        integrity_lost = ""
-        superseded = ""
-        if started_certifying:
-            fp = report["env_fingerprint"]
-            path = receipt_path(state, report["git_common_dir"], before[1], report["tier"], fp)
-            with _with_tree_receipt_lock(state, report["git_common_dir"], before[1]):
-                wm_path_pub = _watermark_path(state, report["git_common_dir"], before[1])
-                if not clean(root) or snapshot(root) != before:
-                    integrity_lost = "worktree, HEAD or tree changed during testing"
+            for index, command in enumerate(commands):
+                # The selector always puts the Python suite last, after other stacks.
+                parallel = sharded and command[0] == "pytest"
+                if parallel:
+                    status, count = parallel_pytest(
+                        root, commands[index:], args.jobs, args.json,
+                        certifying=started_certifying,
+                    )
                 else:
-                    if "python" in report["stacks"]:
-                        check_pytest_selection(root)
-                    if fingerprint(root, report["stacks"], state, sharded) != fp:
-                        integrity_lost = "test environment changed during testing"
-                    elif not clean(root) or snapshot(root) != before:
+                    check_desel = (
+                        started_certifying
+                        and command[:4] != ["pytest", "-q", "-k", "test_fast_"]
+                    )
+                    is_rust_pkg_cmd = command in rust_pkg_cmds
+                    is_wbrun_cargo = command[:2] == ["wb-run", "cargo-test"]
+                    allow_zero = False
+                    if (
+                        is_wbrun_cargo
+                        and "--workspace" in command
+                        and "--features" not in command
+                        and has_feature_rust_cmds
+                        and not default_testable_rust
+                    ):
+                        allow_zero = True
+                    elif is_rust_pkg_cmd and "--features" not in command:
+                        if report["tier"] == "fast" and multi_rust_batch:
+                            allow_zero = True
+                        elif report["tier"] in {"slice", "full"}:
+                            pkg_idx = command.index("-p") + 1
+                            if pkg_idx < len(command) and command[pkg_idx] in testless_rust_set:
+                                allow_zero = True
+                    status, count = run_command(
+                        root, command, args.json,
+                        check_deselected=check_desel,
+                        allow_zero_count=allow_zero,
+                        certifying=started_certifying,
+                        cargo_target_dir=cert_target_dir,
+                        rust_pkg_counts=rust_executed_by_pkg,
+                        all_rust_members=all_rust_members,
+                        required_feature_targets=req_feature_targets,
+                    )
+                    if is_rust_pkg_cmd:
+                        rust_slice_executed += count
+                report["total_runner_executions"] += count
+                report["executed_count"] += count
+                if status:
+                    maybe_invalidate()
+                    report["error"] = f"{command[0]} exited {status}"
+                    return status, report
+                if parallel:
+                    workers = len(commands) - index
+                    print(f"wb-test: {count} tests executed across {workers} pytest commands",
+                          file=sys.stderr if args.json else sys.stdout)
+                    break
+            if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
+                raise ValueError("wb-run reported no executed tests across affected Rust packages")
+            if started_certifying and expected_testable_rust:
+                missing_rust_pkgs = sorted(
+                    pkg for pkg in expected_testable_rust
+                    if rust_executed_by_pkg.get(pkg, 0) < 1
+                )
+                if missing_rust_pkgs:
+                    raise ValueError(
+                        "wb-run reported no executed tests in testable Rust packages: "
+                        + ", ".join(missing_rust_pkgs)
+                    )
+            if started_certifying and report["executed_count"] < 1:
+                raise ValueError("gated test run executed 0 tests")
+            report["duration_ms"] = round((time.monotonic() - start) * 1000)
+            report["timestamp"] = time.time()
+            if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
+                report["synthetic_runners"] = True
+            integrity_lost = ""
+            superseded = ""
+            if started_certifying:
+                fp = report["env_fingerprint"]
+                path = receipt_path(state, report["git_common_dir"], before[1], report["tier"], fp)
+                with _with_tree_receipt_lock(state, report["git_common_dir"], before[1]):
+                    wm_path_pub = _watermark_path(state, report["git_common_dir"], before[1])
+                    if not clean(root) or snapshot(root) != before:
                         integrity_lost = "worktree, HEAD or tree changed during testing"
                     else:
-                        wm_pair = _reconcile_watermark_locked(wm_path_pub, self_seq=run_seq)
-                        if wm_pair is None or not (0 <= wm_pair[1] < run_seq <= wm_pair[0]):
-                            superseded = "superseded by concurrent failed test run"
-                            live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
-                            live_act.pop(str(run_seq), None)
-                            if wm_pair is not None:
+                        if "python" in report["stacks"]:
+                            check_pytest_selection(root)
+                        if fingerprint(root, report["stacks"], state, sharded) != fp:
+                            integrity_lost = "test environment changed during testing"
+                        elif not clean(root) or snapshot(root) != before:
+                            integrity_lost = "worktree, HEAD or tree changed during testing"
+                        else:
+                            wm_pair = _reconcile_watermark_locked(wm_path_pub, self_seq=run_seq)
+                            if wm_pair is None or not (0 <= wm_pair[1] < run_seq <= wm_pair[0]):
+                                superseded = "superseded by concurrent failed test run"
+                                live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
+                                live_act.pop(str(run_seq), None)
+                                if wm_pair is not None:
+                                    wbconf.atomic_write_json(
+                                        wm_path_pub,
+                                        {"next_seq": wm_pair[0], "failed_seq": wm_pair[1], "active_seqs": live_act},
+                                    )
+                                lh = active_lock
+                                active_lock = None
+                                _release_active_seq_lock(wm_path_pub, run_seq, lh)
+                            else:
+                                live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
+                                live_act.pop(str(run_seq), None)
                                 wbconf.atomic_write_json(
                                     wm_path_pub,
                                     {"next_seq": wm_pair[0], "failed_seq": wm_pair[1], "active_seqs": live_act},
                                 )
-                            lh = active_lock
-                            active_lock = None
-                            _release_active_seq_lock(wm_path_pub, run_seq, lh)
-                        else:
-                            live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
-                            live_act.pop(str(run_seq), None)
-                            wbconf.atomic_write_json(
-                                wm_path_pub,
-                                {"next_seq": wm_pair[0], "failed_seq": wm_pair[1], "active_seqs": live_act},
-                            )
-                            lh = active_lock
-                            active_lock = None
-                            _release_active_seq_lock(wm_path_pub, run_seq, lh)
-                            _record_cert_cargo_target_state(cert_target_dir, cert_local_closure, before[1], fp)
-                            report["run_seq"] = run_seq
-                            report["timestamp"] = time.time()
-                            wbconf.atomic_write_json(path, report)
-                            report["receipt"] = str(path)
+                                lh = active_lock
+                                active_lock = None
+                                _release_active_seq_lock(wm_path_pub, run_seq, lh)
+                                _record_cert_cargo_target_state(cert_target_dir, cert_local_closure, before[1], fp)
+                                report["run_seq"] = run_seq
+                                report["timestamp"] = time.time()
+                                wbconf.atomic_write_json(path, report)
+                                report["receipt"] = str(path)
         if integrity_lost:
             maybe_invalidate()
             report["no_receipt"] = integrity_lost
