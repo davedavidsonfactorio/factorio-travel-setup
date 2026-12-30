@@ -522,12 +522,15 @@ def rust_commands(tier, packages, reverse, smoke, all_members=None, testable_rus
     if tier == "full":
         if all_members and len(all_members) > 1:
             t_set = testable_rust if testable_rust is not None else set(all_members)
-            cmds = [runner + ["-p", name] for name in sorted(t_set)]
             notest = sorted(set(all_members) - set(t_set))
+            cmds = []
             if notest:
-                check_scope = [arg for pkg in notest for arg in ("-p", pkg)]
-                cmds.insert(0, ["cargo", "check", "--all-targets", *check_scope])
-            return cmds if cmds else [["cargo", "check", "--all-targets", "--workspace"]]
+                cmds.append(["cargo", "check", "--all-targets", "--workspace"])
+            cmds.append(runner + ["--workspace"])
+            cmds.extend(runner + ["-p", name] for name in sorted(t_set))
+            return cmds
+        if testable_rust is not None and len(testable_rust) == 0:
+            return [["cargo", "check", "--all-targets", "--workspace"], runner + ["--workspace"]]
         return [runner + ["--workspace"]]
     if tier == "fast":
         pkg_cmds = [runner + ["--fast", "-p", pkg] for pkg in sorted(packages)]
@@ -1299,7 +1302,7 @@ def tool_output(root, *command):
     return text
 
 
-def active_rustc(root, proxy, toolchains, cache, env=None):
+def active_rustup_tool(root, tool_name, proxy, toolchains, cache, env=None):
     if env is None:
         env = normalized_repo_env(root)
     rustup = resolve_exec_in_repo(root, "rustup", env=env)
@@ -1308,14 +1311,18 @@ def active_rustc(root, proxy, toolchains, cache, env=None):
     home = Path(env.get("RUSTUP_HOME") or "~/.rustup").expanduser()
     settings = home / "settings.toml"
     key = json.dumps([
-        "rustup which rustc", executable_identity(proxy, cache), env.get("RUSTUP_TOOLCHAIN"),
+        f"rustup which {tool_name}", executable_identity(proxy, cache), env.get("RUSTUP_TOOLCHAIN"),
         sorted(toolchains.items()),
         str(home), digest(settings.read_bytes()) if settings.is_file() else None,
         str(root.resolve()),
     ])
     if not isinstance(cache.get(key), str):
-        cache[key] = tool_output(root, rustup, "which", "rustc")
+        cache[key] = tool_output(root, rustup, "which", tool_name)
     return cache[key]
+
+
+def active_rustc(root, proxy, toolchains, cache, env=None):
+    return active_rustup_tool(root, "rustc", proxy, toolchains, cache, env=env)
 
 
 GENERATED_PACKAGE_STATE_DIRS = {
@@ -1327,10 +1334,30 @@ IN_REPO_GENERATED_DIRS = GENERATED_PACKAGE_STATE_DIRS | {
 }
 
 
+def _is_in_repo_generated_dir(cur_fs, cur_rel, entry_name, entry_path):
+    if entry_name in GENERATED_PACKAGE_STATE_DIRS:
+        return True
+    if entry_name == "target":
+        return (
+            cur_rel == ""
+            or os.path.isfile(os.path.join(cur_fs, "Cargo.toml"))
+            or os.path.isfile(os.path.join(entry_path, "CACHEDIR.TAG"))
+            or os.path.isfile(os.path.join(entry_path, ".rustc_info.json"))
+        )
+    if entry_name in {".venv", "venv"}:
+        return (
+            cur_rel == ""
+            or os.path.isfile(os.path.join(entry_path, "pyvenv.cfg"))
+            or os.path.isfile(os.path.join(entry_path, "bin", "activate"))
+        )
+    if entry_name == "node_modules":
+        return cur_rel == "" or os.path.isfile(os.path.join(cur_fs, "package.json"))
+    return False
+
+
 def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None, shared_visited_dirs=None):
     import stat as stat_mod
 
-    skip_dirs = IN_REPO_GENERATED_DIRS if in_repo else GENERATED_PACKAGE_STATE_DIRS
     entries = []
     root_path = Path(pkg_dir).resolve()
     try:
@@ -1354,12 +1381,14 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None, sha
         except OSError as exc:
             raise ValueError(f"unreadable Python package directory {cur_fs}") from exc
         for entry in reversed(children):
-            if entry.name in skip_dirs:
+            if entry.name in GENERATED_PACKAGE_STATE_DIRS:
                 continue
             rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             try:
                 is_symlink = entry.is_symlink()
                 if not is_symlink and entry.is_dir(follow_symlinks=False):
+                    if in_repo and _is_in_repo_generated_dir(cur_fs, cur_rel, entry.name, entry.path):
+                        continue
                     stack.append((entry.path, rel))
                     continue
                 st = entry.stat(follow_symlinks=False)
@@ -1380,11 +1409,11 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None, sha
                             raise ValueError(
                                 f"unsupported external directory symlink in workspace: {entry.path}"
                             )
-                        rel_inside = real_target_p.relative_to(root_path)
-                        if any(part in skip_dirs for part in rel_inside.parts):
+                        if not _is_covered_by_workspace_tree(root_path, real_target_p):
                             raise ValueError(
                                 f"unsupported directory symlink into excluded directory: {entry.path}"
                             )
+                        rel_inside = real_target_p.relative_to(root_path)
                         entries.append(f"{rel}:LDIR:{rel_inside.as_posix()}")
                     else:
                         dkey = (target_st.st_dev, target_st.st_ino)
@@ -1438,7 +1467,7 @@ def _discover_editable_and_pth_dirs(site_dirs):
                     if stripped.startswith(("import ", "import\t")):
                         continue
                     cand = Path(stripped) if os.path.isabs(stripped) else (sp / stripped)
-                    if cand.is_dir():
+                    if cand.is_dir() or cand.is_file():
                         extra.append(str(cand.resolve()))
             elif child.name.endswith(".dist-info") and child.is_dir():
                 durl = child / "direct_url.json"
@@ -1450,16 +1479,34 @@ def _discover_editable_and_pth_dirs(site_dirs):
                         parsed = urllib.parse.urlparse(url)
                         if parsed.scheme == "file":
                             local_dir = Path(urllib.request.url2pathname(parsed.path))
-                            if local_dir.is_dir():
+                            if local_dir.is_dir() or local_dir.is_file():
                                 extra.append(str(local_dir.resolve()))
     return extra
 
 
 _PYTEST_SITE_PROBE_PLUGIN_CODE = """\
-import json, os, pathlib, site, sys
+import json, os, pathlib, site, sys, sysconfig
 
 def pytest_cmdline_main(config):
-    active = [os.path.abspath(p) for p in sys.path if "packages" in p]
+    stdlib_exclude = set()
+    for skey in ("stdlib", "platstdlib"):
+        sp = sysconfig.get_path(skey)
+        if sp:
+            sa = os.path.abspath(sp)
+            stdlib_exclude.add(sa)
+            stdlib_exclude.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
+            p_obj = pathlib.Path(sa)
+            stdlib_exclude.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
+    probe_self_dir = os.path.abspath(os.path.dirname(__file__))
+    cwd_abs = os.path.abspath(os.getcwd())
+    active = []
+    for raw_p in sys.path:
+        if not raw_p:
+            continue
+        ap = os.path.abspath(raw_p)
+        if ap in stdlib_exclude or ap in (probe_self_dir, cwd_abs):
+            continue
+        active.append(ap)
     cands = list(active)
     for fn in ("getusersitepackages", "getsitepackages"):
         f = getattr(site, fn, None)
@@ -1724,21 +1771,46 @@ def _is_covered_by_workspace_tree(resolved_root, candidate_path):
     if candidate_path != resolved_root and not candidate_path.is_relative_to(resolved_root):
         return False
     rel_parts = candidate_path.relative_to(resolved_root).parts
-    return not any(part in IN_REPO_GENERATED_DIRS for part in rel_parts)
+    cur_p = resolved_root
+    cur_rel = ""
+    for part in rel_parts:
+        next_p = cur_p / part
+        if next_p.is_dir() and _is_in_repo_generated_dir(str(cur_p), cur_rel, part, str(next_p)):
+            return False
+        cur_rel = f"{cur_rel}/{part}" if cur_rel else part
+        cur_p = next_p
+    return True
 
 
-def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=None):
-    resolved_root = root.resolve()
-    if non_ignored is None:
-        non_ignored = list_non_ignored(root)
+def _seed_workspace_cargo_manifests(root):
+    env = normalized_repo_env(root)
+    cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
     manifests = []
-    for rel in sorted(non_ignored):
-        if Path(rel).name == "Cargo.toml" and (root / rel).is_file():
-            manifests.append((root / rel).resolve())
+    if cargo_exe:
+        try:
+            res = subprocess.run(
+                [cargo_exe, "metadata", "--no-deps", "--format-version", "1"],
+                cwd=root, env=env, capture_output=True, text=True, check=True,
+            )
+            meta = json.loads(res.stdout)
+            members = set(meta.get("workspace_members") or ())
+            for pkg in meta.get("packages") or ():
+                if pkg.get("id") in members and isinstance(pkg.get("manifest_path"), str):
+                    mp = Path(pkg["manifest_path"]).resolve()
+                    if mp.is_file() and mp not in manifests:
+                        manifests.append(mp)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            pass
     if (root / "Cargo.toml").is_file():
         top_m = (root / "Cargo.toml").resolve()
         if top_m not in manifests:
             manifests.append(top_m)
+    return manifests
+
+
+def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=None):
+    resolved_root = root.resolve()
+    manifests = _seed_workspace_cargo_manifests(root)
     visited_manifests = set(manifests)
     pending = list(manifests)
     seen_dep_dirs = set()
@@ -1912,6 +1984,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         "receipt_schema_version": SCHEMA,
         "wbtest_sha256": digest(Path(__file__).read_bytes()),
         "stack": stacks[0] if len(stacks) == 1 else stacks,
+        "synthetic_runners": bool(env.get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1"),
         "tools": tools,
         "workspace_tree": _walk_package_dir_signature(root, cache, in_repo=True, touched=touched),
     }
@@ -2037,11 +2110,15 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         if name in wrappers:
             tools[name] = identity
             continue
-        if name == "rustc":
-            compiler = active_rustc(root, exe, inputs.get("rust_toolchains", {}), cache, env=env)
-            if compiler != exe:
-                tools["rustup_proxy"] = identity
-                exe = compiler
+        if name in {"rustc", "cargo"}:
+            resolved_tool = active_rustup_tool(
+                root, name, exe, inputs.get("rust_toolchains", {}), cache, env=env,
+            )
+            if resolved_tool != exe:
+                tools[f"rustup_proxy_{name}"] = identity
+                if name == "rustc":
+                    tools["rustup_proxy"] = identity
+                exe = resolved_tool
                 identity = executable_identity(exe, cache)
         if name == "pytest":
             inputs["pytest_runtime"] = pytest_runtime_signature(root, exe, cache, env=env, touched=touched)
@@ -2100,6 +2177,9 @@ def _norm_receipt_cmd(cmd):
 
 
 def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ignored):
+    allow_synth = os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1"
+    if bool(receipt.get("synthetic_runners")) != allow_synth:
+        return False
     if not (_is_strict_int(receipt.get("executed_count")) and receipt["executed_count"] > 0):
         return False
     head_rec = receipt.get("head_oid")
@@ -2587,6 +2667,7 @@ def run_command(
                 raise ValueError("gated pytest run executed 0 tests in modules: " + ", ".join(unexecuted))
         if total_audit_executed < 1:
             raise ValueError("gated pytest audit observed 0 genuinely executed tests")
+        count = total_audit_executed
     if is_mod_load and not status:
         if not saw_mod_record and expected_mod_name and factorio_full_log:
             log_p = Path(factorio_full_log)
@@ -2599,7 +2680,7 @@ def run_command(
                     saw_mod_record = True
         if saw_factorio_result_ok and saw_mod_record:
             count = 1
-    if command[0] == "pytest" and last_nonempty_line:
+    if command[0] == "pytest" and audit_doc is None and last_nonempty_line:
         count = executed_tests(command, last_nonempty_line)
     if not status and is_lua_check:
         if not saw_lua_check_ok:
@@ -2842,32 +2923,50 @@ def invalidate_stale_receipts(state, common, tree, fps, finished_seq=0, active_l
                     path.unlink(missing_ok=True)
 
 
-def _clean_local_cargo_packages(root):
+def _clean_local_cargo_packages(root, selected_pkgs=None):
     env = normalized_repo_env(root)
     cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
     if not cargo_exe or _is_authorized_synthetic_pytest(cargo_exe, env):
         return
     res = subprocess.run(
-        [cargo_exe, "metadata", "--format-version", "1", "--offline"],
-        cwd=root, env=env, capture_output=True, text=True,
+        [cargo_exe, "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root, env=env, capture_output=True, text=True, check=True,
     )
-    if res.returncode != 0:
-        res = subprocess.run(
-            [cargo_exe, "metadata", "--format-version", "1"],
-            cwd=root, env=env, capture_output=True, text=True, check=True,
-        )
     meta = json.loads(res.stdout)
     target_dir = Path(meta.get("target_directory") or (root / "target"))
     if not target_dir.is_dir():
         return
-    local_pkgs = sorted({
-        p["name"]
-        for p in (meta.get("packages") or ())
-        if p.get("source") is None and isinstance(p.get("name"), str) and p["name"]
-    })
-    if local_pkgs:
+    members = set(meta.get("workspace_members") or ())
+    ws_pkgs = [p for p in (meta.get("packages") or ()) if p.get("id") in members]
+    by_name = {p["name"]: p for p in ws_pkgs if isinstance(p.get("name"), str) and p["name"]}
+    if selected_pkgs:
+        seed_pkgs = [by_name[n] for n in selected_pkgs if n in by_name]
+    else:
+        seed_pkgs = ws_pkgs
+    to_clean = set()
+    pending_manifests = []
+    seen_manifests = set()
+    for spkg in seed_pkgs:
+        to_clean.add(spkg["name"])
+        mp = Path(spkg["manifest_path"]).resolve()
+        if mp.is_file() and mp not in seen_manifests:
+            seen_manifests.add(mp)
+            pending_manifests.append(mp)
+    while pending_manifests:
+        mpath = pending_manifests.pop()
+        parsed = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
+        pkg_tbl = parsed.get("package")
+        if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str) and pkg_tbl["name"].strip():
+            to_clean.add(pkg_tbl["name"].strip())
+        dep_dirs, _ = _extract_cargo_dep_dirs_and_target_files(parsed)
+        for rel_dep in dep_dirs:
+            dep_m = (mpath.parent / rel_dep / "Cargo.toml").resolve()
+            if dep_m.is_file() and dep_m not in seen_manifests:
+                seen_manifests.add(dep_m)
+                pending_manifests.append(dep_m)
+    if to_clean:
         clean_args = [cargo_exe, "clean"]
-        for pkg in local_pkgs:
+        for pkg in sorted(to_clean):
             clean_args.extend(["-p", pkg])
         subprocess.run(
             clean_args, cwd=root, env=env, capture_output=True, text=True, check=True,
@@ -2928,7 +3027,20 @@ def execute(root, state, report, args):
 
     try:
         if started_certifying and runs_cargo_tests:
-            _clean_local_cargo_packages(root)
+            has_ws_cargo = any(
+                "--workspace" in cmd
+                for cmd in commands
+                if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "test"], ["cargo", "nextest"], ["cargo", "check"])
+            )
+            scoped_rust_pkgs = None
+            if not has_ws_cargo:
+                scoped_rust_pkgs = set()
+                for cmd in commands:
+                    if cmd[:2] in (["wb-run", "cargo-test"], ["cargo", "check"]):
+                        for i_tok, tok in enumerate(cmd[:-1]):
+                            if tok == "-p":
+                                scoped_rust_pkgs.add(cmd[i_tok + 1])
+            _clean_local_cargo_packages(root, selected_pkgs=scoped_rust_pkgs)
         for index, command in enumerate(commands):
             # The selector always puts the Python suite last, after other stacks.
             parallel = sharded and command[0] == "pytest"
@@ -2968,8 +3080,12 @@ def execute(root, state, report, args):
                 break
         if rust_pkg_cmds and rust_slice_executed == 0:
             raise ValueError("wb-run reported no executed tests across affected Rust packages")
+        if started_certifying and report["executed_count"] < 1:
+            raise ValueError("gated test run executed 0 tests")
         report["duration_ms"] = round((time.monotonic() - start) * 1000)
         report["timestamp"] = time.time()
+        if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
+            report["synthetic_runners"] = True
         integrity_lost = ""
         superseded = ""
         if started_certifying:

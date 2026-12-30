@@ -328,7 +328,8 @@ esac
     run(repo, "--fast", code=1)
     write(repo / "Cargo.toml", "# shared")
     assert plan(repo, "--slice")["commands_run"] == [
-        cargo + ["-p", name] for name in ("app", "base", "other", "ui")
+        cargo + ["--workspace"],
+        *[cargo + ["-p", name] for name in ("app", "base", "other", "ui")],
     ]
     assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
 
@@ -1788,8 +1789,11 @@ def test_rustup_proxies_testless_rust_toctou_and_barrier_relock(repo, tmp_path, 
         })
         rustup_multi = proxy_bin / "rustup"
         real_tc_rustc = proxy_ws / "real-rustc"
+        real_tc_cargo = proxy_ws / "real-cargo"
         write(real_tc_rustc, "#!/bin/sh\necho 'rustc 1.86.0'\n")
         real_tc_rustc.chmod(0o755)
+        write(real_tc_cargo, "#!/bin/sh\necho 'cargo 1.86.0'\n")
+        real_tc_cargo.chmod(0o755)
         write(
             rustup_multi,
             f"#!/bin/sh\nbase=$(basename \"$0\")\n"
@@ -1799,6 +1803,7 @@ def test_rustup_proxies_testless_rust_toctou_and_barrier_relock(repo, tmp_path, 
             f"  echo 'cargo 1.86.0'; exit 0\n"
             f"fi\n"
             f"if [ \"$base\" = \"rustc\" ]; then echo 'rustc 1.86.0'; exit 0; fi\n"
+            f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ] && [ \"${{2:-}}\" = \"cargo\" ]; then echo '{real_tc_cargo}'; exit 0; fi\n"
             f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ]; then echo '{real_tc_rustc}'; exit 0; fi\n"
             f"echo \"bad argv0 basename: $base $*\" >&2; exit 93\n",
         )
@@ -3406,3 +3411,224 @@ def test_t2a_v5_intervening_cargo_build_pwd_switched_venvs_notest_broken_crate_a
     assert not git(ws_real, "status", "--porcelain")
     intervening_full = run(ws_real, "--full", "--base", bad_base, code=101)
     assert intervening_full["receipt"] is None
+
+
+def test_t2a_v5_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
+    import zipfile
+
+    mk_repo = _mk_git_repo
+    venv_dir, _, venv_site, _ = _build_bounded_pytest_venv(tmp_path, name="v5_r2_venv")
+    saved_path = os.environ["PATH"]
+
+    # F1: all-testless multi-member Cargo workspace fails closed with 0 executed tests and publishes NO receipt
+    all_notest_ws = mk_repo(tmp_path / "t2a_v5_r2_f1/repo", {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/nt1", "crates/nt2"]\n',
+        "crates/nt1/Cargo.toml": '[package]\nname = "nt1"\nversion = "0.1.0"\n[lib]\ntest = false\ndoctest = false\n',
+        "crates/nt1/src/lib.rs": "pub fn a() {}\n",
+        "crates/nt2/Cargo.toml": '[package]\nname = "nt2"\nversion = "0.1.0"\n[lib]\ntest = false\ndoctest = false\n',
+        "crates/nt2/src/lib.rs": "pub fn b() {}\n",
+    })
+    nt_meta = json.dumps({
+        "workspace_members": ["nt1_id", "nt2_id"],
+        "packages": [
+            {
+                "id": "nt1_id", "name": "nt1",
+                "manifest_path": str((all_notest_ws / "crates/nt1/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": False, "doctest": False}],
+            },
+            {
+                "id": "nt2_id", "name": "nt2",
+                "manifest_path": str((all_notest_ws / "crates/nt2/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": False, "doctest": False}],
+            },
+        ],
+    })
+    tool(repo, "cargo", (
+        f'if [ "${{1:-}}" = metadata ]; then printf \'%s\\n\' \'{nt_meta}\'; exit 0; fi\n'
+        'if [ "${1:-}" = check ]; then exit 0; fi\n'
+        'echo "cargo 1.86"\n'
+    ))
+    tool(repo, "rustc", "echo 'rustc 1.86'")
+    tool(repo, "wb-run", "echo 'test totals: 0 passed; 0 failed'")
+    f1_res = run(all_notest_ws, "--full", code=1)
+    assert f1_res["receipt"] is None and "no executed tests" in f1_res["error"]
+    run(all_notest_ws, VERIFY, code=1)
+
+    # F2 + F8: gitignored nested `src/target/generated.rs` IS fingerprinted (NOT skipped by top-level target/ rule!),
+    # AND synthetic Rust receipt is categorically rejected when WB_TEST_ALLOW_SYNTHETIC_RUNNERS is unset!
+    nested_target_repo = mk_repo(tmp_path / "t2a_v5_r2_f2/repo", {
+        ".gitignore": "src/target/generated.rs\ntarget/\n",
+        "Cargo.toml": '[package]\nname = "nest_tgt"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub mod target;\n",
+        "src/target/mod.rs": "pub mod generated;\n",
+    })
+    write(nested_target_repo / "src/target/generated.rs", "pub const V: i32 = 1;\n")
+    ntg_meta = json.dumps({
+        "workspace_members": ["nest_tgt"],
+        "packages": [{
+            "id": "nest_tgt", "name": "nest_tgt",
+            "manifest_path": str((nested_target_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{ntg_meta}'; exit 0; fi\necho 'cargo 1.86'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed; 0 failed'")
+    assert run(nested_target_repo, "--full")["receipt"]
+    run(nested_target_repo, VERIFY)
+    # F8: unsetting WB_TEST_ALLOW_SYNTHETIC_RUNNERS rejects the synthetic Rust receipt!
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    run(nested_target_repo, VERIFY, code=1)
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    run(nested_target_repo, VERIFY)
+    # F2: mutating gitignored src/target/generated.rs invalidates the receipt!
+    write(nested_target_repo / "src/target/generated.rs", "pub const V: i32 = 2;\n")
+    assert not git(nested_target_repo, "status", "--porcelain")
+    run(nested_target_repo, VERIFY, code=1)
+
+    # F9: replacing active toolchain cargo binary behind unchanged rustup proxy and rustc invalidates receipt
+    f9_ws = tmp_path / "t2a_v5_r2_f9"
+    f9_bin = f9_ws / "bin"
+    f9_bin.mkdir(parents=True)
+    f9_repo = mk_repo(f9_ws / "crate", {
+        "Cargo.toml": '[package]\nname = "f9pkg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn f() {}\n",
+    })
+    f9_meta = json.dumps({
+        "workspace_members": ["f9pkg"],
+        "packages": [{
+            "id": "f9pkg", "name": "f9pkg",
+            "manifest_path": str((f9_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tc_rustc = f9_ws / "tc-rustc"
+    tc_cargo = f9_ws / "tc-cargo"
+    write(tc_rustc, "#!/bin/sh\necho 'rustc 1.86.0'\n")
+    tc_rustc.chmod(0o755)
+    write(
+        tc_cargo,
+        f"#!/bin/sh\n# wb-test-synthetic-runner\n"
+        f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f9_meta}'; exit 0; fi\n"
+        f"echo 'cargo 1.86.0-orig'\n",
+    )
+    tc_cargo.chmod(0o755)
+    rustup_f9 = f9_bin / "rustup"
+    write(
+        rustup_f9,
+        f"#!/bin/sh\n# wb-test-synthetic-runner\nbase=$(basename \"$0\")\n"
+        f"if [ \"$base\" = \"cargo\" ]; then exec '{tc_cargo}' \"$@\"; fi\n"
+        f"if [ \"$base\" = \"rustc\" ]; then exec '{tc_rustc}' \"$@\"; fi\n"
+        f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ] && [ \"${{2:-}}\" = \"cargo\" ]; then echo '{tc_cargo}'; exit 0; fi\n"
+        f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ]; then echo '{tc_rustc}'; exit 0; fi\n"
+        f"exit 94\n",
+    )
+    rustup_f9.chmod(0o755)
+    (f9_bin / "cargo").symlink_to(rustup_f9)
+    (f9_bin / "rustc").symlink_to(rustup_f9)
+    write(f9_bin / "wb-run", "#!/bin/sh\necho 'test totals: 1 passed'\n")
+    (f9_bin / "wb-run").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{f9_bin}:/usr/bin:/bin")
+    assert run(f9_repo, "--full")["receipt"]
+    run(f9_repo, VERIFY)
+    # Replace tc_cargo ONLY while rustup_f9 and tc_rustc stay untouched!
+    write(
+        tc_cargo,
+        f"#!/bin/sh\n# wb-test-synthetic-runner\n"
+        f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f9_meta}'; exit 0; fi\n"
+        f"echo 'cargo 1.86.1-patched'\n",
+    )
+    tc_cargo.chmod(0o755)
+    run(f9_repo, VERIFY, code=1)
+
+    # F3: .pth file referencing an external ZIP archive outside any `packages`-named path
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    opt_zip = tmp_path / "opt_deps/runtime.zip"
+    opt_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(opt_zip, "w") as zf:
+        zf.writestr("pth_zip_mod.py", "Z = 10\n")
+    write(venv_site / "ext_zip.pth", str(opt_zip) + "\n")
+    pth_zip_repo = mk_repo(tmp_path / "t2a_v5_r2_f3_zip/repo", {
+        "tests/test_pz.py": "import pth_zip_mod\ndef test_pz(): assert pth_zip_mod.Z in (10, 20)\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(pth_zip_repo, "--full")["receipt"]
+    run(pth_zip_repo, VERIFY)
+    with zipfile.ZipFile(opt_zip, "w") as zf:
+        zf.writestr("pth_zip_mod.py", "Z = 20\n")
+    run(pth_zip_repo, VERIFY, code=1)
+    (venv_site / "ext_zip.pth").unlink()
+
+    # F7: real-pytest executed xfail(run=True) vs unexecuted xfail(run=False) across slice, serial full, and sharded --jobs 2
+    xfail_repo = mk_repo(tmp_path / "t2a_v5_r2_f7_xfail/repo", {
+        "bin/a": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_a.py": "import pytest\n@pytest.mark.xfail(run=True, reason='runs call')\ndef test_xr(): assert False\n",
+        "tests/test_b.py": "def test_b(): assert True\n",
+        "tests/test_c.py": "def test_c(): assert True\n",
+        "tests/test_d.py": "def test_d(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    xf_base = git(xfail_repo, "rev-parse", "HEAD")
+    git(xfail_repo, "switch", "-qc", "feat-xfail")
+    write(xfail_repo / "bin/a", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(xfail_repo, "touch bin/a")
+    assert run(xfail_repo, "--slice", "--base", xf_base)["receipt"]
+    assert run(xfail_repo, "--full")["receipt"]
+    assert run(xfail_repo, "--full", "--jobs", "2")["receipt"]
+
+    # Now switch test_a.py to xfail(run=False) (never executes call phase) -> MUST fail slice, serial full, AND sharded full!
+    write(
+        xfail_repo / "tests/test_a.py",
+        "import pytest\n@pytest.mark.xfail(run=False, reason='not executed')\ndef test_xnr(): assert False\n",
+    )
+    commit(xfail_repo, "switch to xfail(run=False)")
+    assert run(xfail_repo, "--slice", "--base", xf_base, code=1)["receipt"] is None
+    assert run(xfail_repo, "--full", code=1)["receipt"] is None
+    assert run(xfail_repo, "--full", "--jobs", "2", code=1)["receipt"] is None
+
+    # F4 + F5 + F6 (real Cargo):
+    # - excluded `fixtures/bad_manifest/Cargo.toml` with invalid TOML does NOT block certification (F6),
+    # - `--full` runs `--workspace` feature unification ahead of `-p` checks (F5),
+    # - `--slice` on `crate_a` preserves unrelated `crate_b` artifacts in `target/` (F4)!
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+    f46_ws = mk_repo(tmp_path / "t2a_v5_r2_f4_f5_f6", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\n'
+            'members = ["crates/crate_a", "crates/crate_b"]\n'
+            'exclude = ["fixtures/bad_manifest"]\n'
+        ),
+        "crates/crate_a/Cargo.toml": '[package]\nname = "crate_a"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/crate_a/src/lib.rs": "#[test]\nfn ta() { assert_eq!(1, 1); }\n",
+        "crates/crate_b/Cargo.toml": '[package]\nname = "crate_b"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/crate_b/src/lib.rs": "#[test]\nfn tb() { assert_eq!(2, 2); }\n",
+        "fixtures/bad_manifest/Cargo.toml": "[package\nTHIS IS DELIBERATELY INVALID TOML ===\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f46_ws, check=True, capture_output=True)
+    commit(f46_ws, "canonical lockfile with excluded invalid fixture")
+    f46_base = git(f46_ws, "rev-parse", "HEAD")
+    full_f46 = run(f46_ws, "--full")
+    assert full_f46["receipt"]
+    assert full_f46["commands_run"][0] == ["wb-run", "cargo-test", "--workspace"]
+    crate_b_artifacts_before = {
+        p: p.stat().st_ino
+        for p in (f46_ws / "target").rglob("*crate_b*")
+        if p.is_file()
+    }
+    assert crate_b_artifacts_before
+    git(f46_ws, "switch", "-qc", "feat-crate-a-only")
+    write(f46_ws / "crates/crate_a/src/lib.rs", "#[test]\nfn ta() { assert_eq!(10, 10); }\n")
+    commit(f46_ws, "edit crate_a only")
+    slice_f46 = run(f46_ws, "--slice", "--base", f46_base)
+    assert slice_f46["receipt"] and slice_f46["commands_run"] == [["wb-run", "cargo-test", "-p", "crate_a"]]
+    crate_b_artifacts_after = {
+        p: p.stat().st_ino
+        for p in (f46_ws / "target").rglob("*crate_b*")
+        if p.is_file()
+    }
+    assert crate_b_artifacts_after == crate_b_artifacts_before
