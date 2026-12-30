@@ -5019,8 +5019,11 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             "        if req.get('shot') == 'bad_shader':",
             "            resp = {'ok': False, 'error': 'WESL unresolved import rolled back', 'rolled_back': True}",
             "        else:",
+            "            import struct, zlib",
+            "            def _ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)",
+            "            png = b'\\x89PNG\\r\\n\\x1a\\n' + _ck(b'IHDR', struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)) + _ck(b'IDAT', zlib.compress((b'\\x00' + b'\\x40\\x50\\x60' * 4) * 4)) + _ck(b'IEND', b'')",
             "            out_p = req['out']",
-            "            with open(out_p, 'wb') as f: f.write(b'\\x89PNG\\r\\n\\x1a\\nFAKE')",
+            "            with open(out_p, 'wb') as f: f.write(png)",
             "            resp = {'ok': True, 'path': out_p, 'pid': os.getpid(), 'elapsed_ms': 42.0}",
             "    elif op == 'reload':",
             "        resp = {'ok': True, 'reloaded': []}",
@@ -5063,11 +5066,12 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_bad.returncode != 0 and "rolled back" in r_bad.stderr.lower()
 
-        # Touch binary mtime -> wb-viewer automatically restarts stale daemon!
+        # Touch binary mtime -> wb-viewer automatically restarts stale daemon, and --board generates wb-art-board contact.png!
         now_ns = _tm.time_ns() + 5_000_000_000
         os.utime(fake_daemon, ns=(now_ns, now_ns))
-        r_shot2 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        r_shot2 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--board", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_shot2.returncode == 0, r_shot2.stdout + r_shot2.stderr
+        assert (tmp_path / "shot08_board" / "contact.png").is_file()
         st2 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
         assert st2["pid"] != pid1, "daemon must restart when binary mtime changes"
     finally:

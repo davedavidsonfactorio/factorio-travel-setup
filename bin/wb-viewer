@@ -382,8 +382,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if run_board:
                 board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
                 if os.path.isfile(board_bin) and os.access(board_bin, os.X_OK):
-                    board_out = os.path.splitext(out_path)[0] + "_board.png"
-                    subprocess.run([board_bin, out_path, "-o", board_out], check=False)
+                    board_out = os.path.splitext(out_path)[0] + "_board"
+                    if os.path.isdir(board_out) and not os.path.islink(board_out):
+                        shutil.rmtree(board_out)
+                    r_b = subprocess.run([board_bin, "--out", board_out, out_path], capture_output=True, text=True)
+                    if r_b.returncode != 0:
+                        print(f"wb-viewer: wb-art-board failed: {(r_b.stderr or r_b.stdout).strip()}", file=sys.stderr)
+                        return 1
             print(json.dumps(resp) if as_json else f"SHOT_OK path={out_path} wall_ms={wall_ms:.1f}")
             return 0
         print(f"wb-viewer: unknown subcommand {sub!r}", file=sys.stderr)

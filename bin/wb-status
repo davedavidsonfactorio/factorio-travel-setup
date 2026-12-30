@@ -485,7 +485,7 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
    st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
-   refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0),dl=None if dl.deep else dl)
+   refs=(None if dl.deep else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
