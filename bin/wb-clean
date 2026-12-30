@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import sys
 import time
@@ -47,6 +48,20 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _fd_holds_exclusive_flock(fd: int) -> bool:
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if not ln.startswith("lock:"):
+                    continue
+                parts = ln.split()
+                if "FLOCK" in parts and "WRITE" in parts:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _acquire_clean_lock(auto: bool, lock_fd: Optional[int]) -> Tuple[bool, Optional[int], int]:
     st_dir = wbconf.state_dir("wb-clean")
     if os.path.islink(st_dir):
@@ -61,28 +76,46 @@ def _acquire_clean_lock(auto: bool, lock_fd: Optional[int]) -> Tuple[bool, Optio
         return False, None, 2
 
     if lock_fd is not None:
+        if lock_fd < 0 or lock_fd > 1_048_576:
+            os.close(own_fd)
+            print(f"wb-clean: invalid --lock-fd {lock_fd} (out of descriptor range)", file=sys.stderr)
+            return False, None, 2
         try:
             st_in = os.fstat(lock_fd)
             st_lk = os.fstat(own_fd)
+            os.close(own_fd)
             if (st_in.st_dev, st_in.st_ino) != (st_lk.st_dev, st_lk.st_ino):
-                os.close(own_fd)
                 print("wb-clean: --lock-fd does not match clean.lock inode", file=sys.stderr)
                 return False, None, 2
-            try:
-                fcntl.flock(own_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(own_fd, fcntl.LOCK_UN)
-                os.close(own_fd)
-                print("wb-clean: --lock-fd does not hold an active exclusive flock on clean.lock", file=sys.stderr)
+            if not _fd_holds_exclusive_flock(lock_fd):
+                print("wb-clean: --lock-fd does not own an exclusive FLOCK on clean.lock", file=sys.stderr)
                 return False, None, 2
-            except BlockingIOError:
+            return True, None, 0
+        except (OSError, OverflowError) as exc:
+            try:
                 os.close(own_fd)
-                return True, None, 0
-        except OSError as exc:
-            os.close(own_fd)
+            except OSError:
+                pass
             print(f"wb-clean: invalid --lock-fd {lock_fd}: {exc}", file=sys.stderr)
             return False, None, 2
 
-    timeout_s = 0.0 if auto else max(0.0, float(os.environ.get("WB_CLEAN_LOCK_TIMEOUT") or "30"))
+    timeout_s = 0.0
+    if not auto:
+        raw_to = os.environ.get("WB_CLEAN_LOCK_TIMEOUT")
+        if raw_to is not None and raw_to != "":
+            try:
+                parsed_to = float(raw_to)
+            except ValueError:
+                os.close(own_fd)
+                print(f"wb-clean: invalid WB_CLEAN_LOCK_TIMEOUT={raw_to!r}", file=sys.stderr)
+                return False, None, 2
+            if not math.isfinite(parsed_to) or parsed_to < 0.0 or parsed_to > 300.0:
+                os.close(own_fd)
+                print(f"wb-clean: WB_CLEAN_LOCK_TIMEOUT must be finite in [0, 300], got {raw_to!r}", file=sys.stderr)
+                return False, None, 2
+            timeout_s = parsed_to
+        else:
+            timeout_s = 30.0
     deadline = time.monotonic() + timeout_s
     while True:
         try:

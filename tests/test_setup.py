@@ -4327,6 +4327,7 @@ def test_r56_audit_fixes(tmp_path: Path):
 
 def test_r57_workstation_hardening(tmp_path: Path):
     import fcntl
+    import time
 
     env = _ec(tmp_path)
     rg = REAL_GIT
@@ -4354,25 +4355,39 @@ def test_r57_workstation_hardening(tmp_path: Path):
     (vdir / "big.png").write_bytes(b"x" * 64)
     slow_git_bin = tmp_path / "slow-git-bin"
     slow_git_bin.mkdir()
+    child_sentinel = tmp_path / "orphan_child_wrote.txt"
     _stub(
         slow_git_bin / "git",
-        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then sleep 2; fi\ndone\nexec {str(rg)!r} \"$@\"\n",
+        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n    (sleep 1.0 && echo leaked > {str(child_sentinel)!r}) &\n    echo 'ssh: Connection timed out' >&2\n    sleep 2\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
     )
-    vs_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{slow_git_bin}:{env['PATH']}", WB_VAULT_PUSH_TIMEOUT_S="1")
+    vs_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{slow_git_bin}:{env['PATH']}", WB_VAULT_PUSH_TIMEOUT_S="0.3")
     r_push_to = subprocess.run([str(REPO / "bin" / "vault-sync"), "--quiet"], env=vs_env, capture_output=True, text=True)
-    assert r_push_to.returncode == 1, f"expected push timeout to exit 1 under --quiet, got rc={r_push_to.returncode}"
+    assert r_push_to.returncode == 1, f"expected push timeout (even with offline hint in output) to exit 1, got rc={r_push_to.returncode}"
     assert "timed out" in r_push_to.stderr.lower() and "s" in r_push_to.stderr
+    time.sleep(1.15)
+    assert not child_sentinel.exists(), "git push timeout must kill entire process group (SSH/pack children)"
 
-    # Genuine offline push (e.g. ConnectTimeout DNS/SSH rc=128) still exits 0 quietly
+    for bad_to in ("0", "-3", "nan", "inf", "abc"):
+        r_bad_vs = subprocess.run(
+            [str(REPO / "bin" / "vault-sync"), "--quiet"],
+            env=dict(env, VAULT_DIR=str(vdir), WB_VAULT_PUSH_TIMEOUT_S=bad_to),
+            capture_output=True,
+            text=True,
+        )
+        assert r_bad_vs.returncode == 2 and "Traceback" not in r_bad_vs.stderr
+
+    # Genuine offline push (pull succeeds, push fails with SSH ConnectTimeout rc=128) exits 0 quietly
     off_git_bin = tmp_path / "off-git-bin"
     off_git_bin.mkdir()
+    push_called = tmp_path / "push_called.log"
     _stub(
         off_git_bin / "git",
-        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ] || [ \"$a\" = pull ]; then\n    echo 'ssh: connect to host github.com port 22: Connection timed out' >&2\n    exit 128\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
+        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n    echo 1 >> {str(push_called)!r}\n    echo 'ssh: connect to host github.com port 22: Connection timed out' >&2\n    exit 128\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
     )
     off_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{off_git_bin}:{env['PATH']}")
     r_off = subprocess.run([str(REPO / "bin" / "vault-sync"), "--quiet"], env=off_env, capture_output=True, text=True)
     assert r_off.returncode == 0 and r_off.stdout == "" and r_off.stderr == ""
+    assert push_called.is_file(), "expected pull to succeed and push branch to execute"
 
     # 2. wb-clean: shared clean.lock serialization and --lock-fd verification
     state_root = tmp_path / "wb-state"
@@ -4420,7 +4435,17 @@ def test_r57_workstation_hardening(tmp_path: Path):
         )
         assert r_env_fd.returncode == 0, r_env_fd.stderr
 
-        # Spoofed --lock-fd pointing to a different file fails closed
+        # Spoofed --lock-fd pointing to a different file OR an independently opened unlocked FD on clean.lock fails closed
+        with open(lock_path, "a+", encoding="utf-8") as unlocked_same_inode:
+            r_un_same = subprocess.run(
+                [str(REPO / "bin" / "wb-clean"), "--dry-run", "--lock-fd", str(unlocked_same_inode.fileno())],
+                env=c_env,
+                pass_fds=(unlocked_same_inode.fileno(),),
+                capture_output=True,
+                text=True,
+            )
+            assert r_un_same.returncode == 2 and "exclusive FLOCK" in r_un_same.stderr
+
         wrong_file = tmp_path / "wrong.lock"
         with open(wrong_file, "w", encoding="utf-8") as wf:
             r_wrong_fd = subprocess.run(
@@ -4431,6 +4456,33 @@ def test_r57_workstation_hardening(tmp_path: Path):
                 text=True,
             )
             assert r_wrong_fd.returncode != 0
+
+    # Inherited shared lock (LOCK_SH) on clean.lock must also be rejected (rc=2)
+    with open(lock_path, "a+", encoding="utf-8") as sh_lf:
+        fcntl.flock(sh_lf.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        r_sh = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--dry-run", "--lock-fd", str(sh_lf.fileno())],
+            env=c_env,
+            pass_fds=(sh_lf.fileno(),),
+            capture_output=True,
+            text=True,
+        )
+        assert r_sh.returncode == 2 and "exclusive FLOCK" in r_sh.stderr
+
+    for bad_fd in ("-1", "2147483648", "999999999999"):
+        r_ov1 = subprocess.run([str(REPO / "bin" / "wb-clean"), "--dry-run", "--lock-fd", bad_fd], env=c_env, capture_output=True, text=True)
+        r_ov2 = subprocess.run([str(REPO / "bin" / "wb-clean"), "--dry-run"], env=dict(c_env, WB_CLEAN_LOCK_FD=bad_fd), capture_output=True, text=True)
+        assert r_ov1.returncode == 2 and "Traceback" not in r_ov1.stderr
+        assert r_ov2.returncode == 2 and "Traceback" not in r_ov2.stderr
+
+    for bad_lk_to in ("-1", "inf", "nan", "999", "bad"):
+        r_bad_lk = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--dry-run"],
+            env=dict(c_env, WB_CLEAN_LOCK_TIMEOUT=bad_lk_to),
+            capture_output=True,
+            text=True,
+        )
+        assert r_bad_lk.returncode == 2 and "Traceback" not in r_bad_lk.stderr
 
     # 3. bootstrap-ubuntu.sh: never writes through symlinked ~/.bashrc or ~/.zshrc into dotfiles repo
     df_repo = tmp_path / "dotfiles-sim"
@@ -4478,6 +4530,17 @@ def test_r57_workstation_hardening(tmp_path: Path):
     assert "os-maint.timer=active" in d_lines, d_lines
     assert "security=3 pending" in d_lines, d_lines
     assert "uv cache prune --ci failed" in d_lines, d_lines
+
+    empty_home = tmp_path / "empty_shome"
+    empty_home.mkdir()
+    with _inproc_env(_ec(empty_home), {"HOME": str(empty_home)}):
+        f_lines = "\n".join(
+            wbs_mod.section_disk(
+                {"code_dir": str(tmp_path)},
+                {"vault-backup.timer": "active", "wb-clean.timer": "active", "os-maint.timer": "failed"},
+            )
+        )
+    assert "os-maint.timer=failed" in f_lines, f_lines
 
 
 

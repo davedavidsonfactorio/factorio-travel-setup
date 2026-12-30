@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -31,6 +33,19 @@ PUSH_TIMEOUT_S = 180
 NET_TIMEOUT_S = PULL_TIMEOUT_S
 
 
+def _parse_pos_timeout(env_name: str, default_s: int) -> int:
+    raw = os.environ.get(env_name)
+    if raw is None or raw == "":
+        return default_s
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"invalid {env_name}={raw!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{env_name} must be finite and > 0, got {raw!r}")
+    return max(1, int(math.ceil(val)))
+
+
 def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -38,14 +53,37 @@ def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
         "GIT_SSH_COMMAND",
         "ssh -o BatchMode=yes -o ConnectTimeout=8",
     )
+    proc: subprocess.Popen[str] | None = None
     try:
-        r = subprocess.run(
+        proc = subprocess.Popen(
             ["git", "-C", vault] + args,
-            capture_output=True, text=True, env=env, timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
         )
-        return r.returncode, (r.stdout + r.stderr).strip()
+        out_s, err_s = proc.communicate(timeout=timeout)
+        return proc.returncode, ((out_s or "") + (err_s or "")).strip()
     except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout}s"
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                out_s, err_s = proc.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                out_s, err_s = proc.communicate()
+            partial = ((out_s or "") + (err_s or "")).strip()
+        else:
+            partial = ""
+        msg = f"timed out after {timeout}s" + (f" ({partial})" if partial else "")
+        return 124, msg
     except OSError as e:
         return 1, str(e)
 
@@ -125,8 +163,12 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
                     log("clean (no remote configured)")
                 return 0
 
-            pull_timeout = int(float(os.environ.get("WB_VAULT_PULL_TIMEOUT_S") or PULL_TIMEOUT_S))
-            push_timeout = int(float(os.environ.get("WB_VAULT_PUSH_TIMEOUT_S") or PUSH_TIMEOUT_S))
+            try:
+                pull_timeout = _parse_pos_timeout("WB_VAULT_PULL_TIMEOUT_S", PULL_TIMEOUT_S)
+                push_timeout = _parse_pos_timeout("WB_VAULT_PUSH_TIMEOUT_S", PUSH_TIMEOUT_S)
+            except ValueError as exc:
+                print(f"vault-sync: {exc}", file=sys.stderr)
+                return 2
 
             rc_up, _ = _git(vault, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             if rc_up == 0:
@@ -160,18 +202,18 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
             dt_push = time.monotonic() - t0_push
             if rc_push != 0:
                 first = _summary(push_out, rc_push)
-                if _looks_offline(rc_push, push_out, allow_timeout=False):
-                    log(f"offline ({first}); local commits safe")
-                    return 0
-                # Auth expired, push rejected, wrong remote, or large push exceeding PUSH_TIMEOUT_S: fail loudly
-                # so vault-backup.service marks the unit failed instead of pretending to be offline indefinitely.
+                # Watchdog push timeout MUST win before _looks_offline so mixed partial output
+                # never hides a timed-out push as "offline" under --quiet.
                 if rc_push == 124:
                     print(
                         f"vault-sync: `git {' '.join(push_args)}` timed out after {dt_push:.1f}s "
-                        f"(limit {push_timeout}s); local commits safe, run `git -C {vault} gc` or check upload link",
+                        f"(limit {push_timeout}s; {first}); local commits safe, run `git -C {vault} gc` or check upload link",
                         file=sys.stderr,
                     )
                     return 1
+                if _looks_offline(rc_push, push_out, allow_timeout=False):
+                    log(f"offline ({first}); local commits safe")
+                    return 0
                 hint = "check SSH key or `gh auth setup-git`" if rc_up != 0 else "local commits safe, fix and re-run"
                 print(f"vault-sync: `git {' '.join(push_args)}` failed ({first}, {dt_push:.1f}s); {hint}", file=sys.stderr)
                 return 1

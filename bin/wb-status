@@ -424,7 +424,7 @@ def section_disk(cfg:dict,timers:Dict[str,str]) ->List[str]:
      if '=' in mln:mk,mv=mln.split('=',1);maint_kv[mk.strip()]=mv.strip()
   except OSError:pass
  os_maint_st=timers.get('os-maint.timer')
- if os_maint_st=='active' or(has_linux_sc and(os.path.lexists(maint_unit)or bool(maint_kv))):cleanup_bits.append(f"os-maint.timer={os_maint_st or 'inactive'}")
+ if os_maint_st in('active','failed')or(has_linux_sc and(os.path.lexists(maint_unit)or bool(maint_kv))):cleanup_bits.append(f"os-maint.timer={os_maint_st or 'inactive'}")
  last=wbclean.load_last_run()
  if last and last.get('ts'):age_h=max(0.0, (time.time() -float(last['ts'])) /3600.0);age_s=f'{age_h*60:.0f}m ago' if age_h<1.0 else f'{age_h:.1f}h ago';cleanup_bits.append(f"last {last.get('mode','?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes')or 0))})")
  else:cleanup_bits.append('no wb-clean run yet')
@@ -483,7 +483,7 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
    st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
-   refs=(None if dl.deep or _collect_common_refs is not _ORIG_COLLECT_COMMON_REFS else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   refs=(None if dl.deep else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
@@ -610,7 +610,6 @@ def _collect_common_refs(common_dir,timeout,commit_trees=None,cache_dirty_flag=N
      if cache_dirty_flag is not None:cache_dirty_flag[0]=True
   return a
  except(OSError,subprocess.SubprocessError):return None
-_ORIG_COLLECT_COMMON_REFS=_collect_common_refs
 
 def _read_checkout_head(checkout_path,common_dir,refs):
  d=_resolve_gitdir(checkout_path)or common_dir
