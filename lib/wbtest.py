@@ -359,6 +359,20 @@ def _resolve_transitive_workspace_members(start_dir, directories):
     return reached
 
 
+def _package_required_target_features(package):
+    targets = package.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return []
+    feats = set()
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        for feat in target.get("required-features") or ():
+            if isinstance(feat, str) and feat.strip():
+                feats.add(feat.strip())
+    return sorted(feats)
+
+
 def cargo_workspace(root):
     """Use workspace membership and local dependency paths, including non-member bridges."""
     env = normalized_repo_env(root)
@@ -379,6 +393,11 @@ def cargo_workspace(root):
     untested_targets = {
         p["name"] for p in packages if _package_has_untested_targets(p)
     }
+    required_features = {
+        p["name"]: req
+        for p in packages
+        if (req := _package_required_target_features(p))
+    }
     reverse = {name: set() for name in directories.values()}
     for package in packages:
         for dep in package["dependencies"]:
@@ -394,7 +413,7 @@ def cargo_workspace(root):
                 name = dep["name"]
                 if name in reverse:
                     reverse[name].add(package["name"])
-    return directories, reverse, testable, untested_targets
+    return directories, reverse, testable, untested_targets, required_features
 
 
 def dependents(touched, reverse):
@@ -530,25 +549,44 @@ def python_static(root, paths):
     return [[sys.executable, "-c", code, *sources]]
 
 
-def rust_commands(tier, packages, reverse, smoke, all_members=None, testable_rust=None, untested_targets=None):
+def rust_commands(
+    tier, packages, reverse, smoke,
+    all_members=None, testable_rust=None, untested_targets=None, required_features=None,
+):
     runner = ["wb-run", "cargo-test"]
     scope = [arg for pkg in sorted(packages) for arg in ("-p", pkg)]
     untested_set = set(untested_targets or ())
+    req_feat_map = dict(required_features or {})
+
+    def req_feat_checks(target_pkgs):
+        return [
+            ["cargo", "check", "--all-targets", "-p", pkg, "--features", ",".join(req_feat_map[pkg])]
+            for pkg in sorted(target_pkgs)
+            if pkg in req_feat_map
+        ]
+
     if tier == "static":
-        return [["cargo", "check", "--all-targets"] + (["--workspace"] if smoke or not scope else scope)]
+        base_cmds = [["cargo", "check", "--all-targets"] + (["--workspace"] if smoke or not scope else scope)]
+        target_set = set(all_members or ()) if (smoke or not scope) else set(packages)
+        return [*base_cmds, *req_feat_checks(target_set)]
     if tier == "full":
+        feat_cmds = req_feat_checks(all_members or req_feat_map.keys())
         if all_members and len(all_members) > 1:
             t_set = testable_rust if testable_rust is not None else set(all_members)
             notest = sorted((set(all_members) - set(t_set)) | untested_set)
             cmds = []
             if notest:
                 cmds.append(["cargo", "check", "--all-targets", "--workspace"])
+            cmds.extend(feat_cmds)
             cmds.append(runner + ["--workspace"])
             cmds.extend(runner + ["-p", name] for name in sorted(t_set))
             return cmds
+        cmds = []
         if (testable_rust is not None and len(testable_rust) == 0) or untested_set:
-            return [["cargo", "check", "--all-targets", "--workspace"], runner + ["--workspace"]]
-        return [runner + ["--workspace"]]
+            cmds.append(["cargo", "check", "--all-targets", "--workspace"])
+        cmds.extend(feat_cmds)
+        cmds.append(runner + ["--workspace"])
+        return cmds
     if tier == "fast":
         pkg_cmds = [runner + ["--fast", "-p", pkg] for pkg in sorted(packages)]
         if smoke:
@@ -564,9 +602,10 @@ def rust_commands(tier, packages, reverse, smoke, all_members=None, testable_rus
         if check_needed:
             check_scope = [arg for pkg in check_needed for arg in ("-p", pkg)]
             cmds.append(["cargo", "check", "--all-targets", *check_scope])
+        cmds.extend(req_feat_checks(dep_names))
         cmds.extend(runner + ["-p", name] for name in test_slice)
         return cmds
-    return [runner + ["-p", name] for name in dep_names]
+    return [*req_feat_checks(dep_names), *(runner + ["-p", name] for name in dep_names)]
 
 
 def factorio_commands(root, lab, tier, base, docs_only, slugs):
@@ -915,16 +954,32 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
 
     while pending_sources:
         name, tokens = pending_sources.pop(0)
+        if name.count(":-o:addopts") > 8:
+            raise ValueError(f"{name} exceeds nested pytest addopts override depth")
+
+        def inspect_ini_override(expr, src_label):
+            key, sep, rhs = expr.partition("=")
+            if not sep:
+                return
+            k_clean = key.strip()
+            if k_clean == "basetemp":
+                raise ValueError(f"{src_label} addopts set destructive pytest basetemp override: {expr}")
+            if k_clean == "addopts":
+                pending_sources.append((f"{src_label}:-o:addopts", shlex.split(rhs)))
+
         for idx, raw_tok in enumerate(tokens):
             if raw_tok.startswith("@") or "=@" in raw_tok or "= @" in raw_tok:
                 raise ValueError(f"{name} addopts response file rejected: {raw_tok}")
             flag, has_eq, val = raw_tok.partition("=")
-            if flag == "--basetemp" or (
-                flag in {"-o", "--override-ini"} and has_eq and val.strip().startswith("basetemp=")
-            ) or (
-                flag.startswith("-o") and len(flag) > 2 and not flag.startswith("--") and raw_tok[2:].strip().startswith("basetemp=")
-            ):
+            if flag == "--basetemp":
                 raise ValueError(f"{name} addopts set destructive pytest --basetemp option: {raw_tok}")
+            if flag in {"-o", "--override-ini"}:
+                if has_eq:
+                    inspect_ini_override(val, name)
+                elif idx + 1 < len(tokens):
+                    inspect_ini_override(tokens[idx + 1], name)
+            elif flag.startswith("-o") and len(flag) > 2 and not flag.startswith("--"):
+                inspect_ini_override(raw_tok[2:], name)
             cfg_arg = None
             if flag in {"-c", "--config-file"}:
                 if has_eq:
@@ -944,9 +999,6 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
                     visited_cfgs.add(res_cfg)
                     extra_toks, _ = pytest_addopts(root, res_cfg, non_ignored=non_ignored)
                     pending_sources.append((f"{name}:-c:{cfg_arg}", extra_toks))
-        for idx, tok in enumerate(tokens[:-1]):
-            if tok in {"-o", "--override-ini"} and tokens[idx + 1].strip().startswith("basetemp="):
-                raise ValueError(f"{name} addopts set destructive pytest basetemp override: {tokens[idx + 1]}")
 
 
 def check_pytest_selection(root, non_ignored=None):
@@ -1174,19 +1226,20 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
     if non_ignored is None and "python" in stacks:
         non_ignored = list_non_ignored(root)
     tests = python_tests(root, non_ignored=non_ignored) if "python" in stacks else set()
-    directories, reverse, testable_rust, untested_rust = {}, {}, None, set()
+    directories, reverse, testable_rust, untested_rust, req_feat_rust = {}, {}, None, set(), {}
     if "rust" in stacks:
         try:
-            directories, reverse, testable_rust, untested_rust = cargo_workspace(root)
+            directories, reverse, testable_rust, untested_rust, req_feat_rust = cargo_workspace(root)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             env_cur = normalized_repo_env(root)
-            cargo_bin = resolve_exec_in_repo(root, "cargo", env=env_cur)
+            cargo_bin = resolve_exec_in_repo(root, "cargo", env_cur) if False else resolve_exec_in_repo(root, "cargo", env=env_cur)
             if tier in {"slice", "full"} and not (cargo_bin and _is_authorized_synthetic_pytest(cargo_bin, env_cur)):
                 raise ValueError(f"cannot inspect Cargo workspace metadata: {exc}") from exc
             # Synthetic or non-certifying fallback cannot justify a package-scoped run.
             directories = {}
             testable_rust = None
             untested_rust = set()
+            req_feat_rust = {}
 
     valid_scenarios = lab_scenario_slugs(root) if lab else set()
     doc_candidates = [p for p in paths if documentation(p)]
@@ -1260,7 +1313,7 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
             rust_commands(
                 tier, packages, reverse, smoke,
                 all_members=all_rust_members, testable_rust=testable_rust,
-                untested_targets=untested_rust,
+                untested_targets=untested_rust, required_features=req_feat_rust,
             )
         )
     if "python" in stacks and (targets or all_stacks):
@@ -1962,14 +2015,74 @@ def _seed_workspace_cargo_manifests(root):
     return manifests
 
 
-def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=None):
+def _extract_cargo_config_patch_dirs(cfg_files):
+    dirs = []
+    for cfg_file in (cfg_files or {}).values():
+        if not cfg_file.is_file():
+            continue
+        try:
+            doc = parse_toml(cfg_file.read_text(encoding="utf-8"), str(cfg_file))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        cfg_base = cfg_file.resolve().parent
+        if cfg_base.name == ".cargo":
+            cfg_base = cfg_base.parent
+        patch_tbl = doc.get("patch")
+        if isinstance(patch_tbl, dict):
+            for reg_tbl in patch_tbl.values():
+                if isinstance(reg_tbl, dict):
+                    for spec in reg_tbl.values():
+                        if isinstance(spec, dict) and isinstance(spec.get("path"), str) and spec["path"].strip():
+                            raw_p = os.path.expanduser(spec["path"].strip())
+                            dirs.append((Path(raw_p) if os.path.isabs(raw_p) else (cfg_base / raw_p)).resolve())
+    return dirs
+
+
+def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=None, cargo_cfg_files=None):
     resolved_root = root.resolve()
+    env = normalized_repo_env(root)
+    cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
     manifests = _seed_workspace_cargo_manifests(root)
     visited_manifests = set(manifests)
     pending = list(manifests)
     seen_dep_dirs = set()
     seen_target_files = set()
     external_sigs = {}
+
+    def register_dep_dir(dep_dir):
+        if dep_dir in seen_dep_dirs:
+            return
+        seen_dep_dirs.add(dep_dir)
+        if not dep_dir.is_dir():
+            raise ValueError(f"missing Cargo path dependency: {dep_dir}")
+        if not _is_covered_by_workspace_tree(resolved_root, dep_dir):
+            dep_key = f"dir:{dep_dir}"
+            external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True, touched=touched)
+        dep_manifest = dep_dir / "Cargo.toml"
+        if dep_manifest.is_file() and dep_manifest not in visited_manifests:
+            visited_manifests.add(dep_manifest)
+            pending.append(dep_manifest)
+
+    for cfg_patch_dir in _extract_cargo_config_patch_dirs(cargo_cfg_files):
+        register_dep_dir(cfg_patch_dir)
+    if cargo_exe and not _is_authorized_synthetic_pytest(cargo_exe, env):
+        res_full = subprocess.run(
+            [cargo_exe, "metadata", "--format-version", "1", "--offline"],
+            cwd=root, env=env, capture_output=True, text=True,
+        )
+        if res_full.returncode == 0:
+            try:
+                meta_full = json.loads(res_full.stdout)
+            except ValueError:
+                meta_full = {}
+            for pkg in meta_full.get("packages") or ():
+                if pkg.get("source") is None and isinstance(pkg.get("manifest_path"), str):
+                    p_dir = Path(pkg["manifest_path"]).resolve().parent
+                    if p_dir.is_dir():
+                        register_dep_dir(p_dir)
+
     while pending:
         mpath = pending.pop()
         try:
@@ -1979,19 +2092,7 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=Non
         mdir = mpath.parent
         dep_dirs, target_files = _extract_cargo_dep_dirs_and_target_files(parsed)
         for rel_dep in dep_dirs:
-            dep_dir = (mdir / rel_dep).resolve()
-            if dep_dir in seen_dep_dirs:
-                continue
-            seen_dep_dirs.add(dep_dir)
-            if not dep_dir.is_dir():
-                raise ValueError(f"missing Cargo path dependency: {dep_dir}")
-            if not _is_covered_by_workspace_tree(resolved_root, dep_dir):
-                dep_key = f"dir:{dep_dir}"
-                external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True, touched=touched)
-            dep_manifest = dep_dir / "Cargo.toml"
-            if dep_manifest.is_file() and dep_manifest not in visited_manifests:
-                visited_manifests.add(dep_manifest)
-                pending.append(dep_manifest)
+            register_dep_dir((mdir / rel_dep).resolve())
         for rel_file in target_files:
             tfile = (mdir / rel_file).resolve()
             if tfile in seen_target_files:
@@ -2245,7 +2346,9 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         cargo_cfg_tools = _collect_cargo_config_tools(root, cargo_cfg_files, env, cache, touched=touched)
         if cargo_cfg_tools:
             inputs["cargo_config_tools"] = cargo_cfg_tools
-        ext_path_deps = _collect_external_cargo_path_deps(root, cache, non_ignored=non_ignored, touched=touched)
+        ext_path_deps = _collect_external_cargo_path_deps(
+            root, cache, non_ignored=non_ignored, touched=touched, cargo_cfg_files=cargo_cfg_files,
+        )
         if ext_path_deps:
             inputs["cargo_external_path_deps"] = ext_path_deps
     if "factorio" in stacks:
@@ -2555,24 +2658,24 @@ _PYTEST_AUDIT_PLUGIN_CODE = """\
 import inspect, json, os, pathlib, sys, sysconfig
 
 _COLLECTED = set()
+_COLLECTED_NODES = set()
+_ACCOUNTED_NODES = set()
 _NODE_FILE = {}
 _EXECUTED = {}
 _UNHANDLED_ASYNC = []
 _UNAUTHORIZED_PLUGINS = set()
+_INTERRUPTED = []
 _ASYNC_PLUGINS = ("asyncio", "anyio", "trio", "twisted")
 
 
-def _excluded_sys_paths():
-    excl = set()
-    for skey in ("stdlib", "platstdlib", "scripts"):
+def _launcher_bin_excludes():
+    bins = set()
+    for skey in ("scripts",):
         sp = sysconfig.get_path(skey)
         if sp:
             sa = os.path.abspath(sp)
-            excl.add(sa)
-            excl.add(os.path.realpath(sa))
-            excl.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
-            p_obj = pathlib.Path(sa)
-            excl.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
+            bins.add(sa)
+            bins.add(os.path.realpath(sa))
     for bin_cand in (
         "/bin", "/usr/bin", "/usr/local/bin",
         os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else "",
@@ -2583,8 +2686,52 @@ def _excluded_sys_paths():
         os.path.join(os.path.abspath(sys.base_prefix), "bin"),
     ):
         if bin_cand:
-            excl.add(os.path.abspath(bin_cand))
-            excl.add(os.path.realpath(bin_cand))
+            bins.add(os.path.abspath(bin_cand))
+            bins.add(os.path.realpath(bin_cand))
+    return bins
+
+
+def _strip_unfingerprinted_launcher_bins():
+    bins = _launcher_bin_excludes()
+    keep_explicit = set()
+    for raw_keep in (os.environ.get("WBTEST_EXPLICIT_IMPORTS") or "").split(os.pathsep):
+        if raw_keep:
+            keep_explicit.add(os.path.abspath(raw_keep))
+            keep_explicit.add(os.path.realpath(raw_keep))
+    repo_root = os.environ.get("WBTEST_REPO_ROOT") or ""
+    repo_res = pathlib.Path(repo_root).resolve() if repo_root else None
+    cleaned_sp = []
+    for p in sys.path:
+        if not p:
+            cleaned_sp.append(p)
+            continue
+        ap = os.path.abspath(p)
+        rp = os.path.realpath(ap)
+        if (ap in bins or rp in bins) and ap not in keep_explicit and rp not in keep_explicit:
+            if repo_res is not None:
+                rp_obj = pathlib.Path(rp)
+                if rp_obj == repo_res or rp_obj.is_relative_to(repo_res):
+                    cleaned_sp.append(p)
+                    continue
+            continue
+        cleaned_sp.append(p)
+    sys.path[:] = cleaned_sp
+
+
+_strip_unfingerprinted_launcher_bins()
+
+
+def _excluded_sys_paths():
+    excl = _launcher_bin_excludes()
+    for skey in ("stdlib", "platstdlib"):
+        sp = sysconfig.get_path(skey)
+        if sp:
+            sa = os.path.abspath(sp)
+            excl.add(sa)
+            excl.add(os.path.realpath(sa))
+            excl.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
+            p_obj = pathlib.Path(sa)
+            excl.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
     return excl
 
 
@@ -2624,6 +2771,7 @@ def pytest_collection_finish(session):
         _check_plugin_allowed(pname, plug, allowed)
     has_async_plugin = any(pm.hasplugin(name) or pm.hasplugin(f"pytest_{name}") for name in _ASYNC_PLUGINS)
     for item in session.items:
+        _COLLECTED_NODES.add(item.nodeid)
         p = getattr(item, "path", None) or getattr(item, "fspath", None)
         if p is not None:
             resolved_p = str(pathlib.Path(str(p)).resolve())
@@ -2634,6 +2782,10 @@ def pytest_collection_finish(session):
             _UNHANDLED_ASYNC.append(item.nodeid)
 
 
+def pytest_keyboard_interrupt(excinfo):
+    _INTERRUPTED.append(str(getattr(excinfo, "typename", "Interrupted")))
+
+
 def pytest_warning_recorded(warning_message):
     msg = str(getattr(warning_message, "message", ""))
     cat = getattr(getattr(warning_message, "category", None), "__name__", "")
@@ -2642,6 +2794,10 @@ def pytest_warning_recorded(warning_message):
 
 
 def pytest_runtest_logreport(report):
+    if report.when == "call" and report.outcome in ("passed", "failed", "skipped"):
+        _ACCOUNTED_NODES.add(report.nodeid)
+    elif report.when == "setup" and report.outcome in ("skipped", "failed"):
+        _ACCOUNTED_NODES.add(report.nodeid)
     if report.when == "call" and (report.outcome == "passed" or hasattr(report, "wasxfail")):
         key = _NODE_FILE.get(report.nodeid)
         if not key:
@@ -2655,6 +2811,10 @@ def pytest_runtest_logreport(report):
 def pytest_sessionfinish(session, exitstatus):
     out = os.environ.get("WBTEST_AUDIT_JSON")
     if out:
+        if getattr(session, "shouldstop", False) or getattr(session, "shouldfail", False):
+            _INTERRUPTED.append("shouldstop")
+        if int(exitstatus) == 2:
+            _INTERRUPTED.append("exitstatus=2")
         excl = _excluded_sys_paths()
         self_dir = os.path.abspath(os.path.dirname(__file__))
         eff_imports = []
@@ -2671,6 +2831,8 @@ def pytest_sessionfinish(session, exitstatus):
                 "python_exe": os.path.abspath(sys.executable) if sys.executable else "",
                 "sys_prefix": os.path.abspath(sys.prefix) if sys.prefix else "",
                 "optimize": int(sys.flags.optimize),
+                "interrupted": _INTERRUPTED,
+                "unaccounted_nodes": sorted(_COLLECTED_NODES - _ACCOUNTED_NODES),
                 "effective_imports": eff_imports,
                 "collected_files": sorted(_COLLECTED),
                 "executed_by_file": _EXECUTED,
@@ -2750,8 +2912,10 @@ def run_command(
                 ]
                 (audit_dir / "_wbtest_pytest_audit.py").write_text(_PYTEST_AUDIT_PLUGIN_CODE, encoding="utf-8")
                 audit_json_path = audit_dir / "audit.json"
-                cur_pp = env.get("PYTHONPATH")
-                env["PYTHONPATH"] = f"{audit_dir}{os.pathsep}{cur_pp}" if cur_pp else str(audit_dir)
+                orig_pp = env.get("PYTHONPATH") or ""
+                env["WBTEST_REPO_ROOT"] = str(root.resolve())
+                env["WBTEST_EXPLICIT_IMPORTS"] = orig_pp
+                env["PYTHONPATH"] = f"{audit_dir}{os.pathsep}{orig_pp}" if orig_pp else str(audit_dir)
                 env["WBTEST_AUDIT_JSON"] = str(audit_json_path)
                 env["WBTEST_ALLOWED_CONFTESTS"] = os.pathsep.join(allowed_cf)
                 extra_pytest_flags.extend(["-p", "_wbtest_pytest_audit"])
@@ -2861,6 +3025,12 @@ def run_command(
                     continue
                 if os.path.abspath(imp) not in expected_ext_imports and str(imp_res) not in expected_ext_imports:
                     raise ValueError(f"gated pytest runtime imported unfingerprinted external path: {imp}")
+        if audit_doc.get("interrupted") or audit_doc.get("unaccounted_nodes"):
+            unacc = audit_doc.get("unaccounted_nodes") or audit_doc.get("interrupted") or []
+            raise ValueError(
+                "gated pytest session terminated before completing all collected items: "
+                + ", ".join(str(x) for x in unacc[:5])
+            )
         if audit_doc.get("unauthorized_plugins"):
             raise ValueError(
                 "gated pytest run loaded unauthorized plugins: "
@@ -3241,6 +3411,24 @@ def _clean_local_cargo_packages(root, selected_pkgs=None):
                             if pm.is_file() and pm not in seen_manifests:
                                 seen_manifests.add(pm)
                                 pending_manifests.append(pm)
+    cfg_map = {}
+    for cname in ("config.toml", "config"):
+        local_cf = root / ".cargo" / cname
+        if local_cf.is_file():
+            cfg_map[f"repo:.cargo/{cname}"] = local_cf
+        cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo")).expanduser()
+        ch_file = cargo_home / cname
+        if ch_file.is_file():
+            cfg_map[f"cargo_home:{ch_file}"] = ch_file
+        for anc in root.resolve().parents:
+            anc_file = anc / ".cargo" / cname
+            if anc_file.is_file():
+                cfg_map[f"ancestor:{anc_file}"] = anc_file
+    for cfg_patch_dir in _extract_cargo_config_patch_dirs(cfg_map):
+        pm = (cfg_patch_dir / "Cargo.toml").resolve()
+        if pm.is_file() and pm not in seen_manifests:
+            seen_manifests.add(pm)
+            pending_manifests.append(pm)
     while pending_ws_pkgs or pending_manifests:
         while pending_ws_pkgs:
             spkg = pending_ws_pkgs.pop()
