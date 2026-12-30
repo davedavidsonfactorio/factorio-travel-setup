@@ -2,6 +2,7 @@
 """wb-run: quiet Cargo & verified Lavapipe/Vulkan Bevy runner (`cargo-test|clippy|bevy-lavapipe|bevy-vulkan`)."""
 from __future__ import annotations
 from collections import deque
+from contextlib import contextmanager
 import glob
 import json
 import math
@@ -602,6 +603,7 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None,deadline:Optional[flo
  probe_env['SCCACHE_DIR']=cache_dir
  probe_env['SCCACHE_CACHE_SIZE']=cache_size
  probe_env['SCCACHE_SERVER_UDS']=uds_sock
+ probe_env.setdefault('SCCACHE_BASEDIRS_GIT_ROOT','1')
  lock_path=os.path.join(rt_dir,'probe.lock')
  lock_fd=-1
  locked=False
@@ -930,17 +932,18 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
   if unresolved_selector:
    return[[cargo_bin,'test']+before_dd+(['--lib']if not has_target else[])+dd_tail]
   no_def_feat='--no-default-features' in before_dd
+  use_fast_dev=(env.get('WB_CARGO_FAST_DEV')=='1')
   if has_target:
    extra_f:List[str]=[]
    tp=eff_pkgs[0]if len(eff_pkgs)==1 else(str(eff_ws_pkgs[0]['name'])if(not pkgs and len(eff_ws_pkgs)==1)else '')
-   if not no_def_feat and tp and tp in pkg_by_name:
+   if use_fast_dev and not no_def_feat and tp and tp in pkg_by_name:
     feats=pkg_by_name[tp].get('features')or{}
     if isinstance(feats,dict)and 'fast_dev' in feats:extra_f=['--features',f'{tp}/fast_dev']
    return[_test_inv(before_dd+extra_f)]
   if pkgs:
    if not eff_pkgs:return[_test_inv(before_dd)]
    cmds=[]
-   lib_group=[n for n in eff_pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')and not('fast_dev' in(pkg_by_name[n].get('features')or{}))]
+   lib_group=[n for n in eff_pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')and not _is_bevy_pkg(pkg_by_name[n])]
    other_group=[n for n in eff_pkgs if n not in lib_group]
    if lib_group:
     cmds.append(_test_inv(base_clean+[x for n in lib_group for x in('-p',n)]+['--lib']))
@@ -948,7 +951,7 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
     po=pkg_by_name.get(n)
     t_sel=_select_pkg_fast_target(po,for_test=True)if po else['--bins']
     feats=(po or{}).get('features')or{}
-    ef=['--features',f'{n}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
+    ef=['--features',f'{n}/fast_dev']if(use_fast_dev and not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
     cmds.append(_test_inv(base_clean+['-p',n]+t_sel+ef))
    return cmds or[_test_inv(before_dd+['--bins'])]
   if excludes and not eff_ws_pkgs:
@@ -964,7 +967,7 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
     bn=str(bp['name'])
     b_sel=_select_pkg_fast_target(bp,for_test=True)
     feats=bp.get('features')or{}
-    bf=['--features',f'{bn}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
+    bf=['--features',f'{bn}/fast_dev']if(use_fast_dev and not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
     cmds.append(_test_inv(base_clean+['-p',bn]+b_sel+bf))
    if cmds:return cmds
    bin_only_ps=[p for p in eff_ws_pkgs if _pkg_has_kind(p,'bin')]
@@ -998,7 +1001,6 @@ def _scope_cargo_debug(env: dict) -> None:
     """Supply runner defaults independently, respecting Cargo's config search."""
     defaults = {
         "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
-        "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG": "0",
     }
     cwd = Path.cwd()
     cfg_candidates = []
@@ -1011,12 +1013,16 @@ def _scope_cargo_debug(env: dict) -> None:
                 cfg_candidates.append(("config", folder / cname))
                 break
     ch_raw = env.get("CARGO_HOME")
-    if ch_raw:
-        ch_dir = Path(ch_raw).expanduser()
-        for cname in ("config", "config.toml"):
-            if (ch_dir / cname).is_file():
-                cfg_candidates.append(("config", ch_dir / cname))
-                break
+    home_raw = env.get("HOME")
+    ch_dir = (
+        Path(ch_raw).expanduser()
+        if ch_raw
+        else ((Path(home_raw).expanduser() if home_raw else Path.home()) / ".cargo")
+    )
+    for cname in ("config", "config.toml"):
+        if (ch_dir / cname).is_file():
+            cfg_candidates.append(("config", ch_dir / cname))
+            break
     for kind, path in cfg_candidates:
         try:
             import tomllib
@@ -1025,8 +1031,6 @@ def _scope_cargo_debug(env: dict) -> None:
             dev = config.get("profile", {}).get("dev", {})
             if "debug" in dev:
                 defaults.pop("CARGO_PROFILE_DEV_DEBUG", None)
-            if "debug" in dev.get("package", {}).get("*", {}):
-                defaults.pop("CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG", None)
             if kind == "config":
                 for key in config.get("env", {}):
                     defaults.pop(key, None)
@@ -1035,6 +1039,73 @@ def _scope_cargo_debug(env: dict) -> None:
             return
     for key, value in defaults.items():
         env.setdefault(key, value)
+
+
+def _resolve_gpu_lock_dir(env: dict) -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    explicit_dir = (env.get("WB_GPU_LOCK_DIR") or "").strip()
+    if explicit_dir:
+        cand = os.path.expanduser(explicit_dir)
+    else:
+        xdg_rt = (env.get("XDG_RUNTIME_DIR") or "").strip()
+        rt_base = tempfile.gettempdir()
+        if xdg_rt and not os.path.islink(xdg_rt) and os.path.isdir(xdg_rt):
+            try:
+                xst = os.lstat(xdg_rt)
+                if xst.st_uid == uid and (xst.st_mode & 0o077) == 0 and os.access(xdg_rt, os.W_OK | os.X_OK):
+                    rt_base = xdg_rt
+            except OSError:
+                pass
+        cand = os.path.join(rt_base, f"wb-gpu-{uid}")
+    if not _ensure_private_dir(cand, uid, enforce_chmod=True, reject_group_world_write=True):
+        raise OSError(f"GPU lock directory {cand!r} must be a user-owned 0700 non-symlink directory")
+    st = os.lstat(cand)
+    if (st.st_mode & 0o077) != 0 or not os.access(cand, os.W_OK | os.X_OK):
+        raise OSError(f"GPU lock directory {cand!r} must have 0700 owner-only permissions")
+    return cand
+
+
+@contextmanager
+def _hold_vulkan_gpu_lock(env: dict, deadline: Optional[float]):
+    if env.get("WB_NO_GPU_LOCK") == "1" or fcntl is None:
+        yield True
+        return
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    lock_dir = _resolve_gpu_lock_dir(env)
+    lock_path = os.path.join(lock_dir, "vulkan.lock")
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    locked = False
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_uid != uid:
+            raise OSError(f"GPU lock file {lock_path!r} must be a regular file owned by current user")
+        if (fst.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o600)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        yield False
+                        return
+                    time.sleep(min(0.05, max(0.005, rem)))
+                else:
+                    time.sleep(0.05)
+        yield True
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def cmd_cargo(sub: str, argv: List[str]) -> int:
@@ -1123,8 +1194,11 @@ def cmd_bevy(mode: str, argv: List[str]) -> int:
     if not command:
         print(f"Usage: wb-run {mode} [--timeout SEC] -- <cmd...>", file=sys.stderr)
         return 2
+    start = time.monotonic()
+    deadline = (start + timeout_s) if timeout_s > 0.0 else None
     env = prepare_bevy_env(mode)
     if Path(command[0]).name == "cargo":
+        env = prepare_cargo_sccache_env(env, deadline=deadline)
         _scope_cargo_debug(env)
     try:
         log_fd, log_path = _open_exclusive_log_fd(mode)
@@ -1132,17 +1206,47 @@ def cmd_bevy(mode: str, argv: List[str]) -> int:
         print(f"wb-run {mode}: {exc}", file=sys.stderr)
         return 1
     try:
-        start = time.monotonic()
-        try:
-            rc, timed_out = run_process_group_to_log(
-                command, env, timeout_s, log_path, log_fd=log_fd
-            )
-        except OSError as exc:
-            print(
-                f"wb-run {mode}: failed launching {command[0]!r}: {exc}",
-                file=sys.stderr,
-            )
-            return 1
+        if mode == "bevy-vulkan":
+            try:
+                lock_ctx = _hold_vulkan_gpu_lock(env, deadline)
+            except OSError as exc:
+                print(f"wb-run {mode}: {exc}", file=sys.stderr)
+                return 1
+        else:
+            @contextmanager
+            def _noop_lock():
+                yield True
+            lock_ctx = _noop_lock()
+        with lock_ctx as acquired_gpu_lock:
+            if not acquired_gpu_lock:
+                os.write(
+                    log_fd,
+                    f"\nTIMEOUT: timed out after {timeout_s}s waiting for Vulkan GPU lock\n".encode("utf-8"),
+                )
+                print(f"[TIMEOUT] Timed out after {timeout_s}s waiting for GPU lock (full_log={log_path})")
+                return 124
+            rem_timeout = 0.0
+            if deadline is not None:
+                rem_timeout = deadline - time.monotonic()
+                if rem_timeout <= 0.0:
+                    os.write(
+                        log_fd,
+                        f"\nTIMEOUT: deadline expired after {timeout_s}s before launching {command[0]}\n".encode(
+                            "utf-8"
+                        ),
+                    )
+                    print(f"[TIMEOUT] Killed process group after {timeout_s}s (full_log={log_path})")
+                    return 124
+            try:
+                rc, timed_out = run_process_group_to_log(
+                    command, env, rem_timeout, log_path, log_fd=log_fd
+                )
+            except OSError as exc:
+                print(
+                    f"wb-run {mode}: failed launching {command[0]!r}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
         elapsed = time.monotonic() - start
         if timed_out:
             print(
