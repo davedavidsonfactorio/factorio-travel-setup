@@ -969,7 +969,9 @@ def _raise_walk_error(error):
     raise error
 
 
-def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_dir: bool) -> bool:
+def _is_recognized_cargo_target_entry(
+    rel_parts: Tuple[str, ...], name: str, is_dir: bool, *, is_exec: bool = False
+) -> bool:
     if not rel_parts:
         return True
     top = rel_parts[0]
@@ -980,19 +982,21 @@ def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_
         return False
     if is_dir:
         return True
+    if name.startswith(".") and name not in {".cargo-lock", ".cargo-ok", ".rustc_info.json"}:
+        return False
     parents = rel_parts[:-1]
     if "incremental" in parents:
         inc_idx = parents.index("incremental")
         if len(parents) <= inc_idx + 1 or "-" not in parents[inc_idx + 1]:
             return False
-        return name.endswith((".o", ".bin", ".lock", ".d", ".rmeta")) or "." not in entry_stem_name(name)
+        return name.endswith((".o", ".bin", ".lock", ".d", ".rmeta")) or "." not in name
     if "build" in parents and "out" in parents:
         b_idx = parents.index("build")
         if len(parents) <= b_idx + 2 or "-" not in parents[b_idx + 1] or parents[b_idx + 2] != "out":
             return False
         return name.endswith((
             ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
-            ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".txt", ".d", ".lock", ".spv",
+            ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".d", ".lock", ".spv",
         ))
     if "doc" in parents or "criterion" in parents:
         return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
@@ -1002,16 +1006,13 @@ def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_
         return True
     if name.endswith((".json", ".txt")) and (".fingerprint" in parents or "build" in parents):
         return True
-    if (
-        "." not in entry_stem_name(name)
-        and parents
-        and (
-            parents[-1] in {"deps", "examples", ".fingerprint", "build", "debug", "release"}
-            or ".fingerprint" in parents
-            or "build" in parents
-        )
-    ):
-        return True
+    if "." not in name and parents:
+        if ".fingerprint" in parents or "build" in parents:
+            return True
+        if parents[-1] == "deps" and "-" in name:
+            return True
+        if parents[-1] in {"debug", "release", "examples"} and is_exec:
+            return True
     return False
 
 
@@ -1050,7 +1051,9 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
             )
             if not in_doc_or_crit:
                 raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
-        if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
+        if not _is_recognized_cargo_target_entry(
+            rel_parts, name, is_dir, is_exec=bool(mode & 0o111)
+        ):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
         return
     if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):

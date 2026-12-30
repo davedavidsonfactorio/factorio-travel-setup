@@ -329,19 +329,20 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
                 raise ValueError("artifact preservation failed")
         if errors:
             raise ValueError(errors[0])
-    return identity, command
+    return identity, command, status
 
 
 def _remove_integrated(args, initial, path, target, cli):
-    expected = _validate(args, initial, path, target, cli)
+    expected_id, expected_cmd, _ = _validate(args, initial, path, target, cli)
     if args.dry_run:
         return "would remove"
     current = SweepInventory(args.repo, cli)
-    identity, command = _validate(args, current, path, target, cli, recheck=True)
-    if (identity, command) != expected or _target(args.repo, args.merged_into) != target:
+    identity, command, rechecked_status = _validate(
+        args, current, path, target, cli, recheck=True
+    )
+    if (identity, command) != (expected_id, expected_cmd) or _target(args.repo, args.merged_into) != target:
         raise ValueError("worktree identity, backend or target changed")
-    # A cache walk or artifact hash can take time. Re-read Git's lock and
-    # registration after the walk, even for backends that might force removal.
+    # Re-verify Git registration, lock, working-tree status, and preserved artifacts right before removal.
     final_entries = _worktrees(args.repo)
     if final_entries.get(path) != current.entries[path] or any(
         path in other.parents for other in final_entries
@@ -350,6 +351,21 @@ def _remove_integrated(args, initial, path, target, cli):
     if _checkout_identity_snapshot(path) != identity:
         raise ValueError("checkout changed before removal")
     _check_no_active_git_ops(identity[2])
+    final_status = _git(
+        path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
+    )
+    if final_status != rechecked_status:
+        raise ValueError("working tree or ignored status changed before removal")
+    wbclean.check_sweep_status(path, final_status)
+    final_insp = wbclean.inspect_unique_dist_artifacts(path)
+    if final_insp["unsafe"]:
+        raise ValueError(final_insp["unsafe"][0])
+    if final_insp["unique"]:
+        if not args.preserve_dist or wbclean.verify_preserved_dist_destination(
+            path, final_insp, args.preserve_dist
+        ):
+            raise ValueError("unique dist/release artifacts modified before removal")
     result = subprocess.run(command, env=_clean_git_env(), capture_output=True, timeout=120)
     if result.returncode or path.exists():
         raise RuntimeError(os.fsdecode(result.stderr or result.stdout).strip() or "removal failed")

@@ -1646,27 +1646,6 @@ def compact_verified_generated_files(
                 tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
             else:
                 notice_text = _format_binary_notice(entry, file_patch.raw_text)
-                if blob_map is not None:
-                    extra_txt_blocks: list[str] = []
-                    for side_lbl, pfx_ch, s_oid in (
-                        ("old textual blob", "-", entry.oid_old),
-                        ("new textual blob", "+", entry.oid_new),
-                    ):
-                        if (
-                            not _ZERO_OID_RX.fullmatch(s_oid)
-                            and not has_nul_by_oid.get(s_oid, True)
-                            and s_oid in blob_map
-                        ):
-                            decoded_side = blob_map[s_oid].decode("utf-8", errors="surrogateescape")
-                            prefixed = "\n".join(
-                                f"{pfx_ch}{ln}" for ln in decoded_side.splitlines()
-                            )
-                            extra_txt_blocks.append(
-                                f"### {side_lbl} ({s_oid[:12]})\n{prefixed}\n"
-                            )
-                    if extra_txt_blocks:
-                        joined_extra = "\n".join(extra_txt_blocks)
-                        notice_text = notice_text.rstrip("\n") + "\n\n" + joined_extra
                 tentative_results.append((entry, "binary_notice", notice_text, None, None))
         else:
             tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
@@ -2475,15 +2454,25 @@ def _build_compacted_or_binary_chunks(
     cur_part: list[str] = []
     cur_c = 0
     cur_d = 0
-    for ln in rendered_text.splitlines(keepends=True):
-        lc = len(ln)
-        ld = _dense_token_count(ln)
+    for raw_ln in rendered_text.splitlines(keepends=True):
+        if len(raw_ln) > max_part_chars or _dense_token_count(raw_ln) > max_part_dense:
+            if cur_part:
+                parts_lines.append(cur_part)
+                cur_part = []
+                cur_c = 0
+                cur_d = 0
+            step = max(128, max_part_chars // 2)
+            for start in range(0, len(raw_ln), step):
+                parts_lines.append([raw_ln[start : start + step]])
+            continue
+        lc = len(raw_ln)
+        ld = _dense_token_count(raw_ln)
         if cur_part and (cur_c + lc > max_part_chars or cur_d + ld > max_part_dense):
             parts_lines.append(cur_part)
             cur_part = []
             cur_c = 0
             cur_d = 0
-        cur_part.append(ln)
+        cur_part.append(raw_ln)
         cur_c += lc
         cur_d += ld
     if cur_part:
@@ -3168,22 +3157,26 @@ def build_review_shards(
         slug, s_paths, s_inner, s_anchors = draft_content_shards[0]
         hdr = f"### Review Shard `{slug}` (`1/1`, `{len(s_paths)}` path(s))\n\n"
         full_body = hdr + s_inner
-        only_shard = ReviewShard(
-            slug=slug,
-            index=1,
-            total=1,
-            is_synthesis=False,
-            paths=s_paths,
-            body=full_body,
-            char_count=len(full_body),
-            est_tokens=estimate_tokens(full_body),
-            shard_sha256=_sha256_text(full_body),
-            hunk_anchors=s_anchors,
-        )
-        verify_lossless_reconstruction(ledger, [only_shard])
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+#[0-9]+", only_shard.slug):
-            raise AssertionError(f"invalid shard slug format: {only_shard.slug!r}")
-        return [only_shard]
+        if (
+            len(full_body) <= max_diff_chars
+            and estimate_tokens(full_body) <= effective_token_cap
+        ):
+            only_shard = ReviewShard(
+                slug=slug,
+                index=1,
+                total=1,
+                is_synthesis=False,
+                paths=s_paths,
+                body=full_body,
+                char_count=len(full_body),
+                est_tokens=estimate_tokens(full_body),
+                shard_sha256=_sha256_text(full_body),
+                hunk_anchors=s_anchors,
+            )
+            verify_lossless_reconstruction(ledger, [only_shard])
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+#[0-9]+", only_shard.slug):
+                raise AssertionError(f"invalid shard slug format: {only_shard.slug!r}")
+            return [only_shard]
 
     all_range_paths = [e.path for e in ledger.entries]
     synth_sections = _build_synthesis_raw_sections(

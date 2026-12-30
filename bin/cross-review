@@ -175,7 +175,10 @@ _EXPLICIT_NO_BLOCKER_LINE_RX = re.compile(
     r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+blockers?\b(?![^#\n]*\bblockers?\b).*)$",
     re.IGNORECASE,
 )
-_NONE_TEXT_RX = re.compile(r"^\s*[-*+]?\s*(?:none|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$", re.IGNORECASE)
+_NONE_TEXT_RX = re.compile(
+    r"^\s*[-*+]?\s*(?:\[[A-Za-z0-9_.:#-]+\]\s*)?(?:none(?:\s+found\b[^;\n]*)?|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$",
+    re.IGNORECASE,
+)
 
 ReviewerTarget = Tuple[str, str, Optional[str]]
 VisualAttachment = Tuple[str, bytes, str]
@@ -3324,8 +3327,9 @@ def _execute_code_range_sharded(
     seen_ok_labels: List[str] = []
     seen_quota_labels: List[str] = []
 
+    default_par = "1" if os.environ.get("MS_CODEX_LOG") else "4"
     try:
-        req_par = int(os.environ.get("WB_MAX_PARALLEL_SHARDS") or "1")
+        req_par = int(os.environ.get("WB_MAX_PARALLEL_SHARDS") or default_par)
     except ValueError:
         req_par = 1
     par_workers = max(1, min(len(shards), 8, req_par))
@@ -3354,8 +3358,7 @@ def _execute_code_range_sharded(
     for (shard, _s_prompt), (rc_s, s_outcomes, s_elapsed, hit_cache, s_ts) in zip(
         shard_pairs, raw_shard_results
     ):
-        if not hit_cache:
-            contributing_shard_ts.append(s_ts)
+        contributing_shard_ts.append(s_ts)
         if rc_s == 3:
             for out in s_outcomes:
                 if out.kind == "secret":
