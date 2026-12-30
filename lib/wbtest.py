@@ -564,6 +564,8 @@ def dependents(touched, reverse):
 
 
 PYTHON_TEST_ALIASES = {
+    "bin/wb-wrap": "tests/test_wbwrap.py",
+    "bin/wb-resume": "tests/test_wbwrap.py",
     "bin/wb-test": "tests/test_wbtest.py",
     "bin/factorio-run": "tests/test_runners_and_vault.py",
     "bin/wb-art-board": "tests/test_art_board.py",

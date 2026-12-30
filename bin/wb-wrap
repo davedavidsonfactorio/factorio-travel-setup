@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Workbench handoff entry point."""
+
+import sys
+from pathlib import Path
+
+source = Path(__file__).resolve().parents[1] / "lib"
+installed = Path.home() / ".local/share/factorio-workbench/lib"
+sys.path.insert(0, str(source if (source / "wbwrap.py").is_file() else installed))
+
+import wbwrap
+
+if __name__ == "__main__":
+    sys.exit(wbwrap.main("wrap"))
