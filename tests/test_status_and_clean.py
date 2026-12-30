@@ -1530,6 +1530,48 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
     )
     assert res_auto["removed"] == [] and wt_clean_slice.is_dir()
 
+    # Isolated global ~/.gitconfig core.sparseCheckout=true must also block even when local repo config omits it
+    (tmp_path / ".gitconfig").write_text("[core]\n\tsparseCheckout = true\n", encoding="utf-8")
+    try:
+        with _inproc_env(env):
+            assert wbclean.has_masked_or_sparse_checkout(wt_clean_slice) is True
+            assert wbclean._git_clean_integration_target(
+                wt_clean_slice, slice_tip, "refs/heads/davedavidson/r34s1-clean"
+            ) is None
+    finally:
+        (tmp_path / ".gitconfig").unlink(missing_ok=True)
+
+    # Repo without a recognized main/master base must fail closed
+    no_base_repo = tmp_path / "code" / "no-base"
+    no_base_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(no_base_repo)], env=env, check=True)
+    (no_base_repo / "f.txt").write_text("1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(no_base_repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(no_base_repo), "commit", "-qm", "c1"], env=env, check=True)
+    nb_c1 = subprocess.check_output(["git", "-C", str(no_base_repo), "rev-parse", "HEAD"], env=env, text=True).strip()
+    nb_int = tmp_path / "orca" / "workspaces" / "no-base" / "feat-integration"
+    nb_slice = tmp_path / "orca" / "workspaces" / "no-base" / "slice-a"
+    subprocess.run(["git", "-C", str(no_base_repo), "worktree", "add", "-qb", "feat-integration", str(nb_int), "trunk"], env=env, check=True)
+    (nb_int / "f.txt").write_text("2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(nb_int), "commit", "-qam", "c2"], env=env, check=True)
+    subprocess.run(["git", "-C", str(no_base_repo), "worktree", "add", "-qb", "slice-a", str(nb_slice), nb_c1], env=env, check=True)
+    assert wbclean._git_clean_integration_target(nb_slice, nb_c1, "refs/heads/slice-a") is None
+
+    # Target at base tip (ahead == 0) with a strict ancestor candidate in an isolated repo must fail closed
+    ab_repo = tmp_path / "code" / "at-base"
+    ab_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(ab_repo)], env=env, check=True)
+    (ab_repo / "f.txt").write_text("1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(ab_repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(ab_repo), "commit", "-qm", "c1"], env=env, check=True)
+    ab_c1 = subprocess.check_output(["git", "-C", str(ab_repo), "rev-parse", "HEAD"], env=env, text=True).strip()
+    subprocess.run(["git", "-C", str(ab_repo), "commit", "--allow-empty", "-qm", "c2"], env=env, check=True)
+    wt_at_main_int = tmp_path / "orca" / "workspaces" / "at-base" / "at-main-integration"
+    wt_anc_of_main = tmp_path / "orca" / "workspaces" / "at-base" / "anc-of-main"
+    subprocess.run(["git", "-C", str(ab_repo), "worktree", "add", "-qb", "davedavidson/at-main-integration", str(wt_at_main_int), "main"], env=env, check=True)
+    subprocess.run(["git", "-C", str(ab_repo), "worktree", "add", "-qb", "davedavidson/anc-of-main", str(wt_anc_of_main), ab_c1], env=env, check=True)
+    assert wbclean._git_clean_integration_target(wt_anc_of_main, ab_c1, "refs/heads/davedavidson/anc-of-main") is None
+
     # Dry-run reports planned removal + preserved branch without mutating disk
     res_dry = wbclean.clean_orca_worktrees(
         orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=True, now=now

@@ -793,17 +793,11 @@ def _receipt_badge(common, tree, dl):
 
 
 def _is_integration(branch):
-    return (
-        branch.endswith("-integration") or branch.startswith("integration/")
-        or "/integration/" in branch
-    )
+    return wbclean._is_integration_branch_name(branch)
 
 
-_RECONCILABLE_MANIFEST_ERR_MARKERS = (
-    "committed blob SHA-256 mismatch for ",
-    "committed blob byte count ",
-    "working-tree SHA-256 mismatch for ",
-    "working-tree byte count for ",
+_RECONCILABLE_MANIFEST_ERR_RX = re.compile(
+    r"^[^\r\n]+?: (?:committed blob|working-tree) (?:SHA-256 mismatch for '|byte count )"
 )
 
 
@@ -813,10 +807,7 @@ def _is_reconcilable_hash_only_manifest_failure(mres: Optional[Dict[str, Any]]) 
     errs = mres.get("errors")
     if not isinstance(errs, list) or not errs:
         return False
-    return all(
-        isinstance(e, str) and any(marker in e for marker in _RECONCILABLE_MANIFEST_ERR_MARKERS)
-        for e in errs
-    )
+    return all(isinstance(e, str) and bool(_RECONCILABLE_MANIFEST_ERR_RX.match(e)) for e in errs)
 
 
 def _working_tree_matches_index(path: str, dl: _Deadline, cap: float) -> bool:
@@ -824,7 +815,7 @@ def _working_tree_matches_index(path: str, dl: _Deadline, cap: float) -> bool:
         return False
     try:
         rc, _, _ = _run_tracked_probe(
-            ["git", "--no-replace-objects", "-C", path, "diff-files", "--quiet"],
+            ["git", "--no-replace-objects", "-C", path, "--no-optional-locks", "diff", "--quiet"],
             timeout=dl.remaining(cap),
             env=_no_replace_git_env(),
         )
@@ -1120,10 +1111,10 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
            can_group = bool(mres and mres.get("ok"))
            if not can_group and dl.deep and not dl.expired() and _working_tree_matches_index(path, dl, repo_timeout_cap):
                slice_paths = wbverify.verify_committed_tree_manifests(
-                   path, rev="HEAD", verify_hashes=False, check_disk_hashes=False,
+                   path, rev=head_oid, verify_hashes=False, check_disk_hashes=False,
                    timeout=dl.remaining(repo_timeout_cap), deadline_mono=dl.deadline,
                )
-               if slice_paths.get("ok"):
+               if slice_paths.get("ok") and not slice_paths.get("timed_out"):
                    t_key = (cd, target)
                    if t_key not in target_deep_manifest_ok:
                        t_oid = targets.get(cd, {}).get(target, "")

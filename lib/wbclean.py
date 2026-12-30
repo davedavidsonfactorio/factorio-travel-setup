@@ -1123,14 +1123,17 @@ def git_worktree_merge_state(
 def _git_head_and_branch(path: Path) -> Tuple[str, str]:
     env = wbconf.scrub_git_context_env()
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    hr = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        capture_output=True, text=True, env=env, timeout=10,
-    )
-    br = subprocess.run(
-        ["git", "--no-replace-objects", "-C", str(path), "symbolic-ref", "-q", "HEAD"],
-        capture_output=True, text=True, env=env, timeout=10,
-    )
+    try:
+        hr = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        br = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path), "symbolic-ref", "-q", "HEAD"],
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
     head = hr.stdout.strip() if hr.returncode == 0 else ""
     branch = br.stdout.strip() if br.returncode == 0 else ""
     return head, branch
@@ -1139,37 +1142,26 @@ def _git_head_and_branch(path: Path) -> Tuple[str, str]:
 def has_masked_or_sparse_checkout(
     path: str | Path, common_dir: Optional[str] = None, timeout: float = 10.0
 ) -> bool:
-    """Return True (fail-closed) if checkout enables sparseCheckout or has any non-'H ' index mask (including split-index)."""
+    """Return True (fail-closed) if effective sparseCheckout is not unset/false or any index entry is non-'H '."""
+    _ = common_dir
     if timeout <= 0.0:
         return True
     p_str = str(path)
-    gitdir = _resolve_worktree_gitdir_real(p_str)
-    common = common_dir or wbconf.git_common_dir(path) or ""
-    cfg_texts: List[str] = []
-    for cfg_p in (
-        os.path.join(common, "config") if common else "",
-        os.path.join(gitdir, "config.worktree") if gitdir else "",
-    ):
-        if cfg_p and os.path.isfile(cfg_p):
-            try:
-                with open(cfg_p, encoding="utf-8", errors="replace") as cf:
-                    cfg_texts.append(cf.read().lower())
-            except OSError:
-                return True
-    joined_cfg = "\n".join(cfg_texts)
     env = wbconf.scrub_git_context_env()
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     started = time.perf_counter()
-    if "sparsecheckout" in joined_cfg or "[include" in joined_cfg:
-        try:
-            sp = subprocess.run(
-                ["git", "-C", p_str, "config", "--bool", "core.sparseCheckout"],
-                capture_output=True, text=True, env=env, timeout=max(0.005, timeout),
-            )
-            if sp.returncode == 0 and sp.stdout.strip() == "true":
+    try:
+        sp = subprocess.run(
+            ["git", "-C", p_str, "config", "--bool", "core.sparseCheckout"],
+            capture_output=True, text=True, env=env, timeout=max(0.005, timeout),
+        )
+        if sp.returncode == 0:
+            if sp.stdout.strip() != "false":
                 return True
-        except (OSError, subprocess.SubprocessError):
+        elif sp.returncode != 1:
             return True
+    except (OSError, subprocess.SubprocessError):
+        return True
     rem = timeout - (time.perf_counter() - started)
     if rem <= 0.0:
         return True
@@ -1281,17 +1273,18 @@ def _git_clean_integration_target(
         return None
 
     base = _git_default_base(path, prefer_remote=False)
+    if not base:
+        return None
     for tgt_ref, tgt_oid in candidates:
         if tgt_oid == head_oid:
             continue
         try:
-            if base:
-                ahead = subprocess.run(
-                    ["git", "--no-replace-objects", "--git-dir", common_real, "rev-list", "--count", f"{base}..{tgt_oid}"],
-                    capture_output=True, text=True, env=env, timeout=10,
-                )
-                if ahead.returncode != 0 or int(ahead.stdout.strip() or "0") <= 0:
-                    continue
+            ahead = subprocess.run(
+                ["git", "--no-replace-objects", "--git-dir", common_real, "rev-list", "--count", f"{base}..{tgt_oid}"],
+                capture_output=True, text=True, env=env, timeout=10,
+            )
+            if ahead.returncode != 0 or int(ahead.stdout.strip() or "0") <= 0:
+                continue
             anc = subprocess.run(
                 ["git", "--no-replace-objects", "--git-dir", common_real, "merge-base", "--is-ancestor", head_oid, tgt_oid],
                 capture_output=True, env=env, timeout=10,
@@ -1464,11 +1457,15 @@ def clean_orca_worktrees(
         created_ms = w.get("createdAt") or ps.get("createdAt") or 0
         created_s = float(created_ms) / 1000.0 if created_ms else 0.0
         fresh_guard_sec = 7200.0 if auto_mode else 900.0
-        if created_s > 0 and (now - created_s) < fresh_guard_sec and merge_base_ref:
-            base_r = subprocess.run(["git", "-C", str(path), "rev-parse", merge_base_ref], capture_output=True, text=True)
-            if base_r.returncode == 0 and head0 == base_r.stdout.strip():
+        if created_s > 0 and (now - created_s) < fresh_guard_sec:
+            if int_target is not None:
                 skipped.append({"name": name, "path": str(path), "reason": "newly-created"})
                 continue
+            if merge_base_ref:
+                base_r = subprocess.run(["git", "-C", str(path), "rev-parse", merge_base_ref], capture_output=True, text=True)
+                if base_r.returncode == 0 and head0 == base_r.stdout.strip():
+                    skipped.append({"name": name, "path": str(path), "reason": "newly-created"})
+                    continue
 
         last_activity_ms = w.get("lastActivityAt") or ps.get("lastActivityAt") or 0
         last_activity_s = float(last_activity_ms) / 1000.0 if last_activity_ms else 0.0
@@ -1497,12 +1494,9 @@ def clean_orca_worktrees(
                 return
 
             head1, branch1 = _git_head_and_branch(path)
+            is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
             if int_target is not None:
-                re_int = _git_clean_integration_target(path, head1, branch1)
-                is_clean2 = re_int is not None
-                is_merged2 = re_int is not None
-            else:
-                is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
+                is_merged2 = _git_clean_integration_target(path, head1, branch1) == int_target
             if head1 != head0 or branch1 != branch0 or not is_clean2 or not is_merged2 or not inspect_unique_dist_artifacts(path)["ok"]:
                 skipped.append({"name": name, "path": str(path), "reason": "changed-before-rm"})
                 return
