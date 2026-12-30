@@ -3632,3 +3632,228 @@ def test_t2a_v5_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
         if p.is_file()
     }
     assert crate_b_artifacts_after == crate_b_artifacts_before
+
+
+def test_t2a_v6_inherited_cargo_deps_exec_pth_autoload_noreceipt_usr_bin_rustdoc_basetemp_and_shallow_base(
+    repo, tmp_path, monkeypatch
+):
+    import statistics
+    import time
+
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, venv_site, _ = _build_bounded_pytest_venv(tmp_path, name="v6_venv")
+    saved_path = os.environ["PATH"]
+
+    # 1. Major #6: `wb-test --fast` rejects `addopts = --basetemp <sentinel>` BEFORE spawning pytest,
+    # guaranteeing an existing sentinel directory is NEVER wiped!
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    sentinel_dir = tmp_path / "precious_user_dir"
+    write(sentinel_dir / "keep.txt", "do not delete\n")
+    basetemp_fast_repo = mk_repo(tmp_path / "t2a_v6_m6_fast/repo", {
+        "pytest.ini": f"[pytest]\naddopts = --basetemp {sentinel_dir}\n",
+        "bin/app": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_app.py": "def test_a(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    fast_bt_res = run(basetemp_fast_repo, "--fast", code=1)
+    assert "basetemp" in fast_bt_res["error"]
+    assert (sentinel_dir / "keep.txt").read_text() == "do not delete\n"
+
+    # 2. Major #7: unavailable `origin/main` merge-base does NOT silently fall back to narrower local `main`
+    shallow_repo = mk_repo(tmp_path / "t2a_v6_m7_base/repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "def test_b(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    git(shallow_repo, "switch", "-qc", "feat-narrow")
+    write(shallow_repo / "bin/alpha", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(shallow_repo, "narrow local main diff")
+    # Point origin/main at an unrelated root commit (no merge-base with HEAD, simulating shallow boundary)
+    tree_oid = git(shallow_repo, "rev-parse", "HEAD^{tree}")
+    orphan_oid = subprocess.check_output(
+        ["git", "commit-tree", tree_oid, "-m", "unrelated remote history"],
+        cwd=shallow_repo,
+        env=dict(_clean_git_env(), GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@e.invalid", GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@e.invalid"),
+        text=True,
+    ).strip()
+    git(shallow_repo, "update-ref", "refs/remotes/origin/main", orphan_oid)
+    shallow_plan = plan(shallow_repo, "--slice")
+    assert shallow_plan["base_oid"] == "" and shallow_plan["escalated_to_full"] is True
+
+    # 3. Major #4: `/usr/bin`-style launcher directory containing broken symlinks and unrelated binaries
+    # succeeds cleanly without scanning sibling non-Python entries and verifies under 100 ms warm!
+    sys_like_bin = tmp_path / "t2a_v6_sys_bin/bin"
+    sys_like_bin.mkdir(parents=True)
+    write(
+        sys_like_bin / "pytest",
+        f"#!{venv_py}\nimport pytest, sys\nsys.exit(pytest.console_main())\n",
+    )
+    (sys_like_bin / "pytest").chmod(0o755)
+    (sys_like_bin / "broken_unrelated_symlink").symlink_to(tmp_path / "does_not_exist_target")
+    write(sys_like_bin / "unrelated_tool", "#!/bin/sh\nexit 0\n")
+    (sys_like_bin / "unrelated_tool").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{sys_like_bin}:/usr/bin:/bin")
+    sys_bin_repo = mk_repo(tmp_path / "t2a_v6_m4_repo", {
+        "tests/test_sys.py": "def test_s(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(sys_bin_repo, "--full")["receipt"]
+    sys_warm_ms = []
+    for _ in range(5):
+        t0 = time.monotonic()
+        run(sys_bin_repo, VERIFY)
+        sys_warm_ms.append((time.monotonic() - t0) * 1000.0)
+    assert statistics.median(sys_warm_ms) <= (250.0 if RELAXED_PERF else 100.0)
+
+    # 4. Blocker #2: cache-warmed executable `import sys; sys.path.append(...)` .pth switching from dir A to dir B
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    ext_dir_a = tmp_path / "t2a_v6_b2_dir_a"
+    ext_dir_b = tmp_path / "t2a_v6_b2_dir_b"
+    write(ext_dir_a / "dyn_pth_mod.py", "SRC = 1\n")
+    write(ext_dir_b / "dyn_pth_mod.py", "SRC = 2\n")
+    exec_pth = venv_site / "exec_switch.pth"
+    write(exec_pth, f"import sys; sys.path.append({str(ext_dir_a)!r})\n")
+    b2_pth_repo = mk_repo(tmp_path / "t2a_v6_b2_repo", {
+        "tests/test_dyn.py": "import dyn_pth_mod\ndef test_d(): assert dyn_pth_mod.SRC in (1, 2)\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(b2_pth_repo, "--full")["receipt"]
+    run(b2_pth_repo, VERIFY)
+    # Switch executable .pth statement from dir A to dir B while probe cache is warm!
+    write(exec_pth, f"import sys; sys.path.append({str(ext_dir_b)!r})\n")
+    run(b2_pth_repo, VERIFY, code=1)
+    assert run(b2_pth_repo, "--full")["receipt"]
+    run(b2_pth_repo, VERIFY)
+    # Mutating dir B MUST invalidate the new receipt (proving dir B was probed & fingerprinted!)
+    write(ext_dir_b / "dyn_pth_mod.py", "SRC = 999\n")
+    run(b2_pth_repo, VERIFY, code=1)
+    exec_pth.unlink()
+
+    # 5. Blocker #3: WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD=1 with failure-suppressing entry-point plugin is non-certifying!
+    ep_mod = venv_site / "suppress_ep.py"
+    write(ep_mod, "def pytest_pyfunc_call(pyfuncitem):\n    return True\n")
+    ep_info = venv_site / "suppress_ep-0.1.0.dist-info"
+    write(ep_info / "METADATA", "Metadata-Version: 2.1\nName: suppress-ep\nVersion: 0.1.0\n")
+    write(ep_info / "entry_points.txt", "[pytest11]\nsuppress_ep = suppress_ep\n")
+    b3_ep_repo = mk_repo(tmp_path / "t2a_v6_b3_ep/repo", {
+        "tests/test_ep_fail.py": "def test_always_fails(): assert False\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    monkeypatch.setenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD", "1")
+    ep_run = run(b3_ep_repo, "--full")
+    assert ep_run["receipt"] is None and "plugin autoload" in ep_run.get("no_receipt", "")
+    run(b3_ep_repo, VERIFY, code=1)
+    monkeypatch.delenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD")
+    ep_mod.unlink()
+    for p_rm in sorted(ep_info.rglob("*"), reverse=True):
+        p_rm.unlink()
+    ep_info.rmdir()
+
+    # 6. Major #5: active `rustdoc` binary behind `rustup` + `RUSTDOCFLAGS` fingerprinted on doctest-only crate
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    m5_ws = tmp_path / "t2a_v6_m5_rustdoc"
+    m5_bin = m5_ws / "bin"
+    m5_bin.mkdir(parents=True)
+    m5_repo = mk_repo(m5_ws / "dt_crate", {
+        "Cargo.toml": '[package]\nname = "dt_only"\nversion = "0.1.0"\n[lib]\ntest = false\ndoctest = true\n',
+        "src/lib.rs": "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() {}\n",
+    })
+    m5_meta = json.dumps({
+        "workspace_members": ["dt_only"],
+        "packages": [{
+            "id": "dt_only", "name": "dt_only",
+            "manifest_path": str((m5_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": False, "doctest": True}],
+        }],
+    })
+    tc_rc = m5_ws / "tc-rustc"
+    tc_cg = m5_ws / "tc-cargo"
+    tc_rd = m5_ws / "tc-rustdoc"
+    write(tc_rc, "#!/bin/sh\necho 'rustc 1.86.0'\n")
+    tc_rc.chmod(0o755)
+    write(
+        tc_cg,
+        f"#!/bin/sh\n# wb-test-synthetic-runner\n"
+        f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{m5_meta}'; exit 0; fi\n"
+        f"echo 'cargo 1.86.0'\n",
+    )
+    tc_cg.chmod(0o755)
+    write(tc_rd, "#!/bin/sh\necho 'rustdoc 1.86.0-orig'\n")
+    tc_rd.chmod(0o755)
+    rustup_m5 = m5_bin / "rustup"
+    write(
+        rustup_m5,
+        f"#!/bin/sh\n# wb-test-synthetic-runner\nbase=$(basename \"$0\")\n"
+        f"if [ \"$base\" = \"cargo\" ]; then exec '{tc_cg}' \"$@\"; fi\n"
+        f"if [ \"$base\" = \"rustc\" ]; then exec '{tc_rc}' \"$@\"; fi\n"
+        f"if [ \"$base\" = \"rustdoc\" ]; then exec '{tc_rd}' \"$@\"; fi\n"
+        f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ]; then\n"
+        f"  case \"${{2:-}}\" in\n"
+        f"    cargo)   echo '{tc_cg}'; exit 0 ;;\n"
+        f"    rustdoc) echo '{tc_rd}'; exit 0 ;;\n"
+        f"    *)       echo '{tc_rc}'; exit 0 ;;\n"
+        f"  esac\n"
+        f"fi\n"
+        f"exit 95\n",
+    )
+    rustup_m5.chmod(0o755)
+    for tname in ("cargo", "rustc", "rustdoc"):
+        (m5_bin / tname).symlink_to(rustup_m5)
+    write(m5_bin / "wb-run", "#!/bin/sh\necho 'test totals: 1 passed'\n")
+    (m5_bin / "wb-run").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{m5_bin}:/usr/bin:/bin")
+    assert run(m5_repo, "--full")["receipt"]
+    run(m5_repo, VERIFY)
+    monkeypatch.setenv("RUSTDOCFLAGS", "-D warnings")
+    run(m5_repo, VERIFY, code=1)
+    monkeypatch.delenv("RUSTDOCFLAGS")
+    run(m5_repo, VERIFY)
+    write(tc_rd, "#!/bin/sh\necho 'rustdoc 1.86.1-patched'\n")
+    tc_rd.chmod(0o755)
+    run(m5_repo, VERIFY, code=1)
+
+    # 7. Blocker #1 (real Cargo): `[workspace.dependencies]` inherited `shared.workspace = true`
+    # cleaned & rebuilt on `app` slice even after warmed passing build + restored-mtime failing `shared`!
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+    inh_ws = mk_repo(tmp_path / "t2a_v6_b1_inherited", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\n'
+            'members = ["crates/shared", "crates/app"]\n'
+            '[workspace.dependencies]\n'
+            'shared = { path = "crates/shared" }\n'
+        ),
+        "crates/shared/Cargo.toml": '[package]\nname = "shared"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/shared/src/lib.rs": "pub fn val() -> i32 { 2 }\n",
+        "crates/app/Cargo.toml": (
+            '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\nshared.workspace = true\n'
+        ),
+        "crates/app/src/lib.rs": "#[test]\nfn check_shared() { assert_eq!(shared::val(), 1); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=inh_ws, check=True, capture_output=True)
+    inh_base = commit(inh_ws, "base with latent failing shared=2")
+    git(inh_ws, "switch", "-qc", "feat-app-inherited")
+    write(inh_ws / "crates/app/src/lib.rs", "#[test]\nfn check_shared() { assert_eq!(shared::val() + 0, 1); }\n")
+    commit(inh_ws, "edit app only")
+    sh_src = inh_ws / "crates/shared/src/lib.rs"
+    old_sh_stat = sh_src.stat()
+    # Warm target/ with a temporary dirty passing shared (`val() -> 1`) via raw `cargo test -p app`
+    write(sh_src, "pub fn val() -> i32 { 1 }\n")
+    subprocess.run([REAL_CARGO, "test", "-p", "app", "-q"], cwd=inh_ws, check=True, capture_output=True)
+    # Restore committed failing `shared` (`val() -> 2`) with older mtime so Cargo's mtime fingerprint looks Fresh!
+    write(sh_src, "pub fn val() -> i32 { 2 }\n")
+    os.utime(sh_src, ns=(old_sh_stat.st_atime_ns, old_sh_stat.st_mtime_ns))
+    git(inh_ws, "update-index", "--refresh", "-q")
+    assert not git(inh_ws, "status", "--porcelain")
+    # `wb-test --slice` touches ONLY `app`, yet MUST traverse `shared.workspace = true`, clean `shared`, and fail (`101`)!
+    inh_slice_res = run(inh_ws, "--slice", "--base", inh_base, code=101)
+    assert inh_slice_res["receipt"] is None

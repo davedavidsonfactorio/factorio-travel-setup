@@ -172,9 +172,7 @@ def integration_base(root, head, explicit):
     for ref in INTEGRATION_REFS:
         oid = found.get(ref)
         if oid:
-            base = git(root, "merge-base", oid, head, optional=True)
-            if base:
-                return base
+            return git(root, "merge-base", oid, head, optional=True)
     return ""
 
 
@@ -880,11 +878,41 @@ def _pytest_executable_runs_optimized(pytest_exe):
     return False
 
 
+def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
+    """Reject destructive pytest options (such as --basetemp) on EVERY tier including --fast."""
+    import shlex
+
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    sources = {
+        "PYTEST_ADDOPTS": shlex.split(os.getenv("PYTEST_ADDOPTS", "")),
+        "CLI": list(extra_args or ()),
+    }
+    for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
+        tokens_cfg, _ = pytest_addopts(root, cfg_path, non_ignored=non_ignored)
+        sources[label] = tokens_cfg
+    for name, tokens in sources.items():
+        for raw_tok in tokens:
+            if raw_tok.startswith("@") or "=@" in raw_tok or "= @" in raw_tok:
+                raise ValueError(f"{name} addopts response file rejected: {raw_tok}")
+            flag, has_eq, val = raw_tok.partition("=")
+            if flag == "--basetemp" or (
+                flag in {"-o", "--override-ini"} and has_eq and val.strip().startswith("basetemp=")
+            ) or (
+                flag.startswith("-o") and len(flag) > 2 and not flag.startswith("--") and raw_tok[2:].strip().startswith("basetemp=")
+            ):
+                raise ValueError(f"{name} addopts set destructive pytest --basetemp option: {raw_tok}")
+        for idx, tok in enumerate(tokens[:-1]):
+            if tok in {"-o", "--override-ini"} and tokens[idx + 1].strip().startswith("basetemp="):
+                raise ValueError(f"{name} addopts set destructive pytest basetemp override: {tokens[idx + 1]}")
+
+
 def check_pytest_selection(root, non_ignored=None):
     import shlex
 
     if non_ignored is None:
         non_ignored = list_non_ignored(root)
+    check_unsafe_pytest_options(root, non_ignored=non_ignored)
     py_opt = os.getenv("PYTHONOPTIMIZE", "").strip()
     if sys.flags.optimize > 0 or (py_opt and py_opt != "0"):
         raise ValueError("PYTHONOPTIMIZE disables Python assertions during gated pytest runs")
@@ -1055,6 +1083,7 @@ def python_commands(root, tier, paths, targets, tests, smoke, jobs):
         check_pytest_selection(root)
         commands = [["pytest", "-q", target] for target in sorted(targets)]
     else:
+        check_unsafe_pytest_options(root)
         commands = [["pytest", "-q", *sorted(targets)]] if targets else []
     if smoke:
         command = python_smoke(root, tests)
@@ -1485,18 +1514,37 @@ def _discover_editable_and_pth_dirs(site_dirs):
 
 
 _PYTEST_SITE_PROBE_PLUGIN_CODE = """\
-import json, os, pathlib, site, sys, sysconfig
+import hashlib, json, os, pathlib, site, sys, sysconfig
 
-def pytest_cmdline_main(config):
-    stdlib_exclude = set()
-    for skey in ("stdlib", "platstdlib"):
+
+def _excluded_sys_paths():
+    excl = set()
+    for skey in ("stdlib", "platstdlib", "scripts"):
         sp = sysconfig.get_path(skey)
         if sp:
             sa = os.path.abspath(sp)
-            stdlib_exclude.add(sa)
-            stdlib_exclude.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
+            excl.add(sa)
+            excl.add(os.path.realpath(sa))
+            excl.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
             p_obj = pathlib.Path(sa)
-            stdlib_exclude.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
+            excl.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
+    for bin_cand in (
+        "/bin", "/usr/bin", "/usr/local/bin",
+        os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else "",
+        os.path.dirname(os.path.realpath(sys.executable)) if sys.executable else "",
+        os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else "",
+        os.path.dirname(os.path.realpath(sys.argv[0])) if sys.argv and sys.argv[0] else "",
+        os.path.join(os.path.abspath(sys.prefix), "bin"),
+        os.path.join(os.path.abspath(sys.base_prefix), "bin"),
+    ):
+        if bin_cand:
+            excl.add(os.path.abspath(bin_cand))
+            excl.add(os.path.realpath(bin_cand))
+    return excl
+
+
+def pytest_cmdline_main(config):
+    stdlib_exclude = _excluded_sys_paths()
     probe_self_dir = os.path.abspath(os.path.dirname(__file__))
     cwd_abs = os.path.abspath(os.getcwd())
     active = []
@@ -1504,7 +1552,8 @@ def pytest_cmdline_main(config):
         if not raw_p:
             continue
         ap = os.path.abspath(raw_p)
-        if ap in stdlib_exclude or ap in (probe_self_dir, cwd_abs):
+        rp = os.path.realpath(ap)
+        if ap in stdlib_exclude or rp in stdlib_exclude or ap in (probe_self_dir, cwd_abs):
             continue
         active.append(ap)
     cands = list(active)
@@ -1517,6 +1566,17 @@ def pytest_cmdline_main(config):
             except Exception:
                 pass
     cand_state = {os.path.abspath(p): os.path.isdir(p) for p in cands if isinstance(p, str) and p}
+    watch_dirs = sorted({p for p, is_d in cand_state.items() if is_d} | {p for p in active if os.path.isdir(p)})
+    startup_files = {}
+    for wdir in watch_dirs:
+        try:
+            with os.scandir(wdir) as it:
+                for ent in it:
+                    if ent.name.endswith(".pth") or ent.name in ("sitecustomize.py", "usercustomize.py"):
+                        if ent.is_file():
+                            startup_files[os.path.abspath(ent.path)] = hashlib.sha256(pathlib.Path(ent.path).read_bytes()).hexdigest()
+        except OSError:
+            pass
     exe_abs = os.path.abspath(sys.executable) if sys.executable else ""
     prefix_abs = os.path.abspath(sys.prefix) if sys.prefix else ""
     cfg_paths = []
@@ -1536,6 +1596,8 @@ def pytest_cmdline_main(config):
         "pyvenv_cfg_paths": sorted(set(cfg_paths)),
         "active": active,
         "candidates": cand_state,
+        "startup_watch_dirs": watch_dirs,
+        "startup_files": startup_files,
     }
     pathlib.Path(os.environ["WBTEST_SITE_PROBE_JSON"]).write_text(
         json.dumps(payload), encoding="utf-8"
@@ -1554,6 +1616,22 @@ def _is_authorized_synthetic_pytest(pytest_exe, env):
     return b"# wb-test-synthetic-runner" in head
 
 
+def _scan_startup_files(watch_dirs):
+    out = {}
+    for wdir in watch_dirs:
+        if not os.path.isdir(wdir):
+            continue
+        try:
+            with os.scandir(wdir) as it:
+                for ent in it:
+                    if ent.name.endswith(".pth") or ent.name in ("sitecustomize.py", "usercustomize.py"):
+                        if ent.is_file():
+                            out[os.path.abspath(ent.path)] = digest(Path(ent.path).read_bytes())
+        except OSError:
+            pass
+    return out
+
+
 def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
     import tempfile
 
@@ -1564,7 +1642,7 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         if cfg_cand.is_file():
             launcher_cfgs[os.path.abspath(str(cfg_cand))] = digest(cfg_cand.read_bytes())
     cache_key = json.dumps([
-        "py_site_probe_v5", *launcher_id, sorted(launcher_cfgs.items()),
+        "py_site_probe_v6", *launcher_id, sorted(launcher_cfgs.items()),
         str(root.resolve()), env.get("PATH"), env.get("VIRTUAL_ENV"),
         env.get("PYTHONHOME"), env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"),
     ])
@@ -1577,6 +1655,8 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         and isinstance(cached.get("pyvenv_cfgs"), dict)
         and isinstance(cached.get("active"), list)
         and isinstance(cached.get("candidates"), dict)
+        and isinstance(cached.get("startup_watch_dirs"), list)
+        and isinstance(cached.get("startup_files"), dict)
     ):
         py_exe = cached["python_exe"]
         try:
@@ -1595,9 +1675,13 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
                 cp = Path(cfg_p)
                 if cp.is_file():
                     live_cfgs[cfg_p] = digest(cp.read_bytes())
-            if live_cfgs == cached["pyvenv_cfgs"] and all(
-                os.path.isdir(cpath) is bool(was_dir)
-                for cpath, was_dir in cached["candidates"].items()
+            if (
+                live_cfgs == cached["pyvenv_cfgs"]
+                and all(
+                    os.path.isdir(cpath) is bool(was_dir)
+                    for cpath, was_dir in cached["candidates"].items()
+                )
+                and _scan_startup_files(cached["startup_watch_dirs"]) == cached["startup_files"]
             ):
                 if cached.get("optimize", 0) > 0:
                     raise ValueError("pytest interpreter enables -O optimization")
@@ -1660,6 +1744,8 @@ def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
         "pyvenv_cfgs": pyvenv_cfgs,
         "active": probed["active"],
         "candidates": probed["candidates"],
+        "startup_watch_dirs": probed.get("startup_watch_dirs") if isinstance(probed.get("startup_watch_dirs"), list) else [],
+        "startup_files": probed.get("startup_files") if isinstance(probed.get("startup_files"), dict) else {},
     }
     cache[cache_key] = record
     return record
@@ -2023,19 +2109,22 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
             inputs["pytest_configured_pythonpaths"] = cfg_pypaths
     if "rust" in stacks:
         names.extend(["rustc", "cargo"])
+        if resolve_exec_in_repo(root, "rustdoc", env=env):
+            names.append("rustdoc")
         if env.get("WB_NO_NEXTEST") != "1" and resolve_exec_in_repo(root, "cargo-nextest", env=env):
             names.append("cargo-nextest")
         wrappers.append("wb-run")
         rust_env = {
-            "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME", "RUSTC", "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_BUILD_TARGET",
-            "CARGO_ENCODED_RUSTFLAGS", "WB_NO_NEXTEST", "NEXTEST_PROFILE",
+            "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME", "RUSTC", "RUSTDOC",
+            "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTDOCFLAGS",
+            "CARGO_BUILD_TARGET", "CARGO_ENCODED_RUSTFLAGS", "CARGO_ENCODED_RUSTDOCFLAGS",
+            "WB_NO_NEXTEST", "NEXTEST_PROFILE",
         }
         inputs["cargo_env"] = {
             k: v for k, v in env.items()
             if k in rust_env or k.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_REGISTRIES_"))
         }
-        for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        for key in ("RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
             override = env.get(key)
             if not override:
                 continue
@@ -2110,7 +2199,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         if name in wrappers:
             tools[name] = identity
             continue
-        if name in {"rustc", "cargo"}:
+        if name in {"rustc", "cargo", "rustdoc"}:
             resolved_tool = active_rustup_tool(
                 root, name, exe, inputs.get("rust_toolchains", {}), cache, env=env,
             )
@@ -2245,6 +2334,8 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
         raise ValueError("dirty worktree or untracked files")
     tree = report["tree_oid"]
     if "python" in report["stacks"]:
+        if os.getenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") == "1":
+            raise ValueError("unrestricted pytest plugin autoload cannot verify receipts")
         if non_ignored is None:
             non_ignored = list_non_ignored(root)
         check_pytest_selection(root, non_ignored=non_ignored)
@@ -2390,7 +2481,7 @@ def _pytest_extra_quiet_compensation(root, env):
 
 
 _PYTEST_AUDIT_PLUGIN_CODE = """\
-import inspect, json, os, pathlib, sys
+import inspect, json, os, pathlib, sys, sysconfig
 
 _COLLECTED = set()
 _NODE_FILE = {}
@@ -2400,10 +2491,34 @@ _UNAUTHORIZED_PLUGINS = set()
 _ASYNC_PLUGINS = ("asyncio", "anyio", "trio", "twisted")
 
 
+def _excluded_sys_paths():
+    excl = set()
+    for skey in ("stdlib", "platstdlib", "scripts"):
+        sp = sysconfig.get_path(skey)
+        if sp:
+            sa = os.path.abspath(sp)
+            excl.add(sa)
+            excl.add(os.path.realpath(sa))
+            excl.add(os.path.abspath(os.path.join(sa, "lib-dynload")))
+            p_obj = pathlib.Path(sa)
+            excl.add(os.path.abspath(str(p_obj.parent / f"{p_obj.name.replace('.', '')}.zip")))
+    for bin_cand in (
+        "/bin", "/usr/bin", "/usr/local/bin",
+        os.path.dirname(os.path.abspath(sys.executable)) if sys.executable else "",
+        os.path.dirname(os.path.realpath(sys.executable)) if sys.executable else "",
+        os.path.dirname(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else "",
+        os.path.dirname(os.path.realpath(sys.argv[0])) if sys.argv and sys.argv[0] else "",
+        os.path.join(os.path.abspath(sys.prefix), "bin"),
+        os.path.join(os.path.abspath(sys.base_prefix), "bin"),
+    ):
+        if bin_cand:
+            excl.add(os.path.abspath(bin_cand))
+            excl.add(os.path.realpath(bin_cand))
+    return excl
+
+
 def _check_plugin_allowed(name, plug, allowed_conftests):
     if plug is None:
-        return
-    if os.environ.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") == "1":
         return
     if inspect.ismodule(plug):
         mod_name = getattr(plug, "__name__", "") or ""
@@ -2469,11 +2584,23 @@ def pytest_runtest_logreport(report):
 def pytest_sessionfinish(session, exitstatus):
     out = os.environ.get("WBTEST_AUDIT_JSON")
     if out:
+        excl = _excluded_sys_paths()
+        self_dir = os.path.abspath(os.path.dirname(__file__))
+        eff_imports = []
+        for raw_p in sys.path:
+            if not raw_p:
+                continue
+            ap = os.path.abspath(raw_p)
+            rp = os.path.realpath(ap)
+            if ap in excl or rp in excl or ap == self_dir:
+                continue
+            eff_imports.append(ap)
         pathlib.Path(out).write_text(
             json.dumps({
                 "python_exe": os.path.abspath(sys.executable) if sys.executable else "",
                 "sys_prefix": os.path.abspath(sys.prefix) if sys.prefix else "",
                 "optimize": int(sys.flags.optimize),
+                "effective_imports": eff_imports,
                 "collected_files": sorted(_COLLECTED),
                 "executed_by_file": _EXECUTED,
                 "unhandled_async": _UNHANDLED_ASYNC,
@@ -2506,9 +2633,11 @@ def run_command(
     audit_json_path = None
     expected_python_exe = ""
     expected_sys_prefix = ""
+    expected_ext_imports = None
     is_smoke_filter = command[:4] == ["pytest", "-q", "-k", "test_fast_"]
     is_gated_pytest = command[0] == "pytest" and (parallel or check_deselected or certifying)
     if command[0] == "pytest":
+        check_unsafe_pytest_options(root, extra_args=command[1:])
         if pytest_cache_dir:
             extra_pytest_flags.extend(["-o", f"cache_dir={pytest_cache_dir}"])
         if "-q" in command[1:] or "--quiet" in command[1:]:
@@ -2523,9 +2652,27 @@ def run_command(
             env["PYTHONPYCACHEPREFIX"] = str(fresh_pycache)
             if not (resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env)):
                 if resolved_exe:
-                    probed_rt = _probe_live_pytest_runtime(root, resolved_exe, {}, env)
+                    state_cache_p = Path(wbconf.state_root()) / "test-receipts" / "tool-fp-cache.json"
+                    probed_rt = _probe_live_pytest_runtime(root, resolved_exe, read_object(state_cache_p), env)
                     expected_python_exe = probed_rt.get("python_exe") or ""
                     expected_sys_prefix = probed_rt.get("sys_prefix") or ""
+                    pypath_entries = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p]
+                    cfg_pp_entries = []
+                    for _, cfg_p in relevant_pytest_configs(root).items():
+                        cfg_d = cfg_p.resolve().parent
+                        for sec in pytest_config_sections(cfg_p):
+                            if "pythonpath" in sec:
+                                for raw_pp in _split_cfg_values(sec["pythonpath"]):
+                                    cfg_pp_entries.append(str((Path(raw_pp) if os.path.isabs(raw_pp) else (cfg_d / raw_pp))))
+                    seed_imports = [*pypath_entries, *(probed_rt.get("active") or ()), *cfg_pp_entries]
+                    extra_ed = _discover_editable_and_pth_dirs(seed_imports)
+                    expected_ext_imports = set()
+                    for cand_imp in [*seed_imports, *extra_ed]:
+                        expected_ext_imports.add(os.path.abspath(cand_imp))
+                        try:
+                            expected_ext_imports.add(str(Path(cand_imp).resolve()))
+                        except OSError:
+                            pass
                 allowed_cf = [
                     str(cf.resolve())
                     for cf in relevant_pytest_conftests(root).values()
@@ -2624,6 +2771,18 @@ def run_command(
                 raise ValueError(
                     f"gated pytest interpreter mismatch ({actual_py!r}/{actual_prefix!r} != {expected_python_exe!r}/{expected_sys_prefix!r})"
                 )
+        if expected_ext_imports is not None:
+            resolved_root = root.resolve()
+            for imp in audit_doc.get("effective_imports") or ():
+                imp_p = Path(imp)
+                try:
+                    imp_res = imp_p.resolve()
+                except OSError:
+                    imp_res = imp_p
+                if imp_res == resolved_root or imp_res.is_relative_to(resolved_root):
+                    continue
+                if os.path.abspath(imp) not in expected_ext_imports and str(imp_res) not in expected_ext_imports:
+                    raise ValueError(f"gated pytest runtime imported unfingerprinted external path: {imp}")
         if audit_doc.get("unauthorized_plugins"):
             raise ValueError(
                 "gated pytest run loaded unauthorized plugins: "
@@ -2939,31 +3098,58 @@ def _clean_local_cargo_packages(root, selected_pkgs=None):
     members = set(meta.get("workspace_members") or ())
     ws_pkgs = [p for p in (meta.get("packages") or ()) if p.get("id") in members]
     by_name = {p["name"]: p for p in ws_pkgs if isinstance(p.get("name"), str) and p["name"]}
+    by_dir = {
+        Path(p["manifest_path"]).resolve().parent: p
+        for p in ws_pkgs
+        if isinstance(p.get("manifest_path"), str)
+    }
     if selected_pkgs:
         seed_pkgs = [by_name[n] for n in selected_pkgs if n in by_name]
     else:
         seed_pkgs = ws_pkgs
     to_clean = set()
+    pending_ws_pkgs = list(seed_pkgs)
+    seen_ws_ids = {p["id"] for p in seed_pkgs if "id" in p}
     pending_manifests = []
     seen_manifests = set()
-    for spkg in seed_pkgs:
-        to_clean.add(spkg["name"])
-        mp = Path(spkg["manifest_path"]).resolve()
-        if mp.is_file() and mp not in seen_manifests:
-            seen_manifests.add(mp)
-            pending_manifests.append(mp)
-    while pending_manifests:
-        mpath = pending_manifests.pop()
-        parsed = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
-        pkg_tbl = parsed.get("package")
-        if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str) and pkg_tbl["name"].strip():
-            to_clean.add(pkg_tbl["name"].strip())
-        dep_dirs, _ = _extract_cargo_dep_dirs_and_target_files(parsed)
-        for rel_dep in dep_dirs:
-            dep_m = (mpath.parent / rel_dep / "Cargo.toml").resolve()
-            if dep_m.is_file() and dep_m not in seen_manifests:
-                seen_manifests.add(dep_m)
-                pending_manifests.append(dep_m)
+    while pending_ws_pkgs or pending_manifests:
+        while pending_ws_pkgs:
+            spkg = pending_ws_pkgs.pop()
+            to_clean.add(spkg["name"])
+            mp = Path(spkg["manifest_path"]).resolve()
+            if mp.is_file() and mp not in seen_manifests:
+                seen_manifests.add(mp)
+                pending_manifests.append(mp)
+            for dep in spkg.get("dependencies") or ():
+                dep_path = dep.get("path")
+                if not dep_path:
+                    continue
+                dep_dir = Path(dep_path).resolve()
+                if dep_dir in by_dir and by_dir[dep_dir].get("id") not in seen_ws_ids:
+                    seen_ws_ids.add(by_dir[dep_dir]["id"])
+                    pending_ws_pkgs.append(by_dir[dep_dir])
+                else:
+                    dep_m = (dep_dir / "Cargo.toml").resolve()
+                    if dep_m.is_file() and dep_m not in seen_manifests:
+                        seen_manifests.add(dep_m)
+                        pending_manifests.append(dep_m)
+        while pending_manifests:
+            mpath = pending_manifests.pop()
+            parsed = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
+            pkg_tbl = parsed.get("package")
+            if isinstance(pkg_tbl, dict) and isinstance(pkg_tbl.get("name"), str) and pkg_tbl["name"].strip():
+                to_clean.add(pkg_tbl["name"].strip())
+            dep_dirs, _ = _extract_cargo_dep_dirs_and_target_files(parsed)
+            for rel_dep in dep_dirs:
+                dep_dir = (mpath.parent / rel_dep).resolve()
+                if dep_dir in by_dir and by_dir[dep_dir].get("id") not in seen_ws_ids:
+                    seen_ws_ids.add(by_dir[dep_dir]["id"])
+                    pending_ws_pkgs.append(by_dir[dep_dir])
+                else:
+                    dep_m = (dep_dir / "Cargo.toml").resolve()
+                    if dep_m.is_file() and dep_m not in seen_manifests:
+                        seen_manifests.add(dep_m)
+                        pending_manifests.append(dep_m)
     if to_clean:
         clean_args = [cargo_exe, "clean"]
         for pkg in sorted(to_clean):
@@ -2985,6 +3171,8 @@ def execute(root, state, report, args):
     if gated:
         if args.extra:
             reason = "runner options may restrict coverage"
+        elif "python" in report["stacks"] and os.getenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") == "1":
+            reason = "unrestricted pytest plugin autoload enabled"
         elif not before[0] or not clean(root) or snapshot(root) != before:
             reason = "uncommitted changes or HEAD changed before testing"
         else:
