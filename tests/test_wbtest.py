@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/wb-test"
 REAL_CARGO = shutil.which("cargo")
+REAL_NEXTEST = shutil.which("cargo-nextest")
 REAL_RUSTUP_HOME = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
 PYTEST = ["pytest", "-q"]
 SMOKE = PYTEST + ["-k", "test_fast_"]
@@ -4650,3 +4651,259 @@ def test_t2a_v8_concurrent_cargo_lock_wrapper_nodeid_temp_ext_import_locked_meta
     assert outcomes["fail"][0] == 101 and outcomes["fail"][1]["receipt"] is None
     run(f1_main_wt, VERIFY)
     run(f1_fail_wt, VERIFY, code=1)
+
+
+def test_t2a_v8_r2_f1_to_f11_regressions(repo, tmp_path, monkeypatch):
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, _, _, _ = _build_bounded_pytest_venv(tmp_path, name="v8_r2_venv")
+    saved_path = os.environ["PATH"]
+
+    # 1. Blocker F1: external positional suite `/tmp/ext-suite` with its own `pytest.ini` setting
+    # `addopts = --basetemp <sentinel>` is rejected AND private runner-owned `--basetemp` protects sentinel!
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:/usr/bin:/bin")
+    f1_sentinel = tmp_path / "v8_r2_f1_sentinel"
+    write(f1_sentinel / "keep.txt", "do_not_wipe\n")
+    ext_pos_suite = tmp_path / "v8_r2_ext_pos_suite"
+    write(ext_pos_suite / "pytest.ini", f"[pytest]\naddopts = --basetemp {f1_sentinel}\n")
+    write(ext_pos_suite / "test_ext_tmp.py", "def test_uses_tmp(tmp_path):\n    assert tmp_path.is_dir()\n")
+    f1_host_repo = mk_repo(tmp_path / "v8_r2_f1_repo", {
+        "tests/test_local.py": "def test_l(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f1_pos_res = run(f1_host_repo, "--fast", "--", str(ext_pos_suite), code=1)
+    assert "basetemp" in f1_pos_res["error"]
+    assert (f1_sentinel / "keep.txt").read_text() == "do_not_wipe\n"
+
+    # 2. Blocker F3: `importlib.import_module()` from temporary external `sys.path` entry (bypassing
+    # `builtins.__import__` and popping both `sys.path` and `sys.modules` before teardown) is caught by loader hooks!
+    il_ext_dir = tmp_path / "v8_r2_f3_importlib_ext"
+    write(il_ext_dir / "dyn_loader_dep.py", "MAGIC = 123\n")
+    f3_il_repo = mk_repo(tmp_path / "v8_r2_f3_repo", {
+        "tests/test_il_sneaky.py": (
+            "import importlib, sys\n"
+            "def test_dyn_import(monkeypatch):\n"
+            "    with monkeypatch.context() as m:\n"
+            f"        m.syspath_prepend({str(il_ext_dir)!r})\n"
+            "        mod = importlib.import_module('dyn_loader_dep')\n"
+            "        assert mod.MAGIC == 123\n"
+            "    sys.modules.pop('dyn_loader_dep', None)\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f3_il_res = run(f3_il_repo, "--full", code=1)
+    assert f3_il_res["receipt"] is None and "unfingerprinted external path" in f3_il_res["error"]
+
+    # 3. Minor F10: `parallel_pytest` shares `_build_shared_pytest_context` across workers so `list_non_ignored`
+    # is NOT re-run per shard across a 10-module parallel suite!
+    many_mod_repo = mk_repo(tmp_path / "v8_r2_f10_sharded", {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        **{f"tests/test_m{i:02d}.py": f"def test_f{i:02d}(): assert True\n" for i in range(12)},
+    })
+    ni_calls = []
+    orig_lni = wbtest.list_non_ignored
+
+    def counting_lni(root_arg):
+        ni_calls.append(str(root_arg))
+        return orig_lni(root_arg)
+
+    monkeypatch.setattr(wbtest, "list_non_ignored", counting_lni)
+    st_f10, rep_f10 = wbtest.dispatch(
+        type("Args", (), {
+            "repo": str(many_mod_repo), "base": None, "jobs": 4, "extra": [],
+            "verify_receipt": False, "min_tier": "full", "tier": "full",
+            "dry_run": False, "json": True,
+        })()
+    )
+    monkeypatch.setattr(wbtest, "list_non_ignored", orig_lni)
+    assert st_f10 == 0 and rep_f10["receipt"] and rep_f10["pytest_sharded"] is True
+    # Shared context runs O(1) independent of shard count (0 per-shard calls across 12 shards, <= 9 total vs 36+ unshared)
+    assert len(ni_calls) <= 9, f"expected shared context instead of per-shard git inventory, got {len(ni_calls)} calls"
+
+    # 4. Major F4 (Factorio): standalone Factorio mod with gitignored `target/generated.lua` fingerprints it
+    # so editing `target/generated.lua` invalidates the receipt!
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    monkeypatch.setenv("PATH", saved_path)
+    fac_tgt_repo = mk_repo(tmp_path / "v8_r2_f4_factorio", {
+        ".gitignore": "target/\n",
+        "info.json": '{"name": "genmod", "version": "0.1.0", "factorio_version": "2.0"}\n',
+        "control.lua": 'require("target.generated")\n',
+    })
+    write(fac_tgt_repo / "target/generated.lua", "return { v = 1 }\n")
+    tool(repo, "factorio", "echo 'Version 2.0.0'")
+    tool(
+        repo, "factorio-run",
+        'if [ "${1:-}" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod genmod 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"\n',
+    )
+    assert run(fac_tgt_repo, "--full")["receipt"]
+    run(fac_tgt_repo, VERIFY)
+    write(fac_tgt_repo / "target/generated.lua", "return { v = 2 }\n")
+    assert not git(fac_tgt_repo, "status", "--porcelain")
+    run(fac_tgt_repo, VERIFY, code=1)
+
+    # 5. Major F5: `CARGO_BUILD_RUSTC_WRAPPER` / `CARGO_BUILD_RUSTC` executable identity fingerprinted on in-place replacement!
+    f5_cb_repo = mk_repo(tmp_path / "v8_r2_f5_cbuild", {
+        "Cargo.toml": '[package]\nname = "cbpkg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn x() {}\n",
+    })
+    cb_meta = json.dumps({
+        "workspace_members": ["cbpkg"],
+        "packages": [{
+            "id": "cbpkg", "name": "cbpkg",
+            "manifest_path": str((f5_cb_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{cb_meta}'; exit 0; fi\necho 'cargo 1.86'")
+    tool(repo, "rustc", "echo 'rustc 1.86'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    cb_wrapper = tmp_path / "v8_r2_f5_wrapper"
+    write(cb_wrapper, "#!/bin/sh\n# v1\nexec \"$@\"\n")
+    cb_wrapper.chmod(0o755)
+    monkeypatch.setenv("CARGO_BUILD_RUSTC_WRAPPER", str(cb_wrapper))
+    assert run(f5_cb_repo, "--full")["receipt"]
+    run(f5_cb_repo, VERIFY)
+    # Replace wrapper in place at the exact same path!
+    write(cb_wrapper, "#!/bin/sh\n# v2-modified-in-place\nexec \"$@\"\n")
+    cb_wrapper.chmod(0o755)
+    run(f5_cb_repo, VERIFY, code=1)
+    monkeypatch.delenv("CARGO_BUILD_RUSTC_WRAPPER")
+
+    # 6. Blocker F2 + Major F4 (Rust) + Major F6 + Major F7 + Major F8 + Minor F11 (real Cargo + real Nextest):
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    nextest_dir = f":{Path(REAL_NEXTEST).parent}" if REAL_NEXTEST else ""
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "v8_r2_priv_cargo_home"))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    # Deliberately omit pytest from PATH for F7 to prove Cargo-only repo with `[tool.ruff]` in pyproject.toml needs NO pytest!
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    # Major F7 + Major F4 (Rust): Cargo-only repo containing `pyproject.toml` with `[tool.ruff]` (no pytest section/tests)
+    # AND gitignored `target/generated.rs` consumed via `include!` detects `stacks == ["rust"]` and invalidates on edit!
+    f74_rust = mk_repo(tmp_path / "v8_r2_f7_f4_rust", {
+        ".gitignore": "target/\n",
+        "pyproject.toml": '[tool.ruff]\nline-length = 100\n',
+        "Cargo.toml": '[package]\nname = "ruff_only_rust"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": (
+            'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/generated.rs"));\n'
+            '#[test]\nfn check_gen() { assert!(GEN_VAL > 0); }\n'
+        ),
+    })
+    write(f74_rust / "target/generated.rs", "pub const GEN_VAL: i32 = 7;\n")
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f74_rust, check=True, capture_output=True)
+    commit(f74_rust, "lockfile for cargo-only repo with ruff pyproject.toml")
+    f74_res = run(f74_rust, "--full")
+    assert f74_res["stacks"] == ["rust"] and f74_res["receipt"]
+    run(f74_rust, VERIFY)
+    write(f74_rust / "target/generated.rs", "pub const GEN_VAL: i32 = 99;\n")
+    assert not git(f74_rust, "status", "--porcelain")
+    run(f74_rust, VERIFY, code=1)
+
+    # Major F8: valid workspace with an UNUSED root `[patch.crates-io]` local crate succeeds across TWO successive
+    # certifications on different trees (when `cert_target_dir` already holds artifacts from certification #1)!
+    unused_patch_ws = mk_repo(tmp_path / "v8_r2_f8_unused_patch", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\nmembers = ["crates/app"]\nexclude = ["vendor/unused_patch"]\n'
+            '[patch.crates-io]\nunused_patch = { path = "vendor/unused_patch" }\n'
+        ),
+        "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/app/src/lib.rs": "#[test]\nfn t1() { assert_eq!(1, 1); }\n",
+        "vendor/unused_patch/Cargo.toml": '[package]\nname = "unused_patch"\nversion = "0.1.0"\nedition = "2021"\n',
+        "vendor/unused_patch/src/lib.rs": "pub fn up() {}\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=unused_patch_ws, check=True, capture_output=True)
+    commit(unused_patch_ws, "lockfile with unused [patch.crates-io] entry")
+    assert run(unused_patch_ws, "--full")["receipt"]
+    write(unused_patch_ws / "crates/app/src/lib.rs", "#[test]\nfn t1() { assert_eq!(2, 2); }\n")
+    commit(unused_patch_ws, "second commit triggering stale cert_target_dir cleanup")
+    assert run(unused_patch_ws, "--full")["receipt"]
+
+    # Major F6: workspace feature unification where sibling `enabler` activates `dep/magic` (making `--workspace` pass)
+    # while `victim` fails under its own isolated default features (`-p victim`): `--full` receipt CANNOT satisfy
+    # `--verify-receipt --min-tier slice` for a `victim` slice!
+    f6_unif_ws = mk_repo(tmp_path / "v8_r2_f6_unification", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/dep", "crates/victim", "crates/enabler"]\n',
+        "crates/dep/Cargo.toml": '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n[features]\nmagic = []\n',
+        "crates/dep/src/lib.rs": (
+            'pub fn is_magic() -> bool { cfg!(feature = "magic") }\n'
+            '#[test]\nfn dep_ok() { assert!(true); }\n'
+        ),
+        "crates/victim/Cargo.toml": (
+            '[package]\nname = "victim"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\ndep = { path = "../dep" }\n'
+        ),
+        "crates/victim/src/lib.rs": "#[test]\nfn needs_magic_bug() { assert!(dep::is_magic()); }\n",
+        "crates/enabler/Cargo.toml": (
+            '[package]\nname = "enabler"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\ndep = { path = "../dep", features = ["magic"] }\n'
+        ),
+        "crates/enabler/src/lib.rs": "#[test]\nfn enabler_ok() { assert!(dep::is_magic()); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f6_unif_ws, check=True, capture_output=True)
+    f6_u_base = commit(f6_unif_ws, "lockfile for feature unification workspace")
+    git(f6_unif_ws, "switch", "-qc", "feat-edit-victim")
+    write(f6_unif_ws / "crates/victim/src/lib.rs", "#[test]\nfn needs_magic_bug() { assert!(dep::is_magic() && true); }\n")
+    commit(f6_unif_ws, "touch victim only")
+    # `--full` passes under `--workspace` feature unification and satisfies `--min-tier full`...
+    assert run(f6_unif_ws, "--full", "--base", f6_u_base)["receipt"]
+    run(f6_unif_ws, VERIFY, "--min-tier", "full")
+    # ...but `--verify-receipt --min-tier slice` REJECTS the workspace-unified receipt for the `victim` slice!
+    run(f6_unif_ws, VERIFY, "--min-tier", "slice", "--base", f6_u_base, code=1)
+    # And running `--slice` executes isolated `-p victim` without `enabler`, catching the default-feature failure!
+    assert run(f6_unif_ws, "--slice", "--base", f6_u_base, code=101)["receipt"] is None
+
+    # Blocker F2 + Minor F11:
+    # - Two integration tests (`it-pass` with 1 test + `it_empty` with 0 tests) sharing `required-features = ["shared_f"]`
+    # - Same-name `[lib]` (`same-pkg`, 1 passing test) + `[[bin]]` (`same-pkg`, `test = true`, `required-features = ["bin_f"]`, 0 tests)
+    # Run under BOTH `cargo test` (`WB_NO_NEXTEST=1`) AND real `cargo-nextest` (when installed on host)!
+    runner_modes = [("cargo_test", True)]
+    if REAL_NEXTEST:
+        runner_modes.append(("nextest", False))
+    for mode_tag, disable_nextest in runner_modes:
+        if disable_nextest:
+            monkeypatch.setenv("WB_NO_NEXTEST", "1")
+            monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+        else:
+            monkeypatch.delenv("WB_NO_NEXTEST", raising=False)
+            monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}{nextest_dir}:/usr/bin:/bin")
+        f2_ws = mk_repo(tmp_path / f"v8_r2_f2_{mode_tag}", {
+            ".gitignore": "target/\n",
+            "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/same-pkg", "crates/peer"]\n',
+            "crates/peer/Cargo.toml": '[package]\nname = "peer"\nversion = "0.1.0"\nedition = "2021"\n',
+            "crates/peer/src/lib.rs": "#[test]\nfn peer_t() { assert_eq!(1, 1); }\n",
+            "crates/same-pkg/Cargo.toml": (
+                '[package]\nname = "same-pkg"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[features]\nshared_f = []\nbin_f = []\n'
+                '[[test]]\nname = "it-pass"\npath = "tests/it-pass.rs"\nrequired-features = ["shared_f"]\n'
+                '[[test]]\nname = "it_empty"\npath = "tests/it_empty.rs"\nrequired-features = ["shared_f"]\n'
+                '[[bin]]\nname = "same-pkg"\npath = "src/main.rs"\nrequired-features = ["bin_f"]\n'
+            ),
+            "crates/same-pkg/src/lib.rs": "#[test]\nfn lib_passes() { assert_eq!(2, 2); }\n",
+            "crates/same-pkg/src/main.rs": "fn main() {}\n",
+            "crates/same-pkg/tests/it-pass.rs": "#[test]\nfn it_ok() { assert_eq!(3, 3); }\n",
+            "crates/same-pkg/tests/it_empty.rs": "// 0 tests in second target sharing shared_f!\n",
+        })
+        subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f2_ws, check=True, capture_output=True)
+        commit(f2_ws, f"init {mode_tag}")
+        # 1) `--features bin_f` runs first alphabetically: `bin:same-pkg` (0 tests in src/main.rs) CANNOT borrow `lib:same-pkg`!
+        r_bin_fail = run(f2_ws, "--full", code=1)
+        assert r_bin_fail["receipt"] is None and "bin:same-pkg" in r_bin_fail["error"]
+        # 2) Add a unit test inside `src/main.rs` -> now `bin:same-pkg` passes, and `--features shared_f` catches `test:it_empty` (0 tests despite `test:it-pass` passing)!
+        write(f2_ws / "crates/same-pkg/src/main.rs", "fn main() {}\n#[test]\nfn bin_unit_ok() { assert_eq!(5, 5); }\n")
+        commit(f2_ws, f"populate bin unit test {mode_tag}")
+        r_shared_fail = run(f2_ws, "--full", code=1)
+        assert r_shared_fail["receipt"] is None and "test:it_empty" in r_shared_fail["error"]
+        # 3) Add a test to `it_empty` -> now `lib:same-pkg`, `bin:same-pkg`, `test:it-pass`, `test:it_empty`, and `peer` ALL pass!
+        write(f2_ws / "crates/same-pkg/tests/it_empty.rs", "#[test]\nfn it_now_ok() { assert_eq!(4, 4); }\n")
+        commit(f2_ws, f"populate it_empty {mode_tag}")
+        assert run(f2_ws, "--full")["receipt"]
+        run(f2_ws, VERIFY, "--min-tier", "full")
