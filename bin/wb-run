@@ -862,6 +862,9 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
   return[_test_inv(before_dd+['--lib'])]
 
  # Full mode cargo-test
+ unresolved_pkg_spec=bool(pkgs and any(n not in pkg_by_name for n in pkgs))
+ if unresolved_pkg_spec:
+  use_nx=False
  eff_before=list(before_dd)
  if not pkgs and not has_ws and not has_target and ws_pkgs and len(ws_pkgs)>1:
   eff_before=['--workspace']+eff_before

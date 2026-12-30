@@ -328,24 +328,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
         prev_oids: Set[str] = set()
         glb_errs: Dict[str, str] = {}
-        blob_hashes = wbverify._hash_blobs_streaming(toplevel, list(relevant.values()), preview_glb_oids_out=prev_oids, glb_errors_out=glb_errs)
+        strict_goids = {oid for rp, oid in relevant.items() if rp.lower().endswith(".glb")}
+        blob_hashes = wbverify._hash_blobs_streaming(
+            toplevel,
+            list(relevant.values()),
+            preview_glb_oids_out=prev_oids,
+            glb_errors_out=glb_errs,
+            strict_glb_oids=strict_goids,
+        )
         if blob_hashes is None:
             print("wb-pin-sync: failed hashing staged git blobs", file=sys.stderr)
             return 1
-        # Also verify any staged .glb strictly begins with glTF 2.0 binary header
-        glb_oids_to_check = [oid for rp, oid in relevant.items() if rp.lower().endswith(".glb") and oid not in prev_oids and oid not in glb_errs]
-        if glb_oids_to_check:
-            hdr_blobs = wbverify._read_blobs_batched(toplevel, glb_oids_to_check, max_blob_bytes=wbverify.MAX_GLB_JSON_CHUNK_BYTES + 1024 * 1024, max_total_bytes=4 * wbverify.MAX_GLB_JSON_CHUNK_BYTES)
-            for rp, oid in sorted(relevant.items()):
-                if rp.lower().endswith(".glb") and oid not in prev_oids and oid not in glb_errs:
-                    if not hdr_blobs or oid not in hdr_blobs:
-                        glb_errs[oid] = "unable to inspect staged GLB blob header"
-                    else:
-                        gst, gmsg = wbverify.inspect_glb_preview_bytes(hdr_blobs[oid], strict_glb=True)
-                        if gst == "preview":
-                            prev_oids.add(oid)
-                        elif gst == "error":
-                            glb_errs[oid] = gmsg
         updated_n = 0
         for repo_rel, oid in sorted(relevant.items()):
             if oid in prev_oids:

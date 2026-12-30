@@ -40,8 +40,13 @@ def inspect_glb_preview_bytes(data:bytes,strict_glb:bool=False,total_blob_bytes:
   if strict_glb or(len(data)>=4 and data[:4]==b'glTF' and len(data)>=8 and _st.unpack('<I',data[4:8])[0]==2):
    return('error','not a valid glTF 2.0 binary (.glb header missing or unsupported version)')
   return('clean','')
+ if len(data)<12:return('error','truncated glTF 2.0 header (< 12 bytes)')
+ ver,declared_tot=_st.unpack('<II',data[4:12])
+ if declared_tot!=actual_total:return('error',f'declared glTF total length ({declared_tot}) does not match actual byte size ({actual_total})')
+ if actual_total==12:
+  return('error','glTF 2.0 binary contains 0 chunks')if strict_glb else('clean','')
  if len(data)<20:return('error','truncated glTF 2.0 header (< 20 bytes)')
- ver,declared_tot,jlen=_st.unpack('<III',data[4:16])
+ jlen=_st.unpack('<I',data[12:16])[0]
  if ver!=2 or data[16:20]!=b'JSON':return('error','glTF 2.0 first chunk must be JSON')
  if jlen<=0 or 20+jlen>actual_total or declared_tot<20+jlen:return('error',f'invalid or truncated glTF JSON chunk length ({jlen})')
  if jlen>MAX_GLB_JSON_CHUNK_BYTES:return('error',f'glTF JSON chunk ({jlen} bytes) exceeds {MAX_GLB_JSON_CHUNK_BYTES}-byte inspection limit')
@@ -187,7 +192,7 @@ def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0,deadline_mono:Optional[
   if proc is not None and proc.poll()is None:
    try:proc.kill();proc.wait(timeout=1.0)
    except(OSError,subprocess.SubprocessError):pass
-def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None,preview_glb_oids_out:Optional[Set[str]]=None,glb_errors_out:Optional[Dict[str,str]]=None)->Optional[Dict[str,str]]:
+def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None,preview_glb_oids_out:Optional[Set[str]]=None,glb_errors_out:Optional[Dict[str,str]]=None,strict_glb_oids:Optional[Set[str]]=None)->Optional[Dict[str,str]]:
  b=list(dict.fromkeys(m for m in blob_oids if m))
  if not b:return{}
  a=time.perf_counter()+max(0.01,timeout)
@@ -222,6 +227,7 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    n=int(j[2])
    l=n
    h=hashlib.sha256()
+   is_strict_glb=bool(strict_glb_oids and m in strict_glb_oids)
    head_buf=bytearray()if inspect_glbs else None
    head_cap=20
    oversized_err=''
@@ -234,11 +240,22 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
      need=head_cap-len(head_buf)
      head_buf.extend(k[:need])
      if head_cap==20 and len(head_buf)>=8:
-      if head_buf[:8]!=b'glTF\x02\x00\x00\x00':head_buf=None
+      if head_buf[:8]!=b'glTF\x02\x00\x00\x00':
+       if is_strict_glb:oversized_err='not a valid glTF 2.0 binary (.glb)'
+       head_buf=None
+      elif len(head_buf)>=12 and l==12:
+       import struct as _st
+       _ver,_tot=_st.unpack('<II',bytes(head_buf[4:12]))
+       if _tot!=12:oversized_err=f'declared glTF total length ({_tot}) does not match actual byte size (12)'
+       elif is_strict_glb:oversized_err='glTF 2.0 binary contains 0 chunks'
+       head_buf=None
       elif len(head_buf)>=20:
        import struct as _st
        _ver,_tot,_jl=_st.unpack('<III',bytes(head_buf[4:16]))
-       if head_buf[16:20]!=b'JSON' or _jl<=0 or 20+_jl>l or _tot<20+_jl:
+       if _tot!=l:
+        oversized_err=f'declared glTF total length ({_tot}) does not match actual byte size ({l})'
+        head_buf=None
+       elif head_buf[16:20]!=b'JSON' or _jl<=0 or 20+_jl>l or _tot<20+_jl:
         oversized_err=f'invalid or truncated glTF 2.0 JSON chunk (len={_jl}, blob_bytes={l})'
         head_buf=None
        elif _jl>MAX_GLB_JSON_CHUNK_BYTES:
@@ -252,7 +269,7 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    if oversized_err:
     if glb_errors_out is not None:glb_errors_out[m]=oversized_err
    elif head_buf is not None:
-    g_st,g_msg=inspect_glb_preview_bytes(bytes(head_buf),strict_glb=False,total_blob_bytes=l)
+    g_st,g_msg=inspect_glb_preview_bytes(bytes(head_buf),strict_glb=is_strict_glb,total_blob_bytes=l)
     if g_st=='preview' and preview_glb_oids_out is not None:preview_glb_oids_out.add(m)
     elif g_st=='error' and glb_errors_out is not None:glb_errors_out[m]=g_msg
    g[m]=h.hexdigest()

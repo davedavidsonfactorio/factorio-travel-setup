@@ -154,6 +154,17 @@ def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float 
     try:
         cli.connect(sock_path)
         connected = True
+        peer_pid: Optional[int] = None
+        so_peercred = getattr(socket, "SO_PEERCRED", None)
+        if so_peercred is not None and hasattr(os, "getuid"):
+            try:
+                import struct as _st
+                cred = cli.getsockopt(socket.SOL_SOCKET, so_peercred, _st.calcsize("iii"))
+                p_pid, p_uid, _p_gid = _st.unpack("iii", cred)
+                if p_uid == os.getuid() and p_pid > 1:
+                    peer_pid = int(p_pid)
+            except OSError:
+                pass
         cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         buf = bytearray()
         while not buf.endswith(b"\n"):
@@ -162,9 +173,13 @@ def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float 
                 break
             buf.extend(chk)
         if not buf:
-            return "busy", None
+            return "busy", ({"_peer_pid": peer_pid} if peer_pid else None)
         doc = json.loads(buf.decode("utf-8"))
-        return ("ok", doc) if isinstance(doc, dict) else ("busy", None)
+        if not isinstance(doc, dict):
+            return "busy", ({"_peer_pid": peer_pid} if peer_pid else None)
+        if peer_pid is not None:
+            doc["_peer_pid"] = peer_pid
+        return "ok", doc
     except OSError as exc:
         if not connected and exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
             return "dead", None
@@ -179,12 +194,12 @@ def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float 
 
 
 def _verify_daemon_vulkan_adapter(wbrun, ping: Dict[str, Any], log_path: str) -> Tuple[bool, str]:
-    """Verify actual runtime selected-adapter evidence via wb-run's strict hardware Vulkan verifier."""
+    """Verify actual runtime selected-adapter evidence across BOTH log and ping records (rejecting contradictions)."""
     records: List[Dict[str, str]] = []
     if os.path.isfile(log_path) and not os.path.islink(log_path):
         records.extend(wbrun.extract_selected_adapter_records_from_lines(wbrun._iter_log_lines_for_adapter(log_path)))
     sa = ping.get("selected_adapter")
-    if isinstance(sa, dict) and not records:
+    if isinstance(sa, dict):
         records.append({
             "name": str(sa.get("name") or "").strip(),
             "device_type": str(sa.get("device_type") or "").strip(),
@@ -271,15 +286,20 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
     disk_mtime_ns = os.stat(bin_path).st_mtime_ns
 
     state, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
-    if state == "ok" and ping and ping.get("ok"):
-        if ping.get("bin_mtime_ns") == disk_mtime_ns:
+    if state == "ok":
+        verified_peer_pid = ping.get("_peer_pid") if isinstance(ping, dict) and isinstance(ping.get("_peer_pid"), int) else None
+        if not ping or ping.get("ok") is not True:
+            if not _shutdown_confirmed(sock_path, known_pid=verified_peer_pid):
+                raise ValueError(f"viewer socket {sock_path} returned unhealthy ping and refused shutdown; refusing to orphan endpoint")
+        elif ping.get("bin_mtime_ns") == disk_mtime_ns:
             v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
             if not v_ok:
-                _shutdown_confirmed(sock_path, known_pid=ping.get("pid") if isinstance(ping.get("pid"), int) else None)
+                _shutdown_confirmed(sock_path, known_pid=verified_peer_pid)
                 raise ValueError(v_msg)
             return sock_path, ping, v_msg
-        if not _shutdown_confirmed(sock_path, known_pid=ping.get("pid") if isinstance(ping.get("pid"), int) else None):
-            raise ValueError(f"existing viewer daemon on {sock_path} did not shut down cleanly for binary update; refusing to orphan GPU process")
+        else:
+            if not _shutdown_confirmed(sock_path, known_pid=verified_peer_pid):
+                raise ValueError(f"existing viewer daemon on {sock_path} did not shut down cleanly for binary update; refusing to orphan GPU process")
     elif state == "busy":
         raise ValueError(f"viewer socket {sock_path} is busy or unresponsive; run `wb-viewer stop` or wait before starting another daemon")
     elif state == "dead" and os.path.lexists(sock_path):
@@ -382,19 +402,30 @@ def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None
     parent = os.path.dirname(board_out) or "."
     os.makedirs(parent, exist_ok=True)
     stage_wrap = tempfile.mkdtemp(prefix=".wb-board-stage-", dir=parent)
+    preserve_recovery = False
     try:
         stage_out = os.path.join(stage_wrap, "board")
         r_b = subprocess.run([board_bin, "--out", stage_out, shot_png], capture_output=True, text=True)
         if r_b.returncode != 0 or not os.path.isdir(stage_out):
             raise ValueError(f"wb-art-board failed: {(r_b.stderr or r_b.stdout).strip()}")
         Path(os.path.join(stage_out, BOARD_OWNERSHIP_MARKER)).write_text("wb-viewer\n", encoding="utf-8")
+        displaced: Optional[str] = None
         if os.path.lexists(board_out):
             displaced = os.path.join(stage_wrap, "old")
             os.replace(board_out, displaced)
-        os.replace(stage_out, board_out)
+        try:
+            os.replace(stage_out, board_out)
+        except OSError:
+            if displaced and os.path.lexists(displaced):
+                try:
+                    os.replace(displaced, board_out)
+                except OSError:
+                    preserve_recovery = True
+            raise
         wbconf.fsync_dir(parent)
     finally:
-        shutil.rmtree(stage_wrap, ignore_errors=True)
+        if not preserve_recovery:
+            shutil.rmtree(stage_wrap, ignore_errors=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -492,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if st_p == "dead" and not os.path.lexists(sock_path):
                     print("wb-viewer: not running")
                     return 0
-                kpid = ping.get("pid") if isinstance(ping, dict) and isinstance(ping.get("pid"), int) else None
+                kpid = ping.get("_peer_pid") if isinstance(ping, dict) and isinstance(ping.get("_peer_pid"), int) else None
                 if not _shutdown_confirmed(sock_path, known_pid=kpid):
                     print(f"wb-viewer: daemon on {sock_path} did not confirm shutdown; leaving socket intact", file=sys.stderr)
                     return 1
@@ -583,6 +614,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     print(f"wb-viewer shot failed: {err}", file=sys.stderr)
                     return 1
                 _validate_and_publish_png(staged_png, final_out)
+                resp["path"] = final_out
             finally:
                 if os.path.lexists(staged_png):
                     os.unlink(staged_png)
