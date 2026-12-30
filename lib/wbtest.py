@@ -404,15 +404,44 @@ def python_targets(path, tests):
     return matches if len(matches) == 1 else set()
 
 
+DOC_ROOT_STEMS = {
+    "README", "CHANGELOG", "CONTRIBUTING", "LICENSE", "NOTICE", "COPYING",
+    "LICENSE-MIT", "LICENSE-APACHE",
+}
+
+
 def documentation(path):
     file = Path(path)
     if path.startswith("docs/"):
         return file.suffix in {".md", ".rst", ".adoc"}
-    prefixes = ("README", "CHANGELOG", "CONTRIBUTING", "LICENSE", "NOTICE")
     return (
-        file.parent == Path(".") and file.name.startswith(prefixes)
+        file.parent == Path(".")
+        and file.stem in DOC_ROOT_STEMS
         and file.suffix in {"", ".md", ".txt", ".rst", ".adoc"}
     )
+
+
+def _non_regular_doc_paths(root, base, candidate_docs):
+    bad = set()
+    if not candidate_docs:
+        return bad
+    for path in candidate_docs:
+        cand = root / path
+        if cand.is_symlink() or (cand.exists() and (not cand.is_file() or os.access(cand, os.X_OK))):
+            bad.add(path)
+    for raw in (
+        git(root, "ls-files", "-s", "-z", "--", *candidate_docs, optional=True),
+        git(root, "ls-tree", "-z", base, "--", *candidate_docs, optional=True) if base else "",
+    ):
+        for rec in raw.split("\0"):
+            if not rec or "\t" not in rec:
+                continue
+            meta, rel = rec.split("\t", 1)
+            parts = meta.split()
+            mode = parts[0] if parts else ""
+            if mode and mode != "100644":
+                bad.add(rel)
+    return bad
 
 
 def check_untracked_docs(root):
@@ -421,7 +450,7 @@ def check_untracked_docs(root):
         if not name or not documentation(name):
             continue
         path = root / name
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or not path.is_file() or os.access(path, os.X_OK):
             raise ValueError(f"cannot check untracked documentation file {name}")
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
@@ -1053,6 +1082,8 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
             testable_rust = None
 
     valid_scenarios = lab_scenario_slugs(root) if lab else set()
+    doc_candidates = [p for p in paths if documentation(p)]
+    non_regular_docs = _non_regular_doc_paths(root, base, doc_candidates)
     uncovered = []
     targets = set()
     packages = set()
@@ -1074,7 +1105,7 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
             else:
                 slugs.add(parts[2])
                 factorio = True
-        elif documentation(path):
+        elif documentation(path) and path not in non_regular_docs:
             docs.append(path)
         elif path.startswith("docs/") or Path(path).suffix == ".txt":
             uncovered.append(path)
@@ -1269,7 +1300,7 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None):
         except OSError as exc:
             raise ValueError(f"unreadable Python package directory {cur_fs}") from exc
         for entry in reversed(children):
-            if entry.name in skip_dirs or entry.name.endswith((".pyc", ".pyo")):
+            if entry.name in skip_dirs:
                 continue
             rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
             try:
@@ -1357,67 +1388,155 @@ def _discover_editable_and_pth_dirs(site_dirs):
     return extra
 
 
-def _detect_pytest_python_interpreter(root, pytest_exe, env, _depth=0):
-    import shlex
+_PYTEST_SITE_PROBE_PLUGIN_CODE = """\
+import json, os, pathlib, site, sys
 
-    if _depth > 4:
-        return None, False
+def pytest_cmdline_main(config):
+    active = [os.path.abspath(p) for p in sys.path if "packages" in p]
+    cands = list(active)
+    for fn in ("getusersitepackages", "getsitepackages"):
+        f = getattr(site, fn, None)
+        if f:
+            try:
+                v = f()
+                cands.extend([v] if isinstance(v, str) else list(v))
+            except Exception:
+                pass
+    cand_state = {os.path.abspath(p): os.path.isdir(p) for p in cands if isinstance(p, str) and p}
+    exe_abs = os.path.abspath(sys.executable) if sys.executable else ""
+    cfg_paths = []
+    for base_d in {
+        pathlib.Path(exe_abs).parent if exe_abs else None,
+        pathlib.Path(exe_abs).parent.parent if exe_abs else None,
+        pathlib.Path(os.path.abspath(sys.prefix)),
+    }:
+        if base_d is not None:
+            cand_cfg = base_d / "pyvenv.cfg"
+            if cand_cfg.is_file():
+                cfg_paths.append(os.path.abspath(str(cand_cfg)))
+    payload = {
+        "python_exe": exe_abs,
+        "optimize": int(sys.flags.optimize),
+        "pyvenv_cfg_paths": sorted(set(cfg_paths)),
+        "active": active,
+        "candidates": cand_state,
+    }
+    pathlib.Path(os.environ["WBTEST_SITE_PROBE_JSON"]).write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+    return 0
+"""
+
+
+def _is_authorized_synthetic_pytest(pytest_exe, env):
+    if (env or os.environ).get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+        return False
     try:
-        raw_bytes = Path(pytest_exe).read_bytes()[:4096]
+        head = Path(pytest_exe).read_bytes()[:256]
     except OSError:
-        return None, False
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-    if lines and lines[0].startswith("#!"):
-        parts = shlex.split(lines[0][2:].strip())
-        if parts:
-            target_tok = parts[0]
-            if Path(parts[0]).name == "env" and len(parts) > 1:
-                idx = 1
-                while idx < len(parts) and parts[idx].startswith("-"):
-                    idx += 1
-                if idx < len(parts):
-                    target_tok = parts[idx]
-            cand = resolve_exec_in_repo(root, target_tok, env=env)
-            if cand and Path(cand).name.startswith(("python", "pypy")):
-                return cand, True
-    # Shell-wrapped pytest launcher (e.g. `exec /path/to/venv/bin/python -m pytest "$@"`):
-    exe_dir = str(Path(os.path.abspath(str(pytest_exe))).parent)
-    shell_vars = {}
-    for line in lines[1:]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if "=" in stripped and not stripped.startswith(("exec ", "if ", "for ", "while ")):
-            lhs, _, rhs = stripped.partition("=")
-            lhs = lhs.strip()
-            if lhs.isidentifier():
-                val = rhs.strip().strip("\"'")
-                val = val.replace('$(dirname "$0")', exe_dir).replace("$(dirname $0)", exe_dir).replace("${0%/*}", exe_dir)
-                shell_vars[lhs] = val
-        if "pytest" not in stripped:
-            continue
+        return False
+    return b"# wb-test-synthetic-runner" in head
+
+
+def _probe_live_pytest_runtime(root, pytest_exe, cache, env):
+    import tempfile
+
+    launcher_id = executable_identity(pytest_exe, cache)
+    launcher_dir = Path(os.path.abspath(str(pytest_exe))).parent
+    launcher_cfgs = {}
+    for cfg_cand in (launcher_dir / "pyvenv.cfg", launcher_dir.parent / "pyvenv.cfg"):
+        if cfg_cand.is_file():
+            launcher_cfgs[os.path.abspath(str(cfg_cand))] = digest(cfg_cand.read_bytes())
+    cache_key = json.dumps([
+        "py_site_probe_v3", *launcher_id, sorted(launcher_cfgs.items()),
+        env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
+        env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"),
+    ])
+    cached = cache.get(cache_key)
+    if (
+        isinstance(cached, dict)
+        and isinstance(cached.get("python_exe"), str) and cached["python_exe"]
+        and isinstance(cached.get("python_id"), list)
+        and isinstance(cached.get("pyvenv_cfgs"), dict)
+        and isinstance(cached.get("active"), list)
+        and isinstance(cached.get("candidates"), dict)
+    ):
+        py_exe = cached["python_exe"]
         try:
-            toks = shlex.split(stripped)
+            cur_py_id = executable_identity(py_exe, cache)
         except ValueError:
-            continue
-        for tok in toks:
-            if tok == "exec" or ("=" in tok and not tok.startswith("-")):
-                continue
-            expanded_tok = (
-                tok.replace('$(dirname "$0")', exe_dir)
-                .replace("$(dirname $0)", exe_dir)
-                .replace("${0%/*}", exe_dir)
+            cur_py_id = None
+        if cur_py_id == cached["python_id"]:
+            py_dir = Path(py_exe).parent
+            live_cfgs = {}
+            for cfg_p in {
+                *cached["pyvenv_cfgs"].keys(),
+                os.path.abspath(str(py_dir / "pyvenv.cfg")),
+                os.path.abspath(str(py_dir.parent / "pyvenv.cfg")),
+            }:
+                cp = Path(cfg_p)
+                if cp.is_file():
+                    live_cfgs[cfg_p] = digest(cp.read_bytes())
+            if live_cfgs == cached["pyvenv_cfgs"] and all(
+                os.path.isdir(cpath) is bool(was_dir)
+                for cpath, was_dir in cached["candidates"].items()
+            ):
+                if cached.get("optimize", 0) > 0:
+                    raise ValueError("pytest interpreter enables -O optimization")
+                return cached
+
+    with tempfile.TemporaryDirectory(prefix="wbtest-site-probe-") as td:
+        tdir = Path(td)
+        (tdir / "_wbtest_site_probe.py").write_text(_PYTEST_SITE_PROBE_PLUGIN_CODE, encoding="utf-8")
+        empty_ini = tdir / "empty_pytest.ini"
+        empty_ini.write_text("[pytest]\n", encoding="utf-8")
+        out_json = tdir / "probe.json"
+        probe_env = dict(env)
+        probe_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+        probe_env["PYTEST_ADDOPTS"] = ""
+        probe_env["PYTEST_PLUGINS"] = ""
+        probe_env["PYTHONPATH"] = str(tdir)
+        probe_env["PYTHONPYCACHEPREFIX"] = str(tdir / "pycache")
+        probe_env["WBTEST_SITE_PROBE_JSON"] = str(out_json)
+        try:
+            subprocess.run(
+                [pytest_exe, "-c", str(empty_ini), "-o", "addopts=", "-p", "_wbtest_site_probe"],
+                cwd=tdir, env=probe_env, capture_output=True, text=True, timeout=10, check=True,
             )
-            if expanded_tok.startswith("$"):
-                vname = expanded_tok.lstrip("$").strip("{}")
-                if vname in shell_vars:
-                    expanded_tok = shell_vars[vname]
-            cand = resolve_exec_in_repo(root, expanded_tok, env=env)
-            if cand and Path(cand).name.startswith(("python", "pypy")):
-                return cand, True
-            if cand and Path(cand).name.startswith("pytest") and os.path.abspath(cand) != os.path.abspath(str(pytest_exe)):
-                return _detect_pytest_python_interpreter(root, cand, env, _depth=_depth + 1)
-    return None, False
+            probed = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"cannot verify pytest runtime environment via {pytest_exe}") from exc
+    py_exe = probed.get("python_exe")
+    if not (
+        isinstance(py_exe, str) and py_exe
+        and isinstance(probed.get("active"), list)
+        and isinstance(probed.get("candidates"), dict)
+    ):
+        raise ValueError(f"invalid pytest runtime probe payload from {pytest_exe}")
+    if int(probed.get("optimize") or 0) > 0:
+        raise ValueError("pytest interpreter enables -O optimization")
+    py_id = executable_identity(py_exe, cache)
+    py_dir = Path(py_exe).parent
+    pyvenv_cfgs = {}
+    for cfg_p in {
+        *(probed.get("pyvenv_cfg_paths") or ()),
+        *launcher_cfgs.keys(),
+        os.path.abspath(str(py_dir / "pyvenv.cfg")),
+        os.path.abspath(str(py_dir.parent / "pyvenv.cfg")),
+    }:
+        cp = Path(cfg_p)
+        if cp.is_file():
+            pyvenv_cfgs[cfg_p] = digest(cp.read_bytes())
+    record = {
+        "python_exe": py_exe,
+        "python_id": py_id,
+        "optimize": 0,
+        "pyvenv_cfgs": pyvenv_cfgs,
+        "active": probed["active"],
+        "candidates": probed["candidates"],
+    }
+    cache[cache_key] = record
+    return record
 
 
 def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
@@ -1425,67 +1544,18 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None, touched=None):
 
     if env is None:
         env = normalized_repo_env(root)
-    py_exe, is_real_pytest = _detect_pytest_python_interpreter(root, pytest_exe, env)
     norm_pypath = env.get("PYTHONPATH") or ""
     pypath_dirs = [p for p in norm_pypath.split(os.pathsep) if p]
-    if not is_real_pytest:
+    if _is_authorized_synthetic_pytest(pytest_exe, env):
         stub_id = executable_identity(pytest_exe, cache)
         site_dirs = []
         pyvenv_cfgs = {}
-        py_id = ["shell_stub", *stub_id]
+        py_id = ["synthetic_stub", *stub_id]
     else:
-        py_id = executable_identity(py_exe, cache)
-        py_inv_dir = Path(os.path.abspath(str(py_exe))).parent
-        pyvenv_cfgs = {}
-        for cfg_cand in (py_inv_dir / "pyvenv.cfg", py_inv_dir.parent / "pyvenv.cfg"):
-            if cfg_cand.is_file():
-                pyvenv_cfgs[os.path.abspath(str(cfg_cand))] = digest(cfg_cand.read_bytes())
-        cache_key = json.dumps([
-            "py_site_dirs_v2", *py_id, sorted(pyvenv_cfgs.items()), str(root.resolve()),
-            env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
-            env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"), norm_pypath,
-        ])
-        cached_probe = cache.get(cache_key)
-        need_probe = True
-        if (
-            isinstance(cached_probe, dict)
-            and isinstance(cached_probe.get("active"), list)
-            and isinstance(cached_probe.get("candidates"), dict)
-        ):
-            cand_map = cached_probe["candidates"]
-            if all(os.path.isdir(cpath) is bool(was_dir) for cpath, was_dir in cand_map.items()):
-                need_probe = False
-        if need_probe:
-            code = (
-                "import json, os, site, sys\n"
-                "active = [os.path.abspath(p) for p in sys.path if 'packages' in p]\n"
-                "cands = list(active)\n"
-                "for fn in ('getusersitepackages', 'getsitepackages'):\n"
-                "    f = getattr(site, fn, None)\n"
-                "    if f:\n"
-                "        try:\n"
-                "            v = f()\n"
-                "            cands.extend([v] if isinstance(v, str) else list(v))\n"
-                "        except Exception:\n"
-                "            pass\n"
-                "cand_state = {os.path.abspath(p): os.path.isdir(p) for p in cands if isinstance(p, str) and p}\n"
-                "print(json.dumps({'active': active, 'candidates': cand_state}))\n"
-            )
-            try:
-                raw = subprocess.check_output(
-                    [py_exe, "-c", code], cwd=root, env=env, text=True, timeout=5,
-                )
-                cached_probe = json.loads(raw)
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                raise ValueError(f"cannot inspect pytest interpreter site-packages ({py_exe})") from exc
-            if not (
-                isinstance(cached_probe, dict)
-                and isinstance(cached_probe.get("active"), list)
-                and isinstance(cached_probe.get("candidates"), dict)
-            ):
-                raise ValueError(f"invalid site-packages payload from {py_exe}")
-            cache[cache_key] = cached_probe
-        site_dirs = cached_probe["active"]
+        probe_rec = _probe_live_pytest_runtime(root, pytest_exe, cache, env)
+        py_id = probe_rec["python_id"]
+        pyvenv_cfgs = probe_rec["pyvenv_cfgs"]
+        site_dirs = probe_rec["active"]
     extra_editable_dirs = _discover_editable_and_pth_dirs([*pypath_dirs, *site_dirs])
     resolved_root = root.resolve()
     external_dists = []
@@ -1564,6 +1634,13 @@ def _extract_cargo_dep_dirs_and_target_files(doc):
     return dep_dirs, target_files
 
 
+def _is_covered_by_workspace_tree(resolved_root, candidate_path):
+    if candidate_path != resolved_root and not candidate_path.is_relative_to(resolved_root):
+        return False
+    rel_parts = candidate_path.relative_to(resolved_root).parts
+    return not any(part in IN_REPO_GENERATED_DIRS for part in rel_parts)
+
+
 def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=None):
     resolved_root = root.resolve()
     if non_ignored is None:
@@ -1578,6 +1655,8 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=Non
             manifests.append(top_m)
     visited_manifests = set(manifests)
     pending = list(manifests)
+    seen_dep_dirs = set()
+    seen_target_files = set()
     external_sigs = {}
     while pending:
         mpath = pending.pop()
@@ -1589,44 +1668,30 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None, touched=Non
         dep_dirs, target_files = _extract_cargo_dep_dirs_and_target_files(parsed)
         for rel_dep in dep_dirs:
             dep_dir = (mdir / rel_dep).resolve()
+            if dep_dir in seen_dep_dirs:
+                continue
+            seen_dep_dirs.add(dep_dir)
             if not dep_dir.is_dir():
                 raise ValueError(f"missing Cargo path dependency: {dep_dir}")
-            is_inside_repo = dep_dir == resolved_root or dep_dir.is_relative_to(resolved_root)
-            rel_manifest_tracked = (
-                is_inside_repo
-                and (dep_dir / "Cargo.toml").relative_to(resolved_root).as_posix() in non_ignored
-                and not git(
-                    root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
-                    "--", dep_dir.relative_to(resolved_root).as_posix(),
-                )
-            )
-            if not rel_manifest_tracked:
+            if not _is_covered_by_workspace_tree(resolved_root, dep_dir):
                 dep_key = f"dir:{dep_dir}"
-                if dep_key not in external_sigs:
-                    external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True, touched=touched)
+                external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True, touched=touched)
             dep_manifest = dep_dir / "Cargo.toml"
             if dep_manifest.is_file() and dep_manifest not in visited_manifests:
                 visited_manifests.add(dep_manifest)
                 pending.append(dep_manifest)
         for rel_file in target_files:
             tfile = (mdir / rel_file).resolve()
+            if tfile in seen_target_files:
+                continue
+            seen_target_files.add(tfile)
             if not tfile.is_file():
                 raise ValueError(f"missing Cargo target file: {tfile}")
-            is_inside_repo = tfile == resolved_root or tfile.is_relative_to(resolved_root)
-            file_tracked = (
-                is_inside_repo
-                and tfile.relative_to(resolved_root).as_posix() in non_ignored
-            )
-            if not file_tracked:
+            if not _is_covered_by_workspace_tree(resolved_root, tfile):
                 fkey = f"file:{tfile}"
-                if fkey not in external_sigs:
-                    external_sigs[fkey] = _cached_file_sha256(tfile, tfile.stat(), cache, direct_max=65536, touched=touched)
+                external_sigs[fkey] = _cached_file_sha256(tfile, tfile.stat(), cache, direct_max=65536, touched=touched)
                 tparent = tfile.parent.resolve()
-                parent_in_repo = tparent == resolved_root or tparent.is_relative_to(resolved_root)
-                if not parent_in_repo or git(
-                    root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
-                    "--", ("." if tparent == resolved_root else tparent.relative_to(resolved_root).as_posix()),
-                ):
+                if not _is_covered_by_workspace_tree(resolved_root, tparent):
                     pkey = f"target_dir:{tparent}"
                     if pkey not in external_sigs:
                         external_sigs[pkey] = _walk_package_dir_signature(tparent, cache, in_repo=True, touched=touched)
@@ -1774,6 +1839,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         inputs["pytest_sharded"] = pytest_sharded
         py_env_keys = (
             "WB_CI_RELAXED_PERF", "WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD",
+            "WB_TEST_ALLOW_SYNTHETIC_RUNNERS",
             "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
             "PYTHONHASHSEED", "PYTHONPATH", "PYTHONOPTIMIZE",
             "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONHOME", "VIRTUAL_ENV",
@@ -2038,7 +2104,7 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
             fp = fingerprint(root, report["stacks"], state, sharded, non_ignored=non_ignored, mem_cache=shared_cache)
         path = receipt_path(state, common, tree, tier, fp)
         with _with_tree_receipt_lock(state, common, tree):
-            wm_pair = _read_valid_watermark(_watermark_path(state, common, tree))
+            wm_pair = _reconcile_watermark_locked(_watermark_path(state, common, tree))
             receipt = read_object(path)
         if wm_pair is None:
             continue
@@ -2059,16 +2125,15 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
         if not _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ignored):
             continue
         with _with_tree_receipt_lock(state, common, tree):
-            if not clean(root) or snapshot(root) != before:
-                raise ValueError("worktree, HEAD or tree changed during verification")
             fresh_non_ignored = list_non_ignored(root)
             if "python" in report["stacks"]:
                 check_pytest_selection(root, non_ignored=fresh_non_ignored)
-            if fingerprint(root, report["stacks"], state, sharded, non_ignored=fresh_non_ignored, mem_cache=shared_cache) != fp:
-                continue
+            fp_ok = fingerprint(root, report["stacks"], state, sharded, non_ignored=fresh_non_ignored, mem_cache=shared_cache) == fp
             if not clean(root) or snapshot(root) != before:
                 raise ValueError("worktree, HEAD or tree changed during verification")
-            wm_final = _read_valid_watermark(_watermark_path(state, common, tree))
+            if not fp_ok:
+                continue
+            wm_final = _reconcile_watermark_locked(_watermark_path(state, common, tree))
             receipt_final = read_object(path)
         if wm_final is None or receipt_final != receipt:
             continue
@@ -2158,10 +2223,11 @@ def _pytest_extra_quiet_compensation(root, env):
 
 
 _PYTEST_AUDIT_PLUGIN_CODE = """\
-import inspect, json, os, pathlib
+import inspect, json, os, pathlib, sys
 
 _COLLECTED = set()
-_PASSED = {}
+_NODE_FILE = {}
+_EXECUTED = {}
 _UNHANDLED_ASYNC = []
 _ASYNC_PLUGINS = ("asyncio", "anyio", "trio", "twisted")
 
@@ -2172,7 +2238,9 @@ def pytest_collection_finish(session):
     for item in session.items:
         p = getattr(item, "path", None) or getattr(item, "fspath", None)
         if p is not None:
-            _COLLECTED.add(str(pathlib.Path(str(p)).resolve()))
+            resolved_p = str(pathlib.Path(str(p)).resolve())
+            _COLLECTED.add(resolved_p)
+            _NODE_FILE[item.nodeid] = resolved_p
         obj = getattr(item, "obj", None)
         if obj is not None and inspect.iscoroutinefunction(obj) and not has_async_plugin:
             _UNHANDLED_ASYNC.append(item.nodeid)
@@ -2186,11 +2254,14 @@ def pytest_warning_recorded(warning_message):
 
 
 def pytest_runtest_logreport(report):
-    if report.when == "call" and report.outcome == "passed":
-        fsp = getattr(report, "fspath", "")
-        if fsp:
-            key = str(pathlib.Path(fsp).resolve())
-            _PASSED[key] = _PASSED.get(key, 0) + 1
+    if report.when == "call" and (report.outcome == "passed" or hasattr(report, "wasxfail")):
+        key = _NODE_FILE.get(report.nodeid)
+        if not key:
+            fsp = getattr(report, "fspath", "")
+            if fsp:
+                key = str(pathlib.Path(str(fsp)).resolve())
+        if key:
+            _EXECUTED[key] = _EXECUTED.get(key, 0) + 1
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -2198,8 +2269,9 @@ def pytest_sessionfinish(session, exitstatus):
     if out:
         pathlib.Path(out).write_text(
             json.dumps({
+                "optimize": int(sys.flags.optimize),
                 "collected_files": sorted(_COLLECTED),
-                "passed_by_file": _PASSED,
+                "executed_by_file": _EXECUTED,
                 "unhandled_async": _UNHANDLED_ASYNC,
             }),
             encoding="utf-8",
@@ -2235,15 +2307,19 @@ def run_command(
             q_comp = _pytest_extra_quiet_compensation(root, env)
             if q_comp > 0:
                 extra_pytest_flags.extend(["-v"] * q_comp)
-        if is_gated_pytest and resolved_exe and _detect_pytest_python_interpreter(root, resolved_exe, env)[1]:
+        if is_gated_pytest:
             audit_tmpdir = tempfile.TemporaryDirectory(prefix="wbtest-audit-")
             audit_dir = Path(audit_tmpdir.name)
-            (audit_dir / "_wbtest_pytest_audit.py").write_text(_PYTEST_AUDIT_PLUGIN_CODE, encoding="utf-8")
-            audit_json_path = audit_dir / "audit.json"
-            cur_pp = env.get("PYTHONPATH")
-            env["PYTHONPATH"] = f"{audit_dir}{os.pathsep}{cur_pp}" if cur_pp else str(audit_dir)
-            env["WBTEST_AUDIT_JSON"] = str(audit_json_path)
-            extra_pytest_flags.extend(["-p", "_wbtest_pytest_audit"])
+            fresh_pycache = audit_dir / "pycache"
+            fresh_pycache.mkdir(parents=True, exist_ok=True)
+            env["PYTHONPYCACHEPREFIX"] = str(fresh_pycache)
+            if not (resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env)):
+                (audit_dir / "_wbtest_pytest_audit.py").write_text(_PYTEST_AUDIT_PLUGIN_CODE, encoding="utf-8")
+                audit_json_path = audit_dir / "audit.json"
+                cur_pp = env.get("PYTHONPATH")
+                env["PYTHONPATH"] = f"{audit_dir}{os.pathsep}{cur_pp}" if cur_pp else str(audit_dir)
+                env["WBTEST_AUDIT_JSON"] = str(audit_json_path)
+                extra_pytest_flags.extend(["-p", "_wbtest_pytest_audit"])
     head_exe = resolved_exe if resolved_exe else command[0]
     exec_command = [head_exe, *extra_pytest_flags, *command[1:]]
     stream = sys.stderr if as_json else sys.stdout
@@ -2318,12 +2394,17 @@ def run_command(
         if audit_tmpdir is not None:
             audit_tmpdir.cleanup()
     if audit_doc is not None and not status:
+        if int(audit_doc.get("optimize") or 0) > 0:
+            raise ValueError("gated pytest runtime enabled -O optimization")
         if audit_doc.get("unhandled_async"):
             raise ValueError(
                 "gated pytest run skipped unawaited async test coroutines: "
                 + ", ".join(str(x) for x in audit_doc["unhandled_async"][:3])
             )
         collected_set = set(audit_doc.get("collected_files") or ())
+        executed_by_file = audit_doc.get("executed_by_file")
+        if not isinstance(executed_by_file, dict):
+            executed_by_file = {}
         explicit_targets = [arg for arg in command[2:] if not arg.startswith("-")]
         if explicit_targets:
             expected_files = {
@@ -2341,6 +2422,12 @@ def run_command(
         omitted = sorted(expected_files - collected_set)
         if omitted:
             raise ValueError("gated pytest collection omitted expected test modules: " + ", ".join(omitted))
+        unexecuted = sorted(
+            f for f in expected_files
+            if not (_is_strict_int(executed_by_file.get(f)) and executed_by_file[f] >= 1)
+        )
+        if unexecuted:
+            raise ValueError("gated pytest run executed 0 tests in modules: " + ", ".join(unexecuted))
     if is_mod_load and not status:
         if not saw_mod_record and expected_mod_name and factorio_full_log:
             log_p = Path(factorio_full_log)
@@ -2434,25 +2521,31 @@ def _is_helper_only_file(path):
     return not bool(re.search(rb"^\s*(?:(?:async\s+)?def test|class Test)", raw, re.M))
 
 
-def _pid_is_alive(pid):
-    if not _is_strict_int(pid) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 def _is_strict_int(val):
     return isinstance(val, int) and not isinstance(val, bool)
 
 
-def _read_valid_watermark(wm_path):
+def _active_seq_lock_path(wm_path, seq_num):
+    return wm_path.parent / f".active-{seq_num}.lock"
+
+
+def _is_active_seq_lock_held(wm_path, seq_num):
+    lock_p = _active_seq_lock_path(wm_path, seq_num)
+    if not lock_p.is_file():
+        return False
+    try:
+        with lock_p.open("a+", encoding="utf-8") as probe:
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def _reconcile_watermark_locked(wm_path, self_seq=0):
     try:
         raw = json.loads(wm_path.read_bytes())
     except (FileNotFoundError, OSError, ValueError):
@@ -2466,6 +2559,8 @@ def _read_valid_watermark(wm_path):
     if not (0 <= failed_seq <= next_seq and next_seq >= 1):
         return None
     active_seqs = raw.get("active_seqs")
+    live_active = {}
+    mutated = False
     if active_seqs is not None:
         if not isinstance(active_seqs, dict):
             return None
@@ -2476,8 +2571,17 @@ def _read_valid_watermark(wm_path):
                 return None
             if not (1 <= seq_num <= next_seq) or not _is_strict_int(pid) or pid <= 0:
                 return None
-            if not _pid_is_alive(pid):
+            if seq_num == self_seq or _is_active_seq_lock_held(wm_path, seq_num):
+                live_active[str(seq_num)] = pid
+            else:
                 failed_seq = max(failed_seq, seq_num)
+                mutated = True
+                _active_seq_lock_path(wm_path, seq_num).unlink(missing_ok=True)
+    if mutated:
+        wbconf.atomic_write_json(
+            wm_path,
+            {"next_seq": next_seq, "failed_seq": failed_seq, "active_seqs": live_active},
+        )
     return next_seq, failed_seq
 
 
@@ -2492,24 +2596,29 @@ def _max_existing_receipt_seq(tree_dir):
     return highest
 
 
-def _live_active_seqs(wm_path):
+def _live_active_seqs_locked(wm_path, self_seq=0):
     raw = read_object(wm_path).get("active_seqs")
     if not isinstance(raw, dict):
         return {}
-    return {
-        str(k): v for k, v in raw.items()
-        if _is_strict_int(v) and _pid_is_alive(v)
-    }
+    out = {}
+    for k, v in raw.items():
+        try:
+            seq_num = int(k)
+        except (TypeError, ValueError):
+            continue
+        if _is_strict_int(v) and v > 0 and (seq_num == self_seq or _is_active_seq_lock_held(wm_path, seq_num)):
+            out[str(seq_num)] = v
+    return out
 
 
 def _allocate_run_seq(state, common, tree):
     if not tree:
-        return 0
+        return 0, None
     with _with_tree_receipt_lock(state, common, tree):
         wm_path = _watermark_path(state, common, tree)
         max_rec = _max_existing_receipt_seq(wm_path.parent)
-        wm_pair = _read_valid_watermark(wm_path)
-        live_active = _live_active_seqs(wm_path)
+        wm_pair = _reconcile_watermark_locked(wm_path)
+        live_active = _live_active_seqs_locked(wm_path)
         if wm_pair is not None and wm_pair[0] >= max_rec:
             seq = wm_pair[0] + 1
             failed = wm_pair[1]
@@ -2519,25 +2628,47 @@ def _allocate_run_seq(state, common, tree):
         else:
             failed = max(max_rec, 1)
             seq = failed + 1
+        lock_file = _active_seq_lock_path(wm_path, seq)
+        lock_handle = lock_file.open("a+", encoding="utf-8")
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         live_active[str(seq)] = os.getpid()
         wbconf.atomic_write_json(
             wm_path,
             {"next_seq": seq, "failed_seq": failed, "active_seqs": live_active},
         )
-        return seq
+        return seq, lock_handle
 
 
-def invalidate_stale_receipts(state, common, tree, fps, finished_seq=0):
+def _release_active_seq_lock(wm_path, seq, lock_handle):
+    if lock_handle is not None:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_handle.close()
+        except OSError:
+            pass
+    if seq and wm_path is not None:
+        _active_seq_lock_path(wm_path, seq).unlink(missing_ok=True)
+
+
+def invalidate_stale_receipts(state, common, tree, fps, finished_seq=0, active_lock=None):
     if not tree or not fps:
+        if active_lock is not None:
+            _release_active_seq_lock(
+                _watermark_path(state, common, tree) if tree else None, finished_seq, active_lock,
+            )
         return
     valid_fps = {fp for fp in fps if fp}
     with _with_tree_receipt_lock(state, common, tree):
         wm_path = _watermark_path(state, common, tree)
         max_rec = _max_existing_receipt_seq(wm_path.parent)
-        wm_pair = _read_valid_watermark(wm_path)
-        live_active = _live_active_seqs(wm_path)
+        wm_pair = _reconcile_watermark_locked(wm_path, self_seq=finished_seq)
+        live_active = _live_active_seqs_locked(wm_path, self_seq=finished_seq)
         if finished_seq:
             live_active.pop(str(finished_seq), None)
+        _release_active_seq_lock(wm_path, finished_seq, active_lock)
         cur_next = max((wm_pair[0] if wm_pair is not None else 0), max_rec) + 1
         wbconf.atomic_write_json(
             wm_path,
@@ -2560,6 +2691,7 @@ def execute(root, state, report, args):
     reason = ""
     alt_fp = None
     run_seq = 0
+    active_lock = None
     if gated:
         if args.extra:
             reason = "runner options may restrict coverage"
@@ -2572,7 +2704,7 @@ def execute(root, state, report, args):
                 root, report["stacks"], state, sharded, return_pair=True,
             )
             report["env_fingerprint"] = fp_main
-            run_seq = _allocate_run_seq(state, report["git_common_dir"], before[1])
+            run_seq, active_lock = _allocate_run_seq(state, report["git_common_dir"], before[1])
     started_certifying = bool(gated and not reason)
 
     commands = report["commands_run"]
@@ -2584,13 +2716,19 @@ def execute(root, state, report, args):
     multi_rust_batch = len(rust_pkg_cmds) > 1
     testless_rust_set = set(report.get("testless_rust_packages") or ())
     rust_slice_executed = 0
+    invalidated_already = False
 
     def maybe_invalidate():
-        if started_certifying:
+        nonlocal invalidated_already, active_lock
+        if started_certifying and not invalidated_already:
+            invalidated_already = True
+            lh = active_lock
+            active_lock = None
             invalidate_stale_receipts(
                 state, report["git_common_dir"], before[1],
                 (report.get("env_fingerprint"), alt_fp),
                 finished_seq=run_seq,
+                active_lock=lh,
             )
 
     try:
@@ -2638,46 +2776,68 @@ def execute(root, state, report, args):
         superseded = ""
         if started_certifying:
             fp = report["env_fingerprint"]
-            if not clean(root) or snapshot(root) != before:
-                integrity_lost = "worktree, HEAD or tree changed during testing"
-            elif fingerprint(root, report["stacks"], state, sharded) != fp:
-                integrity_lost = "test environment changed during testing"
-            else:
-                path = receipt_path(state, report["git_common_dir"], before[1], report["tier"], fp)
-                with _with_tree_receipt_lock(state, report["git_common_dir"], before[1]):
-                    if not clean(root) or snapshot(root) != before:
+            path = receipt_path(state, report["git_common_dir"], before[1], report["tier"], fp)
+            with _with_tree_receipt_lock(state, report["git_common_dir"], before[1]):
+                wm_path_pub = _watermark_path(state, report["git_common_dir"], before[1])
+                if not clean(root) or snapshot(root) != before:
+                    integrity_lost = "worktree, HEAD or tree changed during testing"
+                else:
+                    if "python" in report["stacks"]:
+                        check_pytest_selection(root)
+                    if fingerprint(root, report["stacks"], state, sharded) != fp:
+                        integrity_lost = "test environment changed during testing"
+                    elif not clean(root) or snapshot(root) != before:
                         integrity_lost = "worktree, HEAD or tree changed during testing"
                     else:
-                        wm_path_pub = _watermark_path(state, report["git_common_dir"], before[1])
-                        wm_pair = _read_valid_watermark(wm_path_pub)
+                        wm_pair = _reconcile_watermark_locked(wm_path_pub, self_seq=run_seq)
                         if wm_pair is None or not (0 <= wm_pair[1] < run_seq <= wm_pair[0]):
                             superseded = "superseded by concurrent failed test run"
+                            live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
+                            live_act.pop(str(run_seq), None)
+                            if wm_pair is not None:
+                                wbconf.atomic_write_json(
+                                    wm_path_pub,
+                                    {"next_seq": wm_pair[0], "failed_seq": wm_pair[1], "active_seqs": live_act},
+                                )
+                            lh = active_lock
+                            active_lock = None
+                            _release_active_seq_lock(wm_path_pub, run_seq, lh)
                         else:
-                            live_act = _live_active_seqs(wm_path_pub)
+                            live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
                             live_act.pop(str(run_seq), None)
                             wbconf.atomic_write_json(
                                 wm_path_pub,
                                 {"next_seq": wm_pair[0], "failed_seq": wm_pair[1], "active_seqs": live_act},
                             )
+                            lh = active_lock
+                            active_lock = None
+                            _release_active_seq_lock(wm_path_pub, run_seq, lh)
                             report["run_seq"] = run_seq
                             report["timestamp"] = time.time()
                             wbconf.atomic_write_json(path, report)
                             report["receipt"] = str(path)
+        if integrity_lost:
+            maybe_invalidate()
+            report["no_receipt"] = integrity_lost
+            report["error"] = f"gated test run lost integrity: {integrity_lost}"
+            return 1, report
+        if superseded:
+            report["no_receipt"] = superseded
+            report["error"] = f"gated test run aborted: {superseded}"
+            return 1, report
+        if reason:
+            report["no_receipt"] = reason
+        return 0, report
     except BaseException:
         maybe_invalidate()
         raise
-    if integrity_lost:
-        maybe_invalidate()
-        report["no_receipt"] = integrity_lost
-        report["error"] = f"gated test run lost integrity: {integrity_lost}"
-        return 1, report
-    if superseded:
-        report["no_receipt"] = superseded
-        report["error"] = f"gated test run aborted: {superseded}"
-        return 1, report
-    if reason:
-        report["no_receipt"] = reason
-    return 0, report
+    finally:
+        if active_lock is not None:
+            _release_active_seq_lock(
+                _watermark_path(state, report["git_common_dir"], before[1]) if before[1] else None,
+                run_seq,
+                active_lock,
+            )
 
 
 def dispatch(args):
@@ -2772,7 +2932,7 @@ def main(argv=None):
         status, report = dispatch(args)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         status = 2 if isinstance(error, InvalidBase) else 1
-        report = {"error": str(error)}
+        report = {"error": str(error), "receipt": None}
     if args.json:
         print(json.dumps(dict(report, ok=status == 0), sort_keys=True))
     elif status:

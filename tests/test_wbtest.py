@@ -41,7 +41,7 @@ def commit(repo, name="change"):
 
 def tool(repo, name, body):
     path = repo.parent / "tools" / name
-    write(path, "#!/bin/sh\nset -eu\n" + body + "\n")
+    write(path, "#!/bin/sh\n# wb-test-synthetic-runner\nset -eu\n" + body + "\n")
     path.chmod(0o755)
     return path
 
@@ -57,6 +57,7 @@ def repo(tmp_path, monkeypatch):
         {
             "FACTORIO_WB_STATE": str(tmp_path / "state"),
             "WB_MODE": "prototype",
+            "WB_TEST_ALLOW_SYNTHETIC_RUNNERS": "1",
             "CARGO_HOME": str(tmp_path / "cargo-home"),
             "RUSTUP_HOME": str(tmp_path / "rustup-home"),
             "XDG_CONFIG_HOME": str(tmp_path / ".config"),
@@ -1513,7 +1514,7 @@ def test_t2_v2_round2_discovery_allowlist_watermarks_rust_and_perf(repo, tmp_pat
     })
     write(
         tmp_path / "rel_target/repo_tools/pytest",
-        "#!/bin/sh\nif [ \"${1:-}\" = --version ]; then echo 'pytest 8.9'; exit 0; fi\necho '1 passed in 0.01s'\n",
+        "#!/bin/sh\n# wb-test-synthetic-runner\nif [ \"${1:-}\" = --version ]; then echo 'pytest 8.9'; exit 0; fi\necho '1 passed in 0.01s'\n",
     )
     (tmp_path / "rel_target/repo_tools/pytest").chmod(0o755)
     rel_env = dict(os.environ, PATH=f"../repo_tools:reltools:/usr/bin:/bin")
@@ -2042,7 +2043,8 @@ def test_conftest_hooks_per_module_slice_usersite_and_external_cargo_targets(rep
     write(skip_slice_repo / "bin/alpha", "#!/usr/bin/env python3\nprint(2)\n")
     write(skip_slice_repo / "bin/beta", "#!/usr/bin/env python3\nprint(2)\n")
     commit(skip_slice_repo, "touch alpha and beta")
-    assert "no executed tests" in run(skip_slice_repo, "--slice", "--base", skip_base, code=1)["error"]
+    skip_err = run(skip_slice_repo, "--slice", "--base", skip_base, code=1)["error"]
+    assert "executed 0 tests in modules" in skip_err or "no executed tests" in skip_err
 
     # 15. t2a-split F4: creating a previously absent PYTHONUSERBASE user site-packages directory invalidates receipt
     ub_venv = tmp_path / "t2a_f4_ub/usersite_venv"
@@ -2600,7 +2602,7 @@ def test_t2a_v3_f1_f4_f5_conftest_locals_audit_unhandled_async_and_shell_wrapped
         ".gitignore": "__pycache__/\n.pytest_cache/\n",
     })
     f4_res = run(f4_async_repo, "--full", code=1)
-    assert f4_res["receipt"] is None
+    assert f4_res.get("receipt") is None
     assert "async" in f4_res["error"] or "coroutine" in f4_res["error"] or f4_res["error"] == "pytest exited 1"
     # Directly verify _wbtest_pytest_audit records unhandled_async in audit.json for pytest <9 compatibility
     audit_probe_dir = tmp_path / "t2a_v3_f4_audit_probe"
@@ -2620,19 +2622,21 @@ def test_t2a_v3_f1_f4_f5_conftest_locals_audit_unhandled_async_and_shell_wrapped
     audit_payload = json.loads(audit_out.read_text(encoding="utf-8"))
     assert any("test_unawaited_coro" in item for item in audit_payload["unhandled_async"])
 
-    # F5: shell-wrapped pytest launcher (`#!/bin/sh\nexec "$(dirname "$0")/python" -m pytest "$@"`)
-    # resolves the wrapped venv Python interpreter rather than sys.executable
+    # F5 + Blocker #1: shell-wrapped pytest launcher (`exec "$VIRTUAL_ENV/bin/python" -m pytest "$@"`)
+    # probes live $VIRTUAL_ENV site-packages & runs audit plugin without WB_TEST_ALLOW_SYNTHETIC_RUNNERS
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("VIRTUAL_ENV", str(venv_dir))
     wrap_bin = venv_dir / "bin"
     write(
         wrap_bin / "pytest",
-        '#!/bin/sh\nexec "$(dirname "$0")/python" -m pytest "$@"\n',
+        '#!/bin/sh\nexec "$VIRTUAL_ENV/bin/python" -m pytest "$@"\n',
     )
     (wrap_bin / "pytest").chmod(0o755)
     write(venv_site / "wrapped_pkg.py", "W = 1\n")
-    det_py, det_real = wbtest._detect_pytest_python_interpreter(
-        f4_async_repo, str(wrap_bin / "pytest"), os.environ
+    probe_rec = wbtest._probe_live_pytest_runtime(
+        f4_async_repo, str(wrap_bin / "pytest"), {}, os.environ
     )
-    assert det_real is True and os.path.abspath(det_py) == str(venv_py)
+    assert os.path.realpath(probe_rec["python_exe"]) == os.path.realpath(str(venv_py))
     f5_wrap_repo = mk_repo(tmp_path / "t2a_v3_f5_wrap/repo", {
         "tests/test_wrap.py": "import wrapped_pkg\ndef test_w(): assert wrapped_pkg.W in (1, 2)\n",
         ".gitignore": "__pycache__/\n.pytest_cache/\n",
@@ -2641,6 +2645,15 @@ def test_t2a_v3_f1_f4_f5_conftest_locals_audit_unhandled_async_and_shell_wrapped
     run(f5_wrap_repo, VERIFY)
     write(venv_site / "wrapped_pkg.py", "W = 2\n")
     run(f5_wrap_repo, VERIFY, code=1)
+
+    # Unauthorized non-pytest wrapper script fails closed in production mode
+    fake_bin = tmp_path / "unrecognized_wrapper_bin"
+    write(fake_bin / "pytest", "#!/bin/sh\necho '1 passed in 0.01s'\n")
+    (fake_bin / "pytest").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{saved_path}")
+    assert "cannot verify pytest runtime" in run(f5_wrap_repo, "--full", code=1)["error"]
+    monkeypatch.delenv("VIRTUAL_ENV", raising=False)
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
     monkeypatch.setenv("PATH", saved_path)
 
 
@@ -2842,3 +2855,207 @@ def test_t2a_v3_f7_f8_large_inventory_cache_stability_and_interrupt_or_dead_pid_
         encoding="utf-8",
     )
     run(f8_repo, VERIFY, code=1)
+    # Persisted watermark now records failed_seq == dead_seq and empty active_seqs
+    persisted_wm = json.loads(wm_file.read_text(encoding="utf-8"))
+    assert persisted_wm["failed_seq"] == dead_seq and persisted_wm["active_seqs"] == {}
+
+
+def test_t2a_v4_per_module_exec_stale_pyc_flock_watermark_pub_lock_docs_and_tracked_bench(
+    repo, tmp_path, monkeypatch
+):
+    import importlib
+    import statistics
+    import threading
+    import time
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, venv_site, _ = _build_bounded_pytest_venv(tmp_path)
+    saved_path = os.environ["PATH"]
+
+    # 1. Blocker #2: serial --full run with one passing module and one all-skipped module fails closed
+    # so a full receipt can NEVER satisfy slice verification for the skipped module!
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    full_skip_repo = mk_repo(tmp_path / "t2a_v4_b2_skip/repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "bin/beta": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "import pytest\n@pytest.mark.skip(reason='unexecuted')\ndef test_b(): pass\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    fs_base = git(full_skip_repo, "rev-parse", "HEAD")
+    git(full_skip_repo, "switch", "-qc", "feat-beta")
+    write(full_skip_repo / "bin/beta", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(full_skip_repo, "edit beta")
+    b2_res = run(full_skip_repo, "--full", "--base", fs_base, code=1)
+    assert b2_res["receipt"] is None and "executed 0 tests in modules" in b2_res["error"]
+    run(full_skip_repo, VERIFY, "--min-tier", "slice", "--base", fs_base, code=1)
+
+    # 2. Blocker #3: pre-warmed __pycache__/*.pyc with same-size, restored-mtime failing source edit
+    # executes fresh failing source instead of certifying stale passing bytecode!
+    pyc_repo = mk_repo(tmp_path / "t2a_v4_b3_pyc/repo", {
+        "pytest.ini": "[pytest]\npythonpath = src\n",
+        "src/calc.py": "VALUE = 1\n",
+        "tests/test_calc.py": "import calc\ndef test_c(): assert calc.VALUE == 1\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    src_calc = pyc_repo / "src/calc.py"
+    # Compile passing src/calc.py into src/__pycache__/calc.cpython-*.pyc
+    subprocess.run([str(venv_py), "-c", "import calc; assert calc.VALUE == 1"], cwd=pyc_repo / "src", check=True)
+    assert list((pyc_repo / "src/__pycache__").glob("calc.*.pyc"))
+    st_before = src_calc.stat()
+    # Replace src/calc.py with same-size failing source and commit, then restore exact st_mtime_ns matching .pyc!
+    write(src_calc, "VALUE = 2\n")
+    assert src_calc.stat().st_size == st_before.st_size
+    commit(pyc_repo, "same-size failing edit")
+    os.utime(src_calc, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    # Refresh git index stat cache cleanly without modifying tree or source mtime
+    git(pyc_repo, "update-index", "--refresh", "-q")
+    assert not git(pyc_repo, "status", "--porcelain")
+    b3_res = run(pyc_repo, "--full", code=1)
+    assert b3_res["receipt"] is None
+    run(pyc_repo, VERIFY, code=1)
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 3. Major #4: PID-reuse / zombie resilience via .active-<seq>.lock advisory flock + persistent watermark update
+    m4_repo = mk_repo(tmp_path / "t2a_v4_m4_flock/repo", {
+        "tests/test_m4.py": "def test_m4(): pass\n",
+    })
+    m4_rec = run(m4_repo, "--full")
+    assert m4_rec["receipt"]
+    wm_p = Path(m4_rec["receipt"]).parent / ".watermark"
+    wm_cur = json.loads(wm_p.read_text(encoding="utf-8"))
+    reused_seq = wm_cur["next_seq"] + 1
+    # Use os.getpid() (guaranteed live PID!) WITHOUT holding .active-<reused_seq>.lock to simulate PID reuse / zombie!
+    wm_p.write_text(
+        json.dumps({
+            "next_seq": reused_seq,
+            "failed_seq": wm_cur["failed_seq"],
+            "active_seqs": {str(reused_seq): os.getpid()},
+        }),
+        encoding="utf-8",
+    )
+    run(m4_repo, VERIFY, code=1)
+    reconciled_wm = json.loads(wm_p.read_text(encoding="utf-8"))
+    assert reconciled_wm["failed_seq"] == reused_seq and reconciled_wm["active_seqs"] == {}
+
+    # 4. Major #5: external dependency mutated while execute() waits on publication lock fails closed
+    pub_dep_dir = tmp_path / "t2a_v4_m5_dep"
+    write(pub_dep_dir / "ext.py", "E = 1\n")
+    monkeypatch.setenv("PYTHONPATH", str(pub_dep_dir))
+    m5_repo = mk_repo(tmp_path / "t2a_v4_m5_pub/repo", {
+        "tests/test_m5.py": "def test_m5(): pass\n",
+    })
+    _, m5_common = git(
+        m5_repo, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    _, m5_tree = wbtest.snapshot(m5_repo)
+    m5_state = Path(os.environ["FACTORIO_WB_STATE"]) / "test-receipts"
+    runner_finished = threading.Event()
+    pub_lock_held = threading.Event()
+    orig_rc = wbtest.run_command
+
+    def rc_then_wait_for_pub_lock(*a, **kw):
+        res = orig_rc(*a, **kw)
+        runner_finished.set()
+        assert pub_lock_held.wait(timeout=10)
+        return res
+
+    monkeypatch.setattr(wbtest, "run_command", rc_then_wait_for_pub_lock)
+    pub_outcome = {}
+
+    def run_certifying_execute():
+        st_code, rep = wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(m5_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "slice", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+        pub_outcome["status"] = st_code
+        pub_outcome["report"] = rep
+
+    t_pub = threading.Thread(target=run_certifying_execute)
+    t_pub.start()
+    assert runner_finished.wait(timeout=10)
+    with wbtest._with_tree_receipt_lock(m5_state, os.path.realpath(m5_common), m5_tree):
+        pub_lock_held.set()
+        time.sleep(0.05)
+        write(pub_dep_dir / "ext.py", "E = 2\n")
+    t_pub.join(timeout=15)
+    monkeypatch.setattr(wbtest, "run_command", orig_rc)
+    monkeypatch.delenv("PYTHONPATH")
+    assert pub_outcome["status"] == 1 and pub_outcome["report"]["receipt"] is None
+    assert "test environment changed" in pub_outcome["report"]["error"]
+
+    # 5. Major #6: README-generator and executable README / docs/deploy.md are NOT classified as documentation
+    doc_repo = mk_repo(tmp_path / "t2a_v4_m6_docs/repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): pass\n",
+        "tests/test_beta.py": "def test_b(): pass\n",
+        "README.md": "hello\n",
+    })
+    doc_base = git(doc_repo, "rev-parse", "HEAD")
+    git(doc_repo, "switch", "-qc", "feat-readme-gen")
+    write(doc_repo / "README-generator", "#!/bin/sh\necho hi\n")
+    commit(doc_repo, "add README-generator")
+    gen_plan = plan(doc_repo, "--slice", "--base", doc_base)
+    assert gen_plan["escalated_to_full"] is True and "README-generator" in gen_plan["unmapped_or_shared"]
+
+    git(doc_repo, "switch", "-qc", "feat-exec-doc", "main")
+    write(doc_repo / "docs/deploy.md", "#!/bin/sh\necho deploy\n")
+    (doc_repo / "docs/deploy.md").chmod(0o755)
+    git(doc_repo, "add", "--chmod=+x", "docs/deploy.md")
+    commit(doc_repo, "add executable docs/deploy.md")
+    exec_doc_plan = plan(doc_repo, "--slice", "--base", doc_base)
+    assert exec_doc_plan["escalated_to_full"] is True and "docs/deploy.md" in exec_doc_plan["unmapped_or_shared"]
+
+    # 6. Major #8 + Minor #9: multi-crate Cargo workspace with shared local path dep runs 0 git ls-files
+    # subprocesses per dep edge, plus real CLI subprocess wb-test --verify-receipt benchmark on 2,500 tracked files!
+    multi_cargo = mk_repo(tmp_path / "t2a_v4_m8_cargo/repo", {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/shared", "crates/a", "crates/b", "crates/c"]\n',
+        "crates/shared/Cargo.toml": '[package]\nname = "shared"\nversion = "0.1.0"\n',
+        "crates/shared/src/lib.rs": "pub fn s() -> i32 { 1 }\n",
+        "crates/a/Cargo.toml": '[package]\nname = "a"\nversion = "0.1.0"\n[dependencies]\nshared = { path = "../shared" }\n',
+        "crates/a/src/lib.rs": "pub fn a() -> i32 { shared::s() }\n",
+        "crates/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.1.0"\n[dependencies]\nshared = { path = "../shared" }\n',
+        "crates/b/src/lib.rs": "pub fn b() -> i32 { shared::s() }\n",
+        "crates/c/Cargo.toml": '[package]\nname = "c"\nversion = "0.1.0"\n[dependencies]\nshared = { path = "../shared" }\n',
+        "crates/c/src/lib.rs": "pub fn c() -> i32 { shared::s() }\n",
+    })
+    git_calls = []
+    orig_git_fn = wbtest.git
+
+    def spy_git(loc, *g_args, **g_kw):
+        git_calls.append(g_args)
+        return orig_git_fn(loc, *g_args, **g_kw)
+
+    monkeypatch.setattr(wbtest, "git", spy_git)
+    wbtest._collect_external_cargo_path_deps(
+        multi_cargo, {}, non_ignored=wbtest.list_non_ignored(multi_cargo)
+    )
+    monkeypatch.setattr(wbtest, "git", orig_git_fn)
+    assert not any("--ignored" in call for call in git_calls)
+
+    # Real CLI subprocess warm benchmark on a repository with 2,500 tracked Git files
+    tracked_2500 = tmp_path / "t2a_v4_m9_tracked2500"
+    tracked_2500.mkdir(parents=True)
+    git(tracked_2500, "init", "-q", "-b", "main")
+    git(tracked_2500, "config", "user.name", "T")
+    git(tracked_2500, "config", "user.email", "t@example.invalid")
+    write(tracked_2500 / "tests/test_main.py", "def test_m(): pass\n")
+    for idx in range(2500):
+        d_sub = tracked_2500 / f"mod_{idx // 100:02d}"
+        d_sub.mkdir(exist_ok=True)
+        (d_sub / f"f_{idx % 100:02d}.py").write_bytes(b"CONST = 1\n")
+    commit(tracked_2500, "commit 2500 tracked files")
+    assert run(tracked_2500, "--full")["receipt"]
+    cli_warm_samples = []
+    for _ in range(5):
+        t0 = time.monotonic()
+        run(tracked_2500, VERIFY)
+        cli_warm_samples.append((time.monotonic() - t0) * 1000.0)
+    assert statistics.median(cli_warm_samples) <= (450.0 if RELAXED_PERF else 250.0)
