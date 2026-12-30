@@ -513,37 +513,82 @@ def _prune_hooks(paths, cfg, harnesses, prune_unselected, dry):
             _save_json(path, doc, dry=False)
 
 
+def _skill_digests(source: Path) -> dict[str, str]:
+    return {
+        path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(source.rglob("*"))
+        if not path.is_symlink() and path.is_file()
+    }
+
+
+def _prune_copied_skill(skill: Path, recorded: dict, template: dict, dry: bool) -> None:
+    # Walk the installed tree, never paths supplied by the manifest. Do not follow
+    # symlinked directories or remove unrelated empty user directories.
+    files = []
+    directories = set()
+    for parent, _, names in os.walk(skill, followlinks=False):
+        for name in names:
+            target = Path(parent) / name
+            relative = target.relative_to(skill).as_posix()
+            if relative not in recorded and relative not in template:
+                continue
+            if target.is_symlink() or not target.is_file():
+                continue
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+            if digest not in (recorded.get(relative), template.get(relative)):
+                continue
+            files.append(target)
+            directories.update(skill / part for part in Path(relative).parents)
+    if not files:
+        return
+    if dry:
+        for path in files:
+            print(f"  [dry] prune managed skill file {path}")
+        return
+    _assert_shared_config_unchanged(skill)
+    for path in files:
+        _record_mutation_intent(path, {"kind": "absent"})
+        path.unlink()
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        if not any(directory.iterdir()):
+            _record_mutation_intent(directory, {"kind": "absent"})
+            directory.rmdir()
+    _record_post_state(skill)
+
+
 def _prune_skills(root: Path, cfg: dict, previous: dict, dry: bool) -> None:
     if root.is_symlink() or not root.is_dir():
         return
-    for source_root in (REPO / "skills", lab_dir(cfg) / "skills"):
-        if not source_root.is_dir():
-            continue
-        for source in source_root.iterdir():
-            template = source / "SKILL.md"
-            if not template.is_file():
+    sources = (REPO / "skills", lab_dir(cfg) / "skills")
+    if any(root.resolve() == source.resolve() for source in sources):
+        return
+    ownership = previous.get("skill_files")
+    if not isinstance(ownership, dict):
+        ownership = {}
+    for skill in root.iterdir():
+        templates = [
+            source / skill.name
+            for source in sources
+            if (source / skill.name / "SKILL.md").is_file()
+        ]
+        if skill.is_symlink():
+            if not any(os.path.realpath(skill) == os.path.realpath(src) for src in templates):
                 continue
-            skill = root / source.name
-            if skill.is_symlink():
-                if os.path.realpath(skill) != os.path.realpath(source):
-                    continue
-                target = skill
-            else:
-                target = skill / "SKILL.md"
-                if target.is_symlink() or not target.is_file():
-                    continue
-                if _verify_skill_dir_managed_for_install(source, skill, previous) is not None:
-                    continue
             if dry:
-                print(f"  [dry] prune managed skill {target}")
+                print(f"  [dry] prune managed skill link {skill}")
                 continue
             _assert_shared_config_unchanged(skill)
-            _record_mutation_intent(target, {"kind": "absent"})
-            target.unlink()
-            if target != skill and not any(skill.iterdir()):
-                _record_mutation_intent(skill, {"kind": "absent"})
-                skill.rmdir()
+            _record_mutation_intent(skill, {"kind": "absent"})
+            skill.unlink()
             _record_post_state(skill)
+        elif skill.is_dir():
+            recorded = ownership.get(str(skill))
+            if not isinstance(recorded, dict):
+                recorded = {}
+            if templates or recorded:
+                # Bundled templates take precedence over lab skills of the same name.
+                template = _skill_digests(templates[0]) if templates else {}
+                _prune_copied_skill(skill, recorded, template, dry)
 
 
 def _prune_unselected(paths, cfg, harnesses, dry):
@@ -568,9 +613,18 @@ def _prune_unselected(paths, cfg, harnesses, dry):
         "gemini": gemini / "skills",
         "antigravity": agy / "config/skills",
     }
+    protected = {paths["agents_skills"].resolve()}
+    protected.update(root.resolve() for name, root in roots.items() if name in harnesses)
     for harness, root in roots.items():
-        if harness not in harnesses and not root.parent.is_symlink():
-            _prune_skills(root, cfg, previous, dry)
+        if harness in harnesses or root.parent.is_symlink():
+            continue
+        resolved = root.resolve()
+        if any(
+            resolved.is_relative_to(active) or active.is_relative_to(resolved)
+            for active in protected
+        ):
+            continue
+        _prune_skills(root, cfg, previous, dry)
 
 
 CLAUDE_ALLOW = [
@@ -1038,11 +1092,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
     installed_skill_links: Dict[str, str] = {}
     for name in skill_names:
         src = REPO / "skills" / name
-        rel_hashes = {
-            sf.relative_to(src).as_posix(): hashlib.sha256(sf.read_bytes()).hexdigest()
-            for sf in sorted(src.rglob("*"))
-            if sf.is_file() and not sf.is_symlink()
-        }
+        rel_hashes = _skill_digests(src)
         for root in skill_roots:
             dst = root / name
             _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
@@ -1421,6 +1471,34 @@ def cmd_install(args, journal: dict | None = None) -> int:
     return 0
 
 
+def _uninstall_systemd(root: Path, recorded: list[str]) -> None:
+    units = [root / name for name in SYSTEMD_UNITS]
+    managed = [path for path in units if str(path) in recorded and _managed_unit(path)]
+    if not managed:
+        return
+    if not shutil.which("systemctl"):
+        raise RuntimeError("systemctl is required to remove managed user units")
+
+    # Both services are static oneshots. Only timers were enabled by the
+    # installer. Stopping a service could interrupt a backup in progress.
+    timers = [path.name for path in managed if path.suffix == ".timer"]
+    if timers:
+        subprocess.run(["systemctl", "--user", "disable", "--now", *timers], check=True)
+
+    removed = {}
+    try:
+        for path in managed:
+            if _managed_unit(path):
+                removed[path] = _snapshot_single_path(path)
+                path.unlink()
+        if removed:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        for path, snapshot in removed.items():
+            _restore_single_path(path, snapshot, post_snap={"kind": "absent"})
+        raise
+
+
 def cmd_uninstall(_args) -> int:
     p = install_paths()
     manifest = _load_json(p["manifest"])
@@ -1431,6 +1509,15 @@ def cmd_uninstall(_args) -> int:
         wbverify.uninstall_global_git_hooks(home(), p["share"], manifest.get("git_hooks"))
     except RuntimeError as exc:
         print(f"ERROR: uninstall aborted before removing hook binaries: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        _uninstall_systemd(p["systemd_user"], manifest.get("systemd") or [])
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(
+            f"ERROR: systemd cleanup failed, retaining install state for retry: {exc}",
+            file=sys.stderr,
+        )
         return 1
 
     file_digests_map = manifest.get("file_digests") if isinstance(manifest.get("file_digests"), dict) else None
@@ -1555,18 +1642,6 @@ def cmd_uninstall(_args) -> int:
         _save_json(gd / "settings.json", gs, dry=False)
 
     wbclean.remove_cargo_config_block(home())
-
-    recorded = manifest.get("systemd") or []
-    units = [p["systemd_user"] / name for name in SYSTEMD_UNITS]
-    managed = [path for path in units if str(path) in recorded and _managed_unit(path)]
-    if managed and shutil.which("systemctl"):
-        subprocess.run(
-            ["systemctl", "--user", "disable", "--now", *(path.name for path in managed)],
-            check=False,
-        )
-    for path in managed:
-        if _managed_unit(path):
-            path.unlink()
 
     if p["manifest"].exists():
         p["manifest"].unlink()

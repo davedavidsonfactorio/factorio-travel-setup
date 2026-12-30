@@ -56,9 +56,10 @@ def has_writes(path: Path) -> bool:
         return False
     with path.open("rb") as stream:
         start = max(0, stream.seek(0, os.SEEK_END) - TAIL_BYTES)
-        stream.seek(start)
+        stream.seek(max(0, start - 1))
+        partial = start > 0 and stream.read(1) != b"\n"
         tail = stream.read(TAIL_BYTES)
-    if start:
+    if partial:
         tail = tail.partition(b"\n")[2]
     if not any(key in tail for key in WRITE_HINTS):
         return False

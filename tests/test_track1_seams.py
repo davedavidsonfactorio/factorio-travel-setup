@@ -9,8 +9,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-
-from test_setup import REPO, _REAL_HOME, _ec, _env, _stub
+from test_setup import _REAL_HOME, REPO, _ec, _env, _stub
 
 
 @pytest.mark.parametrize("make_env", [_env, _ec])
@@ -45,6 +44,7 @@ def test_host_isolation(tmp_path, monkeypatch, make_env):
 def run(env, *args, payload=None):
     result = subprocess.run(
         args,
+        check=False,
         env=env,
         input=json.dumps(payload) if payload else None,
         capture_output=True,
@@ -80,15 +80,42 @@ def test_reconcile_and_recheck_units(tmp_path):
     run(env, INSTALL, "uninstall")
     assert set(units.iterdir()) == {edited, timer}
     assert "KEEP=1" in edited.read_text() and "# user change" in timer.read_text()
-    disabled = [
-        line.split()[3:]
-        for line in log.read_text().splitlines()
-        if line.startswith("--user disable --now ")
+    assert log.read_text().splitlines() == [
+        "--user disable --now vault-backup.timer",
+        "--user daemon-reload",
     ]
-    assert {unit for batch in disabled for unit in batch} == {
-        "vault-backup.timer",
-        "wb-clean.service",
-    }
+
+
+@pytest.mark.parametrize("failure", ["disable", "daemon-reload"])
+def test_failed_timer_cleanup_keeps_ownership_for_retry(tmp_path, failure):
+    env = _env(tmp_path)
+    run(env, INSTALL, "--systemd")
+    manifest = tmp_path / SHARE / "install-state.json"
+    original = manifest.read_bytes()
+    units = [Path(name) for name in json.loads(original)["systemd"]]
+    assert len(units) == 4
+    override = tmp_path / ".local/bin/systemctl"
+    _stub(
+        override,
+        f"""#!/bin/sh
+if [ "$2" = "{failure}" ]; then
+    exit 1
+fi
+exit 0
+""",
+    )
+    failed = subprocess.run(
+        [INSTALL, "uninstall"], check=False, env=env, capture_output=True, text=True
+    )
+    assert failed.returncode != 0 and failure in failed.stderr
+    assert manifest.read_bytes() == original
+    assert (tmp_path / ".local/bin/wb-clean").is_file()
+    for path in units:
+        assert path.read_bytes() == (REPO / "systemd" / path.name).read_bytes()
+    override.unlink()
+    run(env, INSTALL, "uninstall")
+    assert not manifest.exists()
+    assert not any(path.exists() for path in units)
 
 
 def test_unit_symlinks_are_never_adopted(tmp_path):
@@ -135,6 +162,7 @@ def test_prune_only_unselected_managed_content(tmp_path):
     assert all(path.read_bytes() == data for path, data in originals.items())
     failed = subprocess.run(
         args,
+        check=False,
         env=dict(env, WB_SIMULATE_INSTALL_FAIL="mid"),
         capture_output=True,
         text=True,
@@ -153,6 +181,52 @@ def test_prune_only_unselected_managed_content(tmp_path):
     assert (lab / "SKILL.md").read_text() == "lab"
     assert "factorio-workbench: begin" in (tmp_path / ".gemini/GEMINI.md").read_text()
     assert "hooks" not in json.loads((tmp_path / ".gemini/settings.json").read_text())
+
+
+def test_prune_copied_skill_files_individually(tmp_path):
+    env = _env(tmp_path)
+    checkout = tmp_path / "source"
+    shutil.copytree(
+        REPO, checkout, ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache")
+    )
+    install = checkout / "install.sh"
+    source = checkout / "skills/voice-refresh"
+    (source / "scripts/tools").mkdir(parents=True)
+    (source / "scripts/tools/tool.py").write_text("original")
+    (source / "references").mkdir()
+    (source / "references/edited.md").write_text("original")
+    (source / "references/default.md").write_text("original")
+    run(env, install, "--harnesses", "claude,codex")
+    skill = tmp_path / ".claude/skills/voice-refresh"
+    (source / "scripts/tools/tool.py").write_text("new version")
+    (skill / "references/edited.md").write_text("my edits")
+    (skill / "notes.md").write_text("personal")
+    (skill / "notes-link").symlink_to(tmp_path / "user-file")
+    # A template file copied outside the last manifest is also managed.
+    (source / "extra.md").write_text("default")
+    shutil.copyfile(source / "extra.md", skill / "extra.md")
+    run(env, install, "--harnesses", "codex", "--prune-unselected-harnesses")
+    assert not (skill / "scripts").exists()
+    assert not (skill / "SKILL.md").exists()
+    assert not (skill / "extra.md").exists()
+    assert not (skill / "references/default.md").exists()
+    assert (skill / "references/edited.md").read_text() == "my edits"
+    assert (skill / "notes.md").read_text() == "personal"
+    assert (skill / "notes-link").is_symlink()
+
+
+def test_prune_protects_shared_active_skill_roots(tmp_path):
+    env = _env(tmp_path, {"CODEX_HOME": str(tmp_path / ".claude")})
+    run(env, INSTALL, "--harnesses", "claude", "--prune-unselected-harnesses")
+    skill = tmp_path / ".claude/skills/voice-refresh/SKILL.md"
+    assert skill.read_bytes() == (REPO / "skills/voice-refresh/SKILL.md").read_bytes()
+
+
+def test_clean_capabilities_does_not_acquire_lock(tmp_path):
+    env = _env(tmp_path, {"WB_CLEAN_LOCK_FD": "invalid"})
+    output = run(env, REPO / "bin/wb-clean", "--capabilities")
+    assert output == "lock-fd=1 skip-user-caches=1 disjoint-user-caches=1\n"
+    assert not (tmp_path / SHARE / "state/wb-clean").exists()
 
 
 def test_clean_opt_ins_are_independent(tmp_path):
@@ -202,7 +276,7 @@ def test_upgrade_memory_prompt_only(tmp_path):
         "PreToolUse": [{"matcher": "run_command", "hooks": [handler]}]
     }
     agy.write_text(json.dumps(doc))
-    check = subprocess.run([INSTALL, "check"], env=env, capture_output=True, text=True)
+    check = subprocess.run([INSTALL, "check"], check=False, env=env, capture_output=True, text=True)
     assert check.returncode == 1
     for harness in ("codex", "claude", "antigravity", "gemini"):
         assert f"[FAIL] {harness}-memory" in check.stdout
@@ -238,8 +312,17 @@ def test_stop_only_nudges_writes_in_tail(tmp_path):
     notice = json.loads(run(env, stop, payload=event))
     assert "vault-log" in notice["systemMessage"] and "decision" not in notice
     for extra in ({"hook_event_name": "AfterAgent"}, {"hookEventName": "Stop"}):
-        event.update(extra, session_id=next(iter(extra)))
-        assert "block" not in run(env, stop, payload=event)
+        harness_event = dict(event, **extra, session_id=next(iter(extra)))
+        assert "block" not in run(env, stop, payload=harness_event)
+
+
+def test_stop_keeps_record_on_exact_tail_boundary(tmp_path):
+    transcript = tmp_path / "rollout.jsonl"
+    record = b'{"type":"custom_tool_call","name":"apply_patch"}\n'
+    transcript.write_bytes(b"{}\n" + record.ljust(512 * 1024, b" "))
+    event = {"session_id": "boundary", "transcript_path": str(transcript)}
+    output = run(_env(tmp_path), REPO / "hooks/daily-log-stop.sh", payload=event)
+    assert "vault-log" in json.loads(output)["systemMessage"]
 
 
 def test_gate_requires_review_for_possible_pr_only(tmp_path):
@@ -251,7 +334,14 @@ def test_gate_requires_review_for_possible_pr_only(tmp_path):
         return run(env, gate, payload=payload)
 
     assert check('gh issue create --title "bug"') == ""
+    assert check('gh -R "$REPO" issue create --title bug') == ""
+    assert check('gh --repo="$REPO" issue create --title bug') == ""
     for cmd in (
+        'gh -R "$REPO" pr create',
+        'gh -R "$REPO" "$TOPIC" create',
+        'gh -R "$REPO" pr "$ACTION"',
+        "gh -R $REPO issue create",
+        'gh -R "$@" issue create',
         "gh pr create",
         "gh $topic create",
         "gh pr $act",

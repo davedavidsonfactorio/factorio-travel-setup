@@ -180,15 +180,18 @@ def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
                 continue
             if skip_global_val:
                 skip_global_val = False
-                if has_var:
+                # Only a single quoted value is safe from shell word splitting.
+                if uv:
                     return True
                 continue
             if not sub_topic:
-                if has_var:
-                    return True
                 if wtxt in GH_GLOBAL_VALUE_FLAGS:
                     skip_global_val = True
                     continue
+                if not uv and wtxt.startswith(("--repo=", "--hostname=", "-R")):
+                    continue
+                if has_var:
+                    return True
                 if wtxt.startswith("-"):
                     continue
                 sub_topic = wtxt

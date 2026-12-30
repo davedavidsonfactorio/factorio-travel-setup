@@ -36,6 +36,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Safe disk hygiene for Rust target/ bloat, merged Orca worktrees, and dev caches.",
     )
     ap.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting anything")
+    ap.add_argument(
+        "--capabilities", action="store_true", help="Print supported cleanup features and exit"
+    )
     ap.add_argument("--auto", action="store_true", help="Automated timer mode (24h worktree grace period + disk-pressure tightening)")
     ap.add_argument("--prune-user-caches", action="store_true", help="Also run uv cache prune")
     ap.add_argument("--prune-cli-backups", action="store_true", help="Also prune stale agy CLI backups")
@@ -136,6 +139,9 @@ def _acquire_clean_lock(auto: bool, lock_fd: Optional[int]) -> Tuple[bool, Optio
 
 def main(argv: List[str]) -> int:
     args = build_parser().parse_args(argv)
+    if args.capabilities:
+        print("lock-fd=1 skip-user-caches=1 disjoint-user-caches=1")
+        return 0
     eff_lock_fd = args.lock_fd
     if eff_lock_fd is None and os.environ.get("WB_CLEAN_LOCK_FD"):
         try:
