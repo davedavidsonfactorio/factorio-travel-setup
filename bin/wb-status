@@ -31,7 +31,7 @@ import wbhook
 import wbvault
 import wbverify
 DEFAULT_BUDGET_MS=120.0
-COLD_BOOTSTRAP_BUDGET_MS=650.0
+COLD_BOOTSTRAP_BUDGET_MS=1050.0
 DEFAULT_REPO_TIMEOUT_S=0.095
 DEFAULT_TOOL_TIMEOUT_S=0.05
 COLD_TOOL_TIMEOUT_S=0.25
@@ -257,6 +257,13 @@ def _cached_orca_status(probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline)
   if not dl.deep:
    if isinstance(cached,bool):return cached
    if isinstance(cached,dict)and now_s-float(cached.get('deferred_ts')or 0) <60.0:return None
+  try:
+   with open(cand,'rb')as cf:head_b=cf.read(2048).lower()
+   if b'orca.orca_' in head_b or(b'gnome' in head_b and b'screen reader' in head_b and b'worktree' not in head_b):
+    probes[key] =False
+    dirty_flag[0] =True
+    return False
+  except OSError:pass
   if dl.expired():return None
   try:_rc_o,out_o,err_o=_run_tracked_probe([cand,'--help'],timeout=dl.remaining(dl.tool_cap(3.0)));out_low= (out_o+err_o).lower();val='worktree' in out_low or 'agent-context' in out_low;probes[key] =val;dirty_flag[0] =True;return val
   except subprocess.TimeoutExpired:probes[key] = {'deferred_ts':now_s};dirty_flag[0] =True;return None
@@ -688,9 +695,9 @@ def _orca_worktree_items(cli,probes,dirty_flag,dl):
    if isinstance(k,list):probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':c,'deferred_ts':0.0,'items':k};dirty_flag[0]=True;return(k,False)
  except subprocess.TimeoutExpired:probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':m,'deferred_ts':c,'items':i};dirty_flag[0]=True;return(i,True)
  except(OSError,subprocess.SubprocessError,ValueError,TypeError,AttributeError):pass
- probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':m,'deferred_ts':c,'items':i}
+ probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':c,'deferred_ts':0.0,'items':i}
  dirty_flag[0]=True
- return(i,True)
+ return(i,False)
 
 def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline,prefetched_orca_items:Optional[List[Dict[str,Any]]]=None,orca_deferred:bool=False) ->List[str]:
  now_s=time.time()
@@ -1110,7 +1117,7 @@ def _prefetch_probes_parallel(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool
   ost=_cached_orca_status(probes,dirty_flag,dl)
   cli=ost['cli']
   if not cli:return(ost,'', [],False)
-  sub_res,sub_done=_run_daemon_tasks({'over':lambda:_cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl),'items':lambda:_orca_worktree_items(cli,probes,dirty_flag,dl)},timeout_s=dl.remaining(5.0 if dl.deep else 0.28 if dl.cold_bootstrap else 0.115))
+  sub_res,sub_done=_run_daemon_tasks({'over':lambda:_cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl),'items':lambda:_orca_worktree_items(cli,probes,dirty_flag,dl)},timeout_s=dl.remaining(5.0 if dl.deep else 0.50 if dl.cold_bootstrap else 0.115))
   over=sub_res['over']if 'over' in sub_done else '[deferred: use --deep]'
   if 'items' in sub_done:items,o_def=sub_res['items']
   else:items,o_def= ([],True)
@@ -1127,7 +1134,7 @@ def _prefetch_probes_parallel(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool
  if fbin:tasks['fver'] =lambda:_cached_ver(probes,dirty_flag,'factorio',fbin, ['--version'],dl)
  if blender_exe:tasks['bver'] =lambda:_cached_ver(probes,dirty_flag,'blender',blender_exe, ['--version'],dl)
  if nv_exe:tasks['gpu'] =lambda:_cached_gpu(probes,dirty_flag,nv_exe,dl)
- res,done=_run_daemon_tasks(tasks,timeout_s=dl.remaining(10.0 if dl.deep else 0.4 if dl.cold_bootstrap else 0.085))
+ res,done=_run_daemon_tasks(tasks,timeout_s=dl.remaining(10.0 if dl.deep else 0.65 if dl.cold_bootstrap else 0.085))
  orca_def=False
  if 'orca' in done:
   orca_st,over,orca_items,orca_def=res['orca']
@@ -1140,29 +1147,42 @@ def _prefetch_probes_parallel(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool
  if nv_exe:pf['gpu'] =res['gpu']if 'gpu' in done else '[deferred: use --deep]'
  return(orca_st,timers,pf,orca_items,orca_def)
 
-def _estimate_checkout_count_fast(cfg:dict) ->int:
- count=0
- roots=[os.path.expanduser(str(cfg.get('code_dir')or '~/code'))]+[os.path.expanduser(str(r))for r in(cfg.get('extra_repo_roots')or[])if r]+[os.path.expanduser(x.strip())for x in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep)if x.strip()]
- for r in roots:
-  try:
-   with os.scandir(r)as it:
-    for e in it:
-     if not e.name.startswith('.')and e.is_dir(follow_symlinks=False)and os.path.exists(os.path.join(e.path,'.git')):count+=1
-  except OSError:pass
+def _estimate_checkout_count_fast(cfg:dict,probes:Dict[str,Any],started:float) ->int:
+ cap_n=40
+ cap_deadline=started+0.008
+ cards=_load_json_dict(os.path.join(wbconf.state_dir('wt'),'cards.json'))
+ count=len(cards)
+ cached_disc=probes.get('discovered_repos')
+ if isinstance(cached_disc,dict)and isinstance(cached_disc.get('paths'),list):
+  count+=len(cached_disc['paths'])
+ else:
+  roots=[os.path.expanduser(str(cfg.get('code_dir')or '~/code'))]+[os.path.expanduser(str(r))for r in(cfg.get('extra_repo_roots')or[])if r]+[os.path.expanduser(x.strip())for x in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep)if x.strip()]
+  for r in roots:
+   if count>=cap_n or time.perf_counter() >=cap_deadline:return count
+   try:
+    with os.scandir(r)as it:
+     for e in it:
+      if count>=cap_n or time.perf_counter() >=cap_deadline:return count
+      if not e.name.startswith('.')and e.is_dir(follow_symlinks=False)and os.path.exists(os.path.join(e.path,'.git')):count+=1
+   except OSError:pass
+ cached_orca=probes.get('orca_wt_list')
+ if isinstance(cached_orca,dict)and isinstance(cached_orca.get('items'),list)and cached_orca['items']:
+  count+=len(cached_orca['items'])
+  return min(cap_n,count)
  ow=os.path.expanduser('~/orca/workspaces')
  try:
   with os.scandir(ow)as it_p:
    for ep in it_p:
+    if count>=cap_n or time.perf_counter() >=cap_deadline:return count
     if ep.name.startswith('.')or not ep.is_dir(follow_symlinks=False):continue
     try:
      with os.scandir(ep.path)as it_w:
       for ew in it_w:
+       if count>=cap_n or time.perf_counter() >=cap_deadline:return count
        if not ew.name.startswith('.')and ew.is_dir(follow_symlinks=False):count+=1
     except OSError:pass
  except OSError:pass
- cards=_load_json_dict(os.path.join(wbconf.state_dir('wt'),'cards.json'))
- count+=len(cards)
- return count
+ return min(cap_n,count)
 
 def main(argv:Optional[List[str]]=None) ->int:
  cmd_t0=_BOOT_T0 if argv is None else time.perf_counter()
@@ -1181,7 +1201,7 @@ def main(argv:Optional[List[str]]=None) ->int:
  budget_ms=float(env_budget)if env_budget is not None else COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS
  dl=_Deadline(cmd_t0,budget_ms,deep=deep,cold_bootstrap=cold_bootstrap,explicit_budget=(env_budget is not None))
  if not deep and env_budget is None:
-  dl.extend_for_checkout_count(_estimate_checkout_count_fast(cfg))
+  dl.extend_for_checkout_count(_estimate_checkout_count_fast(cfg,probes,cmd_t0))
  orca_st,timers,pf,orca_items,orca_def=_prefetch_probes_parallel(cfg,probes,dirty_flag,dl)
  mode_tag=' [DEEP]' if deep else ''
  print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})")

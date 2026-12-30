@@ -12,35 +12,38 @@ esac
 case "$input" in
   *'\u'*) ;;
   *g*h*)
-    norm="$input"
-    bs='\'
-    sq="'"
-    dq='"'
-    nl='
+    # Bound pure-sh quote/continuation stripping to <= 4096 chars so large quote-heavy payloads delegate linearly to Python.
+    if [ "${#input}" -le 4096 ]; then
+      norm="$input"
+      bs='\'
+      sq="'"
+      dq='"'
+      nl='
 '
-    c1="${bs}${bs}${bs}r${bs}n"
-    c2="${bs}${bs}${bs}n"
-    c3="${bs}${nl}"
-    while :; do
+      c1="${bs}${bs}${bs}r${bs}n"
+      c2="${bs}${bs}${bs}n"
+      c3="${bs}${nl}"
+      while :; do
+        case "$norm" in
+          *"$c1"*) norm="${norm%%"$c1"*}${norm#*"$c1"}" ;;
+          *"$c2"*) norm="${norm%%"$c2"*}${norm#*"$c2"}" ;;
+          *"$c3"*) norm="${norm%%"$c3"*}${norm#*"$c3"}" ;;
+          *) break ;;
+        esac
+      done
+      while :; do
+        case "$norm" in
+          *"$sq"*) norm="${norm%%"$sq"*}${norm#*"$sq"}" ;;
+          *"$dq"*) norm="${norm%%"$dq"*}${norm#*"$dq"}" ;;
+          *"$bs"*) norm="${norm%%"$bs"*}${norm#*"$bs"}" ;;
+          *) break ;;
+        esac
+      done
       case "$norm" in
-        *"$c1"*) norm="${norm%%"$c1"*}${norm#*"$c1"}" ;;
-        *"$c2"*) norm="${norm%%"$c2"*}${norm#*"$c2"}" ;;
-        *"$c3"*) norm="${norm%%"$c3"*}${norm#*"$c3"}" ;;
-        *) break ;;
+        *gh*create*|*gh*'$'*|*'$'*gh*) ;;
+        *) exit 0 ;;
       esac
-    done
-    while :; do
-      case "$norm" in
-        *"$sq"*) norm="${norm%%"$sq"*}${norm#*"$sq"}" ;;
-        *"$dq"*) norm="${norm%%"$dq"*}${norm#*"$dq"}" ;;
-        *"$bs"*) norm="${norm%%"$bs"*}${norm#*"$bs"}" ;;
-        *) break ;;
-      esac
-    done
-    case "$norm" in
-      *gh*create*|*gh*'$'*|*'$'*gh*) ;;
-      *) exit 0 ;;
-    esac
+    fi
     ;;
   *) exit 0 ;;
 esac

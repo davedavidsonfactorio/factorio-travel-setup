@@ -107,6 +107,7 @@ def project_bloat_info(path:str|Path,text:Optional[str]=None,max_sync_parse_byte
  a=''.join(sh_matches[0][2]).strip(NL)if sh_matches else None
  _c=len([ln for ln in a.splitlines()if ln.strip()])if a else 0
  if _a<=BLOAT_MAX_BYTES and _c<=BLOAT_MAX_START_HERE_LINES:return None
+ if not unclosed and not sh_matches:return None
  if not unclosed and len(sh_matches)==1 and _c<=BLOAT_MAX_START_HERE_LINES:
   _lno,_head,body_lines=sh_matches[0]
   _style,blocks,err=_parse_start_here_blocks(body_lines,_lno)

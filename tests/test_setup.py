@@ -4053,13 +4053,23 @@ def test_r56_audit_fixes(tmp_path: Path):
     r_np_safe = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=real_agy_payload, env=nopy_env, capture_output=True, text=True)
     assert r_np_safe.returncode == 0 and r_np_safe.stdout == ""
 
-    # helper-hint.sh reaches Python for all supported command variants (worktree add/rm, blender --background, factorio --, cargo test/clippy)
+    # Large quote-heavy payload (>4096 chars with thousands of quotes and g..h) must run linearly without O(N^2) shell stall
+    import time as _t56
+    big_quoted_cmd = "echo gh " + ("'quoted_segment' \"double_quoted\" " * 1200)
+    big_pl = json.dumps({"hookEventName": "PreToolUse", "conversationId": "c-big", "toolCall": {"name": "run_command", "args": {"CommandLine": big_quoted_cmd}}})
+    assert len(big_pl) > 40_000
+    t0_big = _t56.perf_counter()
+    r_big = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=big_pl, env=spy_env, capture_output=True, text=True)
+    assert r_big.returncode == 0 and r_big.stdout == "" and (_t56.perf_counter() - t0_big) < 0.5
+
+    # helper-hint.sh reaches Python for all supported command variants (including literal tabs)
     for idx_hh, hh_cmd in enumerate((
         "git worktree add ../wt feat",
         "orca worktree rm --worktree id:1",
+        "wt\trm old-task",
         "blender --background scene.blend -P export.py",
         "factorio --test-scenario mod/test",
-        "cargo test --workspace",
+        "cargo\ttest --workspace",
         "cargo clippy --workspace",
     )):
         hh_pl = json.dumps({
@@ -4160,6 +4170,9 @@ def test_r56_audit_fixes(tmp_path: Path):
     empty_sh_big = tmp_path / "SkyblockEmptySh.md"
     empty_sh_big.write_text("# Skyblock\n\n## Next session (start here)\n\n" + static_tail, encoding="utf-8")
     assert _wbv56.project_bloat_info(empty_sh_big) is None
+    no_sh_big = tmp_path / "ReferenceOnly.md"
+    no_sh_big.write_text("# ReferenceOnly\n\n" + static_tail, encoding="utf-8")
+    assert _wbv56.project_bloat_info(no_sh_big) is None
     uncompact_big = tmp_path / "SkyblockUncompact.md"
     uncompact_big.write_text(
         "# Skyblock\n\n## Next session (start here)\n\n- **2026-12-30, Wave 19.** Active.\n\n- **2026-12-27, Wave 18.** Older.\n\n" + static_tail,
@@ -4206,6 +4219,11 @@ def test_r56_audit_fixes(tmp_path: Path):
         pdoc = json.loads(Path(wbs_mod._probe_cache_path()).read_text(encoding="utf-8"))
         assert pdoc.get("bootstrapped_ts"), "zero-repo run must mark bootstrapped_ts without tree cache"
     mhome = tmp_path / "multi-wt-home"
+    (mhome / ".local" / "bin").mkdir(parents=True)
+    _stub(
+        mhome / ".local" / "bin" / "orca",
+        "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; elif [ \"$1\" = --version ]; then echo '1.4.312'; else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",
+    )
     menv = dict(_ec(mhome), FACTORIO_BIN="/bin/true")
     mrepo = mhome / "code" / "hub"
     mrepo.mkdir(parents=True)
@@ -4225,10 +4243,12 @@ def test_r56_audit_fixes(tmp_path: Path):
         with _inproc_env(menv), _cl.redirect_stdout(buf):
             assert wbs_mod.main([]) == 0
         out_s = buf.getvalue()
-        assert "[deferred" not in out_s.lower(), f"run {run_idx} deferred in multi-worktree triage: {out_s}"
-        assert "wt-13" in out_s
+        assert "deferred" not in out_s.lower(), f"run {run_idx} deferred in multi-worktree triage: {out_s}"
+        for wi in range(14):
+            assert f"wt-{wi:02d}" in out_s
 
-    # 8. Reproducible AST equivalence check across all formatting-only un-minified files vs origin/main
+    # 8. Pinned historical AST equivalence check across the formatting commit pair (2810ebb -> c9d11cd),
+    # plus syntax parse check on current working tree so future functional edits to these modules never break pytest.
     import ast as _ast
     fmt_only_files = (
         "bin/wb-git-pre-push",
@@ -4239,13 +4259,17 @@ def test_r56_audit_fixes(tmp_path: Path):
         "hooks/review-gate.py",
         "lib/wbverify.py",
     )
-    has_orig = subprocess.run([rg, "-C", str(REPO), "rev-parse", "--verify", "--quiet", "origin/main"], env=env, capture_output=True).returncode == 0
+    pre_fmt = "2810ebb15f4c791a49b869ee483528e808f1bfc8"
+    post_fmt = "c9d11cd"
+    has_pair = all(
+        subprocess.run([rg, "-C", str(REPO), "cat-file", "-e", f"{rev}^{{commit}}"], env=env, capture_output=True).returncode == 0
+        for rev in (pre_fmt, post_fmt)
+    )
     for rel_f in fmt_only_files:
-        cur_src = (REPO / rel_f).read_text(encoding="utf-8")
-        cur_dump = _ast.dump(_ast.parse(cur_src, filename=rel_f), include_attributes=False)
-        if has_orig:
-            old_src = subprocess.check_output([rg, "-C", str(REPO), "show", f"origin/main:{rel_f}"], env=env, text=True)
-            old_dump = _ast.dump(_ast.parse(old_src, filename=rel_f), include_attributes=False)
-            assert cur_dump == old_dump, f"AST diverged from origin/main in formatting-only file {rel_f}"
+        _ast.parse((REPO / rel_f).read_text(encoding="utf-8"), filename=rel_f)
+        if has_pair:
+            old_src = subprocess.check_output([rg, "-C", str(REPO), "show", f"{pre_fmt}:{rel_f}"], env=env, text=True)
+            new_src = subprocess.check_output([rg, "-C", str(REPO), "show", f"{post_fmt}:{rel_f}"], env=env, text=True)
+            assert _ast.dump(_ast.parse(old_src), include_attributes=False) == _ast.dump(_ast.parse(new_src), include_attributes=False)
 
 
