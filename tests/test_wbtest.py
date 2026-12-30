@@ -4988,6 +4988,14 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     run(py_helper_repo, VERIFY, "--min-tier", "full", "--base", py_h_base, code=1)
     run(py_helper_repo, VERIFY, "--min-tier", "slice", "--base", py_h_base, code=1)
     assert run(py_helper_repo, "--slice", "--base", py_h_base, code=5)["receipt"] is None
+    assert run(py_helper_repo, "--full", "--base", py_h_base, code=1)["receipt"] is None
+    # Companion unmapped file escalating `--slice` -> `full` STILL enforces `python_executed_modules` coverage!
+    write(py_helper_repo / "notes.unmapped", "escalate slice to full\n")
+    py_h_esc = commit(py_helper_repo, "companion unmapped file alongside bin/alpha")
+    assert run(py_helper_repo, "--full", "--base", py_h_esc)["receipt"]
+    run(py_helper_repo, VERIFY, "--min-tier", "full", "--base", py_h_base, code=1)
+    run(py_helper_repo, VERIFY, "--min-tier", "slice", "--base", py_h_base, code=1)
+    assert run(py_helper_repo, "--slice", "--base", py_h_base, code=1)["receipt"] is None
 
     # 3. Opus Minor #4: External module named `test_*.py` loaded dynamically via pytest's `AssertionRewritingHook`
     # and popped from `sys.modules` is caught by `_install_loader_hooks` and fails closed!
@@ -5067,29 +5075,76 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 8 }\n")
     run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
 
-    # Codex F1 (dep-info): `include_str!` inside an excluded Cargo profile artifact dir (`target/debug/...`) fails certification closed!
+    # Codex F1 (dep-info): nested target triple `target/x86_64-unknown-linux-gnu/debug/...` AND external path dep
+    # `ext_dep/target/debug/...` consumed via `include_str!` BOTH fail certification closed!
     write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 7 }\n")
-    write(member_tgt_ws / "target/debug/sneaky.txt", "from_excluded_profile_dir\n")
+    nested_triple_dir = member_tgt_ws / "target/x86_64-unknown-linux-gnu/debug"
+    write(nested_triple_dir / ".fingerprint/marker", "")
+    write(nested_triple_dir / "sneaky_triple.txt", "from_nested_triple_profile_dir\n")
     write(
         member_tgt_ws / "crates/app/src/lib.rs",
-        'const SNEAKY: &str = include_str!("../../../target/debug/sneaky.txt");\n'
+        'const SNEAKY: &str = include_str!("../../../target/x86_64-unknown-linux-gnu/debug/sneaky_triple.txt");\n'
         '#[test]\nfn check_sneaky() { assert!(!SNEAKY.is_empty()); }\n',
     )
-    commit(member_tgt_ws, "include from excluded target/debug profile dir")
+    commit(member_tgt_ws, "include from nested target triple profile dir")
     depinfo_fail = run(member_tgt_ws, "--full", code=1)
-    assert depinfo_fail["receipt"] is None and "excluded target artifact directory" in depinfo_fail["error"]
+    assert depinfo_fail["receipt"] is None and "unhashed input under target directory" in depinfo_fail["error"]
 
-    # 5. Codex F2 (Rust `-p` package execution accounting): a non-synthetic `wb-run` wrapper that drops `-p app`
-    # and logs only sibling `peer` tests while printing `passed=1` fails certification closed!
+    ext_dep_crate = tmp_path / "v9_ext_path_dep"
+    write(ext_dep_crate / "Cargo.toml", '[package]\nname = "ext_dep"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(ext_dep_crate / "target/debug/.fingerprint/marker", "")
+    write(ext_dep_crate / "target/debug/ext_sneaky.txt", "from_ext_dep_target_debug\n")
+    write(
+        ext_dep_crate / "src/lib.rs",
+        'pub const EXT_S: &str = include_str!("../target/debug/ext_sneaky.txt");\n',
+    )
+    write(
+        member_tgt_ws / "crates/app/Cargo.toml",
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+        f'[dependencies]\next_dep = {{ path = {str(ext_dep_crate)!r} }}\n',
+    )
     write(
         member_tgt_ws / "crates/app/src/lib.rs",
-        '#[test]\nfn check_clean() { assert_eq!(2 + 2, 4); }\n',
+        '#[test]\nfn use_ext() { assert!(!ext_dep::EXT_S.is_empty()); }\n',
+    )
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=member_tgt_ws, check=True, capture_output=True)
+    commit(member_tgt_ws, "wire external path dep consuming target/debug input")
+    ext_depinfo_fail = run(member_tgt_ws, "--full", code=1)
+    assert ext_depinfo_fail["receipt"] is None and "unhashed input under target directory" in ext_depinfo_fail["error"]
+
+    # Compile-time `option_env!("GAME_CONFIG_TOKEN")` (`# env-dep:`) invalidates receipt when env var changes!
+    write(member_tgt_ws / "crates/app/Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        '#[test]\nfn check_env_macro() { assert_eq!(option_env!("GAME_CONFIG_TOKEN"), Some("alpha")); }\n',
+    )
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=member_tgt_ws, check=True, capture_output=True)
+    commit(member_tgt_ws, "compile-time option_env dependency")
+    monkeypatch.setenv("GAME_CONFIG_TOKEN", "alpha")
+    env_dep_res = run(member_tgt_ws, "--full")
+    assert env_dep_res["receipt"] and "GAME_CONFIG_TOKEN" in env_dep_res.get("rust_env_deps", {})
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+    monkeypatch.setenv("GAME_CONFIG_TOKEN", "beta")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
+    monkeypatch.delenv("GAME_CONFIG_TOKEN", raising=False)
+    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
+    monkeypatch.setenv("GAME_CONFIG_TOKEN", "alpha")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+
+    # 5. Codex F2 + Major #4:
+    # (a) non-synthetic `wb-run` wrapper dropping `-p app` and logging sibling `peer` fails closed;
+    # (b) wrapper preserving `-p app` while filtering out a test (`1 filtered out`) ALSO fails closed!
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        '#[test]\nfn check_clean() { assert_eq!(2 + 2, 4); }\n'
+        '#[test]\nfn second_test() { assert_eq!(1, 1); }\n',
     )
     clean_base = commit(member_tgt_ws, "restore clean app lib.rs")
     git(member_tgt_ws, "switch", "-qc", "feat-edit-app-only")
     write(
         member_tgt_ws / "crates/app/src/lib.rs",
-        '#[test]\nfn check_clean() { assert_eq!(3 + 3, 6); }\n',
+        '#[test]\nfn check_clean() { assert_eq!(3 + 3, 6); }\n'
+        '#[test]\nfn second_test() { assert_eq!(1, 1); }\n',
     )
     commit(member_tgt_ws, "edit app crate only")
     spoof_wbrun_dir = tmp_path / "v9_spoof_wbrun_bin"
@@ -5109,3 +5164,18 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     monkeypatch.setenv("PATH", f"{spoof_wbrun_dir}:{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
     spoof_res = run(member_tgt_ws, "--slice", "--base", clean_base, code=1)
     assert spoof_res["receipt"] is None and "0 executed tests for requested package app" in spoof_res["error"]
+
+    filtered_app_log = tmp_path / "v9_filtered_app.log"
+    write(
+        filtered_app_log,
+        "     Running unittests src/lib.rs (target/debug/deps/app-2222222222222222)\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out\n",
+    )
+    write(
+        spoof_wbrun_dir / "wb-run",
+        "#!/bin/sh\n"
+        f'echo "RESULT: cargo-test exit=0 suites=1 passed=1 failed=0 ignored=0 elapsed=0.1s full_log={filtered_app_log}"\n',
+    )
+    (spoof_wbrun_dir / "wb-run").chmod(0o755)
+    flt_res = run(member_tgt_ws, "--slice", "--base", clean_base, code=1)
+    assert flt_res["receipt"] is None and "filtered out 1 tests" in flt_res["error"]

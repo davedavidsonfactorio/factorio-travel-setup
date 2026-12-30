@@ -586,6 +586,17 @@ def python_targets(path, tests):
     return matches if len(matches) == 1 else set()
 
 
+def _mapped_python_diff_modules(root, diff_paths, non_ignored=None):
+    if not diff_paths:
+        return set()
+    ni = list_non_ignored(root) if non_ignored is None else non_ignored
+    tests = _non_ignored_python_test_modules(root, ni)
+    mapped = set()
+    for p in diff_paths:
+        mapped.update(python_targets(p, tests))
+    return mapped
+
+
 DOC_ROOT_STEMS = {
     "README", "CHANGELOG", "CONTRIBUTING", "LICENSE", "NOTICE", "COPYING",
     "LICENSE-MIT", "LICENSE-APACHE",
@@ -2582,9 +2593,6 @@ def _collect_pytest_configured_pythonpaths(root, cfg_map, cache, touched=None):
 CARGO_TARGET_ARTIFACT_SUBDIRS = {
     "debug", "release", "doc", "tmp", "package", "nextest", "criterion", ".devtools",
 }
-TARGET_DIR_SOURCE_EXTS = {
-    ".rs", ".lua", ".wgsl", ".wesl", ".toml", ".json", ".cfg",
-}
 
 
 def _is_cargo_profile_artifact_dir(dir_path):
@@ -2622,10 +2630,13 @@ def _discover_excluded_target_dirs(root, non_ignored=None, extra_dep_dirs=()):
     return sorted(ordered, key=lambda item: item[0])
 
 
-def _collect_target_dir_source_signatures(root, cache, touched=None, non_ignored=None, extra_dep_dirs=()):
+def _collect_target_dir_source_signatures(
+    root, cache, touched=None, non_ignored=None, extra_dep_dirs=(), return_hashed_paths=False,
+):
     import stat as stat_mod
 
     entries = []
+    hashed_paths = set()
     for base_label, target_root in _discover_excluded_target_dirs(
         root, non_ignored=non_ignored, extra_dep_dirs=extra_dep_dirs,
     ):
@@ -2662,7 +2673,10 @@ def _collect_target_dir_source_signatures(root, cache, touched=None, non_ignored
                     continue
                 fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
                 entries.append(f"{base_label}/{rel}:{st.st_size}:{fsha}")
-    return digest("\n".join(entries).encode("utf-8")) if entries else ""
+                if return_hashed_paths:
+                    hashed_paths.add(Path(entry.path).resolve())
+    sig = digest("\n".join(entries).encode("utf-8")) if entries else ""
+    return (sig, hashed_paths) if return_hashed_paths else sig
 
 
 def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, return_pair=False, mem_cache=None):
@@ -2914,6 +2928,22 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
         return False
     if receipt.get("error") or receipt.get("no_receipt"):
         return False
+    if "rust" in report["stacks"] and not allow_synth:
+        rust_env_deps = receipt.get("rust_env_deps")
+        if rust_env_deps is not None:
+            if not isinstance(rust_env_deps, dict):
+                return False
+            cur_env = normalized_repo_env(root)
+            for k_env, exp_tag in rust_env_deps.items():
+                if not isinstance(k_env, str) or not isinstance(exp_tag, str):
+                    return False
+                act_tag = (
+                    "unset"
+                    if k_env not in cur_env
+                    else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
+                )
+                if act_tag != exp_tag:
+                    return False
     cmds = receipt.get("commands_run")
     if not (
         isinstance(cmds, list) and cmds
@@ -2935,6 +2965,14 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
         if not {_norm_receipt_cmd(c) for c in req_cmds}.issubset(recorded_norm):
             return False
         if diff_paths:
+            if "python" in report["stacks"] and not allow_synth:
+                exec_py_mods = receipt.get("python_executed_modules")
+                if not isinstance(exec_py_mods, list):
+                    return False
+                exec_py_set = {m for m in exec_py_mods if isinstance(m, str)}
+                mapped_py = _mapped_python_diff_modules(root, diff_paths, non_ignored=non_ignored)
+                if not mapped_py.issubset(exec_py_set):
+                    return False
             sl_tier, sl_cmds, _, _ = select(
                 root, report["stacks"], lab, "slice", report["base_oid"], diff_paths,
                 1, non_ignored=non_ignored,
@@ -2949,10 +2987,6 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
                     if not isolated_rust_reqs.issubset(recorded_norm):
                         return False
                 if "python" in report["stacks"] and not allow_synth:
-                    exec_py_mods = receipt.get("python_executed_modules")
-                    if not isinstance(exec_py_mods, list):
-                        return False
-                    exec_py_set = {m for m in exec_py_mods if isinstance(m, str)}
                     for c in sl_cmds:
                         if c[:2] == ["pytest", "-q"] and len(c) > 2 and c != ["pytest", "-q", "-k", "test_fast_"]:
                             if not set(c[2:]).issubset(exec_py_set):
@@ -3577,11 +3611,11 @@ def _cargo_target_index(root, env):
 def _parse_wbrun_cargo_log_details(root, log_path, env):
     lp = Path(log_path)
     if not lp.is_file():
-        return None, None
+        return None, None, None
     try:
         raw_lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return None, None
+        return None, None, None
     idx = _cargo_target_index(root, env)
     member_names = idx["member_names"]
     ident_to_pkgs = idx["ident_to_pkgs"]
@@ -3593,6 +3627,7 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
     pkg_ident_to_kn = idx["pkg_ident_to_kind_names"]
     counts = {}
     kind_target_counts = {}
+    filter_stats = {"cargo_filtered_out": 0, "nextest_passed": 0, "nextest_skipped": 0}
     current_pkg = None
     current_kind_name = None
     in_nextest = False
@@ -3605,6 +3640,11 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
             current_kind_name = None
             continue
         if in_nextest:
+            if m_nxs := re.match(r"^\s*Summary\s+\[[^\]]+\]\s+\d+\s+tests?\s+run:\s+(\d+)\s+passed\b(.*)$", clean):
+                filter_stats["nextest_passed"] += int(m_nxs.group(1))
+                if m_sk := re.search(r"\b(\d+)\s+skipped\b", m_nxs.group(2)):
+                    filter_stats["nextest_skipped"] += int(m_sk.group(1))
+                continue
             if m_nx := re.match(r"^\s*PASS\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?([^\s]+)", clean):
                 bin_id = m_nx.group(1)
                 nx_pkg, sep, nx_bin = bin_id.partition("::")
@@ -3671,6 +3711,8 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
             continue
         if not in_nextest and (m_res := re.search(r"\btest result:\s+ok\.\s+(\d+)\s+passed;", clean)):
             n_pass = int(m_res.group(1))
+            if m_flt := re.search(r";\s*(\d+)\s+filtered out\b", clean):
+                filter_stats["cargo_filtered_out"] += int(m_flt.group(1))
             if n_pass > 0 and current_pkg:
                 counts[current_pkg] = counts.get(current_pkg, 0) + n_pass
                 if current_kind_name is not None:
@@ -3678,7 +3720,7 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
                     kind_target_counts[t_key] = kind_target_counts.get(t_key, 0) + n_pass
             current_pkg = None
             current_kind_name = None
-    return counts, kind_target_counts
+    return counts, kind_target_counts, filter_stats
 
 
 def _build_shared_pytest_context(root, certifying):
@@ -4139,10 +4181,41 @@ def run_command(
         count = wb_result_count if wb_result_count is not None else wb_totals_count
         if command[:2] == ["wb-run", "cargo-test"]:
             cmd_pkgs = [command[i + 1] for i, t in enumerate(command[:-1]) if t == "-p"]
-            parsed_counts, parsed_target_counts = (
+            parsed_counts, parsed_target_counts, filter_stats = (
                 _parse_wbrun_cargo_log_details(root, wbrun_full_log, env)
-                if wbrun_full_log else (None, None)
+                if wbrun_full_log else (None, None, None)
             )
+            is_synth_wbrun = bool(resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env))
+            if certifying and not is_synth_wbrun and filter_stats:
+                if filter_stats.get("cargo_filtered_out", 0) > 0:
+                    raise ValueError(
+                        f"wb-run cargo test filtered out {filter_stats['cargo_filtered_out']} tests"
+                    )
+                if filter_stats.get("nextest_skipped", 0) > 0:
+                    cargo_exe_nx = resolve_exec_in_repo(root, "cargo", env=env)
+                    if cargo_exe_nx and not _is_authorized_synthetic_pytest(cargo_exe_nx, env):
+                        nx_sel = [a for a in command[2:] if a != "--fast"]
+                        nx_list = subprocess.run(
+                            [cargo_exe_nx, "nextest", "list", "--message-format", "json", *nx_sel],
+                            cwd=root, env=env, capture_output=True, text=True,
+                        )
+                        if nx_list.returncode == 0:
+                            try:
+                                nx_doc = json.loads(nx_list.stdout)
+                            except ValueError:
+                                nx_doc = {}
+                            exp_non_ignored = sum(
+                                1
+                                for suite in (nx_doc.get("rust-suites") or {}).values()
+                                if isinstance(suite, dict)
+                                for tc in (suite.get("testcases") or {}).values()
+                                if isinstance(tc, dict) and not tc.get("ignored")
+                            )
+                            if filter_stats.get("nextest_passed", 0) < exp_non_ignored:
+                                raise ValueError(
+                                    "wb-run nextest filtered out "
+                                    f"{exp_non_ignored - filter_stats.get('nextest_passed', 0)} non-ignored tests"
+                                )
             if certifying and "--features" in command and len(cmd_pkgs) == 1 and required_feature_targets:
                 f_idx = command.index("--features") + 1
                 feat_csv = command[f_idx] if f_idx < len(command) else ""
@@ -4164,21 +4237,19 @@ def run_command(
                                 f"wb-run executed 0 tests in feature-gated targets for {cmd_pkgs[0]} "
                                 f"(--features {feat_csv}): {', '.join(unexecuted_req)}"
                             )
-            is_synth_wbrun = bool(resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env))
-            is_multi_member_rust = bool(all_rust_members and len(all_rust_members) > 1)
             if certifying and len(cmd_pkgs) == 1 and not is_synth_wbrun and "--features" not in command:
                 if parsed_counts is not None:
                     if parsed_counts.get(cmd_pkgs[0], 0) < 1:
                         raise ValueError(
                             f"wb-run log recorded 0 executed tests for requested package {cmd_pkgs[0]}"
                         )
-                elif is_multi_member_rust or env.get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+                elif (bool(all_rust_members and len(all_rust_members) > 1)) or env.get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                     raise ValueError(f"wb-run produced no package execution log for {cmd_pkgs[0]}")
             if isinstance(rust_pkg_counts, dict):
                 if parsed_counts is not None:
                     for k_pkg, v_cnt in parsed_counts.items():
                         rust_pkg_counts[k_pkg] = rust_pkg_counts.get(k_pkg, 0) + v_cnt
-                elif len(cmd_pkgs) == 1 and (is_synth_wbrun or not is_multi_member_rust):
+                elif len(cmd_pkgs) == 1 and (is_synth_wbrun or not bool(all_rust_members and len(all_rust_members) > 1)):
                     rust_pkg_counts[cmd_pkgs[0]] = rust_pkg_counts.get(cmd_pkgs[0], 0) + count
                 elif "--workspace" in command and all_rust_members and len(all_rust_members) == 1:
                     only_m = next(iter(all_rust_members))
@@ -4638,13 +4709,46 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     return local_closure
 
 
-def _parse_depinfo_paths(dep_file):
+def _unescape_depinfo_env_key(raw_key):
+    out = []
+    esc = False
+    for ch in raw_key:
+        if esc:
+            out.append({"n": "\n", "r": "\r", "t": "\t"}.get(ch, ch))
+            esc = False
+        elif ch == "\\":
+            esc = True
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_depinfo_paths_and_env(dep_file):
     try:
         raw = dep_file.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return ()
+        return (), ()
     paths = []
+    env_keys = []
     for line in raw.splitlines():
+        if line.startswith("# env-dep:"):
+            body = line[len("# env-dep:"):]
+            raw_k = []
+            esc_k = False
+            for ch in body:
+                if esc_k:
+                    raw_k.append("\\" + ch)
+                    esc_k = False
+                elif ch == "\\":
+                    esc_k = True
+                elif ch == "=":
+                    break
+                else:
+                    raw_k.append(ch)
+            k_name = _unescape_depinfo_env_key("".join(raw_k))
+            if k_name:
+                env_keys.append(k_name)
+            continue
         if ":" not in line or line.startswith("#"):
             continue
         _, rhs = line.split(":", 1)
@@ -4664,44 +4768,59 @@ def _parse_depinfo_paths(dep_file):
                 cur.append(ch)
         if cur:
             paths.append("".join(cur))
-    return paths
+    return paths, env_keys
 
 
-def _check_cert_cargo_depinfo_excluded_inputs(root, cert_target_dir):
+def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     if not cert_target_dir or not cert_target_dir.is_dir():
-        return
-    excluded_prefixes = []
-    for _, target_root in _discover_excluded_target_dirs(root):
-        try:
-            with os.scandir(target_root) as it:
-                for entry in it:
-                    ename = entry.name
-                    if ename in GENERATED_PACKAGE_STATE_DIRS or ename == "CACHEDIR.TAG" or ename.startswith("."):
-                        excluded_prefixes.append(Path(entry.path).resolve())
-                        continue
-                    if entry.is_dir(follow_symlinks=False) and (
-                        ename in CARGO_TARGET_ARTIFACT_SUBDIRS
-                        or ename.startswith("flycheck")
-                        or _is_cargo_profile_artifact_dir(entry.path)
-                    ):
-                        excluded_prefixes.append(Path(entry.path).resolve())
-        except OSError:
-            continue
-    if not excluded_prefixes:
-        return
+        return {}
+    ni = list_non_ignored(root)
+    cur_env = normalized_repo_env(root)
+    cargo_cfg_files = {}
+    for rel_cfg in (".cargo/config.toml", ".cargo/config"):
+        if (root / rel_cfg).is_file():
+            cargo_cfg_files[rel_cfg] = root / rel_cfg
+    ch_dir = Path(cur_env.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    for cname in ("config.toml", "config"):
+        if (ch_dir / cname).is_file():
+            cargo_cfg_files[f"cargo_home:{ch_dir / cname}"] = ch_dir / cname
+    for anc in root.resolve().parents:
+        for cname in ("config.toml", "config"):
+            if (anc / ".cargo" / cname).is_file():
+                cargo_cfg_files[f"ancestor:{anc / '.cargo' / cname}"] = anc / ".cargo" / cname
+    ext_deps = _collect_external_cargo_path_deps(root, {}, non_ignored=ni, cargo_cfg_files=cargo_cfg_files)
+    ext_dirs = [k[4:] for k in ext_deps if k.startswith("dir:")]
+    target_roots = [
+        tr for _, tr in _discover_excluded_target_dirs(root, non_ignored=ni, extra_dep_dirs=ext_dirs)
+    ]
+    _, hashed_target_files = _collect_target_dir_source_signatures(
+        root, {}, non_ignored=ni, extra_dep_dirs=ext_dirs, return_hashed_paths=True,
+    )
+    rust_env_deps = {}
     for d_file in cert_target_dir.rglob("*.d"):
-        for raw_p in _parse_depinfo_paths(d_file):
-            cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
-            try:
-                res_p = cand.resolve()
-            except OSError:
+        dep_paths, env_keys = _parse_depinfo_paths_and_env(d_file)
+        for k_env in env_keys:
+            if k_env in {"CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}:
                 continue
-            for ex_pref in excluded_prefixes:
-                if res_p == ex_pref or res_p.is_relative_to(ex_pref):
-                    raise ValueError(
-                        "certifying Cargo build consumed untracked input inside excluded target artifact directory: "
-                        f"{res_p}"
-                    )
+            rust_env_deps[k_env] = (
+                "unset"
+                if k_env not in cur_env
+                else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
+            )
+        if target_roots:
+            for raw_p in dep_paths:
+                cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
+                try:
+                    res_p = cand.resolve()
+                except OSError:
+                    continue
+                if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
+                    if res_p not in hashed_target_files:
+                        raise ValueError(
+                            "certifying Cargo build consumed unhashed input under target directory: "
+                            f"{res_p}"
+                        )
+    return dict(sorted(rust_env_deps.items()))
 
 
 def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp):
@@ -4863,8 +4982,9 @@ def execute(root, state, report, args, rust_meta=None):
                     break
             if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
                 raise ValueError("wb-run reported no executed tests across affected Rust packages")
+            rust_env_deps = {}
             if started_certifying and cert_target_dir is not None and cert_local_closure:
-                _check_cert_cargo_depinfo_excluded_inputs(root, cert_target_dir)
+                rust_env_deps = _check_cert_cargo_depinfo_and_env(root, cert_target_dir)
             if started_certifying and expected_testable_rust:
                 missing_rust_pkgs = sorted(
                     pkg for pkg in expected_testable_rust
@@ -4875,12 +4995,24 @@ def execute(root, state, report, args, rust_meta=None):
                         "wb-run reported no executed tests in testable Rust packages: "
                         + ", ".join(missing_rust_pkgs)
                     )
+            if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+                missing_mapped_py = sorted(
+                    _mapped_python_diff_modules(root, report.get("covered_diff_paths") or ())
+                    - python_executed_modules
+                )
+                if missing_mapped_py:
+                    raise ValueError(
+                        "gated pytest run executed 0 tests in diff-mapped modules: "
+                        + ", ".join(missing_mapped_py)
+                    )
             if started_certifying and report["executed_count"] < 1:
                 raise ValueError("gated test run executed 0 tests")
             report["duration_ms"] = round((time.monotonic() - start) * 1000)
             report["timestamp"] = time.time()
             if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
                 report["synthetic_runners"] = True
+            if rust_env_deps:
+                report["rust_env_deps"] = rust_env_deps
             if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                 report["python_executed_modules"] = sorted(python_executed_modules)
             integrity_lost = ""

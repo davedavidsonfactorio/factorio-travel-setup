@@ -9,7 +9,7 @@ description: Use before claiming any task is complete, fixed, passing, or ready 
 
 Before saying "done", "fixed", or "passes":
 1. Identify the exact verification command(s) for what changed (unit tests, headless Factorio run, linter, `./install.sh check`).
-2. Run `wb-test --slice` **fresh after your final edit** before claiming completion, or `wb-test --full` **fresh after your final edit** for milestone and release gates (never rely on a pre-edit run). Run any additional checks identified above. An initially clean gated run fails closed if HEAD, the worktree, or the test environment changes during execution; only an undisturbed clean run mints a receipt.
+2. Run `wb-test --slice --json` **fresh after your final edit** before claiming completion, or `wb-test --full --json` **fresh after your final edit** for milestone and release gates (never rely on a pre-edit run), and require exit code `0`, a non-null `"receipt"` path, and an integer `"run_seq"` in that invocation's own JSON output (dirty, filtered, or unrestricted plugin-autoload runs return `"receipt": null` and never satisfy fresh certification). Run any additional checks identified above. An initially clean gated run fails closed if HEAD, the worktree, or the test environment changes during execution; only an undisturbed clean run mints a receipt.
 3. Read the actual exit code and output (watch for skipped tests, warnings, or silent errors).
 4. Report the exact command run and observed result faithfully—including anything you could not verify locally.
 
