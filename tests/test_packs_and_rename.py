@@ -356,7 +356,7 @@ echo "${CARGO_PROFILE_DEV_DEBUG-unset} ${CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBU
     for key in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG"):
         env.pop(key, None)
     run(env, tools / "wb-run", "clippy", cwd=repo)
-    assert (tmp_path / "debug").read_text().strip() == "line-tables-only 0"
+    assert (tmp_path / "debug").read_text().strip() == "line-tables-only unset"
     (repo / ".cargo").mkdir()
     (repo / ".cargo/config.toml").write_text("[profile.dev]\ndebug = 2\n")
     env["CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG"] = "1"
