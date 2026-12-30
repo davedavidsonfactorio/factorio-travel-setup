@@ -799,6 +799,90 @@ def _is_integration(branch):
     )
 
 
+def _linked_worktree_gitdir(path: str) -> str:
+    dot_git = os.path.join(path, ".git")
+    try:
+        if os.path.isfile(dot_git) and not os.path.islink(dot_git):
+            first = open(dot_git, encoding="utf-8", errors="replace").readline().strip()
+            if first.startswith("gitdir:"):
+                raw = first[len("gitdir:"):].strip()
+                return os.path.realpath(raw if os.path.isabs(raw) else os.path.join(path, raw))
+    except OSError:
+        pass
+    return ""
+
+
+def _has_masked_or_sparse_checkout(path: str, common_dir: str, dl: _Deadline, cap: float) -> bool:
+    import struct as _struct
+
+    gd = _linked_worktree_gitdir(path)
+    cfg_texts = []
+    for cfg_p in (
+        os.path.join(common_dir, "config") if common_dir else "",
+        os.path.join(gd, "config.worktree") if gd else "",
+    ):
+        if cfg_p and os.path.isfile(cfg_p):
+            try:
+                cfg_texts.append(open(cfg_p, encoding="utf-8", errors="replace").read().lower())
+            except OSError:
+                return True
+    joined_cfg = "\n".join(cfg_texts)
+    if "sparsecheckout" in joined_cfg or "[include" in joined_cfg:
+        if dl.expired():
+            return True
+        rc_sp, out_sp, to_sp = _run_line_checked(
+            ["git", "-C", path, "config", "--bool", "core.sparseCheckout"],
+            timeout=dl.remaining(cap),
+        )
+        if to_sp or (rc_sp == 0 and out_sp.strip() == "true"):
+            return True
+    if gd and "sha256" not in joined_cfg:
+        idx_p = os.path.join(gd, "index")
+        if not os.path.exists(idx_p):
+            return False
+        try:
+            data = open(idx_p, "rb").read()
+            if len(data) >= 32 and data[:4] == b"DIRC":
+                ver, n_entries = _struct.unpack_from(">II", data, 4)
+                if ver in (2, 3):
+                    pos = 12
+                    end_limit = len(data) - 20
+                    for _ in range(n_entries):
+                        if pos + 62 > end_limit:
+                            raise ValueError("truncated index entry")
+                        flags = _struct.unpack_from(">H", data, pos + 60)[0]
+                        if flags & 0x8000:
+                            return True
+                        hdr_len = 62
+                        if flags & 0x4000:
+                            if pos + 64 > end_limit:
+                                raise ValueError("truncated extended index entry")
+                            ext_flags = _struct.unpack_from(">H", data, pos + 62)[0]
+                            if ext_flags & 0x4000:
+                                return True
+                            hdr_len = 64
+                        nul = data.find(b"\x00", pos + hdr_len, end_limit)
+                        if nul < 0:
+                            raise ValueError("missing index path NUL")
+                        pos += ((nul - pos) + 8) & ~7
+                    return False
+        except (OSError, ValueError, _struct.error):
+            pass
+    if dl.expired():
+        return True
+    try:
+        rc_ls, out_ls, _ = _run_tracked_probe(
+            ["git", "--no-replace-objects", "-C", path, "ls-files", "-v", "-z"],
+            timeout=dl.remaining(cap),
+            env=_no_replace_git_env(),
+        )
+        if rc_ls != 0:
+            return True
+        return any(not rec.startswith("H ") for rec in filter(None, out_ls.split("\0")))
+    except (OSError, subprocess.SubprocessError):
+        return True
+
+
 def _integration_targets(heads, wt_common, refs_by_common, dl, cap, ahead_cache, dirty):
     targets = {}
     for path, (branch, head, _) in heads.items():
@@ -1052,6 +1136,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
  else:
   merged_orca=0
   merged_wt=0
+  target_deep_manifest_ok:Dict[Tuple[str,str],bool] = {}
   sorted_cards= [(rn,c)for rn,c in sorted(cards.items())if isinstance(c,dict)]
   for idx_c, (raw_name,c)in enumerate(sorted_cards):
    if dl.expired():rem_wt=len(sorted_cards) -idx_c;wt_lines.append(f"  - {'...':20} [{'DEFERRED':8}] {rem_wt} worktree(s) deferred: use --deep");break
@@ -1072,15 +1157,33 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    mres = _check_manifest_for(path, head_oid, tree_oid) if (head_oid and (wt_cached_hit or not dl.expired())) else None
    badge = _receipt_badge(cd, tree_oid or commit_trees.get(head_oid), dl)
    if (
-       not dirty_n and not has_nondisp_ignored and not is_det and mres and mres.get("ok")
+       not dirty_n and not has_nondisp_ignored and not is_det
        and not _is_integration(branch) and os.path.isfile(os.path.join(path, ".git"))
+       and ((mres and mres.get("ok")) or (dl.deep and mres is not None))
    ):
        target = _integrated_into(
            cd, head_oid, targets, dl, repo_timeout_cap, mb_cache, tree_cache_dirty_flag
        )
-       if target:
-           groups.setdefault((cd, target), []).append((is_orca, disp_name, badge))
-           continue
+       if target and not _has_masked_or_sparse_checkout(path, cd, dl, repo_timeout_cap):
+           can_group = bool(mres and mres.get("ok"))
+           if not can_group and dl.deep and not dl.expired():
+               slice_paths = wbverify.verify_committed_tree_manifests(
+                   path, rev="HEAD", verify_hashes=False, check_disk_hashes=False,
+                   timeout=dl.remaining(repo_timeout_cap), deadline_mono=None,
+               )
+               if slice_paths.get("ok"):
+                   t_key = (cd, target)
+                   if t_key not in target_deep_manifest_ok:
+                       t_oid = targets.get(cd, {}).get(target, "")
+                       t_res = wbverify.verify_committed_tree_manifests(
+                           path, rev=t_oid, verify_hashes=True, check_disk_hashes=False,
+                           timeout=dl.remaining(repo_timeout_cap), deadline_mono=None,
+                       ) if t_oid else {"ok": False}
+                       target_deep_manifest_ok[t_key] = bool(t_res.get("ok"))
+                   can_group = target_deep_manifest_ok[t_key]
+           if can_group:
+               groups.setdefault((cd, target), []).append((is_orca, disp_name, badge))
+               continue
    base_oid=''
    for bref in('refs/remotes/origin/main','refs/remotes/origin/master','refs/heads/main','refs/heads/master'):
     if bref in refs:base_oid=refs[bref][0];break

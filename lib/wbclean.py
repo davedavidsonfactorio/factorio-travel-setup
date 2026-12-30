@@ -1128,6 +1128,120 @@ def _git_head_and_branch(path: Path) -> Tuple[str, str]:
     return head, branch
 
 
+_SWEEP_ACTIVE_GIT_OPS = (
+    "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+    "REVERT_HEAD", "BISECT_LOG", "sequencer",
+)
+
+
+def _is_integration_branch_name(branch: str) -> bool:
+    short = branch.removeprefix("refs/heads/")
+    return short.endswith("-integration") or short.startswith("integration/") or "/integration/" in short
+
+
+def _git_clean_integration_target(
+    path: Path, head_oid: str, branch_ref: str
+) -> Optional[Tuple[str, str, Path]]:
+    """Return (target_branch_ref, target_oid, primary_repo) if path is a sweep-safe strict ancestor of a checked-out integration branch."""
+    if not head_oid or not branch_ref.startswith("refs/heads/") or _is_integration_branch_name(branch_ref):
+        return None
+    gitdir = _resolve_worktree_gitdir_real(str(path))
+    common = wbconf.git_common_dir(path)
+    if not gitdir or not common or not os.path.isdir(gitdir) or not os.path.isdir(common):
+        return None
+    for marker in _SWEEP_ACTIVE_GIT_OPS:
+        if os.path.lexists(os.path.join(gitdir, marker)):
+            return None
+    if os.path.lexists(os.path.join(common, "info", "grafts")):
+        return None
+    env = wbconf.scrub_git_context_env()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    try:
+        repl = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path), "for-each-ref", "--count=1", "refs/replace"],
+            capture_output=True, env=env, timeout=10,
+        )
+        if repl.returncode != 0 or repl.stdout.strip():
+            return None
+        sp = subprocess.run(
+            ["git", "-C", str(path), "config", "--bool", "core.sparseCheckout"],
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        if sp.returncode == 0 and sp.stdout.strip() == "true":
+            return None
+        masked = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path), "ls-files", "-v", "-z"],
+            capture_output=True, env=env, timeout=15,
+        )
+        if masked.returncode != 0 or any(
+            not rec.startswith(b"H ") for rec in filter(None, masked.stdout.split(b"\0"))
+        ):
+            return None
+        st = subprocess.run(
+            [
+                "git", "--no-replace-objects", "-C", str(path), "--no-optional-locks",
+                "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                "--ignored=matching", "--ignore-submodules=none",
+            ],
+            capture_output=True, env=env, timeout=15,
+        )
+        if st.returncode != 0:
+            return None
+        check_sweep_status(path, st.stdout)
+        import wbverify
+        if not wbverify.verify_committed_tree_manifests(
+            str(path), rev=head_oid, verify_hashes=False, check_disk_hashes=False, timeout=15.0
+        ).get("ok"):
+            return None
+        wt_ls = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(path), "worktree", "list", "--porcelain", "-z"],
+            capture_output=True, env=env, timeout=15,
+        )
+        if wt_ls.returncode != 0:
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+    primary: Optional[Path] = None
+    candidates: List[Tuple[str, str]] = []
+    for block in wt_ls.stdout.rstrip(b"\0").split(b"\0\0"):
+        fields: Dict[str, str] = {}
+        for rec in block.split(b"\0"):
+            k, _, v = os.fsdecode(rec).partition(" ")
+            fields[k] = v
+        w_p = Path(fields.get("worktree") or "")
+        if primary is None and w_p.is_absolute() and (w_p / ".git").is_dir():
+            primary = w_p.resolve()
+        b_ref = fields.get("branch") or ""
+        h_oid = fields.get("HEAD") or ""
+        if b_ref.startswith("refs/heads/") and h_oid and _is_integration_branch_name(b_ref):
+            candidates.append((b_ref, h_oid))
+    if primary is None or not candidates:
+        return None
+
+    base = _git_default_base(path, prefer_remote=False)
+    for tgt_ref, tgt_oid in candidates:
+        if tgt_oid == head_oid:
+            continue
+        try:
+            if base:
+                ahead = subprocess.run(
+                    ["git", "--no-replace-objects", "-C", str(path), "rev-list", "--count", f"{base}..{tgt_oid}"],
+                    capture_output=True, text=True, env=env, timeout=10,
+                )
+                if ahead.returncode != 0 or int(ahead.stdout.strip() or "0") <= 0:
+                    continue
+            anc = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(path), "merge-base", "--is-ancestor", head_oid, tgt_oid],
+                capture_output=True, env=env, timeout=10,
+            )
+            if anc.returncode == 0:
+                return (tgt_ref, tgt_oid, primary)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+    return None
+
+
 def _orca_json(orca_bin: str, args: List[str], timeout: float = 15.0) -> Optional[dict]:
     try:
         r = subprocess.run([orca_bin] + args + ["--json"], capture_output=True, text=True, timeout=timeout)
@@ -1276,6 +1390,12 @@ def clean_orca_worktrees(
         if not is_clean:
             skipped.append({"name": name, "path": str(path), "reason": "dirty/ignored-files"})
             continue
+        int_target: Optional[Tuple[str, str, Path]] = None
+        if not is_merged and not auto_mode:
+            int_target = _git_clean_integration_target(path, head0, branch0)
+            if int_target is not None:
+                is_merged = True
+                base = int_target[0]
         if not is_merged:
             skipped.append({"name": name, "path": str(path), "reason": f"unmerged({base or 'no-base'})"})
             continue
@@ -1312,7 +1432,12 @@ def clean_orca_worktrees(
                 return
 
             head1, branch1 = _git_head_and_branch(path)
-            is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
+            if int_target is not None:
+                re_int = _git_clean_integration_target(path, head1, branch1)
+                is_clean2 = re_int is not None
+                is_merged2 = re_int is not None
+            else:
+                is_clean2, is_merged2, _ = git_worktree_merge_state(path, require_remote=auto_mode, check_ignored=True)
             if head1 != head0 or branch1 != branch0 or not is_clean2 or not is_merged2 or not inspect_unique_dist_artifacts(path)["ok"]:
                 skipped.append({"name": name, "path": str(path), "reason": "changed-before-rm"})
                 return
@@ -1333,6 +1458,25 @@ def clean_orca_worktrees(
                     capture_output=True, text=True, timeout=60,
                 )
                 if r.returncode == 0:
+                    if int_target is not None and branch0.startswith("refs/heads/") and not path.exists():
+                        primary_repo = int_target[2]
+                        clean_env = wbconf.scrub_git_context_env()
+                        clean_env["GIT_NO_REPLACE_OBJECTS"] = "1"
+                        ref_chk = subprocess.run(
+                            ["git", "-C", str(primary_repo), "show-ref", "--verify", "--quiet", branch0],
+                            capture_output=True, env=clean_env, timeout=10,
+                        )
+                        if ref_chk.returncode == 0:
+                            wt_chk = subprocess.run(
+                                ["git", "--no-replace-objects", "-C", str(primary_repo), "worktree", "list", "--porcelain", "-z"],
+                                capture_output=True, env=clean_env, timeout=10,
+                            )
+                            still_used = wt_chk.returncode != 0 or f"branch {branch0}".encode() in wt_chk.stdout.split(b"\0")
+                            if not still_used:
+                                subprocess.run(
+                                    ["git", "--no-replace-objects", "-C", str(primary_repo), "update-ref", "--no-deref", "-d", branch0, head0],
+                                    capture_output=True, env=clean_env, timeout=10,
+                                )
                     freed_bytes += size
                     removed.append({"name": name, "path": str(path), "bytes": size, "dry_run": False})
                 else:

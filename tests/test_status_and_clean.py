@@ -833,6 +833,7 @@ def test_fast_w4_r43_preserve_dist_bind_mount_and_inode_alias(tmp_path: Path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
+    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     a = tp / "wt43"
@@ -944,6 +945,7 @@ def test_fast_w4_r44_primary_dist_bind_mount_blocked(tmp_path: Path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
+    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     e = tp / "prim44"
@@ -1034,6 +1036,7 @@ def test_fast_r45_mountinfo_fail_closed_and_git_config_scrub(tmp_path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
+    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc, wbconf as _wbcf
 
     orig_open = open
@@ -1203,6 +1206,7 @@ def test_fast_w4_slice(tmp_path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
+    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     wt = tp / "w4wt"
@@ -1368,3 +1372,152 @@ def test_fast_w4_w7_r55_bin_ownership_and_streaming_manifest_budget(tmp_path):
     assert (
         _wbv.verify_committed_tree_manifests(str(r), rev="HEAD", verify_hashes=False)["ok"] is True
     )
+
+
+def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Path):
+    import time as _time
+
+    repo = tmp_path / "code" / "demo-int"
+    repo.mkdir(parents=True)
+    env = _env(
+        tmp_path,
+        {
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        },
+    )
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], env=env, check=True)
+    (repo / ".gitignore").write_text("target/\n.env*\n", encoding="utf-8")
+    (repo / "Cargo.toml").write_text("[package]\nname = 'demo'\nversion = '0.1.0'\n", encoding="utf-8")
+    (repo / "a.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], env=env, check=True)
+
+    ws_root = tmp_path / "orca" / "workspaces" / "demo-int"
+    ws_root.mkdir(parents=True)
+    wt_int = ws_root / "r34-integration"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-qb", "davedavidson/r34-integration", str(wt_int), "main"],
+        env=env,
+        check=True,
+    )
+    (wt_int / "a.txt").write_text("slice-1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_int), "commit", "-qam", "slice-1"], env=env, check=True)
+    slice_tip = subprocess.check_output(["git", "-C", str(wt_int), "rev-parse", "HEAD"], env=env, text=True).strip()
+
+    wt_clean_slice = ws_root / "r34s1-clean"
+    wt_masked_slice = ws_root / "r34s2-masked"
+    wt_bad_target = ws_root / "r34s3-draft-in-target"
+    for p, br in (
+        (wt_clean_slice, "davedavidson/r34s1-clean"),
+        (wt_masked_slice, "davedavidson/r34s2-masked"),
+        (wt_bad_target, "davedavidson/r34s3-draft-in-target"),
+    ):
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-qb", br, str(p), slice_tip],
+            env=env,
+            check=True,
+        )
+
+    # Advance r34-integration past slice_tip so the slices are strict ancestors
+    (wt_int / "a.txt").write_text("wave-2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_int), "commit", "-qam", "wave-2"], env=env, check=True)
+
+    # Equal-tip worktree at integration tip must NOT be auto-pruned
+    wt_equal = ws_root / "r34s4-equal-tip"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-qb", "davedavidson/r34s4-equal-tip", str(wt_equal), "davedavidson/r34-integration"],
+        env=env,
+        check=True,
+    )
+
+    # Clean slice has recognized Cargo target cache
+    (wt_clean_slice / "target" / "debug" / "deps").mkdir(parents=True)
+    (wt_clean_slice / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
+    (wt_clean_slice / "target" / "debug" / "deps" / "libdemo.rlib").write_bytes(b"ok")
+
+    # Masked edit on wt_masked_slice must block removal
+    (wt_masked_slice / "a.txt").write_text("secret masked edit\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(wt_masked_slice), "update-index", "--assume-unchanged", "a.txt"], env=env, check=True)
+
+    # Unrecognized draft inside target/ on wt_bad_target must block removal
+    (wt_bad_target / "target").mkdir(parents=True)
+    (wt_bad_target / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
+    (wt_bad_target / "target" / "draft.notes").write_text("keep\n", encoding="utf-8")
+
+    now = _time.time()
+    old_ts = now - 48 * 3600.0
+    all_wts = [wt_int, wt_clean_slice, wt_masked_slice, wt_bad_target, wt_equal]
+    for p in all_wts:
+        for cur, dirs, files in os.walk(p, topdown=False):
+            for fn in files:
+                os.utime(os.path.join(cur, fn), (old_ts, old_ts))
+            for dn in dirs:
+                os.utime(os.path.join(cur, dn), (old_ts, old_ts))
+        os.utime(p, (old_ts, old_ts))
+
+    wt_payload = [
+        {
+            "id": f"r::{p}",
+            "path": str(p),
+            "displayName": p.name,
+            "hostId": "local",
+            "isMainWorktree": False,
+            "isPinned": False,
+            "isActive": False,
+            "lastActivityAt": int(old_ts * 1000),
+            "createdAt": int(old_ts * 1000),
+        }
+        for p in all_wts
+    ]
+    orca_stub = tmp_path / "bin" / "orca"
+    # Simulate Orca removing the git worktree but preserving unmerged-to-main branch (real Orca behavior)
+    _stub(
+        orca_stub,
+        NL.join(
+            [
+                "#!/usr/bin/env python3",
+                "import json, subprocess, sys",
+                "args = sys.argv[1:]",
+                "if args == ['--help']:",
+                "    print('orca worktree agent-context')",
+                "    sys.exit(0)",
+                f"wts = json.loads({json.dumps(json.dumps(wt_payload))})",
+                "if args[:2] == ['worktree', 'list']:",
+                "    live = [w for w in wts if subprocess.os.path.isdir(w['path'])]",
+                "    print(json.dumps({'ok': True, 'result': {'worktrees': live}}))",
+                "elif args[:2] == ['worktree', 'ps']:",
+                "    live = [w for w in wts if subprocess.os.path.isdir(w['path'])]",
+                "    print(json.dumps({'ok': True, 'result': {'worktrees': [{'path': w['path'], 'liveTerminalCount': 0, 'agents': []} for w in live]}}))",
+                "elif args[:2] == ['worktree', 'rm']:",
+                "    sel = args[args.index('--worktree') + 1]",
+                "    p = sel.split('::', 1)[1] if '::' in sel else sel.removeprefix('path:')",
+                f"    subprocess.run(['git', '-C', {str(repo)!r}, 'worktree', 'remove', '--force', p], check=True)",
+                "    print(json.dumps({'ok': True, 'result': {'removed': True, 'branchDeleted': False}}))",
+                "else:",
+                "    sys.exit(1)",
+                "",
+            ]
+        ),
+    )
+
+    sys.path.insert(0, str(REPO / "lib"))
+    import wbclean
+
+    # Unattended auto_mode=True stays conservative (only prunes remote-main ancestors)
+    res_auto = wbclean.clean_orca_worktrees(
+        orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=True, dry_run=False, now=now
+    )
+    assert res_auto["removed"] == [] and wt_clean_slice.is_dir()
+
+    # Manual prune (auto_mode=False) prunes clean strict integration ancestor + deletes its branch
+    res_manual = wbclean.clean_orca_worktrees(
+        orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=False, now=now
+    )
+    assert [r["name"] for r in res_manual["removed"]] == ["r34s1-clean"], res_manual
+    assert not wt_clean_slice.exists()
+    branches = subprocess.check_output(["git", "-C", str(repo), "branch", "--list"], env=env, text=True)
+    assert "r34s1-clean" not in branches
+    assert wt_int.is_dir() and wt_masked_slice.is_dir() and wt_bad_target.is_dir() and wt_equal.is_dir()

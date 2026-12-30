@@ -248,6 +248,56 @@ def test_wb_status_groups_only_clean_ancestors_and_reads_latest_receipt(ws):
     assert all(f"slice-{index}" in deep for index in range(3))
 
 
+def test_wb_status_deep_groups_reconciled_manifest_ancestors_without_hiding_real_gaps(ws):
+    asset = ws.target / "asset.bin"
+    manifest = ws.target / "SHA256SUMS.pinned"
+    asset.write_bytes(b"v2-bytes")
+    stale_sha = hashlib.sha256(b"v1-bytes").hexdigest()
+    manifest.write_text(f"{stale_sha}  asset.bin\n")
+    ws.git("add", ".", cwd=ws.target)
+    ws.git("commit", "-qm", "stale-hash-slice", cwd=ws.target)
+    ws.git("tag", "stale-hash-tip", cwd=ws.target)
+    reconciled_slice = ws.add("reconciled-hash-slice", "stale-hash-tip")
+    masked_slice = ws.add("masked-disk-drift", "stale-hash-tip")
+    (masked_slice / "asset.bin").write_bytes(b"tampered-on-disk")
+    ws.git("update-index", "--assume-unchanged", "asset.bin", cwd=masked_slice)
+
+    # Missing file on slice must still surface as MANIFEST GAP even after target fixes manifest
+    manifest.write_text(f"{stale_sha}  missing.bin\n")
+    ws.git("add", ".", cwd=ws.target)
+    ws.git("commit", "-qm", "missing-path-slice", cwd=ws.target)
+    ws.git("tag", "missing-path-tip", cwd=ws.target)
+    ws.add("missing-path-slice", "missing-path-tip")
+
+    # Reconcile SHA256SUMS.pinned on feat-integration tip
+    real_sha = hashlib.sha256(b"v2-bytes").hexdigest()
+    manifest.write_text(f"{real_sha}  asset.bin\n")
+    ws.git("add", ".", cwd=ws.target)
+    ws.git("commit", "-qm", "reconcile-manifest", cwd=ws.target)
+
+    fast_out = ws.run("wb-status")
+    deep_out = ws.run("wb-status", "--deep")
+    assert "1 integrated slices [merged -> feat-integration]" in fast_out
+    assert "1 integrated slices [merged -> feat-integration]" in deep_out
+    assert "    - Orca reconciled-hash-slice" in deep_out
+    assert "reconciled-hash-slice [unmerged]" not in deep_out
+    missing_deep = next(ln for ln in deep_out.splitlines() if "Orca missing-path-slice" in ln)
+    assert "MANIFEST GAP" in missing_deep
+    masked_deep = next(ln for ln in deep_out.splitlines() if "Orca masked-disk-drift" in ln)
+    assert "MANIFEST GAP" in masked_deep
+
+    # If feat-integration itself still has an unreconciled hash mismatch, --deep must NOT hide slice mismatch
+    bad_sha = "f" * 64
+    manifest.write_text(f"{bad_sha}  asset.bin\n")
+    ws.git("add", ".", cwd=ws.target)
+    ws.git("commit", "-qm", "break-target-manifest", cwd=ws.target)
+    broken_deep = ws.run("wb-status", "--deep")
+    assert "integrated slices [merged -> feat-integration]" not in broken_deep
+    rec_broken = next(ln for ln in broken_deep.splitlines() if "Orca reconciled-hash-slice" in ln)
+    assert "MANIFEST GAP" in rec_broken
+    assert reconciled_slice.is_dir()
+
+
 def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     (ws.target / ".gitignore").write_text(
         "target/\nsrc/target/\n.pytest_cache/\n.env*\ndist/\nrelease/\n__pycache__/\n*.pyc\n"
