@@ -327,10 +327,7 @@ esac
     monkeypatch.setenv("RUN_COUNT", "0")
     run(repo, "--fast", code=1)
     write(repo / "Cargo.toml", "# shared")
-    assert plan(repo, "--slice")["commands_run"] == [
-        cargo + ["--workspace"],
-        *[cargo + ["-p", name] for name in ("app", "base", "other", "ui")],
-    ]
+    assert plan(repo, "--slice")["commands_run"] == [cargo + ["--workspace"]]
     assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
 
 
@@ -3112,12 +3109,16 @@ def test_t2a_v4_r2_f1_to_f7_regressions(repo, tmp_path, monkeypatch):
     })
     tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f1_meta}'; exit 0; fi\necho 'cargo 1.86'")
     tool(repo, "rustc", "echo 'rustc 1.86'")
+    f1_full_log = tmp_path / "t2a_v4_r2_f1/wbrun.log"
+    write(
+        f1_full_log,
+        "     Running unittests src/lib.rs (target/debug/build/passing/1111111111111111/out/passing-1111111111111111)\n"
+        "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        "     Running unittests src/lib.rs (target/debug/build/empty/2222222222222222/out/empty-2222222222222222)\n"
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    )
     tool(repo, "wb-run", (
-        'case "$*" in\n'
-        '  *"-p passing"*) echo "test totals: 2 passed; 0 failed" ;;\n'
-        '  *"-p empty"*)   echo "test totals: 0 passed; 0 failed" ;;\n'
-        '  *)              echo "test totals: 2 passed; 0 failed" ;;\n'
-        'esac\n'
+        f'echo "RESULT: cargo-test exit=0 suites=2 passed=2 failed=0 ignored=0 elapsed=0.1s full_log={f1_full_log}"\n'
     ))
     f1_base = git(f1_cargo, "rev-parse", "HEAD")
     git(f1_cargo, "switch", "-qc", "feat-empty")
@@ -3378,18 +3379,21 @@ def test_t2a_v5_intervening_cargo_build_pwd_switched_venvs_notest_broken_crate_a
     write(ws_real / "crates/notest_member/src/lib.rs", "pub fn ok_fn() -> i32 { 10 }\n")
     commit(ws_real, "fix notest_member")
     ws_base = git(ws_real, "rev-parse", "HEAD")
+    write(ws_v5_target / "dev_sentinel.rlib", "developer_cache_untouched\n")
     assert run(ws_real, "--full")["receipt"]
-    assert ws_v5_target.is_dir()
+    assert (ws_v5_target / "dev_sentinel.rlib").read_text() == "developer_cache_untouched\n"
+    cert_targets_root = tmp_path / "state/test-receipts/cargo-cert-targets"
 
     # Major #5: Python-only slice in mixed Rust+Python repo MUST NOT clean local Rust target artifacts!
-    rlib_files_before = list(ws_v5_target.rglob("*pass_a*"))
+    rlib_files_before = list(cert_targets_root.rglob("*pass_a*"))
     assert rlib_files_before
     git(ws_real, "switch", "-qc", "feat-py-only")
     write(ws_real / "bin/pytool", "#!/usr/bin/env python3\nprint('ok2')\n")
     commit(ws_real, "python only edit")
     py_slice_res = run(ws_real, "--slice", "--base", ws_base)
     assert py_slice_res["receipt"] and py_slice_res["commands_run"] == [["pytest", "-q", "tests/test_pytool.py"]]
-    assert list(ws_v5_target.rglob("*pass_a*"))
+    assert list(cert_targets_root.rglob("*pass_a*"))
+    assert (ws_v5_target / "dev_sentinel.rlib").read_text() == "developer_cache_untouched\n"
 
     # Blocker #1: certify a slice on tree A where `pass_b` has a committed failing test (`3 == 4`) untouched since base,
     # warm `target/` with a temporary passing `pass_b` edit via non-certifying `cargo test`, restore failing `pass_b`
@@ -3617,12 +3621,15 @@ def test_t2a_v5_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
     subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f46_ws, check=True, capture_output=True)
     commit(f46_ws, "canonical lockfile with excluded invalid fixture")
     f46_base = git(f46_ws, "rev-parse", "HEAD")
+    write(f46_target / "dev_sentinel.rlib", "preserve_dev_target\n")
     full_f46 = run(f46_ws, "--full")
     assert full_f46["receipt"]
-    assert full_f46["commands_run"][0] == ["wb-run", "cargo-test", "--workspace"]
+    assert full_f46["commands_run"] == [["wb-run", "cargo-test", "--workspace"]]
+    assert [p.name for p in f46_target.iterdir()] == ["dev_sentinel.rlib"]
+    f46_cert_root = tmp_path / "state/test-receipts/cargo-cert-targets"
     crate_b_artifacts_before = {
         p: p.stat().st_ino
-        for p in f46_target.rglob("*crate_b*")
+        for p in f46_cert_root.rglob("*crate_b*")
         if p.is_file()
     }
     assert crate_b_artifacts_before
@@ -3633,10 +3640,11 @@ def test_t2a_v5_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
     assert slice_f46["receipt"] and slice_f46["commands_run"] == [["wb-run", "cargo-test", "-p", "crate_a"]]
     crate_b_artifacts_after = {
         p: p.stat().st_ino
-        for p in f46_target.rglob("*crate_b*")
+        for p in f46_cert_root.rglob("*crate_b*")
         if p.is_file()
     }
     assert crate_b_artifacts_after == crate_b_artifacts_before
+    assert (f46_target / "dev_sentinel.rlib").read_text() == "preserve_dev_target\n"
 
 
 def test_t2a_v6_inherited_cargo_deps_exec_pth_autoload_noreceipt_usr_bin_rustdoc_basetemp_and_shallow_base(
@@ -4074,6 +4082,7 @@ def test_t2a_v7_addopts_override_early_exit_launcher_sibling_config_patch_req_fe
             "XDG_STATE_HOME": str(tmp_path / ".local/state"),
         },
     )
+    assert "CARGO_TARGET_DIR" not in isolated
     for key in list(os.environ):
         if key not in isolated:
             monkeypatch.delenv(key, raising=False)
@@ -4082,7 +4091,7 @@ def test_t2a_v7_addopts_override_early_exit_launcher_sibling_config_patch_req_fe
     for py_var in (
         "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
         "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE",
-        "PYTHONOPTIMIZE", "VIRTUAL_ENV", "CARGO_TARGET_DIR",
+        "PYTHONOPTIMIZE", "VIRTUAL_ENV",
     ):
         monkeypatch.delenv(py_var, raising=False)
     assert "CARGO_TARGET_DIR" not in os.environ
@@ -4200,3 +4209,226 @@ def test_t2a_v7_addopts_override_early_exit_launcher_sibling_config_patch_req_fe
     # F6: inherited sentinel target directory injected before fixture isolation was completely untouched!
     assert [p.name for p in inherited_sentinel_target.iterdir()] == ["sentinel.rlib"]
     assert (inherited_sentinel_target / "sentinel.rlib").read_text() == "must_survive\n"
+
+
+def test_t2a_v7_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, venv_site, _ = _build_bounded_pytest_venv(tmp_path, name="v7_r2_venv")
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+
+    # 1. Blocker F1: real pytest wrapper masking a failing suite's exit code to 0 is rejected by audit!
+    mask_bin = tmp_path / "v7_r2_f1_mask_bin"
+    mask_bin.mkdir()
+    write(
+        mask_bin / "pytest",
+        f'#!/bin/sh\n"{venv_py}" -m pytest "$@"\nexit 0\n',
+    )
+    (mask_bin / "pytest").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{mask_bin}:/usr/bin:/bin")
+    f1_mask_repo = mk_repo(tmp_path / "v7_r2_f1_repo", {
+        "tests/test_mixed_fail.py": (
+            "def test_ok():\n    assert True\n\n"
+            "def test_boom():\n    assert False\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f1_res = run(f1_mask_repo, "--full", code=1)
+    assert f1_res["receipt"] is None and "recorded failure despite zero wrapper exit" in f1_res["error"]
+    run(f1_mask_repo, VERIFY, code=1)
+
+    # 2. Blocker F2: clustered short options (`-qc`, `-qcext.ini`, `-qo`, `-qoaddopts=...`, ambiguous `-fc`)
+    # cannot smuggle `--basetemp` past `check_unsafe_pytest_options()` on `--fast`!
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:/usr/bin:/bin")
+    f2_sentinel = tmp_path / "v7_r2_f2_sentinel"
+    write(f2_sentinel / "keep.txt", "safe\n")
+    f2_ext_ini = tmp_path / "v7_r2_evil.ini"
+    write(f2_ext_ini, f"[pytest]\naddopts = --basetemp {f2_sentinel}\n")
+    f2_repo = mk_repo(tmp_path / "v7_r2_f2_repo", {
+        "bin/app": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_tmp.py": "def test_t(tmp_path):\n    assert tmp_path.is_dir()\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    for bad_cli in (
+        ["-qc", str(f2_ext_ini)],
+        [f"-qc{f2_ext_ini}"],
+        [f"-qc={f2_ext_ini}"],
+        ["-qo", f"addopts=--basetemp {f2_sentinel}"],
+        [f"-qoaddopts=--basetemp {f2_sentinel}"],
+        [f"-qo=basetemp={f2_sentinel}"],
+        ["-fc", str(f2_ext_ini)],
+    ):
+        r_bad = run(f2_repo, "--fast", "--", *bad_cli, code=1)
+        assert "basetemp" in r_bad["error"] or "ambiguous short-option cluster" in r_bad["error"]
+        assert (f2_sentinel / "keep.txt").read_text() == "safe\n"
+
+    # 3. Minor #9: test diagnostics printing `3 deselected in 0.01s` on stdout do NOT trigger false deselection error!
+    m9_diag_repo = mk_repo(tmp_path / "v7_r2_m9_diag", {
+        "tests/test_sub_out.py": (
+            "def test_prints_deselected_text():\n"
+            "    print('=== 4 passed, 3 deselected in 0.01s ===')\n"
+            "    assert True\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(m9_diag_repo, "--full")["receipt"]
+    run(m9_diag_repo, VERIFY)
+
+    # 4. Major F5: unchanged executable `.pth` switching directories via an environment variable invalidates receipt!
+    f5_dir_a = tmp_path / "v7_r2_f5_dir_a"
+    f5_dir_b = tmp_path / "v7_r2_f5_dir_b"
+    write(f5_dir_a / "env_pth_pkg.py", "VAL = 10\n")
+    write(f5_dir_b / "env_pth_pkg.py", "VAL = 20\n")
+    env_pth = venv_site / "env_switch.pth"
+    write(
+        env_pth,
+        f"import os, sys; sys.path.append({str(f5_dir_b)!r} if os.environ.get('WB_DYN_PTH_SWITCH') == 'B' else {str(f5_dir_a)!r})\n",
+    )
+    pth_bytes_before = env_pth.read_bytes()
+    f5_pth_repo = mk_repo(tmp_path / "v7_r2_f5_repo", {
+        "tests/test_env_pth.py": "import env_pth_pkg\ndef test_v(): assert env_pth_pkg.VAL in (10, 20)\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    monkeypatch.setenv("WB_DYN_PTH_SWITCH", "A")
+    assert run(f5_pth_repo, "--full")["receipt"]
+    run(f5_pth_repo, VERIFY)
+    # Switch environment variable ONLY while `.pth` file bytes remain 100% identical!
+    monkeypatch.setenv("WB_DYN_PTH_SWITCH", "B")
+    assert env_pth.read_bytes() == pth_bytes_before
+    run(f5_pth_repo, VERIFY, code=1)
+    monkeypatch.delenv("WB_DYN_PTH_SWITCH")
+    env_pth.unlink()
+
+    # 5. Major F6: test importing Python code from excluded `target/generated` (either via `sys.path` mutation
+    # or via implicit `target.generated` namespace import) fails closed!
+    f6_syspath_repo = mk_repo(tmp_path / "v7_r2_f6_syspath", {
+        ".gitignore": "target/\n__pycache__/\n.pytest_cache/\n",
+        "tests/test_gen_sp.py": (
+            "import pathlib, sys\n"
+            "def test_imp():\n"
+            "    gp = str((pathlib.Path(__file__).resolve().parents[1] / 'target/generated').resolve())\n"
+            "    sys.path.insert(0, gp)\n"
+            "    import secret_gen\n"
+            "    assert secret_gen.X == 1\n"
+        ),
+    })
+    write(f6_syspath_repo / "target/generated/secret_gen.py", "X = 1\n")
+    f6_sp_res = run(f6_syspath_repo, "--full", code=1)
+    assert f6_sp_res["receipt"] is None and "unfingerprinted" in f6_sp_res["error"]
+
+    f6_ns_repo = mk_repo(tmp_path / "v7_r2_f6_ns", {
+        ".gitignore": "target/\n__pycache__/\n.pytest_cache/\n",
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "tests/test_gen_ns.py": (
+            "def test_ns_imp():\n"
+            "    import target.generated.ns_mod as m\n"
+            "    assert m.Y == 2\n"
+        ),
+    })
+    write(f6_ns_repo / "target/generated/ns_mod.py", "Y = 2\n")
+    f6_ns_res = run(f6_ns_repo, "--full", code=1)
+    assert f6_ns_res["receipt"] is None and "unfingerprinted" in f6_ns_res["error"]
+
+    # 6. Blocker F3 + Major F4 + Major F7 (real Cargo):
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "v7_r2_priv_cargo_home"))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    # Blocker F3: passing default [lib] test + compiling-but-FAILING `[[test]] required-features = ["it_feat"]`
+    # + mutually exclusive `[[bin]] required-features = ["alt_feat"]` (which rejects `it_feat` + `alt_feat` together!)
+    f3_feat_pkg = mk_repo(tmp_path / "v7_r2_f3_feat_pkg", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[package]\nname = "feat_exec_pkg"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[features]\nit_feat = []\nalt_feat = []\n'
+            '[[test]]\nname = "gated_it"\npath = "tests/gated_it.rs"\nrequired-features = ["it_feat"]\n'
+            '[[bin]]\nname = "alt_bin"\npath = "src/main.rs"\nrequired-features = ["alt_feat"]\n'
+        ),
+        "src/lib.rs": (
+            '#[cfg(all(feature = "it_feat", feature = "alt_feat"))]\n'
+            'compile_error!("it_feat and alt_feat are mutually exclusive");\n'
+            '#[test]\nfn default_lib_passes() { assert_eq!(2 + 2, 4); }\n'
+        ),
+        "src/main.rs": "fn main() {}\n",
+        "tests/gated_it.rs": "#[test]\nfn gated_assertion_fails() { assert_eq!(10, 99); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f3_feat_pkg, check=True, capture_output=True)
+    f3_feat_base = commit(f3_feat_pkg, "lockfile for feature-gated integration test")
+    git(f3_feat_pkg, "switch", "-qc", "feat-edit-gated-it")
+    write(f3_feat_pkg / "tests/gated_it.rs", "#[test]\nfn gated_assertion_fails() { assert_eq!(11, 99); }\n")
+    commit(f3_feat_pkg, "edit failing feature-gated integration test")
+    assert run(f3_feat_pkg, "--slice", "--base", f3_feat_base, code=101)["receipt"] is None
+    assert run(f3_feat_pkg, "--full", code=101)["receipt"] is None
+    # Fix the failing assertion -> mutually exclusive `it_feat` and `alt_feat` each run cleanly without merging!
+    write(f3_feat_pkg / "tests/gated_it.rs", "#[test]\nfn gated_assertion_passes() { assert_eq!(11, 11); }\n")
+    commit(f3_feat_pkg, "fix feature-gated integration test")
+    assert run(f3_feat_pkg, "--slice", "--base", f3_feat_base)["receipt"]
+    assert run(f3_feat_pkg, "--full")["receipt"]
+
+    # Major F4: `app -> git bridge -> patched non-member vendor/bridge -> workspace member core`
+    # Editing ONLY `crates/core/src/lib.rs` MUST include `app` in `reverse["core"]` on `--slice`!
+    bridge_git_orig = mk_repo(tmp_path / "v7_r2_f4_bridge_git", {
+        "Cargo.toml": '[package]\nname = "bridge"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "pub fn bridged() -> i32 { 1 }\n",
+    })
+    b_url = f"file://{bridge_git_orig}"
+    f4_bridge_ws = mk_repo(tmp_path / "v7_r2_f4_ws", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\n'
+            'members = ["crates/core", "crates/app"]\n'
+            'exclude = ["vendor/bridge"]\n'
+            f'[patch."{b_url}"]\n'
+            'bridge = { path = "vendor/bridge" }\n'
+        ),
+        "crates/core/Cargo.toml": '[package]\nname = "core_m"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/core/src/lib.rs": "pub fn cval() -> i32 { 5 }\n#[test]\nfn core_unit() { assert!(cval() > 0); }\n",
+        "vendor/bridge/Cargo.toml": (
+            '[package]\nname = "bridge"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\ncore_m = { path = "../../crates/core" }\n'
+        ),
+        "vendor/bridge/src/lib.rs": "pub fn bridged() -> i32 { core_m::cval() }\n",
+        "crates/app/Cargo.toml": (
+            '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+            f'[dependencies]\nbridge = {{ git = "{b_url}" }}\n'
+        ),
+        "crates/app/src/lib.rs": "#[test]\nfn app_expects_five() { assert_eq!(bridge::bridged(), 5); }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f4_bridge_ws, check=True, capture_output=True)
+    f4_b_base = commit(f4_bridge_ws, "lockfile for patched non-member bridge workspace")
+    git(f4_bridge_ws, "switch", "-qc", "feat-edit-core-only")
+    write(f4_bridge_ws / "crates/core/src/lib.rs", "pub fn cval() -> i32 { 42 }\n#[test]\nfn core_unit() { assert!(cval() > 0); }\n")
+    commit(f4_bridge_ws, "change core_m return value breaking app through patched bridge")
+    f4_slice_plan = plan(f4_bridge_ws, "--slice", "--base", f4_b_base)
+    assert f4_slice_plan["tier"] == "slice"
+    assert ["wb-run", "cargo-test", "-p", "app"] in f4_slice_plan["commands_run"]
+    assert ["wb-run", "cargo-test", "-p", "core_m"] in f4_slice_plan["commands_run"]
+    assert run(f4_bridge_ws, "--slice", "--base", f4_b_base, code=101)["receipt"] is None
+
+    # Major F7: real 2-crate Cargo workspace (`ok_crate` + `empty_crate`) runs ONE `--workspace` invocation on `--full`,
+    # fails closed on `empty_crate` via `full_log` per-package parsing, and leaves developer `CARGO_TARGET_DIR` untouched!
+    f7_real_ws = mk_repo(tmp_path / "v7_r2_f7_ws", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/ok_crate", "crates/empty_crate"]\n',
+        "crates/ok_crate/Cargo.toml": '[package]\nname = "ok_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/ok_crate/src/lib.rs": "#[test]\nfn ok_t() { assert_eq!(1, 1); }\n",
+        "crates/empty_crate/Cargo.toml": '[package]\nname = "empty_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/empty_crate/src/lib.rs": "pub fn no_tests_yet() -> i32 { 1 }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f7_real_ws, check=True, capture_output=True)
+    commit(f7_real_ws, "lockfile for 2-crate workspace with empty_crate")
+    dev_target_sentinel = tmp_path / "v7_r2_dev_target"
+    write(dev_target_sentinel / "keep_dev.rlib", "dev_untouched\n")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(dev_target_sentinel))
+    f7_fail_res = run(f7_real_ws, "--full", code=1)
+    assert f7_fail_res["receipt"] is None and "empty_crate" in f7_fail_res["error"]
+    assert not (f7_real_ws / "target").exists()
+    assert [p.name for p in dev_target_sentinel.iterdir()] == ["keep_dev.rlib"]
+    write(f7_real_ws / "crates/empty_crate/src/lib.rs", "#[test]\nfn now_tested() { assert_eq!(2, 2); }\n")
+    commit(f7_real_ws, "add test to empty_crate")
+    f7_ok_res = run(f7_real_ws, "--full")
+    assert f7_ok_res["receipt"]
+    assert f7_ok_res["commands_run"] == [["wb-run", "cargo-test", "--workspace"]]
+    assert [p.name for p in dev_target_sentinel.iterdir()] == ["keep_dev.rlib"]
