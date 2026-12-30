@@ -1355,16 +1355,29 @@ fn run_validation(req: &JsonVal) -> Result<(bool, JsonVal), String> {
     let mut validated_shaders = 0i64;
     let mut library_shaders = 0i64;
     let mut validated_variants = 0i64;
+    let mut covered_locals: BTreeSet<usize> = BTreeSet::new();
 
-    for idx in target_indices {
+    // Order non-library root shaders first so `covered_locals` records which library modules
+    // were genuinely compiled and validated by Naga; any uncovered library (including cyclic
+    // library-only clusters or conditionally bypassed libraries) is then compiled directly.
+    let mut ordered_indices: Vec<usize> = Vec::with_capacity(target_indices.len());
+    for &idx in &target_indices {
+        if !is_library[idx] {
+            ordered_indices.push(idx);
+        }
+    }
+    for &idx in &target_indices {
+        if is_library[idx] {
+            ordered_indices.push(idx);
+        }
+    }
+
+    for idx in ordered_indices {
         let shader = &locals[idx];
         let lib_only = is_library[idx];
         if lib_only {
             library_shaders += 1;
-            // Library modules with consumers are validated via their consumers (already in target_indices).
-            // Standalone 0-consumer library modules are compiled with `keep_main = true` so broken
-            // imports or types inside an unconsumed library still fail closed.
-            if !rev_deps[idx].is_empty() {
+            if covered_locals.contains(&idx) {
                 continue;
             }
         } else {
@@ -1591,6 +1604,14 @@ fn run_validation(req: &JsonVal) -> Result<(bool, JsonVal), String> {
                 ));
                 continue;
             }
+
+            for used_mod in &compiled.modules {
+                let used_canon = BevyWeslResolver::canonicalize_pkg_origin(&used_mod.path);
+                if let Some(&dep_idx) = local_by_path.get(&used_canon) {
+                    covered_locals.insert(dep_idx);
+                }
+            }
+            covered_locals.insert(idx);
 
             if let Some(expected_eps) = &shader.explicit_entry_points {
                 for exp_ep in expected_eps {

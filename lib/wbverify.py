@@ -658,12 +658,12 @@ def _review_covers_outgoing_push(
     import wbreview_shard
 
     try:
-        entries, live_inv_sha256 = wbreview_shard.compute_range_inventory(
+        entry_count, live_inv_sha256 = wbreview_shard.compute_range_inventory_digest(
             repo, expected_base, local_oid
         )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return False
-    if not entries or not live_inv_sha256:
+    if entry_count <= 0 or not live_inv_sha256:
         return False
     return rec_inv == live_inv_sha256.lower()
 

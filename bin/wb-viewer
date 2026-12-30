@@ -413,31 +413,65 @@ def _git(top, *args, optional=False):
 
 
 def compiled_inputs_sha256(toplevel, bin_path):
-    """Hash Cargo's actual input set, including files embedded by Rust macros."""
-    root = Path(toplevel)
+    """Hash workspace Cargo inputs (excluding immutable ~/.cargo/registry sources) and effective build env."""
+    root = Path(toplevel).resolve()
     paths = {root / name for name in ("Cargo.toml", "Cargo.lock", ".cargo/config",
                                       ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml")}
+    for sub in ("crates", "tools", "packages"):
+        sub_dir = root / sub
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            for member_toml in sub_dir.glob("*/Cargo.toml"):
+                if member_toml.is_file() and not member_toml.is_symlink():
+                    paths.add(member_toml.resolve())
     digest = hashlib.sha256()
+    for env_k in ("CARGO_BUILD_TARGET", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                  "RUSTUP_TOOLCHAIN", "RUSTC", "WB_CARGO_FAST_DEV", "CARGO_PROFILE_DEV_OPT_LEVEL"):
+        digest.update(f"env:{env_k}={os.environ.get(env_k, '')}\0".encode("utf-8"))
     dep = Path(f"{bin_path}.d")
     if dep.is_file():
         # Cargo escapes spaces, and make rules may continue across lines.
-        for line in dep.read_bytes().replace(b"\\\n", b" ").splitlines():
+        raw_dep = dep.read_bytes()
+        for raw_ln in raw_dep.splitlines():
+            if raw_ln.startswith(b"# env-dep:"):
+                env_var = os.fsdecode(raw_ln[len(b"# env-dep:"):]).partition("=")[0].strip()
+                if env_var:
+                    digest.update(f"dep-env:{env_var}={os.environ.get(env_var, '')}\0".encode("utf-8"))
+        for line in raw_dep.replace(b"\\\n", b" ").splitlines():
+            if line.startswith(b"#"):
+                continue
             _, _, inputs = line.partition(b": ")
             for name in re.findall(rb"(?:\\ |\S)+", inputs):
-                paths.add(root / os.fsdecode(name.replace(b"\\ ", b" ")))
+                cand = (root / os.fsdecode(name.replace(b"\\ ", b" "))).resolve()
+                if cand == root or root in cand.parents:
+                    paths.add(cand)
     elif wbverify.resolve_worktree_toplevel(str(root)):
         head = _git(root, "rev-parse", "--verify", "HEAD", optional=True)
         status = _git(root, "status", "--porcelain", "-z", "--no-renames", "-uall")
         digest.update((head or b"unborn") + b"\0" + status)
         for entry in status.split(b"\0"):
             if entry.endswith(b".rs"):
-                paths.add(root / os.fsdecode(entry[3:]))
+                cand = (root / os.fsdecode(entry[3:])).resolve()
+                if cand == root or root in cand.parents:
+                    paths.add(cand)
     for path in sorted(paths):
-        if path.is_file():
+        if path.is_file() and (path == root or root in path.parents):
             digest.update(os.fsencode(os.path.relpath(path, root)) + b"\0")
             with path.open("rb") as stream:
                 digest.update(hashlib.file_digest(stream, "sha256").digest())
     return digest.hexdigest()
+
+
+@contextmanager
+def _hold_viewer_gpu_lock(wbrun, timeout_s: float):
+    lock_fn = getattr(wbrun, "_hold_vulkan_gpu_lock", None)
+    if lock_fn is None or os.environ.get("WB_NO_GPU_LOCK") == "1":
+        yield
+        return
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    with lock_fn(dict(os.environ), deadline) as acquired:
+        if not acquired:
+            raise ValueError(f"timed out after {timeout_s}s waiting for Vulkan GPU lock")
+        yield
 
 
 def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
@@ -1004,14 +1038,15 @@ def _changed_shots(top, slug, options, wbrun):
         if options.capture and shots and not blocked:
             out = (os.path.abspath(os.path.expanduser(options.out_dir)) if options.out_dir else
                    _ensure_owner_0700_dir(os.path.join(os.path.dirname(sock_path), f"shots-{slug}")))
-            _ensure_daemon_running_locked(top, slug, wbrun, options.timeout)
-            _checked_rpc(sock_path, {"op": "reload", "use_overlay": not options.no_overlay}, options.timeout)
-            captured = []
-            for shot in shots:
-                name = "{stem}_{res}_{view}.png".format(**shot)
-                dest = os.path.join(out, name)
-                _capture(sock_path, shot, dest, options, batch=True)
-                captured.append(dest)
+            with _hold_viewer_gpu_lock(wbrun, options.timeout):
+                _ensure_daemon_running_locked(top, slug, wbrun, options.timeout)
+                _checked_rpc(sock_path, {"op": "reload", "use_overlay": not options.no_overlay}, options.timeout)
+                captured = []
+                for shot in shots:
+                    name = "{stem}_{res}_{view}.png".format(**shot)
+                    dest = os.path.join(out, name)
+                    _capture(sock_path, shot, dest, options, batch=True)
+                    captured.append(dest)
             plan["captured"] = captured
             if options.board:
                 plan["board"] = os.path.join(out, "board")
@@ -1134,7 +1169,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _changed_shots(toplevel, slug, options, wbrun)
 
         if sub in ("start", "reload"):
-            with _hold_worktree_lock(lock_path):
+            with _hold_worktree_lock(lock_path), _hold_viewer_gpu_lock(wbrun, options.timeout):
                 sock_path, ping, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun, options.timeout)
                 if sub == "start":
                     print(f"{v_msg} pid={ping.get('pid')}")
@@ -1155,7 +1190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 safe_shot = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in options.shot_id)
                 final_out = os.path.join(shots_dir, f"{slug}_{safe_shot}_{options.res}.png")
             shot = dict(stem=options.shot_id, res=options.res, view=options.view)
-            with _hold_worktree_lock(lock_path):
+            with _hold_worktree_lock(lock_path), _hold_viewer_gpu_lock(wbrun, options.timeout):
                 sock_path, _, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun, options.timeout)
                 t0 = time.perf_counter()
                 resp = _capture(sock_path, shot, final_out, options)

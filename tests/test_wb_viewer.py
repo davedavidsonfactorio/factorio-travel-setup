@@ -284,9 +284,16 @@ def test_cli_and_owner_checks(ws, viewer, monkeypatch):
             viewer["_ensure_owner_0700_dir"](str(path))
 
 
-def test_missing_dep_info_hashes_dirty_rust(ws, viewer):
+def test_missing_dep_info_hashes_dirty_rust(ws, viewer, monkeypatch):
     fingerprint = viewer["compiled_inputs_sha256"]
     ws.write("src/main.rs", "first")
     before = fingerprint(ws.repo, ws.home / "no-dep")
     ws.write("src/main.rs", "second")
-    assert before != fingerprint(ws.repo, ws.home / "no-dep")
+    after_src = fingerprint(ws.repo, ws.home / "no-dep")
+    assert before != after_src
+    # Changing member Cargo.toml or RUSTFLAGS also invalidates fingerprint, while external registry path in .d is skipped.
+    ws.write("crates/sub/Cargo.toml", '[package]\nname = "sub"\nversion = "0.1.0"\n')
+    after_member = fingerprint(ws.repo, ws.home / "no-dep")
+    assert after_member != after_src
+    monkeypatch.setenv("RUSTFLAGS", "-C target-cpu=native")
+    assert fingerprint(ws.repo, ws.home / "no-dep") != after_member

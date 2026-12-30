@@ -634,8 +634,9 @@ CLAUDE_ALLOW = [
     "Bash(wb-clean*)",
     "Bash(wb-verify*)",
     "Bash(wb-wesl-check*)",
-    "Bash(wb-manifest-sync*)",
-    "Bash(wb-viewer*)",
+    "Bash(wb-manifest-sync --check*)",
+    "Bash(wb-viewer status*)",
+    "Bash(wb-viewer changed-shots --json*)",
     "Bash(wb-memory list*)",
     "Bash(wb-memory import --preview*)",
     "Bash(vault-recall *)",
@@ -914,6 +915,23 @@ def _skill_roots(paths, harnesses, gemini_home, *, include_gemini=True):
     return roots
 
 
+def _iter_managed_tool_sources(tools_root: Path):
+    if not tools_root.is_dir():
+        return
+    wesl_root = tools_root / "wb-wesl-check"
+    if not wesl_root.is_dir():
+        return
+    for fixed_rel in ("Cargo.toml", "Cargo.lock"):
+        cand = wesl_root / fixed_rel
+        if cand.is_file() and not cand.is_symlink():
+            yield cand, cand.relative_to(tools_root)
+    src_sub = wesl_root / "src"
+    if src_sub.is_dir() and not src_sub.is_symlink():
+        for cand in sorted(src_sub.rglob("*.rs")):
+            if cand.is_file() and not cand.is_symlink():
+                yield cand, cand.relative_to(tools_root)
+
+
 def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None):
     paths = install_paths()
     config = paths["config"]
@@ -975,14 +993,11 @@ def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None
             if error is not None:
                 raise RuntimeError(f"refusing to overwrite executable {target} ({error})")
     tools_src = REPO / "tools"
-    if tools_src.is_dir():
-        for source in sorted(tools_src.rglob("*")):
-            if source.is_file() and not source.is_symlink():
-                rel = source.relative_to(tools_src)
-                target = paths["tools"] / rel
-                error = _verify_bin_file_managed_for_install(source, target, previous)
-                if error is not None:
-                    raise RuntimeError(f"refusing to overwrite tool source {target} ({error})")
+    for source, rel in _iter_managed_tool_sources(tools_src):
+        target = paths["tools"] / rel
+        error = _verify_bin_file_managed_for_install(source, target, previous)
+        if error is not None:
+            raise RuntimeError(f"refusing to overwrite tool source {target} ({error})")
     if enable_systemd and platform.system() == "Linux" and not shutil.which("systemctl"):
         raise RuntimeError("--systemd requested, but systemctl is not available on PATH")
 
@@ -1084,13 +1099,10 @@ def cmd_install(args, journal: dict | None = None) -> int:
             _record_installed_file(src, dst)
 
     tools_repo_dir = REPO / "tools"
-    if tools_repo_dir.is_dir():
-        for src in sorted(tools_repo_dir.rglob("*")):
-            if src.is_file() and not src.is_symlink():
-                rel = src.relative_to(tools_repo_dir)
-                dst = p["tools"] / rel
-                _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
-                _record_installed_file(src, dst)
+    for src, rel in _iter_managed_tool_sources(tools_repo_dir):
+        dst = p["tools"] / rel
+        _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
+        _record_installed_file(src, dst)
 
     skill_roots = _skill_roots(p, harnesses, gd)
     previous = _load_json(p["manifest"])
@@ -1869,6 +1881,7 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
         wtool_ok = (
             os.access(wchk, os.X_OK)
             and (p["tools"] / "wb-wesl-check" / "Cargo.toml").is_file()
+            and (p["tools"] / "wb-wesl-check" / "Cargo.lock").is_file()
             and (p["tools"] / "wb-wesl-check" / "src" / "main.rs").is_file()
         )
         line(
@@ -1896,28 +1909,28 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
     return 1 if problems else 0
 
 
-def _has_offline_wesl_crates() -> bool:
-    if not shutil.which("cargo"):
+def _has_offline_wesl_crates(paths: Optional[Dict[str, Path]] = None) -> bool:
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
         return False
-    cargo_home = Path(os.path.expanduser(os.environ.get("CARGO_HOME") or str(home() / ".cargo")))
-    cache_root = cargo_home / "registry" / "cache"
-    if not cache_root.is_dir():
+    p = paths or install_paths()
+    manifest = p["tools"] / "wb-wesl-check" / "Cargo.toml"
+    lockfile = p["tools"] / "wb-wesl-check" / "Cargo.lock"
+    if not manifest.is_file() or not lockfile.is_file():
+        manifest = REPO / "tools" / "wb-wesl-check" / "Cargo.toml"
+        lockfile = REPO / "tools" / "wb-wesl-check" / "Cargo.lock"
+    if not manifest.is_file() or not lockfile.is_file():
         return False
-    has_wesl = False
-    has_naga = False
     try:
-        for idx_dir in cache_root.iterdir():
-            if not idx_dir.is_dir():
-                continue
-            if (idx_dir / "wesl-0.6.0.crate").is_file():
-                has_wesl = True
-            if (idx_dir / "naga-30.0.2.crate").is_file():
-                has_naga = True
-            if has_wesl and has_naga:
-                return True
-    except OSError:
+        res = subprocess.run(
+            [cargo_bin, "metadata", "--locked", "--offline", "--format-version", "1", "--manifest-path", str(manifest)],
+            cwd=str(manifest.parent),
+            capture_output=True,
+            timeout=10,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
-    return False
 
 
 def _maybe_prewarm_wesl_validator(paths: Dict[str, Path], dry: bool = False) -> None:
@@ -1926,13 +1939,15 @@ def _maybe_prewarm_wesl_validator(paths: Dict[str, Path], dry: bool = False) -> 
     wchk = paths["bin"] / "wb-wesl-check"
     if not dry and not wchk.is_file():
         return
-    if not _has_offline_wesl_crates():
+    if not _has_offline_wesl_crates(paths):
         return
     if dry:
         print(f"  [dry] prewarm {wchk} validator binary")
         return
+    prewarm_env = dict(os.environ)
+    prewarm_env["WB_OFFLINE_ONLY"] = "1"
     try:
-        r = subprocess.run([sys.executable, str(wchk), "--prewarm"], capture_output=True, text=True, timeout=180)
+        r = subprocess.run([sys.executable, str(wchk), "--prewarm"], env=prewarm_env, capture_output=True, text=True, timeout=180)
         if r.returncode != 0:
             detail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
             short = detail[0][:160] if detail else f"exit {r.returncode}"

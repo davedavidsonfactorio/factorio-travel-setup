@@ -1207,17 +1207,18 @@ def cmd_bevy(mode: str, argv: List[str]) -> int:
         return 1
     try:
         if mode == "bevy-vulkan":
-            try:
-                lock_ctx = _hold_vulkan_gpu_lock(env, deadline)
-            except OSError as exc:
-                print(f"wb-run {mode}: {exc}", file=sys.stderr)
-                return 1
+            lock_ctx = _hold_vulkan_gpu_lock(env, deadline)
         else:
             @contextmanager
             def _noop_lock():
                 yield True
             lock_ctx = _noop_lock()
-        with lock_ctx as acquired_gpu_lock:
+        try:
+            acquired_gpu_lock = lock_ctx.__enter__()
+        except (OSError, ValueError) as exc:
+            print(f"wb-run {mode}: {exc}", file=sys.stderr)
+            return 1
+        try:
             if not acquired_gpu_lock:
                 os.write(
                     log_fd,
@@ -1247,6 +1248,8 @@ def cmd_bevy(mode: str, argv: List[str]) -> int:
                     file=sys.stderr,
                 )
                 return 1
+        finally:
+            lock_ctx.__exit__(None, None, None)
         elapsed = time.monotonic() - start
         if timed_out:
             print(

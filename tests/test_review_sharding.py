@@ -732,3 +732,37 @@ def test_empty_base_spaces_in_paths_multi_hunk_split_and_py_cosharding(tmp_path:
     assert plan.ledger.to_dict()["counts"]["binary_notice"] == 1
     ws.verify_lossless_reconstruction(plan.ledger, plan.shards)
 
+
+def test_regular_file_and_symlink_type_conversions_both_directions(tmp_path: Path) -> None:
+    repo, env = _init_synth_repo(tmp_path, "symlink-typechange")
+    (repo / "lib").mkdir()
+    target_p = repo / "lib/entry.py"
+    target_p.write_text("VALUE = 1\n", encoding="utf-8")
+    _gac(repo, env, "regular file seed")
+    c_reg = _rev_parse(repo, env)
+
+    target_p.unlink()
+    target_p.symlink_to("real_entry.py")
+    _gac(repo, env, "replace regular file with symlink")
+    c_sym = _rev_parse(repo, env)
+
+    plan_to_sym = ws.plan_review_shards(str(repo), c_reg, c_sym)
+    assert len(plan_to_sym.range_inventory) == 1
+    assert "deleted file mode" in plan_to_sym.ledger.raw_patches_by_path["lib/entry.py"]
+    assert "new file mode 120000" in plan_to_sym.ledger.raw_patches_by_path["lib/entry.py"]
+    ws.verify_lossless_reconstruction(plan_to_sym.ledger, plan_to_sym.shards)
+
+    target_p.unlink()
+    target_p.write_text("VALUE = 2\n", encoding="utf-8")
+    _gac(repo, env, "replace symlink with regular file")
+    c_reg2 = _rev_parse(repo, env)
+
+    plan_to_reg = ws.plan_review_shards(str(repo), c_sym, c_reg2)
+    assert len(plan_to_reg.range_inventory) == 1
+    assert "deleted file mode 120000" in plan_to_reg.ledger.raw_patches_by_path["lib/entry.py"]
+    assert "new file mode 100644" in plan_to_reg.ledger.raw_patches_by_path["lib/entry.py"]
+    ws.verify_lossless_reconstruction(plan_to_reg.ledger, plan_to_reg.shards)
+    cnt, fast_digest = ws.compute_range_inventory_digest(str(repo), c_sym, c_reg2)
+    assert cnt == 1 and fast_digest == plan_to_reg.range_inventory_sha256
+
+

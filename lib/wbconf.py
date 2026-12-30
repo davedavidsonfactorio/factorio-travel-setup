@@ -167,7 +167,7 @@ def _valid_wesl_table(val: Any) -> bool:
         for wf, fns in eps.items():
             if not _valid_safe_rel_path(wf, suffix=".wesl"):
                 return False
-            if not (isinstance(fns, list) and fns and _valid_str_list(fns, _IDENT_RX.fullmatch)):
+            if not (isinstance(fns, list) and _valid_str_list(fns, _IDENT_RX.fullmatch)):
                 return False
     if "specializations" in val:
         specs = val["specializations"]

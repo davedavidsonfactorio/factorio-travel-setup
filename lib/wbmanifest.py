@@ -56,7 +56,7 @@ def _json(data):
     return doc
 
 
-def glb_chunks(data):
+def glb_chunks(data, *, reject_preview=True):
     """Return decoded JSON and a zero-copy BIN view. Khronos also accepts JSON-only files."""
     _require(len(data) >= 20, "truncated GLB header")
     magic, version, size, length, kind = struct.unpack_from("<4sIII4s", data)
@@ -71,8 +71,9 @@ def glb_chunks(data):
     for obj in (doc, doc.get("asset", {})):
         extras = obj.get("extras", {})
         _require(isinstance(extras, dict), "GLB extras must be an object")
-        _require(obj.get("wb_fast_dev_preview") is not True
-                 and extras.get("wb_fast_dev_preview") is not True, "wb_fast_dev_preview=true")
+        if reject_preview:
+            _require(obj.get("wb_fast_dev_preview") is not True
+                     and extras.get("wb_fast_dev_preview") is not True, "wb_fast_dev_preview=true")
     _require(length % 4 == 0, "unaligned GLB JSON chunk")
     if end == size:
         return doc, None
@@ -568,7 +569,12 @@ def _plan(args, config, names, read, executable, approved):
             sizes[ref.manifest] += len(data)
             if allowed:
                 targets.add(ref.manifest)
-                # A producer may already have regenerated its JSON for this asset.
+                if ref.manifest not in approved and ref.manifest in refs:
+                    orig_m_sha = hashlib.sha256(original[ref.manifest]).hexdigest()
+                    for mref in refs[ref.manifest]:
+                        if "sha256" in mref.row:
+                            _require(mref.row["sha256"].lower() == orig_m_sha,
+                                     f"{ref.manifest}: unapproved pre-existing manifest drift")
                 approved.add(ref.manifest)
             _metadata(path, ref, digest, len(data), executable(path), allowed, docs, changed)
     return original, updates, targets | changed, len(refs)
@@ -623,7 +629,7 @@ def _apply(root, original, updates, targets, head, index, blob, staged):
             for path, data in updates.items():
                 _require(_disk(root, path) == original[path], f"{path}: concurrent modification")
                 _replace(root/path, data, modes[path])
-                journal.append(path)
+                journal.append((path, data))
             if staged:
                 _git(root, "update-index", "--add", "--", *updates, index=lock)
                 updated = _entries(root, True, lock)
@@ -631,8 +637,11 @@ def _apply(root, original, updates, targets, head, index, blob, staged):
                     _require(blob(updated, path) == data, f"{path}: staged bytes differ")
     except BaseException:
         errors = []
-        for path in reversed(journal):
+        for path, written_data in reversed(journal):
             try:
+                if _disk(root, path) != written_data:
+                    errors.append(f"{path}: concurrent edit detected during rollback (preserved current file)")
+                    continue
                 _replace(root/path, original[path], modes[path])
             except OSError as exc:
                 errors.append(f"{path}: {exc}")

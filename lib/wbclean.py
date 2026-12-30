@@ -1026,7 +1026,14 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if name.startswith(".env") or name in {".git", "private", "captures"}:
             raise ValueError(f"protected cache artifact: {entry}")
         if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
-            if not (("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1]) and name.endswith((".png", ".svg"))):
+            in_doc_or_crit = ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1]) and name.endswith((".png", ".svg"))
+            in_build_out = (
+                len(rel_parts) >= 4
+                and "build" in rel_parts[:-2]
+                and "out" in rel_parts[:-1]
+                and not name.endswith((".blend", ".blend1", ".clms", ".sav", ".key", ".pem", ".p12"))
+            )
+            if not (in_doc_or_crit or in_build_out):
                 raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
         if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")

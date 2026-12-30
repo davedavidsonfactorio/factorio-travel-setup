@@ -86,22 +86,51 @@ def _build_lock(lock_path: Path) -> Iterator[None]:
             pass
 
 
+def _rustc_host_and_version() -> Tuple[str, str]:
+    rustc_bin = shutil.which("rustc")
+    if not rustc_bin:
+        return "", ""
+    try:
+        res = subprocess.run([rustc_bin, "-vV"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    if res.returncode != 0:
+        return "", ""
+    host_triple = ""
+    for ln in res.stdout.splitlines():
+        if ln.startswith("host:"):
+            host_triple = ln.partition(":")[2].strip()
+            break
+    return host_triple, res.stdout.strip()
+
+
 def validator_source_dir() -> Path:
     repo_cand = _SELF.parents[1] / "tools" / "wb-wesl-check"
-    if (repo_cand / "Cargo.toml").is_file() and (repo_cand / "src" / "main.rs").is_file():
+    if (
+        (repo_cand / "Cargo.toml").is_file()
+        and (repo_cand / "Cargo.lock").is_file()
+        and (repo_cand / "src" / "main.rs").is_file()
+    ):
         return repo_cand
     inst_cand = Path(os.path.expanduser("~/.local/share/factorio-workbench/tools/wb-wesl-check"))
-    if (inst_cand / "Cargo.toml").is_file() and (inst_cand / "src" / "main.rs").is_file():
+    if (
+        (inst_cand / "Cargo.toml").is_file()
+        and (inst_cand / "Cargo.lock").is_file()
+        and (inst_cand / "src" / "main.rs").is_file()
+    ):
         return inst_cand
-    raise FileNotFoundError("cannot locate tools/wb-wesl-check/{Cargo.toml,src/main.rs}")
+    raise FileNotFoundError("cannot locate tools/wb-wesl-check/{Cargo.toml,Cargo.lock,src/main.rs}")
 
 
 def validator_source_hash(src_dir: Optional[Path] = None) -> str:
     sdir = src_dir or validator_source_dir()
     cargo_bytes = (sdir / "Cargo.toml").read_bytes()
+    lock_bytes = (sdir / "Cargo.lock").read_bytes()
     main_bytes = (sdir / "src" / "main.rs").read_bytes()
     host_tag = f"{sys.platform}:{platform.machine()}".encode("utf-8")
-    return _sha256_bytes(b"wb-wesl-check-v1\0" + host_tag + b"\0" + cargo_bytes + b"\0" + main_bytes)
+    return _sha256_bytes(
+        b"wb-wesl-check-v2\0" + host_tag + b"\0" + cargo_bytes + b"\0" + lock_bytes + b"\0" + main_bytes
+    )
 
 
 def _cached_binary_sha256(bin_path: Path) -> str:
@@ -157,7 +186,7 @@ def ensure_validator_binary() -> Tuple[Path, str]:
 
         stage_dir = tool_root / f"stage-{src_hash[:12]}"
         (stage_dir / "src").mkdir(parents=True, mode=0o700, exist_ok=True)
-        for rel in ("Cargo.toml", "src/main.rs"):
+        for rel in ("Cargo.toml", "Cargo.lock", "src/main.rs"):
             src_bytes = (src_dir / rel).read_bytes()
             dst_f = stage_dir / rel
             if not dst_f.is_file() or dst_f.read_bytes() != src_bytes:
@@ -165,8 +194,14 @@ def ensure_validator_binary() -> Tuple[Path, str]:
 
         target_dir = tool_root / "target"
         base_env = dict(os.environ)
-        base_env.pop("CARGO_TARGET_DIR", None)
-        base_env.pop("CARGO_BUILD_TARGET_DIR", None)
+        for scrub_k in [k for k in base_env if k.startswith("CARGO_BUILD_")] + [
+            "CARGO_TARGET_DIR",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+        ]:
+            base_env.pop(scrub_k, None)
+        host_triple, _ = _rustc_host_and_version()
+        target_args = ["--target", host_triple] if host_triple else []
 
         sccache_bin = shutil.which("sccache") if os.environ.get("WB_NO_SCCACHE") != "1" else None
         build_env = dict(base_env)
@@ -179,13 +214,17 @@ def ensure_validator_binary() -> Tuple[Path, str]:
             cargo_bin,
             "build",
             "--release",
+            "--locked",
             "--offline",
+            *target_args,
             "--manifest-path",
             str(stage_dir / "Cargo.toml"),
             "--target-dir",
             str(target_dir),
         ]
-        res = subprocess.run(offline_cmd, env=build_env, capture_output=True, text=True, timeout=180)
+        res = subprocess.run(
+            offline_cmd, cwd=str(stage_dir), env=build_env, capture_output=True, text=True, timeout=180
+        )
         if (
             res.returncode != 0
             and build_env.get("RUSTC_WRAPPER")
@@ -193,19 +232,25 @@ def ensure_validator_binary() -> Tuple[Path, str]:
         ):
             plain_env = dict(base_env)
             plain_env.pop("RUSTC_WRAPPER", None)
-            res = subprocess.run(offline_cmd, env=plain_env, capture_output=True, text=True, timeout=180)
+            res = subprocess.run(
+                offline_cmd, cwd=str(stage_dir), env=plain_env, capture_output=True, text=True, timeout=180
+            )
             build_env = plain_env
         if res.returncode != 0 and os.environ.get("WB_OFFLINE_ONLY") != "1":
             online_cmd = [
                 cargo_bin,
                 "build",
                 "--release",
+                "--locked",
+                *target_args,
                 "--manifest-path",
                 str(stage_dir / "Cargo.toml"),
                 "--target-dir",
                 str(target_dir),
             ]
-            res_online = subprocess.run(online_cmd, env=build_env, capture_output=True, text=True, timeout=180)
+            res_online = subprocess.run(
+                online_cmd, cwd=str(stage_dir), env=build_env, capture_output=True, text=True, timeout=180
+            )
             if res_online.returncode == 0:
                 res = res_online
 
@@ -214,7 +259,11 @@ def ensure_validator_binary() -> Tuple[Path, str]:
             raise RuntimeError(f"failed building wb-wesl-check validator (exit {res.returncode}):\n{detail}")
 
         exe_suffix = ".exe" if os.name == "nt" else ""
-        built_bin = target_dir / "release" / f"wb-wesl-check{exe_suffix}"
+        built_bin = (
+            target_dir / host_triple / "release" / f"wb-wesl-check{exe_suffix}"
+            if host_triple
+            else target_dir / "release" / f"wb-wesl-check{exe_suffix}"
+        )
         if not built_bin.is_file():
             raise RuntimeError(f"cargo build succeeded without producing {built_bin}")
 
@@ -292,11 +341,14 @@ def _load_or_run_cargo_metadata(repo: Path, *, use_cache: bool) -> Tuple[Optiona
         except (OSError, ValueError):
             pass
 
+    host_triple, _ = _rustc_host_and_version()
+    plat_args = ["--filter-platform", host_triple] if host_triple else []
     cmd = [
         cargo_bin,
         "metadata",
         "--locked",
         "--offline",
+        *plat_args,
         "--format-version",
         "1",
         "--manifest-path",
@@ -355,9 +407,34 @@ def _check_version_drift_and_discover_upstream(
     packages = metadata.get("packages") or []
     workspace_members = set(metadata.get("workspace_members") or ())
 
-    # 1. Fail-closed version drift guard (always evaluated live against current validator constants)
+    # 1. Fail-closed version drift guard (scoped to bevy_shader's resolved closure when resolve graph is present)
+    drift_pkg_ids: Optional[set] = None
+    resolve_obj = metadata.get("resolve")
+    if isinstance(resolve_obj, dict) and isinstance(resolve_obj.get("nodes"), list):
+        nodes_by_id = {
+            str(n["id"]): [str(d) for d in (n.get("dependencies") or ()) if isinstance(d, str)]
+            for n in resolve_obj["nodes"]
+            if isinstance(n, dict) and isinstance(n.get("id"), str)
+        }
+        bevy_shader_ids = [
+            str(pkg["id"])
+            for pkg in packages
+            if isinstance(pkg, dict) and pkg.get("name") == "bevy_shader" and isinstance(pkg.get("id"), str)
+        ]
+        if bevy_shader_ids:
+            drift_pkg_ids = set()
+            stack = list(bevy_shader_ids)
+            while stack:
+                cur = stack.pop()
+                if cur in drift_pkg_ids:
+                    continue
+                drift_pkg_ids.add(cur)
+                stack.extend(nodes_by_id.get(cur) or ())
+
     for pkg in packages:
         if not isinstance(pkg, dict):
+            continue
+        if drift_pkg_ids is not None and str(pkg.get("id") or "") not in drift_pkg_ids:
             continue
         name = str(pkg.get("name") or "")
         ver = str(pkg.get("version") or "")
@@ -404,7 +481,7 @@ def _check_version_drift_and_discover_upstream(
                     ),
                 }
 
-    # 2. Live fail-closed offline package directory verification on every run
+    # 2. Live fail-closed offline Bevy shader source directory verification on every run
     pkg_descriptors: List[Tuple[str, Path, bool, str]] = []
     for pkg in packages:
         if not isinstance(pkg, dict):
@@ -416,6 +493,9 @@ def _check_version_drift_and_discover_upstream(
         mpath = Path(mpath_raw)
         pkg_dir = mpath.parent
         is_ws_member = pkg.get("id") in workspace_members
+        # Only non-workspace packages with a locked external source (e.g. registry+/git+) are immutable;
+        # external path dependencies (`source is None`) are mutable and rescanned live on every run.
+        is_mutable_local = is_ws_member or (pkg.get("source") is None)
         is_bevy_pkg = pkg_name == "bevy" or pkg_name.startswith("bevy_")
 
         if is_bevy_pkg:
@@ -429,16 +509,9 @@ def _check_version_drift_and_discover_upstream(
                         f"source directory is missing on disk ({pkg_dir})"
                     ),
                 }
-        elif not is_ws_member and not pkg_dir.is_dir():
-            return [], [], {
-                "ok": False,
-                "error": "missing_offline_shader_sources",
-                "package": pkg_name,
-                "message": (
-                    f"missing_offline_shader_sources: locked dependency package {pkg_name!r} "
-                    f"directory is missing on disk ({pkg_dir})"
-                ),
-            }
+        elif not pkg_dir.is_dir():
+            # Non-Bevy auxiliary crate whose source isn't unpacked on disk (e.g. platform-specific dep).
+            continue
 
         crate_ident = pkg_name.replace("-", "_")
         targets = pkg.get("targets")
@@ -448,12 +521,12 @@ def _check_version_drift_and_discover_upstream(
                     if any(k in ("lib", "rlib") for k in tgt["kind"]) and isinstance(tgt.get("name"), str):
                         crate_ident = tgt["name"].replace("-", "_")
                         break
-        pkg_descriptors.append((pkg_name, pkg_dir, is_ws_member, crate_ident))
+        pkg_descriptors.append((pkg_name, pkg_dir, is_mutable_local, crate_ident))
 
-    # 3. Exact locked package shader resolution (caching non-workspace immutable package file lists)
+    # 3. Exact locked package shader resolution (caching only immutable registry/git package file lists)
     non_ws_sig = _sha256_bytes(
         json.dumps(
-            [[pn, str(pd), ci] for pn, pd, is_ws, ci in pkg_descriptors if not is_ws],
+            [[pn, str(pd), ci] for pn, pd, is_mut, ci in pkg_descriptors if not is_mut],
             sort_keys=True,
         ).encode("utf-8")
     )
@@ -871,13 +944,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         "selected_rels": selected_rels,
     }
 
-    proc = subprocess.run(
-        [str(validator_bin)],
-        input=json.dumps(validator_req),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    try:
+        proc = subprocess.run(
+            [str(validator_bin)],
+            input=json.dumps(validator_req),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return _emit_result(
+            {
+                "ok": False,
+                "error": "validator_timeout",
+                "message": "wb-wesl-check validator timed out after 60s",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            },
+            as_json=args.json,
+            exit_code=1,
+        )
     try:
         resp = json.loads(proc.stdout) if proc.stdout.strip() else {}
     except ValueError:

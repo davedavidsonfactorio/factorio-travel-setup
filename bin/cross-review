@@ -2201,6 +2201,7 @@ def write_marker(
     policy_version: int = 1,
     r1_finding_records: Optional[List[Dict[str, Any]]] = None,
     shard_digests: Optional[Dict[str, str]] = None,
+    marker_ts: Optional[float] = None,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2211,7 +2212,8 @@ def write_marker(
     cur_scope = wbconf.review_scope()
     if cur_scope:
         names.add(cur_scope)
-    now_ts = time.time()
+    wall_now = time.time()
+    now_ts = min(wall_now, float(marker_ts)) if marker_ts is not None else wall_now
     checkout_root, branch_name = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
     authorizes_push = bool(
         kind == "code"
@@ -2651,7 +2653,9 @@ def _load_cached_shard_outcomes(
     cache_key: str,
     targets: List[ReviewerTarget],
     author_fam: str,
-) -> Optional[List[ReviewerOutcome]]:
+    *,
+    ttl_minutes: float = 45.0,
+) -> Optional[Tuple[List[ReviewerOutcome], float]]:
     cache_path = os.path.join(
         wbconf.state_root(), "cross-review", "shard-cache", f"{cache_key}.json"
     )
@@ -2663,6 +2667,18 @@ def _load_cached_shard_outcomes(
     except (OSError, ValueError):
         return None
     if not isinstance(doc, dict) or doc.get("policy_version") != CODE_REVIEW_POLICY_VERSION:
+        return None
+    try:
+        cached_ts = float(doc.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    max_age_s = max(60.0, float(ttl_minutes) * 60.0)
+    age_s = time.time() - cached_ts
+    if cached_ts <= 0.0 or age_s < -5.0 or age_s > max_age_s:
+        try:
+            os.unlink(cache_path)
+        except OSError:
+            pass
         return None
     raw_outcomes = doc.get("outcomes")
     if not isinstance(raw_outcomes, list) or len(raw_outcomes) != len(targets):
@@ -2707,7 +2723,7 @@ def _load_cached_shard_outcomes(
         return None
     if not any(target_reviewer_family(o.label, o.harness, o.model) != author_fam for o in ok_list):
         return None
-    return rebuilt
+    return rebuilt, cached_ts
 
 
 def _save_cached_shard_outcomes(
@@ -2715,9 +2731,12 @@ def _save_cached_shard_outcomes(
     shard_slug: str,
     targets: List[ReviewerTarget],
     outcomes: List[ReviewerOutcome],
-) -> None:
+    *,
+    ttl_minutes: float = 45.0,
+) -> float:
+    saved_ts = time.time()
     payload = {
-        "ts": time.time(),
+        "ts": saved_ts,
         "policy_version": CODE_REVIEW_POLICY_VERSION,
         "shard_slug": shard_slug,
         "targets": [[label, harness, model] for label, harness, model in targets],
@@ -2735,9 +2754,92 @@ def _save_cached_shard_outcomes(
         ],
     }
     try:
-        wbconf.atomic_write_json(_shard_cache_file_path(cache_key), payload, fsync_parent=False)
+        cache_file = _shard_cache_file_path(cache_key)
+        wbconf.atomic_write_json(cache_file, payload, fsync_parent=False)
+        cache_dir = os.path.dirname(cache_file)
+        entries = [os.path.join(cache_dir, fn) for fn in os.listdir(cache_dir) if fn.endswith(".json")]
+        if len(entries) > 128:
+            cutoff = saved_ts - max(60.0, float(ttl_minutes) * 60.0)
+            scored = []
+            for ep in entries:
+                try:
+                    st_m = os.lstat(ep).st_mtime
+                    if st_m < cutoff:
+                        os.unlink(ep)
+                    else:
+                        scored.append((st_m, ep))
+                except OSError:
+                    pass
+            if len(scored) > 128:
+                scored.sort()
+                for _, ep in scored[:-128]:
+                    try:
+                        os.unlink(ep)
+                    except OSError:
+                        pass
     except OSError:
         pass
+    return saved_ts
+
+
+def _resolve_finding_provenance_in_shard(
+    fid: str,
+    annotated_text: str,
+    shard: wbreview_shard.ReviewShard,
+) -> Tuple[str, str]:
+    if shard.is_synthesis:
+        return "", ""
+    if len(shard.paths) == 1 and len(shard.hunk_anchors) == 1:
+        anc = shard.hunk_anchors[0]
+        return shard.paths[0], str(anc.get("hunk_context_digest") or "")
+
+    token = f"[{fid}]"
+    lines = annotated_text.splitlines()
+    snippet_lines: List[str] = []
+    capturing = False
+    for ln in lines:
+        if token in ln:
+            capturing = True
+            snippet_lines.append(ln)
+            continue
+        if capturing:
+            if _ALREADY_FID_RX.search(ln) or _REV_SEC_RX.match(ln) or ln.startswith("## "):
+                break
+            snippet_lines.append(ln)
+            if len(snippet_lines) >= 6:
+                break
+    snippet = " ".join(snippet_lines)
+
+    matched_paths = [p for p in shard.paths if p in snippet]
+    if len(matched_paths) != 1:
+        base_matches = [
+            p for p in shard.paths
+            if os.path.basename(p) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(os.path.basename(p))}(?![A-Za-z0-9_.-])", snippet)
+        ]
+        if len(base_matches) == 1:
+            matched_paths = base_matches
+    if len(matched_paths) != 1:
+        return "", ""
+
+    chosen_path = matched_paths[0]
+    path_anchors = [a for a in shard.hunk_anchors if a.get("path") == chosen_path]
+    if len(path_anchors) == 1:
+        return chosen_path, str(path_anchors[0].get("hunk_context_digest") or "")
+    line_m = re.search(rf"{re.escape(os.path.basename(chosen_path))}:(\d+)", snippet) or re.search(
+        r"\bline[s]?\s+(\d+)\b", snippet, re.IGNORECASE
+    )
+    if line_m:
+        ln_no = int(line_m.group(1))
+        matching_ancs = []
+        for anc in path_anchors:
+            nr = str(anc.get("new_range") or "")
+            if ".." in nr:
+                lo_s, hi_s = nr.split("..", 1)
+                if lo_s.isdigit() and hi_s.isdigit() and int(lo_s) <= ln_no <= int(hi_s):
+                    matching_ancs.append(anc)
+        if len(matching_ancs) == 1:
+            return chosen_path, str(matching_ancs[0].get("hunk_context_digest") or "")
+    return chosen_path, ""
 
 
 def _run_shard_with_cache_and_retry(
@@ -2746,27 +2848,35 @@ def _run_shard_with_cache_and_retry(
     targets: List[ReviewerTarget],
     author_fam: str,
     probe_quota: bool,
-) -> Tuple[int, List[ReviewerOutcome], float, bool]:
+    *,
+    ttl_minutes: float = 45.0,
+) -> Tuple[int, List[ReviewerOutcome], float, bool, float]:
     cache_key = _compute_shard_cache_key(targets, CODE_REVIEW_POLICY_VERSION, shard_prompt)
     if not probe_quota:
-        cached = _load_cached_shard_outcomes(cache_key, targets, author_fam)
-        if cached is not None:
-            return 0, cached, 0.0, True
+        cached_res = _load_cached_shard_outcomes(
+            cache_key, targets, author_fam, ttl_minutes=ttl_minutes
+        )
+        if cached_res is not None:
+            cached_outcomes, cached_ts = cached_res
+            return 0, cached_outcomes, 0.0, True, cached_ts
 
     retry_delay_s = max(0.0, float(os.environ.get("WB_SHARD_RETRY_DELAY_S") or "0.05"))
     total_elapsed = 0.0
+    preserved_by_idx: Dict[int, ReviewerOutcome] = {}
     last_outcomes: List[ReviewerOutcome] = []
 
     for attempt in range(1, MAX_SHARD_TRANSIENT_RETRIES + 2):
+        pending_indices = [i for i in range(len(targets)) if i not in preserved_by_idx]
+        pending_targets = [targets[i] for i in pending_indices]
         try:
-            outcomes, wall_s = run_reviewers_parallel(
-                targets, shard_prompt, attachments=None, probe_quota=probe_quota
+            fresh_outcomes, wall_s = run_reviewers_parallel(
+                pending_targets, shard_prompt, attachments=None, probe_quota=probe_quota
             )
         except (OSError, ValueError) as exc:
             err_outcome = ReviewerOutcome(
-                targets[0][0],
-                targets[0][1],
-                targets[0][2],
+                pending_targets[0][0],
+                pending_targets[0][1],
+                pending_targets[0][2],
                 "error",
                 "",
                 f"cross-review unavailable: {exc}",
@@ -2777,18 +2887,24 @@ def _run_shard_with_cache_and_retry(
                 if retry_delay_s > 0:
                     time.sleep(retry_delay_s)
                 continue
-            return 4, last_outcomes, total_elapsed, False
+            return 4, last_outcomes, total_elapsed, False, time.time()
 
         total_elapsed += wall_s
+        cur_by_idx = dict(preserved_by_idx)
+        for idx_t, out in zip(pending_indices, fresh_outcomes):
+            cur_by_idx[idx_t] = out
+            if out.kind in ("ok", "quota"):
+                preserved_by_idx[idx_t] = out
+        outcomes = [cur_by_idx[i] for i in range(len(targets))]
         last_outcomes = outcomes
 
         for out in outcomes:
             if out.kind == "secret":
-                return 3, outcomes, total_elapsed, False
+                return 3, outcomes, total_elapsed, False, time.time()
 
         for out in outcomes:
             if out.kind in ("bad_flags", "auth"):
-                return 4, outcomes, total_elapsed, False
+                return 4, outcomes, total_elapsed, False, time.time()
 
         has_transient_err = any(out.kind == "error" for out in outcomes)
         if has_transient_err:
@@ -2796,22 +2912,25 @@ def _run_shard_with_cache_and_retry(
                 if retry_delay_s > 0:
                     time.sleep(retry_delay_s)
                 continue
-            return 4, outcomes, total_elapsed, False
+            return 4, outcomes, total_elapsed, False, time.time()
 
         ok_outcomes = [out for out in outcomes if out.kind == "ok"]
         if not ok_outcomes:
-            return 4, outcomes, total_elapsed, False
+            return 4, outcomes, total_elapsed, False, time.time()
 
         all_valid = all(_is_substantive_valid_outcome(out.text) for out in ok_outcomes)
         opp_ok = any(
             target_reviewer_family(out.label, out.harness, out.model) != author_fam
             for out in ok_outcomes
         )
+        saved_ts = time.time()
         if all_valid and opp_ok:
-            _save_cached_shard_outcomes(cache_key, shard.slug, targets, outcomes)
-        return 0, outcomes, total_elapsed, False
+            saved_ts = _save_cached_shard_outcomes(
+                cache_key, shard.slug, targets, outcomes, ttl_minutes=ttl_minutes
+            )
+        return 0, outcomes, total_elapsed, False, saved_ts
 
-    return 4, last_outcomes, total_elapsed, False
+    return 4, last_outcomes, total_elapsed, False, time.time()
 
 
 def _execute_code_range_sharded(
@@ -2863,24 +2982,14 @@ def _execute_code_range_sharded(
                     entries=range_entries,
                     range_inventory_sha256=range_inventory_sha256,
                 )
-                overhead_est = wbreview_shard.PROMPT_OVERHEAD_EST_TOKENS
-                if notes_val:
-                    dyn_est = (
-                        wbreview_shard.estimate_tokens(
-                            SYSTEM_PROMPT + NL + str(args.goal or "") + NL + notes_val
-                        )
-                        + 2048
-                    )
-                    if dyn_est > overhead_est:
-                        overhead_est = min(
-                            wbreview_shard.MAX_SHARD_EST_TOKENS - 1024, dyn_est
-                        )
+                # Keep overhead_est invariant between Round 1 and Round 2 so shard boundaries,
+                # slugs, and digests never shift when `--notes` is supplied in Round 2.
                 shards = wbreview_shard.build_review_shards(
                     repo_arg,
                     base_oid,
                     target_commit_oid,
                     ledger=ledger,
-                    prompt_overhead_est_tokens=overhead_est,
+                    prompt_overhead_est_tokens=wbreview_shard.PROMPT_OVERHEAD_EST_TOKENS,
                 )
         except (OSError, RuntimeError, ValueError, AssertionError) as exc:
             print(f"cross-review: {exc}", file=sys.stderr)
@@ -3171,6 +3280,7 @@ def _execute_code_range_sharded(
 
     # Multi-shard execution (len(shards) > 1, including synth#* synthesis shard(s))
     summaries: List[_ShardExecutionSummary] = []
+    contributing_shard_ts: List[float] = []
     total_wall_elapsed = 0.0
     all_r1_fids: List[str] = []
     all_r1_records: List[Dict[str, Any]] = []
@@ -3178,9 +3288,15 @@ def _execute_code_range_sharded(
     seen_quota_labels: List[str] = []
 
     for shard, s_prompt in zip(shards, shard_prompts):
-        rc_s, s_outcomes, s_elapsed, hit_cache = _run_shard_with_cache_and_retry(
-            shard, s_prompt, targets, author_fam, probe_quota=args.probe_quota
+        rc_s, s_outcomes, s_elapsed, hit_cache, s_ts = _run_shard_with_cache_and_retry(
+            shard,
+            s_prompt,
+            targets,
+            author_fam,
+            probe_quota=args.probe_quota,
+            ttl_minutes=ttl_cfg,
         )
+        contributing_shard_ts.append(s_ts)
         total_wall_elapsed += s_elapsed
         if rc_s == 3:
             for out in s_outcomes:
@@ -3218,13 +3334,16 @@ def _execute_code_range_sharded(
             )
             for fid in s_fids:
                 rev_part = fid.split(":", 1)[0] if ":" in fid else s_ok_label
+                f_path, h_digest = _resolve_finding_provenance_in_shard(
+                    fid, s_combined, shard
+                )
                 rec_item = {
                     "id": fid,
                     "reviewer": rev_part,
                     "shard_slug": shard.slug,
                     "paths": list(shard.paths),
-                    "file_path": shard.paths[0] if shard.paths else "",
-                    "hunk_context_digest": shard.shard_sha256,
+                    "file_path": f_path,
+                    "hunk_context_digest": h_digest,
                 }
                 s_records.append(rec_item)
             all_r1_fids.extend(s_fids)
@@ -3299,11 +3418,12 @@ def _execute_code_range_sharded(
         else:
             verdict_tag = "issues"
 
-        top_verdict_line = (
-            "Verdict: OK"
-            if (verdict_tag == "ok" and all(ev[0] == "ok" for ev in per_shard_evals))
-            else "Verdict: ISSUES"
-        )
+        if verdict_tag == "ok" and all(ev[0] == "ok" for ev in per_shard_evals):
+            top_verdict_line = "Verdict: OK"
+        elif verdict_tag == "adjudicated_ok":
+            top_verdict_line = "Verdict: OK (adjudicated)"
+        else:
+            top_verdict_line = "Verdict: ISSUES"
         section_blocks = [top_verdict_line]
         for sm in summaries:
             cache_badge = " [cached]" if sm.from_cache else ""
@@ -3372,6 +3492,7 @@ def _execute_code_range_sharded(
             policy_version=CODE_REVIEW_POLICY_VERSION,
             r1_finding_records=all_r1_records if args.round == 1 else None,
             shard_digests=shard_digests_map,
+            marker_ts=min(contributing_shard_ts) if contributing_shard_ts else None,
         )
 
     print(aggregate_text.strip())

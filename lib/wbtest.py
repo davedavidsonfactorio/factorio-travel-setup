@@ -14,6 +14,10 @@ import subprocess
 import sys
 import time
 
+_SELF_LIB_DIR = str(Path(__file__).resolve().parent)
+if _SELF_LIB_DIR not in sys.path:
+    sys.path.insert(0, _SELF_LIB_DIR)
+
 import wbconf
 
 
@@ -859,6 +863,7 @@ def _try_populate_cargo_meta_cache(root, env, cache, ws_tree_sig=None, cargo_cfg
     if not cargo_exe:
         return ckey, None
     meta_env = _cargo_metadata_env(root, env)
+    full_meta_ok = False
     for extra_mflags in (("--offline", "--locked", "--all-features"), ("--offline", "--locked")):
         res_full = subprocess.run(
             [cargo_exe, "metadata", "--format-version", "1", *extra_mflags],
@@ -874,7 +879,10 @@ def _try_populate_cargo_meta_cache(root, env, cache, ws_tree_sig=None, cargo_cfg
                     p_dir = Path(pkg["manifest_path"]).resolve().parent
                     if p_dir.is_dir() and not _is_covered_by_workspace_tree(resolved_root, p_dir):
                         return ckey, None
+            full_meta_ok = True
             break
+    if not full_meta_ok:
+        return ckey, None
     for p_dir in ws["directories"]:
         mpath = p_dir / "Cargo.toml"
         if not mpath.is_file():
@@ -2369,12 +2377,19 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
     has_manifests = _repo_has_manifests(root, non_ignored=non_ignored, hints=hints) if hints or assets_touched or tier in {"static", "full"} else False
     release_gates = set(slicing_cfg.get("full_release_gates") or ())
 
+    inv_script_cmd = [sys.executable, "-P", str(Path(__file__).resolve()), "--check-invariants"]
     if tier == "static" and inv_cfg is not None:
-        commands.append(["python3", "-m", "wbtest", "--check-invariants"])
+        commands.append(list(inv_script_cmd))
         if inv_cfg.get("brand_check_script"):
-            commands.append([sys.executable, inv_cfg["brand_check_script"]])
+            commands.append([sys.executable, "-P", inv_cfg["brand_check_script"]])
     elif tier == "fast" and inv_cfg is not None and (wesl_touched or assets_touched):
-        commands.append(["python3", "-m", "wbtest", "--check-invariants"])
+        commands.append(list(inv_script_cmd))
+
+    if tier == "full":
+        if "wesl_check" in release_gates and not has_wesl_bin:
+            raise ValueError("configured release gate 'wesl_check' requires wb-wesl-check on PATH")
+        if "manifest_sync" in release_gates and not has_manifest_bin:
+            raise ValueError("configured release gate 'manifest_sync' requires wb-manifest-sync on PATH")
 
     run_wesl_gate = bool(
         has_wesl_bin
@@ -2399,6 +2414,20 @@ def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None, return_
     )
     if run_manifest_gate:
         commands.append(["wb-manifest-sync", "--repo", str(root), manifest_flag])
+
+    if tier == "full":
+        if "lavapipe_luma" in release_gates:
+            luma_script = "scripts/biogenesis/run_luma_gate_lavapipe.sh"
+            if not (root / luma_script).is_file():
+                raise ValueError(f"configured release gate 'lavapipe_luma' missing {luma_script}")
+            commands.append(["bash", luma_script])
+        if "skyblock_bench_zero_alloc" in release_gates:
+            if all_rust_members and "skyblock-bench" not in all_rust_members:
+                raise ValueError("configured release gate 'skyblock_bench_zero_alloc' requires package 'skyblock-bench'")
+            commands.append([
+                "cargo", "run", "--release", "--locked", "-p", "skyblock-bench", "--",
+                "--d2-2a", "--d2-2a-eco", "--d2-2b-combat", "--d2-2c-story", "--d2-2d-ashbreak",
+            ])
 
     extra_pkg_slice_targets = {}
     wesl_pkg = slicing_cfg.get("wesl_package")

@@ -32,11 +32,12 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def check(path, trim, strict, maximum, validator):
-    doc, binary = glb_chunks(path.read_bytes())
+def check(path, trim, strict, reject_preview, maximum, validator):
+    doc, binary = glb_chunks(path.read_bytes(), reject_preview=reject_preview)
     info = None
-    if strict or binary is not None or "buffers" in doc:
-        info = inspect_meshes(doc, binary, trim, maximum)
+    if strict or trim or not validator:
+        if strict or binary is not None or "buffers" in doc:
+            info = inspect_meshes(doc, binary, trim, maximum)
     if not validator:
         print(f"{path.name}: {info.triangles} tris, cavity {info.cavity_range}, Khronos skipped")
         return
@@ -95,7 +96,7 @@ def main():
                     raise ValueError("repeat points to the same file")
                 if digest(path) != digest(other[name]):
                     raise ValueError("repeat SHA-256 differs")
-            check(path, args.trim, strict, args.max_triangles, validator)
+            check(path, args.trim, strict, args.reject_preview or strict, args.max_triangles, validator)
         except (OSError, ValueError, struct.error, subprocess.TimeoutExpired,
                 KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError) as exc:
             print(f"{name}: {exc}", file=sys.stderr)

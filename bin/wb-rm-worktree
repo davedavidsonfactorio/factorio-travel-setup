@@ -268,8 +268,14 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
         _git(path, "merge-base", "--is-ancestor", head, target_oid)
     except ValueError as exc:
         raise ValueError("HEAD is not a verified ancestor of target") from exc
-    if args.all_integrated:
-        for base_ref in ("refs/remotes/origin/main", "refs/heads/main", "refs/remotes/origin/master", "refs/heads/master"):
+    primary_integration_refs = (
+        "refs/remotes/origin/main",
+        "refs/heads/main",
+        "refs/remotes/origin/master",
+        "refs/heads/master",
+    )
+    if args.all_integrated and target[1] not in primary_integration_refs:
+        for base_ref in primary_integration_refs:
             probe = subprocess.run(
                 ["git", "--no-replace-objects", "-C", str(inventory.primary), "rev-parse", "--verify", "--quiet", base_ref + "^{commit}"],
                 env=_clean_git_env(), capture_output=True, text=True, timeout=10,

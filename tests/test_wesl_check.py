@@ -614,3 +614,57 @@ def test_install_registers_wb_wesl_check_and_tool_sources(tmp_path: Path) -> Non
     assert r_un.returncode == 0, r_un.stdout + r_un.stderr
     assert not os.path.lexists(inst_bin)
     assert not (tmp_path / ".local" / "share" / "factorio-workbench" / "tools").exists()
+
+
+def test_cyclic_libraries_and_explicit_empty_entry_points_fail_closed(
+    tmp_path: Path, prebuilt_validator_bin_dir: Path
+) -> None:
+    state_dir = tmp_path / "state"
+    _seed_prebuilt_validator(state_dir, prebuilt_validator_bin_dir)
+    repo, upstream_root = _setup_sample_wesl_project(tmp_path)
+    fake_bin = tmp_path / "fake-cargo-bin"
+    _write_fake_cargo_metadata(
+        fake_bin,
+        packages=_default_metadata_packages(repo, upstream_root),
+        workspace_members=["path+file://sky-demo#0.1.0"],
+    )
+    env = _env(tmp_path, {"WB_STATE": str(state_dir)})
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
+
+    shaders = repo / "shaders" / "bevy"
+    # Explicit library declaration via `entry_points = { "ashbreak_grade_slab.wesl" = [] }` in .wb.toml
+    (repo / ".wb.toml").write_text(
+        '[wesl]\nshader_dir = "shaders/bevy"\npackage_name = "cinderloom"\n\n'
+        '[wesl.entry_points]\n"ashbreak_grade_slab.wesl" = []\n"mat1_trimsheet_ext.wesl" = ["vertex", "fragment"]\n',
+        encoding="utf-8",
+    )
+    r_ok = subprocess.run(
+        [sys.executable, str(WESL_BIN), "--repo", str(repo), "--no-cache", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+
+    # Add two mutually importing library-only shaders with a deliberate Naga type error;
+    # neither is imported by mat1_trimsheet_ext.wesl, so naive rev_deps skipping would miss them!
+    (shaders / "cycle_a.wesl").write_text(
+        "import cinderloom::cycle_b::val_b;\n"
+        "fn val_a() -> f32 {\n    let broken: f32 = vec3<f32>(1.0, 2.0, 3.0);\n    return val_b() + broken;\n}\n",
+        encoding="utf-8",
+    )
+    (shaders / "cycle_b.wesl").write_text(
+        "import cinderloom::cycle_a;\n"
+        "fn val_b() -> f32 {\n    return 1.0;\n}\n",
+        encoding="utf-8",
+    )
+    r_cyc = subprocess.run(
+        [sys.executable, str(WESL_BIN), "--repo", str(repo), "--no-cache", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_cyc.returncode == 1, f"expected cyclic library type error to fail closed: {r_cyc.stdout}"
+    cyc_doc = json.loads(r_cyc.stdout)
+    assert cyc_doc["ok"] is False
+

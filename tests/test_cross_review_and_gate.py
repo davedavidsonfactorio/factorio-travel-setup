@@ -2230,3 +2230,52 @@ def test_w1_1b_multishard_round2_cache_adjudication_and_pre_push_tamper_guards(t
         )
         assert rc_sec == 3
     assert not codex_log.exists()
+
+
+def test_shard_cache_ttl_expiry_and_finding_provenance_resolution(tmp_path: Path) -> None:
+    import time
+
+    cr = _load_script("cr_ttl_test_mod", REPO / "bin" / "cross-review")
+    cache_key = "a" * 64
+    targets = [("codex", "codex", None)]
+    with _inproc_env(_env(tmp_path), {"FACTORIO_WB_STATE": str(tmp_path / "st_ttl")}):
+        outcomes = [cr.ReviewerOutcome("codex", "codex", None, "ok", "Verdict: OK\n", "", 0.1)]
+        saved_ts = cr._save_cached_shard_outcomes(cache_key, "lib#1", targets, outcomes, ttl_minutes=10.0)
+        hit = cr._load_cached_shard_outcomes(cache_key, targets, "gemini", ttl_minutes=10.0)
+        assert hit is not None and abs(hit[1] - saved_ts) < 1.0
+
+        # Age the cached shard beyond TTL -> must return None and evict expired cache file.
+        cpath = cr._shard_cache_file_path(cache_key)
+        doc = json.loads(Path(cpath).read_text(encoding="utf-8"))
+        doc["ts"] = time.time() - 7200.0
+        Path(cpath).write_text(json.dumps(doc), encoding="utf-8")
+        expired = cr._load_cached_shard_outcomes(cache_key, targets, "gemini", ttl_minutes=10.0)
+        assert expired is None
+        assert not os.path.exists(cpath)
+
+    # Multi-file shard finding provenance resolves second file rather than defaulting to paths[0].
+    import wbreview_shard as _ws
+
+    fake_shard = _ws.ReviewShard(
+        slug="lib#1",
+        index=1,
+        total=2,
+        is_synthesis=False,
+        paths=["lib/alpha.py", "lib/beta.py"],
+        body="...",
+        char_count=10,
+        est_tokens=5,
+        shard_sha256="f" * 64,
+        hunk_anchors=[
+            {"path": "lib/alpha.py", "new_range": "1..20", "hunk_context_digest": "111111111111"},
+            {"path": "lib/beta.py", "new_range": "40..60", "hunk_context_digest": "222222222222"},
+        ],
+    )
+    ann_txt = "- [codex:lib#1.F1] Bug in `lib/beta.py:48` during rollback.\n"
+    f_path, h_dig = cr._resolve_finding_provenance_in_shard("codex:lib#1.F1", ann_txt, fake_shard)
+    assert f_path == "lib/beta.py" and h_dig == "222222222222"
+    u_path, u_dig = cr._resolve_finding_provenance_in_shard(
+        "codex:lib#1.F1", "- [codex:lib#1.F1] General architectural concern.\n", fake_shard
+    )
+    assert u_path == "" and u_dig == ""
+

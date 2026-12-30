@@ -5750,3 +5750,26 @@ def test_w1_2_declarative_invariants_trust_and_wesl_asset_script_slicing(
         "--test",
         "regression_archive",
     ] in rust_cfg_full["commands_run"]
+
+    # (E) Release gates (`lavapipe_luma` + `skyblock_bench_zero_alloc`) scheduled on --full and fail closed if missing
+    orig_wb_toml = (orca_game_wt / ".wb.toml").read_text(encoding="utf-8")
+    write(
+        orca_game_wt / ".wb.toml",
+        orig_wb_toml.replace(
+            "[slicing]\n",
+            '[slicing]\nfull_release_gates = ["lavapipe_luma", "skyblock_bench_zero_alloc"]\n',
+        ),
+    )
+    missing_luma = run(orca_game_wt, "--full", "--dry-run", "--base", slicing_base, code=1)
+    assert "lavapipe_luma" in missing_luma["error"]
+    write(orca_game_wt / "scripts/biogenesis/run_luma_gate_lavapipe.sh", "#!/usr/bin/env bash\nexit 0\n")
+    write(
+        orca_game_wt / ".wb.toml",
+        orig_wb_toml.replace(
+            "[slicing]\n",
+            '[slicing]\nfull_release_gates = ["lavapipe_luma"]\n',
+        ),
+    )
+    luma_full = plan(orca_game_wt, "--full", "--base", slicing_base)
+    assert ["bash", "scripts/biogenesis/run_luma_gate_lavapipe.sh"] in luma_full["commands_run"]
+

@@ -288,6 +288,7 @@ class _ParsedFilePatch:
     preamble_lines: tuple[str, ...]
     hunks: tuple[_DiffHunk, ...]
     is_binary: bool
+    extra_sections: tuple[_ParsedFilePatch, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -443,13 +444,25 @@ def _parse_unified_diff_stream(raw_diff: str, known_paths: set[str]) -> dict[str
         if cur_path is None:
             return
         _flush_hunk()
-        patches[cur_path] = _ParsedFilePatch(
+        sec_patch = _ParsedFilePatch(
             path=cur_path,
             raw_text="".join(cur_raw_lines),
             preamble_lines=tuple(cur_preamble),
             hunks=tuple(cur_hunks),
             is_binary=cur_is_binary,
         )
+        prev = patches.get(cur_path)
+        if prev is None:
+            patches[cur_path] = sec_patch
+        else:
+            patches[cur_path] = _ParsedFilePatch(
+                path=cur_path,
+                raw_text=prev.raw_text + sec_patch.raw_text,
+                preamble_lines=prev.preamble_lines,
+                hunks=prev.hunks,
+                is_binary=prev.is_binary or sec_patch.is_binary,
+                extra_sections=(*prev.extra_sections, sec_patch),
+            )
         cur_path = None
         cur_raw_lines.clear()
         cur_preamble.clear()
@@ -585,11 +598,11 @@ def _compute_inventory_digest(
     return hashlib.sha256(payload).hexdigest()
 
 
-def _collect_inventory_and_patches(
+def _collect_raw_inventory_rows(
     repo: str,
     base_oid: str,
     target_oid: str,
-) -> tuple[list[RangeEntry], str, dict[str, _ParsedFilePatch]]:
+) -> tuple[list[tuple[str, str, str, str, str, str]], list[str], dict[str, str]]:
     env = _git_env()
     diff_range_args = _resolve_range_diff_args(repo, base_oid, target_oid)
     raw_cmd = [
@@ -642,7 +655,15 @@ def _collect_inventory_and_patches(
             parts[4],
         )
         raw_rows.append((path, mode_old, mode_new, oid_old, oid_new, status))
+    return raw_rows, diff_range_args, env
 
+
+def _collect_inventory_and_patches(
+    repo: str,
+    base_oid: str,
+    target_oid: str,
+) -> tuple[list[RangeEntry], str, dict[str, _ParsedFilePatch]]:
+    raw_rows, diff_range_args, env = _collect_raw_inventory_rows(repo, base_oid, target_oid)
     known_paths = {row[0] for row in raw_rows}
     patches = _fetch_raw_patches(repo, diff_range_args, known_paths, env)
 
@@ -663,6 +684,16 @@ def _collect_inventory_and_patches(
 
     inventory_sha256 = _compute_inventory_digest(raw_rows)
     return entries, inventory_sha256, patches
+
+
+def compute_range_inventory_digest(
+    repo: str,
+    base_oid: str,
+    target_oid: str,
+) -> tuple[int, str]:
+    """Compute ``(entry_count, range_inventory_sha256)`` without materializing patch text."""
+    raw_rows, _, _ = _collect_raw_inventory_rows(repo, base_oid, target_oid)
+    return len(raw_rows), _compute_inventory_digest(raw_rows)
 
 
 def compute_range_inventory(
@@ -687,39 +718,59 @@ def _read_git_blobs_batch(
     )
     if not unique_oids:
         return {}
-    request_bytes = ("\n".join(unique_oids) + "\n").encode("ascii")
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         ["git", "--no-replace-objects", "-C", repo, "cat-file", "--batch"],
-        input=request_bytes,
-        capture_output=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         env=env,
-        timeout=60,
     )
-    if proc.returncode != 0:
-        return None
-
-    buf = memoryview(proc.stdout)
-    pos = 0
-    total_len = len(buf)
     blobs: dict[str, bytes] = {}
-    for expected_oid in unique_oids:
-        nl = proc.stdout.find(b"\n", pos)
-        if nl < 0:
-            return None
-        hdr = bytes(buf[pos:nl]).decode("ascii", errors="replace").strip().split()
-        pos = nl + 1
-        if len(hdr) < 3 or hdr[1] != "blob" or not hdr[2].isdigit():
-            return None
-        size = int(hdr[2])
-        if size > max_blob_bytes or pos + size + 1 > total_len:
-            return None
-        blob_bytes = bytes(buf[pos : pos + size])
-        if buf[pos + size : pos + size + 1] != b"\n":
-            return None
-        pos += size + 1
-        blobs[expected_oid] = blob_bytes
-        blobs[hdr[0]] = blob_bytes
-    return blobs
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        for expected_oid in unique_oids:
+            proc.stdin.write((expected_oid + "\n").encode("ascii"))
+            proc.stdin.flush()
+            hdr_line = proc.stdout.readline()
+            if not hdr_line:
+                proc.kill()
+                return None
+            hdr = hdr_line.decode("ascii", errors="replace").strip().split()
+            if len(hdr) < 3 or hdr[1] != "blob" or not hdr[2].isdigit():
+                proc.kill()
+                return None
+            size = int(hdr[2])
+            if size > max_blob_bytes:
+                proc.kill()
+                return None
+            rem = size
+            parts: list[bytes] = []
+            while rem > 0:
+                chunk = proc.stdout.read(min(1024 * 1024, rem))
+                if not chunk:
+                    proc.kill()
+                    return None
+                parts.append(chunk)
+                rem -= len(chunk)
+            if proc.stdout.read(1) != b"\n":
+                proc.kill()
+                return None
+            blob_bytes = b"".join(parts)
+            blobs[expected_oid] = blob_bytes
+            blobs[hdr[0]] = blob_bytes
+        proc.stdin.close()
+        proc.stdin = None
+        proc.wait(timeout=30)
+        return blobs if proc.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
 
 def _no_dup_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -2064,6 +2115,23 @@ def _build_verbatim_chunks_for_file(
     working_char_cap: int,
     working_token_cap: int,
 ) -> list[_ShardChunk]:
+    if parsed_patch.extra_sections:
+        first_only = _ParsedFilePatch(
+            path=parsed_patch.path,
+            raw_text="".join(parsed_patch.preamble_lines)
+            + "".join(
+                h.header_line + "".join(h.body_lines) for h in parsed_patch.hunks
+            ),
+            preamble_lines=parsed_patch.preamble_lines,
+            hunks=parsed_patch.hunks,
+            is_binary=parsed_patch.is_binary,
+        )
+        combined_chunks: list[_ShardChunk] = []
+        for sub_sec in (first_only, *parsed_patch.extra_sections):
+            combined_chunks.extend(
+                _build_verbatim_chunks_for_file(sub_sec, working_char_cap, working_token_cap)
+            )
+        return combined_chunks
     path = parsed_patch.path
     raw_text = parsed_patch.raw_text
     has_trailing_nl = raw_text.endswith("\n") or raw_text == ""
@@ -2923,6 +2991,8 @@ def build_review_shards(
             hunk_anchors=single_anchors,
         )
         verify_lossless_reconstruction(ledger, [single_shard])
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+#[0-9]+", single_shard.slug):
+            raise AssertionError(f"invalid shard slug format: {single_shard.slug!r}")
         return [single_shard]
 
     # Multi-shard partitioning grouped by subsystem bucket, preserving CoShardUnits intact
@@ -3010,6 +3080,8 @@ def build_review_shards(
             hunk_anchors=s_anchors,
         )
         verify_lossless_reconstruction(ledger, [only_shard])
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+#[0-9]+", only_shard.slug):
+            raise AssertionError(f"invalid shard slug format: {only_shard.slug!r}")
         return [only_shard]
 
     all_range_paths = [e.path for e in ledger.entries]
@@ -3084,6 +3156,9 @@ def build_review_shards(
             )
         )
 
+    for s_chk in final_shards:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+#[0-9]+", s_chk.slug):
+            raise AssertionError(f"invalid shard slug format: {s_chk.slug!r}")
     verify_lossless_reconstruction(ledger, final_shards)
     return final_shards
 
