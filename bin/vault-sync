@@ -41,8 +41,8 @@ def _parse_pos_timeout(env_name: str, default_s: int) -> int:
         val = float(raw)
     except ValueError as exc:
         raise ValueError(f"invalid {env_name}={raw!r}") from exc
-    if not math.isfinite(val) or val <= 0.0:
-        raise ValueError(f"{env_name} must be finite and > 0, got {raw!r}")
+    if not math.isfinite(val) or val <= 0.0 or val > 86400.0:
+        raise ValueError(f"{env_name} must be finite in (0, 86400], got {raw!r}")
     return max(1, int(math.ceil(val)))
 
 
@@ -66,22 +66,41 @@ def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
         out_s, err_s = proc.communicate(timeout=timeout)
         return proc.returncode, ((out_s or "") + (err_s or "")).strip()
     except subprocess.TimeoutExpired:
+        partial = ""
         if proc is not None:
+            pgid = proc.pid
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
+                os.killpg(pgid, signal.SIGTERM)
             except OSError:
                 pass
+            out_s, err_s = "", ""
             try:
-                out_s, err_s = proc.communicate(timeout=1.0)
+                out_s, err_s = proc.communicate(timeout=0.3)
             except subprocess.TimeoutExpired:
+                pass
+            # Unconditionally SIGKILL any surviving members of the process group (including
+            # TERM-ignoring descendants that already closed stdout/stderr pipes).
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.returncode is None:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                out_s, err_s = proc.communicate()
+                    out2, err2 = proc.communicate(timeout=0.5)
+                    out_s = (out_s or "") + (out2 or "")
+                    err_s = (err_s or "") + (err2 or "")
+                except subprocess.TimeoutExpired:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
             partial = ((out_s or "") + (err_s or "")).strip()
-        else:
-            partial = ""
         msg = f"timed out after {timeout}s" + (f" ({partial})" if partial else "")
         return 124, msg
     except OSError as e:

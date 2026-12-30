@@ -4358,16 +4358,18 @@ def test_r57_workstation_hardening(tmp_path: Path):
     child_sentinel = tmp_path / "orphan_child_wrote.txt"
     _stub(
         slow_git_bin / "git",
-        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n    (sleep 1.0 && echo leaked > {str(child_sentinel)!r}) &\n    echo 'ssh: Connection timed out' >&2\n    sleep 2\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
+        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then\n"
+        f"    (trap '' TERM; exec >/dev/null 2>&1; sleep 1.8 && echo leaked > {str(child_sentinel)!r}) &\n"
+        f"    echo 'ssh: Connection timed out' >&2\n    sleep 3\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
     )
-    vs_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{slow_git_bin}:{env['PATH']}", WB_VAULT_PUSH_TIMEOUT_S="0.3")
+    vs_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{slow_git_bin}:{env['PATH']}", WB_VAULT_PUSH_TIMEOUT_S="1")
     r_push_to = subprocess.run([str(REPO / "bin" / "vault-sync"), "--quiet"], env=vs_env, capture_output=True, text=True)
     assert r_push_to.returncode == 1, f"expected push timeout (even with offline hint in output) to exit 1, got rc={r_push_to.returncode}"
     assert "timed out" in r_push_to.stderr.lower() and "s" in r_push_to.stderr
-    time.sleep(1.15)
-    assert not child_sentinel.exists(), "git push timeout must kill entire process group (SSH/pack children)"
+    time.sleep(1.2)
+    assert not child_sentinel.exists(), "git push timeout must SIGKILL TERM-ignoring descendants that closed pipes"
 
-    for bad_to in ("0", "-3", "nan", "inf", "abc"):
+    for bad_to in ("0", "-3", "nan", "inf", "1e100", "abc"):
         r_bad_vs = subprocess.run(
             [str(REPO / "bin" / "vault-sync"), "--quiet"],
             env=dict(env, VAULT_DIR=str(vdir), WB_VAULT_PUSH_TIMEOUT_S=bad_to),
