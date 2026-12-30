@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""Version-locked < 1s static Bevy 0.20 WESL + Naga shader validator."""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+_SELF = Path(__file__).resolve()
+_REPO_LIB = _SELF.parents[1] / "lib"
+_INST_SHARE = Path(os.path.expanduser("~/.local/share/factorio-workbench"))
+_INST_LIB = _INST_SHARE / "lib"
+sys.path.insert(0, str(_REPO_LIB if (_REPO_LIB / "wbconf.py").is_file() else _INST_LIB))
+
+import wbconf
+
+VALIDATOR_WESL_VERSION = "0.6.0"
+VALIDATOR_WESL_MM = (0, 6)
+VALIDATOR_NAGA_VERSION = "30.0.2"
+VALIDATOR_NAGA_MM = (30, 0)
+VALIDATOR_BEVY_SHADER_MM = (0, 20)
+
+_SEMVER_RX = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_s)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            wbconf.write_all_bytes(fd, raw)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def _build_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def validator_source_dir() -> Path:
+    repo_cand = _SELF.parents[1] / "tools" / "wb-wesl-check"
+    if (repo_cand / "Cargo.toml").is_file() and (repo_cand / "src" / "main.rs").is_file():
+        return repo_cand
+    inst_cand = Path(os.path.expanduser("~/.local/share/factorio-workbench/tools/wb-wesl-check"))
+    if (inst_cand / "Cargo.toml").is_file() and (inst_cand / "src" / "main.rs").is_file():
+        return inst_cand
+    raise FileNotFoundError("cannot locate tools/wb-wesl-check/{Cargo.toml,src/main.rs}")
+
+
+def validator_source_hash(src_dir: Optional[Path] = None) -> str:
+    sdir = src_dir or validator_source_dir()
+    cargo_bytes = (sdir / "Cargo.toml").read_bytes()
+    main_bytes = (sdir / "src" / "main.rs").read_bytes()
+    host_tag = f"{sys.platform}:{platform.machine()}".encode("utf-8")
+    return _sha256_bytes(b"wb-wesl-check-v1\0" + host_tag + b"\0" + cargo_bytes + b"\0" + main_bytes)
+
+
+def _cached_binary_sha256(bin_path: Path) -> str:
+    st = bin_path.lstat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"validator binary is not a regular file: {bin_path}")
+    sidecar = bin_path.with_suffix(".sha256.json")
+    sig = [int(st.st_size), int(st.st_mtime_ns), int(st.st_ino)]
+    if sidecar.is_file() and not sidecar.is_symlink():
+        try:
+            doc = json.loads(sidecar.read_text(encoding="utf-8"))
+            if (
+                isinstance(doc, dict)
+                and doc.get("sig") == sig
+                and isinstance(doc.get("sha256"), str)
+                and len(doc["sha256"]) == 64
+            ):
+                return doc["sha256"]
+        except (OSError, ValueError):
+            pass
+    digest = _sha256_file(bin_path)
+    try:
+        _atomic_write_json(sidecar, {"sig": sig, "sha256": digest})
+    except OSError:
+        pass
+    return digest
+
+
+def ensure_validator_binary() -> Tuple[Path, str]:
+    override = os.environ.get("WB_WESL_VALIDATOR_BIN")
+    if override:
+        ov_path = Path(os.path.expanduser(override))
+        if not ov_path.is_file() or ov_path.is_symlink() or not os.access(ov_path, os.X_OK):
+            raise RuntimeError(f"WB_WESL_VALIDATOR_BIN is not an executable regular file: {ov_path}")
+        return ov_path, _cached_binary_sha256(ov_path)
+
+    src_dir = validator_source_dir()
+    src_hash = validator_source_hash(src_dir)
+    tool_root = Path(wbconf.state_root()) / "tools" / "wb-wesl-check"
+    bin_dir = tool_root / "bin"
+    bin_path = bin_dir / f"wb-wesl-check-{src_hash[:12]}"
+
+    if bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
+        return bin_path, _cached_binary_sha256(bin_path)
+
+    with _build_lock(tool_root / "build.lock"):
+        if bin_path.is_file() and not bin_path.is_symlink() and os.access(bin_path, os.X_OK):
+            return bin_path, _cached_binary_sha256(bin_path)
+
+        cargo_bin = shutil.which("cargo")
+        if not cargo_bin:
+            raise RuntimeError("cargo is not available on PATH to build wb-wesl-check")
+
+        stage_dir = tool_root / f"stage-{src_hash[:12]}"
+        (stage_dir / "src").mkdir(parents=True, mode=0o700, exist_ok=True)
+        for rel in ("Cargo.toml", "src/main.rs"):
+            src_bytes = (src_dir / rel).read_bytes()
+            dst_f = stage_dir / rel
+            if not dst_f.is_file() or dst_f.read_bytes() != src_bytes:
+                dst_f.write_bytes(src_bytes)
+
+        target_dir = tool_root / "target"
+        base_env = dict(os.environ)
+        base_env.pop("CARGO_TARGET_DIR", None)
+        base_env.pop("CARGO_BUILD_TARGET_DIR", None)
+
+        sccache_bin = shutil.which("sccache") if os.environ.get("WB_NO_SCCACHE") != "1" else None
+        build_env = dict(base_env)
+        if sccache_bin and not build_env.get("RUSTC_WRAPPER"):
+            build_env["RUSTC_WRAPPER"] = sccache_bin
+            build_env["CARGO_INCREMENTAL"] = "0"
+            build_env.setdefault("SCCACHE_CACHE_SIZE", "20G")
+
+        offline_cmd = [
+            cargo_bin,
+            "build",
+            "--release",
+            "--offline",
+            "--manifest-path",
+            str(stage_dir / "Cargo.toml"),
+            "--target-dir",
+            str(target_dir),
+        ]
+        res = subprocess.run(offline_cmd, env=build_env, capture_output=True, text=True, timeout=180)
+        if (
+            res.returncode != 0
+            and build_env.get("RUSTC_WRAPPER")
+            and "sccache" in ((res.stderr or "") + (res.stdout or "")).lower()
+        ):
+            plain_env = dict(base_env)
+            plain_env.pop("RUSTC_WRAPPER", None)
+            res = subprocess.run(offline_cmd, env=plain_env, capture_output=True, text=True, timeout=180)
+            build_env = plain_env
+        if res.returncode != 0 and os.environ.get("WB_OFFLINE_ONLY") != "1":
+            online_cmd = [
+                cargo_bin,
+                "build",
+                "--release",
+                "--manifest-path",
+                str(stage_dir / "Cargo.toml"),
+                "--target-dir",
+                str(target_dir),
+            ]
+            res_online = subprocess.run(online_cmd, env=build_env, capture_output=True, text=True, timeout=180)
+            if res_online.returncode == 0:
+                res = res_online
+
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"failed building wb-wesl-check validator (exit {res.returncode}):\n{detail}")
+
+        exe_suffix = ".exe" if os.name == "nt" else ""
+        built_bin = target_dir / "release" / f"wb-wesl-check{exe_suffix}"
+        if not built_bin.is_file():
+            raise RuntimeError(f"cargo build succeeded without producing {built_bin}")
+
+        bin_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        fd, tmp_s = tempfile.mkstemp(prefix=f".{bin_path.name}.", suffix=".tmp", dir=str(bin_dir))
+        os.close(fd)
+        tmp_bin = Path(tmp_s)
+        try:
+            shutil.copy2(built_bin, tmp_bin)
+            tmp_bin.chmod(0o755)
+            os.replace(tmp_bin, bin_path)
+        finally:
+            if os.path.lexists(tmp_bin):
+                tmp_bin.unlink(missing_ok=True)
+
+        return bin_path, _cached_binary_sha256(bin_path)
+
+
+def _parse_semver(ver: str) -> Optional[Tuple[int, int, int, str]]:
+    m = _SEMVER_RX.match(ver.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or ""
+
+
+def _cargo_bin_fingerprint(cargo_bin: str) -> str:
+    p = Path(cargo_bin)
+    try:
+        st = p.stat()
+        if st.st_size <= 262144:
+            bin_tag = _sha256_file(p)
+        else:
+            bin_tag = f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        bin_tag = cargo_bin
+    ch = os.environ.get("CARGO_HOME") or ""
+    return _sha256_bytes(f"{bin_tag}\0{ch}".encode("utf-8"))
+
+
+def _load_or_run_cargo_metadata(repo: Path, *, use_cache: bool) -> Tuple[Optional[dict], Optional[dict]]:
+    cargo_toml = repo / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return None, None
+
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        return None, {
+            "ok": False,
+            "error": "cargo_metadata_failed",
+            "message": "Cargo.toml present in repository, but `cargo` is not available on PATH",
+        }
+
+    cargo_fp = _cargo_bin_fingerprint(cargo_bin)
+    root_toml_sha = _sha256_file(cargo_toml)
+    cargo_lock = repo / "Cargo.lock"
+    lock_sha = _sha256_file(cargo_lock) if cargo_lock.is_file() else "absent"
+    meta_cache_dir = Path(wbconf.state_dir("wesl-cache"))
+    repo_key = _sha256_bytes(f"meta-v1\0{repo}\0{cargo_fp}\0{root_toml_sha}\0{lock_sha}".encode("utf-8"))
+    meta_cache_file = meta_cache_dir / f"cargo-meta-{repo_key[:24]}.json"
+
+    if use_cache and meta_cache_file.is_file() and not meta_cache_file.is_symlink():
+        try:
+            cached = json.loads(meta_cache_file.read_text(encoding="utf-8"))
+            member_shas = cached.get("member_manifest_shas")
+            metadata = cached.get("metadata")
+            if isinstance(member_shas, dict) and isinstance(metadata, dict):
+                all_match = True
+                for mpath_s, exp_sha in member_shas.items():
+                    mp = Path(mpath_s)
+                    if not mp.is_file() or _sha256_file(mp) != exp_sha:
+                        all_match = False
+                        break
+                if all_match:
+                    return metadata, None
+        except (OSError, ValueError):
+            pass
+
+    cmd = [
+        cargo_bin,
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(cargo_toml),
+    ]
+    res = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        return None, {
+            "ok": False,
+            "error": "cargo_metadata_failed",
+            "message": f"`cargo metadata --locked --offline` failed (exit {res.returncode}): {detail}",
+        }
+
+    try:
+        metadata = json.loads(res.stdout)
+    except ValueError as exc:
+        return None, {
+            "ok": False,
+            "error": "cargo_metadata_failed",
+            "message": f"`cargo metadata` emitted invalid JSON: {exc}",
+        }
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("packages"), list):
+        return None, {
+            "ok": False,
+            "error": "cargo_metadata_failed",
+            "message": "`cargo metadata` JSON missing `packages` list",
+        }
+
+    ws_ids = set(metadata.get("workspace_members") or ())
+    member_shas: Dict[str, str] = {}
+    for pkg in metadata["packages"]:
+        if isinstance(pkg, dict) and pkg.get("id") in ws_ids:
+            mp = Path(str(pkg.get("manifest_path") or ""))
+            if mp.is_file():
+                member_shas[str(mp)] = _sha256_file(mp)
+
+    if use_cache:
+        try:
+            _atomic_write_json(
+                meta_cache_file,
+                {"member_manifest_shas": member_shas, "metadata": metadata},
+            )
+        except OSError:
+            pass
+
+    return metadata, None
+
+
+def _check_version_drift_and_discover_upstream(
+    repo: Path, shader_dir_abs: Path, metadata: Optional[dict], *, use_cache: bool = True
+) -> Tuple[List[dict], List[List[str]], Optional[dict]]:
+    if metadata is None:
+        return [], [], None
+
+    packages = metadata.get("packages") or []
+    workspace_members = set(metadata.get("workspace_members") or ())
+
+    # 1. Fail-closed version drift guard (always evaluated live against current validator constants)
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        name = str(pkg.get("name") or "")
+        ver = str(pkg.get("version") or "")
+        if name == "wesl":
+            parsed = _parse_semver(ver)
+            if parsed is None or (parsed[0], parsed[1]) != VALIDATOR_WESL_MM or bool(parsed[3]):
+                return [], [], {
+                    "ok": False,
+                    "error": "validator_version_drift",
+                    "crate": "wesl",
+                    "repo_version": ver,
+                    "validator_version": VALIDATOR_WESL_VERSION,
+                    "message": (
+                        f"validator_version_drift: repo resolves wesl {ver!r}, "
+                        f"disagreeing with validator wesl {VALIDATOR_WESL_VERSION}"
+                    ),
+                }
+        elif name == "naga":
+            parsed = _parse_semver(ver)
+            if parsed is None or (parsed[0], parsed[1]) != VALIDATOR_NAGA_MM or bool(parsed[3]):
+                return [], [], {
+                    "ok": False,
+                    "error": "validator_version_drift",
+                    "crate": "naga",
+                    "repo_version": ver,
+                    "validator_version": VALIDATOR_NAGA_VERSION,
+                    "message": (
+                        f"validator_version_drift: repo resolves naga {ver!r}, "
+                        f"disagreeing with validator naga {VALIDATOR_NAGA_VERSION}"
+                    ),
+                }
+        elif name == "bevy_shader":
+            parsed = _parse_semver(ver)
+            if parsed is None or (parsed[0], parsed[1]) != VALIDATOR_BEVY_SHADER_MM or bool(parsed[3]):
+                return [], [], {
+                    "ok": False,
+                    "error": "validator_version_drift",
+                    "crate": "bevy_shader",
+                    "repo_version": ver,
+                    "validator_version": "0.20.x",
+                    "message": (
+                        f"validator_version_drift: repo resolves bevy_shader {ver!r}, "
+                        "disagreeing with validator Bevy 0.20 WESL front-end"
+                    ),
+                }
+
+    # 2. Live fail-closed offline package directory verification on every run
+    pkg_descriptors: List[Tuple[str, Path, bool, str]] = []
+    for pkg in packages:
+        if not isinstance(pkg, dict):
+            continue
+        pkg_name = str(pkg.get("name") or "")
+        mpath_raw = str(pkg.get("manifest_path") or "")
+        if not pkg_name or not mpath_raw:
+            continue
+        mpath = Path(mpath_raw)
+        pkg_dir = mpath.parent
+        is_ws_member = pkg.get("id") in workspace_members
+        is_bevy_pkg = pkg_name == "bevy" or pkg_name.startswith("bevy_")
+
+        if is_bevy_pkg:
+            if not pkg_dir.is_dir() or not (pkg_dir / "src").is_dir():
+                return [], [], {
+                    "ok": False,
+                    "error": "missing_offline_shader_sources",
+                    "package": pkg_name,
+                    "message": (
+                        f"missing_offline_shader_sources: locked Bevy package {pkg_name!r} "
+                        f"source directory is missing on disk ({pkg_dir})"
+                    ),
+                }
+        elif not is_ws_member and not pkg_dir.is_dir():
+            return [], [], {
+                "ok": False,
+                "error": "missing_offline_shader_sources",
+                "package": pkg_name,
+                "message": (
+                    f"missing_offline_shader_sources: locked dependency package {pkg_name!r} "
+                    f"directory is missing on disk ({pkg_dir})"
+                ),
+            }
+
+        crate_ident = pkg_name.replace("-", "_")
+        targets = pkg.get("targets")
+        if isinstance(targets, list):
+            for tgt in targets:
+                if isinstance(tgt, dict) and isinstance(tgt.get("kind"), list):
+                    if any(k in ("lib", "rlib") for k in tgt["kind"]) and isinstance(tgt.get("name"), str):
+                        crate_ident = tgt["name"].replace("-", "_")
+                        break
+        pkg_descriptors.append((pkg_name, pkg_dir, is_ws_member, crate_ident))
+
+    # 3. Exact locked package shader resolution (caching non-workspace immutable package file lists)
+    non_ws_sig = _sha256_bytes(
+        json.dumps(
+            [[pn, str(pd), ci] for pn, pd, is_ws, ci in pkg_descriptors if not is_ws],
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    up_list_cache = Path(wbconf.state_dir("wesl-cache")) / f"upstream-files-{non_ws_sig[:24]}.json"
+    non_ws_entries: Optional[List[List[Any]]] = None
+    if use_cache and up_list_cache.is_file() and not up_list_cache.is_symlink():
+        try:
+            doc = json.loads(up_list_cache.read_text(encoding="utf-8"))
+            entries = doc.get("entries") if isinstance(doc, dict) else None
+            if isinstance(entries, list) and all(
+                isinstance(e, list) and len(e) == 5 and os.path.isfile(e[3]) for e in entries
+            ):
+                non_ws_entries = entries
+        except (OSError, ValueError):
+            non_ws_entries = None
+
+    chosen_by_modkey: Dict[Tuple[str, Tuple[str, ...]], Tuple[str, Path, str]] = {}
+
+    def _scan_pkg_src(pkg_name: str, pkg_dir: Path, crate_ident: str) -> List[List[Any]]:
+        found: List[List[Any]] = []
+        src_dir = pkg_dir / "src"
+        if not src_dir.is_dir() or src_dir.is_symlink():
+            return found
+        src_real = src_dir.resolve()
+        for cand in sorted(src_dir.rglob("*")):
+            if cand.suffix not in (".wesl", ".wgsl"):
+                continue
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            cand_real = cand.resolve()
+            if cand_real != src_real and src_real not in cand_real.parents:
+                continue
+            if cand_real == shader_dir_abs or shader_dir_abs in cand_real.parents:
+                continue
+            rel_under_src = cand.relative_to(src_dir).as_posix()
+            no_ext = rel_under_src[: -len(cand.suffix)]
+            comps = [seg for seg in no_ext.split("/") if seg]
+            if not comps:
+                continue
+            disp = f"{crate_ident}::{'::'.join(comps)} ({pkg_name}/src/{rel_under_src})"
+            found.append([crate_ident, comps, cand.suffix, str(cand), disp])
+        return found
+
+    if non_ws_entries is None:
+        non_ws_entries = []
+        for pkg_name, pkg_dir, is_ws_member, crate_ident in pkg_descriptors:
+            if not is_ws_member:
+                non_ws_entries.extend(_scan_pkg_src(pkg_name, pkg_dir, crate_ident))
+        if use_cache:
+            try:
+                _atomic_write_json(up_list_cache, {"entries": non_ws_entries})
+            except OSError:
+                pass
+
+    all_raw_entries = list(non_ws_entries)
+    for pkg_name, pkg_dir, is_ws_member, crate_ident in pkg_descriptors:
+        if is_ws_member:
+            all_raw_entries.extend(_scan_pkg_src(pkg_name, pkg_dir, crate_ident))
+
+    for crate_ident, comps_list, suffix, fpath_s, disp in all_raw_entries:
+        mod_key = (str(crate_ident), tuple(comps_list))
+        prev = chosen_by_modkey.get(mod_key)
+        if prev is not None and prev[0] == ".wesl" and suffix == ".wgsl":
+            continue
+        chosen_by_modkey[mod_key] = (str(suffix), Path(str(fpath_s)), str(disp))
+
+    upstream_modules: List[dict] = []
+    upstream_digests: List[List[str]] = []
+    for (crate_ident, comps), (ext, fpath, disp) in sorted(chosen_by_modkey.items()):
+        fsha = _sha256_file(fpath)
+        mod_id = f"{crate_ident}::{'::'.join(comps)}"
+        upstream_modules.append(
+            {
+                "package": crate_ident,
+                "components": list(comps),
+                "fs_path": str(fpath),
+                "display_name": disp,
+            }
+        )
+        upstream_digests.append([mod_id, ext, fsha])
+
+    return upstream_modules, upstream_digests, None
+
+
+def _normalize_shader_cfg_key(raw_key: str, shader_dir_rel: str) -> str:
+    prefix = shader_dir_rel + "/"
+    if raw_key.startswith(prefix):
+        return raw_key[len(prefix) :]
+    return raw_key
+
+
+def _emit_result(payload: dict, *, as_json: bool, exit_code: int) -> int:
+    if as_json:
+        print(json.dumps(payload, sort_keys=True))
+    else:
+        if payload.get("ok"):
+            tag = "cached, " if payload.get("cached") else ""
+            print(
+                f"wb-wesl-check: ok ({payload.get('validated_shaders', 0)} shaders, "
+                f"{payload.get('library_shaders', 0)} library, "
+                f"{payload.get('validated_variants', 0)} variants, "
+                f"{tag}{payload.get('elapsed_ms', 0.0):.1f} ms)"
+            )
+        else:
+            err_code = payload.get("error") or "error"
+            msg = payload.get("message")
+            if msg:
+                print(f"wb-wesl-check: {err_code}: {msg}", file=sys.stderr)
+            for diag in payload.get("diagnostics") or ():
+                if isinstance(diag, dict) and diag.get("message"):
+                    print(diag["message"].rstrip(), file=sys.stderr)
+    return exit_code
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    t0 = time.perf_counter()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--repo", default=None, help="Target repository directory (default: cwd)")
+    ap.add_argument(
+        "--paths",
+        nargs="*",
+        action="extend",
+        default=None,
+        help="Specific .wesl shader path(s) to validate (re-validating reverse dependents)",
+    )
+    ap.add_argument("--no-cache", action="store_true", help="Bypass SHA-256 pass receipt cache")
+    ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON result")
+    ap.add_argument(
+        "--prewarm",
+        action="store_true",
+        help="Compile and cache the standalone validator binary and exit",
+    )
+    args = ap.parse_args(argv)
+
+    if args.prewarm:
+        try:
+            bin_path, bin_sha = ensure_validator_binary()
+        except Exception as exc:
+            return _emit_result(
+                {"ok": False, "error": "validator_build_failed", "message": str(exc)},
+                as_json=args.json,
+                exit_code=1,
+            )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "prewarmed": True,
+                        "validator_sha256": bin_sha,
+                        "elapsed_ms": elapsed_ms,
+                    },
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"wb-wesl-check: prewarmed validator ({bin_path.name}, {elapsed_ms:.1f} ms)")
+        return 0
+
+    repo_arg = args.repo if args.repo is not None else os.getcwd()
+    repo = Path(os.path.expanduser(repo_arg)).resolve()
+    if not repo.is_dir():
+        return _emit_result(
+            {"ok": False, "error": "invalid_repo", "message": f"repository directory not found: {repo_arg}"},
+            as_json=args.json,
+            exit_code=2,
+        )
+
+    try:
+        hints = wbconf.load_repo_config(repo)
+    except ValueError as exc:
+        return _emit_result(
+            {"ok": False, "error": "invalid_wb_toml", "message": str(exc)},
+            as_json=args.json,
+            exit_code=2,
+        )
+
+    raw_wesl = hints.get("wesl")
+    has_wesl_cfg = isinstance(raw_wesl, dict)
+    wesl_cfg: Dict[str, Any] = raw_wesl if has_wesl_cfg else {}
+    shader_dir_rel = str(wesl_cfg.get("shader_dir") or "shaders/bevy").strip("/")
+    package_name = str(wesl_cfg.get("package_name") or "cinderloom")
+
+    shader_dir = repo / shader_dir_rel
+    if shader_dir.is_symlink():
+        return _emit_result(
+            {
+                "ok": False,
+                "error": "invalid_shader_dir",
+                "message": f"refusing symlinked shader_dir: {shader_dir_rel}",
+            },
+            as_json=args.json,
+            exit_code=1,
+        )
+
+    shader_dir_abs = shader_dir.resolve()
+    if shader_dir.exists() and (shader_dir_abs != repo and repo not in shader_dir_abs.parents):
+        return _emit_result(
+            {
+                "ok": False,
+                "error": "invalid_shader_dir",
+                "message": f"shader_dir escapes repository root: {shader_dir_rel}",
+            },
+            as_json=args.json,
+            exit_code=1,
+        )
+
+    discovered_files: Dict[str, Path] = {}
+    if shader_dir.is_dir():
+        for cand in sorted(shader_dir.rglob("*.wesl")):
+            if cand.is_symlink() or not cand.is_file():
+                return _emit_result(
+                    {
+                        "ok": False,
+                        "error": "invalid_shader_file",
+                        "message": f"refusing non-regular or symlinked .wesl file: {cand.relative_to(repo).as_posix()}",
+                    },
+                    as_json=args.json,
+                    exit_code=1,
+                )
+            rel_s = cand.relative_to(shader_dir).as_posix()
+            discovered_files[rel_s] = cand
+
+    if not discovered_files:
+        reason = "no [wesl] config and no .wesl files" if not has_wesl_cfg else f"no .wesl files under {shader_dir_rel}"
+        return _emit_result(
+            {
+                "ok": False,
+                "error": "no_wesl_config",
+                "message": f"no_wesl_config: {reason}",
+            },
+            as_json=args.json,
+            exit_code=2,
+        )
+
+    norm_entry_points: Dict[str, List[str]] = {}
+    for raw_k, fns in (wesl_cfg.get("entry_points") or {}).items():
+        nk = _normalize_shader_cfg_key(str(raw_k), shader_dir_rel)
+        if nk not in discovered_files:
+            return _emit_result(
+                {
+                    "ok": False,
+                    "error": "missing_configured_shader",
+                    "message": f"[wesl].entry_points references missing shader {raw_k!r} under {shader_dir_rel}",
+                },
+                as_json=args.json,
+                exit_code=1,
+            )
+        norm_entry_points[nk] = list(fns)
+
+    norm_specializations: Dict[str, List[Dict[str, Any]]] = {}
+    for raw_k, rows in (wesl_cfg.get("specializations") or {}).items():
+        nk = _normalize_shader_cfg_key(str(raw_k), shader_dir_rel)
+        if nk not in discovered_files:
+            return _emit_result(
+                {
+                    "ok": False,
+                    "error": "missing_configured_shader",
+                    "message": f"[wesl].specializations references missing shader {raw_k!r} under {shader_dir_rel}",
+                },
+                as_json=args.json,
+                exit_code=1,
+            )
+        norm_specializations[nk] = [dict(r) for r in rows] if rows else [{}]
+
+    selected_rels: Optional[List[str]] = None
+    if args.paths is not None:
+        if not args.paths:
+            return _emit_result(
+                {"ok": False, "error": "missing_shader_path", "message": "--paths requires at least one .wesl path"},
+                as_json=args.json,
+                exit_code=2,
+            )
+        sel_set = set()
+        for raw_p in args.paths:
+            cand_p = Path(os.path.expanduser(raw_p))
+            if cand_p.is_absolute():
+                resolved_p = cand_p.resolve()
+            elif (repo / cand_p).is_file():
+                resolved_p = (repo / cand_p).resolve()
+            else:
+                resolved_p = (shader_dir / cand_p).resolve()
+            if not resolved_p.is_file() or shader_dir_abs not in resolved_p.parents:
+                return _emit_result(
+                    {
+                        "ok": False,
+                        "error": "missing_shader_path",
+                        "message": f"--paths entry {raw_p!r} is not an existing .wesl file under {shader_dir_rel}",
+                    },
+                    as_json=args.json,
+                    exit_code=1,
+                )
+            rel_key = resolved_p.relative_to(shader_dir_abs).as_posix()
+            if rel_key not in discovered_files:
+                return _emit_result(
+                    {
+                        "ok": False,
+                        "error": "missing_shader_path",
+                        "message": f"--paths entry {raw_p!r} is not a .wesl shader under {shader_dir_rel}",
+                    },
+                    as_json=args.json,
+                    exit_code=1,
+                )
+            sel_set.add(rel_key)
+        selected_rels = sorted(sel_set)
+
+    use_cache = not bool(args.no_cache)
+    metadata, meta_err = _load_or_run_cargo_metadata(repo, use_cache=use_cache)
+    if meta_err is not None:
+        meta_err["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return _emit_result(meta_err, as_json=args.json, exit_code=1)
+
+    upstream_modules, upstream_digests, drift_or_src_err = _check_version_drift_and_discover_upstream(
+        repo, shader_dir_abs, metadata, use_cache=use_cache
+    )
+    if drift_or_src_err is not None:
+        drift_or_src_err["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return _emit_result(drift_or_src_err, as_json=args.json, exit_code=1)
+
+    try:
+        validator_bin, validator_bin_sha = ensure_validator_binary()
+    except Exception as exc:
+        return _emit_result(
+            {
+                "ok": False,
+                "error": "validator_build_failed",
+                "message": str(exc),
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            },
+            as_json=args.json,
+            exit_code=1,
+        )
+
+    local_digests: List[List[str]] = [
+        [rel_s, _sha256_file(fpath)] for rel_s, fpath in sorted(discovered_files.items())
+    ]
+    wesl_cfg_canonical = json.dumps(
+        {
+            "package_name": package_name,
+            "shader_dir": shader_dir_rel,
+            "entry_points": norm_entry_points,
+            "specializations": norm_specializations,
+        },
+        sort_keys=True,
+    )
+    wesl_cfg_sha = _sha256_bytes(wesl_cfg_canonical.encode("utf-8"))
+
+    full_cache_key = _sha256_bytes(
+        json.dumps(
+            [validator_bin_sha, upstream_digests, local_digests, wesl_cfg_sha],
+            sort_keys=True,
+        ).encode("utf-8")
+    )
+    active_cache_key = (
+        full_cache_key
+        if selected_rels is None
+        else _sha256_bytes(json.dumps([full_cache_key, selected_rels], sort_keys=True).encode("utf-8"))
+    )
+
+    cache_dir = Path(wbconf.state_dir("wesl-cache"))
+    if use_cache:
+        for cand_key in (
+            (full_cache_key,) if selected_rels is None else (full_cache_key, active_cache_key)
+        ):
+            receipt_path = cache_dir / f"{cand_key}.json"
+            if receipt_path.is_file() and not receipt_path.is_symlink():
+                try:
+                    rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("ok") is True
+                        and rec.get("cache_key") == cand_key
+                    ):
+                        out_doc = {
+                            "ok": True,
+                            "cached": True,
+                            "cache_key": cand_key,
+                            "package_name": package_name,
+                            "shader_dir": shader_dir_rel,
+                            "validated_shaders": int(rec.get("validated_shaders", 0)),
+                            "library_shaders": int(rec.get("library_shaders", 0)),
+                            "validated_variants": int(rec.get("validated_variants", 0)),
+                            "upstream_modules": len(upstream_modules),
+                            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                        }
+                        return _emit_result(out_doc, as_json=args.json, exit_code=0)
+                except (OSError, ValueError):
+                    pass
+
+    local_modules_payload: List[dict] = []
+    for rel_s, fpath in sorted(discovered_files.items()):
+        no_ext = rel_s[: -len(".wesl")]
+        comps = [seg for seg in no_ext.split("/") if seg]
+        has_exp_eps = rel_s in norm_entry_points
+        exp_eps = norm_entry_points.get(rel_s)
+        is_exp_lib = bool(has_exp_eps and exp_eps is not None and len(exp_eps) == 0)
+        specs = norm_specializations.get(rel_s) or [{}]
+        local_modules_payload.append(
+            {
+                "rel": rel_s,
+                "repo_rel": fpath.relative_to(repo).as_posix(),
+                "components": comps,
+                "fs_path": str(fpath),
+                "explicit_entry_points": exp_eps if has_exp_eps else None,
+                "is_explicit_library": is_exp_lib,
+                "specializations": specs,
+            }
+        )
+
+    validator_req = {
+        "package_name": package_name,
+        "upstream_modules": upstream_modules,
+        "local_modules": local_modules_payload,
+        "selected_rels": selected_rels,
+    }
+
+    proc = subprocess.run(
+        [str(validator_bin)],
+        input=json.dumps(validator_req),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    try:
+        resp = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except ValueError:
+        resp = {}
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if proc.returncode != 0 or not isinstance(resp, dict) or resp.get("ok") is not True:
+        err_doc: Dict[str, Any] = {
+            "ok": False,
+            "error": str(resp.get("error") or "validation_failed"),
+            "elapsed_ms": elapsed_ms,
+        }
+        if resp.get("message"):
+            err_doc["message"] = str(resp["message"])
+        elif not resp.get("diagnostics") and proc.stderr.strip():
+            err_doc["message"] = proc.stderr.strip()
+        if isinstance(resp.get("diagnostics"), list):
+            err_doc["diagnostics"] = resp["diagnostics"]
+        return _emit_result(err_doc, as_json=args.json, exit_code=1)
+
+    receipt_doc = {
+        "ok": True,
+        "cache_key": active_cache_key,
+        "validator_sha256": validator_bin_sha,
+        "wesl_version": VALIDATOR_WESL_VERSION,
+        "naga_version": VALIDATOR_NAGA_VERSION,
+        "package_name": package_name,
+        "shader_dir": shader_dir_rel,
+        "validated_shaders": int(resp.get("validated_shaders", 0)),
+        "library_shaders": int(resp.get("library_shaders", 0)),
+        "validated_variants": int(resp.get("validated_variants", 0)),
+        "upstream_modules": len(upstream_modules),
+    }
+    if use_cache:
+        try:
+            _atomic_write_json(cache_dir / f"{active_cache_key}.json", receipt_doc)
+        except OSError:
+            pass
+
+    out_doc = {
+        "ok": True,
+        "cached": False,
+        "cache_key": active_cache_key,
+        "package_name": package_name,
+        "shader_dir": shader_dir_rel,
+        "validated_shaders": receipt_doc["validated_shaders"],
+        "library_shaders": receipt_doc["library_shaders"],
+        "validated_variants": receipt_doc["validated_variants"],
+        "upstream_modules": len(upstream_modules),
+        "elapsed_ms": elapsed_ms,
+    }
+    return _emit_result(out_doc, as_json=args.json, exit_code=0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -87,6 +87,7 @@ def install_paths() -> Dict[str, Path]:
         "share": share,
         "lib": share / "lib",
         "hooks": share / "hooks",
+        "tools": share / "tools",
         "state": share / "state",
         "manifest": share / "install-state.json",
         "config": Path(wbconf.config_path()),
@@ -632,6 +633,7 @@ CLAUDE_ALLOW = [
     "Bash(wb-status*)",
     "Bash(wb-clean*)",
     "Bash(wb-verify*)",
+    "Bash(wb-wesl-check*)",
     "Bash(wb-memory list*)",
     "Bash(wb-memory import --preview*)",
     "Bash(vault-recall *)",
@@ -935,6 +937,7 @@ def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None
         paths["share"] / "skills",
         paths["lib"],
         paths["hooks"],
+        paths["tools"],
         paths["bin"],
         home() / ".cargo",
         home() / ".agents",
@@ -969,6 +972,15 @@ def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None
             error = _verify_bin_file_managed_for_install(source, target, previous)
             if error is not None:
                 raise RuntimeError(f"refusing to overwrite executable {target} ({error})")
+    tools_src = REPO / "tools"
+    if tools_src.is_dir():
+        for source in sorted(tools_src.rglob("*")):
+            if source.is_file() and not source.is_symlink():
+                rel = source.relative_to(tools_src)
+                target = paths["tools"] / rel
+                error = _verify_bin_file_managed_for_install(source, target, previous)
+                if error is not None:
+                    raise RuntimeError(f"refusing to overwrite tool source {target} ({error})")
     if enable_systemd and platform.system() == "Linux" and not shutil.which("systemctl"):
         raise RuntimeError("--systemd requested, but systemctl is not available on PATH")
 
@@ -1068,6 +1080,15 @@ def cmd_install(args, journal: dict | None = None) -> int:
             dst = p["bin"] / src.name
             _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
             _record_installed_file(src, dst)
+
+    tools_repo_dir = REPO / "tools"
+    if tools_repo_dir.is_dir():
+        for src in sorted(tools_repo_dir.rglob("*")):
+            if src.is_file() and not src.is_symlink():
+                rel = src.relative_to(tools_repo_dir)
+                dst = p["tools"] / rel
+                _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
+                _record_installed_file(src, dst)
 
     skill_roots = _skill_roots(p, harnesses, gd)
     previous = _load_json(p["manifest"])
@@ -1451,6 +1472,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
             dry=False,
         )
 
+    if args.dry_run:
+        _maybe_prewarm_wesl_validator(p, dry=True)
     print("Installed agent-workbench.")
     if "codex" in harnesses:
         print(f"Note: Codex requires one-time hook approval: run /hooks inside codex to review & trust {cd / 'hooks.json'}.")
@@ -1525,6 +1548,13 @@ def cmd_uninstall(_args) -> int:
                 else: print(f"WARN: retaining modified file {fp}", file=sys.stderr)
             elif fp.parent == p["bin"] and got_fsha != _KNOWN_LEGACY_BIN_SHAS.get(fp.name): print(f"WARN: retaining modified legacy executable {fp}", file=sys.stderr)
             else: fp.unlink()
+    if p["tools"].is_dir() and not p["tools"].is_symlink():
+        for td in sorted(p["tools"].rglob("*"), key=lambda x: len(x.parts), reverse=True):
+            if td.is_dir() and not td.is_symlink():
+                try: td.rmdir()
+                except OSError: pass
+        try: p["tools"].rmdir()
+        except OSError: pass
     skill_files_map = manifest.get("skill_files") if isinstance(manifest.get("skill_files"), dict) else {}
     skill_links_map = manifest.get("skill_links") if isinstance(manifest.get("skill_links"), dict) else None
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -1832,6 +1862,19 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
         )
         line(r.returncode == 0, "cross-review", (r.stdout or r.stderr).strip())
 
+    wchk = p["bin"] / "wb-wesl-check"
+    if wchk.exists():
+        wtool_ok = (
+            os.access(wchk, os.X_OK)
+            and (p["tools"] / "wb-wesl-check" / "Cargo.toml").is_file()
+            and (p["tools"] / "wb-wesl-check" / "src" / "main.rs").is_file()
+        )
+        line(
+            wtool_ok,
+            "wb-wesl-check",
+            str(wchk) if wtool_ok else f"incomplete validator sources under {p['tools'] / 'wb-wesl-check'}",
+        )
+
     if os.environ.get("WB_SIMULATE_CHECK_FAIL") == "1":
         line(False, "simulated-check", "WB_SIMULATE_CHECK_FAIL=1")
 
@@ -1842,8 +1885,53 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
     return 1 if problems else 0
 
 
+def _has_offline_wesl_crates() -> bool:
+    if not shutil.which("cargo"):
+        return False
+    cargo_home = Path(os.path.expanduser(os.environ.get("CARGO_HOME") or str(home() / ".cargo")))
+    cache_root = cargo_home / "registry" / "cache"
+    if not cache_root.is_dir():
+        return False
+    has_wesl = False
+    has_naga = False
+    try:
+        for idx_dir in cache_root.iterdir():
+            if not idx_dir.is_dir():
+                continue
+            if (idx_dir / "wesl-0.6.0.crate").is_file():
+                has_wesl = True
+            if (idx_dir / "naga-30.0.2.crate").is_file():
+                has_naga = True
+            if has_wesl and has_naga:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _maybe_prewarm_wesl_validator(paths: Dict[str, Path], dry: bool = False) -> None:
+    if os.environ.get("WB_SKIP_WESL_PREWARM") == "1":
+        return
+    wchk = paths["bin"] / "wb-wesl-check"
+    if not dry and not wchk.is_file():
+        return
+    if not _has_offline_wesl_crates():
+        return
+    if dry:
+        print(f"  [dry] prewarm {wchk} validator binary")
+        return
+    try:
+        r = subprocess.run([sys.executable, str(wchk), "--prewarm"], capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            detail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()
+            short = detail[0][:160] if detail else f"exit {r.returncode}"
+            print(f"WARN: wb-wesl-check prewarm skipped ({short})", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"WARN: wb-wesl-check prewarm skipped ({exc})", file=sys.stderr)
+
+
 def managed_inventory_paths()->List[Path]:
- p=install_paths();h=home();b=wbconf.load(str(p['config']));l=_load_json(p['manifest']);m=codex_dir(b);f=gemini_dir(b);g=antigravity_dir();a=[p['config'],p['manifest'],p['lib'],p['hooks'],p['share']/'git-hooks',p['share']/'git-hooks-wrapped.json',h/'.gitconfig',wbclean.cargo_config_path(h),p['claude_md'],p['claude_settings'],g/'GEMINI.md',g/'config'/'hooks.json',m/'AGENTS.md',m/'hooks.json',f/'GEMINI.md',f/'settings.json'];a.append(h/'.config'/'git'/'config');n=os.environ.get('XDG_CONFIG_HOME')
+ p=install_paths();h=home();b=wbconf.load(str(p['config']));l=_load_json(p['manifest']);m=codex_dir(b);f=gemini_dir(b);g=antigravity_dir();a=[p['config'],p['manifest'],p['lib'],p['hooks'],p['tools'],p['share']/'git-hooks',p['share']/'git-hooks-wrapped.json',h/'.gitconfig',wbclean.cargo_config_path(h),p['claude_md'],p['claude_settings'],g/'GEMINI.md',g/'config'/'hooks.json',m/'AGENTS.md',m/'hooks.json',f/'GEMINI.md',f/'settings.json'];a.append(h/'.config'/'git'/'config');n=os.environ.get('XDG_CONFIG_HOME')
  if n:a.append(Path(os.path.expanduser(n))/'git'/'config')
  y,o=wbverify.resolve_global_configured_hooks_dir(h)
  if o is not None:a.extend(wbverify.hook_inventory_paths_for_dir(o))
@@ -2332,6 +2420,7 @@ def run_install_with_rollback(args,_before_replace_hook=None)->int:
      else:_save_pending_rollback_bundle(tx_dir,snapshot,post_snapshot,journal,tx_id=tx_id or 'rollback-recovery',rollback_incomplete=True)
      return chk_rc
     _clear_pending_rollback_unlocked(tx_dir)
+    _maybe_prewarm_wesl_validator(install_paths(), dry=False)
    else:_save_pending_rollback_bundle(tx_dir,snapshot,post_snapshot,journal,tx_id=tx_id)
    return 0
   except SystemExit as sexc:

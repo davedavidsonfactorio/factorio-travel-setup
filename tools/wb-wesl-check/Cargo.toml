@@ -1,0 +1,9 @@
+[package]
+name = "wb-wesl-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+wesl = { version = "=0.6.0", default-features = false, features = ["naga-ext"] }
+naga = { version = "=30.0.2", default-features = false, features = ["wgsl-in"] }
