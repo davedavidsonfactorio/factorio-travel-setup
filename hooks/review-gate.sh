@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fast-path wrapper for review-gate.py (~0.7 ms pure dash builtin for non-gh commands; fail-closed on gh pr/issue create).
+# Fast-path wrapper for review-gate.py (~0.7 ms pure dash builtin for non-gh commands; fail-closed on gh pr create).
 IFS= read -r input || [ -n "$input" ] || exit 0
 while IFS= read -r _ln || [ -n "$_ln" ]; do
   input="$input
@@ -62,9 +62,9 @@ if [ -n "$py" ]; then
   fi
 fi
 if [ "${#input}" -gt 4096 ] && command -v grep >/dev/null 2>&1; then
-  printf '%s\n' "$input" | grep -Eq "(^|[^A-Za-z0-9_])g(['\"\\\\]|\\\\n|\\\\r)*h(['\"\\\\]|\\\\n|\\\\r|[^A-Za-z0-9_]).*(p(['\"\\\\]|\\\\n|\\\\r)*r|i(['\"\\\\]|\\\\n|\\\\r)*s(['\"\\\\]|\\\\n|\\\\r)*s(['\"\\\\]|\\\\n|\\\\r)*u(['\"\\\\]|\\\\n|\\\\r)*e).*c(['\"\\\\]|\\\\n|\\\\r)*r(['\"\\\\]|\\\\n|\\\\r)*e(['\"\\\\]|\\\\n|\\\\r)*a(['\"\\\\]|\\\\n|\\\\r)*t(['\"\\\\]|\\\\n|\\\\r)*e|\\$|\\\\u" || exit 0
+  printf '%s\n' "$input" | grep -Eq "(^|[^A-Za-z0-9_])g(['\"\\\\]|\\\\n|\\\\r)*h(['\"\\\\]|\\\\n|\\\\r|[^A-Za-z0-9_]).*p(['\"\\\\]|\\\\n|\\\\r)*r.*c(['\"\\\\]|\\\\n|\\\\r)*r(['\"\\\\]|\\\\n|\\\\r)*e(['\"\\\\]|\\\\n|\\\\r)*a(['\"\\\\]|\\\\n|\\\\r)*t(['\"\\\\]|\\\\n|\\\\r)*e|\\$|\\\\u" || exit 0
 fi
-msg="Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr/issue create."
+msg="Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr create."
 if [ "${WB_HOOK_ADAPTER:-}" = "antigravity" ]; then
   # Antigravity ignores a non-zero exit (fails open): a deny must be JSON on stdout with exit 0.
   printf '{"decision":"deny","reason":"%s"}\n' "$msg"

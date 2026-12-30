@@ -1,6 +1,6 @@
 ---
 name: factorio-2-1-dev
-description: Factorio 2.1 mod and scenario development conventions: Lua 5.2 pre-flight checks, headless testing (--test-scenario, --scenario2map, --benchmark), pure Lua sim separation, UPS discipline, and calibrated 45-deg ortho Blender RTX Cycles sprite rendering.
+description: "Factorio 2.1 mod and scenario development conventions: Lua 5.2 pre-flight checks, headless testing (--test-scenario, --scenario2map, --benchmark), pure Lua sim separation, UPS discipline, and calibrated 45-deg ortho Blender RTX Cycles sprite rendering."
 ---
 
 # Factorio 2.1 Mod & Scenario Development

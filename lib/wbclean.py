@@ -1131,15 +1131,19 @@ def clean_dev_caches(
     keep_newest_cli_backups: int = 1,
     dry_run: bool = False,
     now: Optional[float] = None,
+    *,
+    prune_user_caches: bool = False,
+    prune_cli_backups: bool = False,
 ) -> Dict[str, Any]:
-    """Prune safe developer caches: uv cache, stale workbench log files in tmp_dir, and stale wt cards."""
+    """Clean workbench logs and cards. User caches and CLI backups default to os-clean."""
     now = now if now is not None else time.time()
     h = Path(home_dir) if home_dir is not None else Path(os.path.expanduser("~"))
     freed_bytes = 0
     actions: List[Dict[str, Any]] = []
     errors: List[str] = []
 
-    uv_bin = shutil.which("uv")
+    allow_user_cleanup = os.environ.get("WB_CLEAN_SKIP_USER_CACHES") != "1"
+    uv_bin = shutil.which("uv") if allow_user_cleanup and prune_user_caches else None
     uv_cache = h / ".cache" / "uv"
     if uv_bin and uv_cache.is_dir():
         if dry_run:
@@ -1206,7 +1210,11 @@ def clean_dev_caches(
 
     local_bin = h / ".local" / "bin"
     live_agy = local_bin / "agy"
-    if local_bin.is_dir() and not local_bin.is_symlink() and live_agy.is_file() and not live_agy.is_symlink():
+    if (
+        allow_user_cleanup and prune_cli_backups
+        and local_bin.is_dir() and not local_bin.is_symlink()
+        and live_agy.is_file() and not live_agy.is_symlink()
+    ):
         lbin_root = os.path.realpath(local_bin)
         try:
             uid = os.getuid()

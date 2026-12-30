@@ -303,7 +303,6 @@ def codex_expected_hooks(hooks_dir: Path | str) -> List[Tuple[str, str, str]]:
     hd = Path(hooks_dir)
     return [
         ("UserPromptSubmit", "", f"WB_HOOK_ADAPTER=codex {hd / 'memory-inject.py'}"),
-        ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'memory-inject.py'}"),
         ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'helper-hint.sh'}"),
         ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'wait-guard.sh'}"),
         ("PreToolUse", "Bash", f"WB_HOOK_ADAPTER=codex {hd / 'review-gate.sh'}"),

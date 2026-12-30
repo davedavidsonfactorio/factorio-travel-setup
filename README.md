@@ -40,7 +40,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - From Antigravity CLI (main driver) or a plain shell -> runs headless **Codex** (`codex exec --sandbox read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules -c features.shell_tool=false -c features.unified_exec=false` on ChatGPT Plus) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high` on Antigravity's separate `Claude and GPT models` quota pool; override via `"opus_review_model"` in `config.json`) **in parallel** in isolated empty temp sandboxes, automatically skipping either reviewer when it hits a subscription usage/quota limit while failing closed on secrets, bad sandbox flags, empty reviews, or auth errors.
   - From Codex CLI -> runs headless **Antigravity Gemini** (`agy`) and **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`) **in parallel** in isolated empty temp sandboxes (`permissions.deny` + `toolPermission: strict` so zero tools can run; run `cross-review` with escalated permissions outside Codex's default no-network sandbox).
   - Single-reviewer `--reviewer opus|codex|antigravity|claude|gemini` and optional `--author-family gemini|claude|gpt` overrides are supported, alongside optional Claude Code (`claude`) and legacy Gemini CLI (`gemini`) harnesses via `--harnesses`.
-  - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create` / `gh issue create`.
+  - Built-in secret scrubber, Factorio/Blender binary excludes (`.blend`, `.zip`, `.ogg`, sprites), `--diff auto`, saved `last-review.md`, offline/quota diagnostics, and 45-minute gate before `gh pr create`.
 - **Factorio 2.1 + Blender RTX powerhouse (`factorio-run` + `blender_gpu.py`):**
   - `factorio-run lua-check <mod-dir>`: ~50 ms Lua 5.2 compile check (`luac5.2 -p`) + Factorio 2.x `global` -> `storage` and sandbox (`os.*`, `io.*`, `math.randomseed`) checks.
   - `factorio-run test-load <mod-dir>` & `factorio-run bench <mod-dir> --save <file.zip>`: isolated sandbox `--create` and `--benchmark` (never touches real saves/mods; auto-disables DLC when `! space-age`).
@@ -48,15 +48,16 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
 - **Disk hygiene, ENOSPC guard & slim Cargo builds (`wb-clean` + hourly `wb-clean.timer`):**
   - `install.sh` configures `~/.cargo/config.toml` with `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0` (plus `mold` on Linux x86_64 when `clang` + `mold` are installed), cutting Bevy/Rust dev binaries ~8x across parallel worktrees without touching existing user `[profile.dev]` sections.
-  - `wb-clean` runs hourly via `wb-clean.timer` (`Nice=19`, `IOSchedulingClass=idle`), sweeping orphaned linker temp files, stale Cargo `build/`/`deps/`/`incremental/` hashes (supporting both classic and Cargo 1.100+ layouts while holding Cargo locks), `uv` / `/tmp` workbench log caches, and merged remote-integrated clean idle Orca worktrees (24h grace period normally, tightened to 4h at >= 85% / < 30 GB and 15m at >= 92% / < 15 GB).
+  - `wb-clean` runs hourly via `wb-clean.timer` (`Nice=19`, `IOSchedulingClass=idle`), sweeping orphaned linker temp files, stale Cargo `build/`/`deps/`/`incremental/` hashes (supporting both classic and Cargo 1.100+ layouts while holding Cargo locks), old workbench logs in `/tmp`, and merged remote-integrated clean idle Orca worktrees (24h grace period normally, tightened to 4h at >= 85% / < 30 GB and 15m at >= 92% / < 15 GB).
+  - `os-clean` handles user caches and CLI backups by default. For standalone cleanup, `wb-clean --prune-user-caches` runs `uv cache prune` and `--prune-cli-backups` removes stale `agy.<digits>.old` backups. `WB_CLEAN_SKIP_USER_CACHES=1` disables both options.
   - `wait-guard` includes a < 2 ms fast-path ENOSPC circuit breaker that refuses heavy `cargo`/`blender` builds when free disk drops below 10 GB (or >= 95% used) so agent sessions never crash or lose transcripts to `No space left on device`.
 - **Workspaces (`orca` + `wt` fallback):**
   - `orca-install-ubuntu` installs/updates the official Orca `.deb` (`stablyai/orca`), links its CLI (`orca-ide` on Linux, so it doesn't clash with GNOME's screen reader `/usr/bin/orca`) to `~/.local/bin/orca`, and installs Orca's bundled `orca-cli` and `orchestration` skills (`install.sh` also keeps them installed/updated across active harnesses and `install.sh check` / `wb-status` verify coverage).
   - Built-in `wt` (`git worktree` + `tmux` + dirty-state status cards) works anywhere without a GUI.
 - **SQLite FTS5 memory injection (`memory-inject.py` + `memory-stale`):**
-  - Injects up to 3 matching memories (< 3 KB, once per session) on prompts and shell commands, cached on disk (< 10 ms), with instant empty-dir bypass.
+  - Injects up to 3 matching memories (< 3 KB, once per session) on prompts, cached on disk (< 10 ms), with instant empty-dir bypass.
 - **Offline-safe Obsidian personal vault (`~/vault`):**
-  - `vault-log` (lock-safe daily log appender), `vault-recall <topic>` (one-call < 8 KB recall), `vault-sync` (offline-safe commit/rebase/push that catches up unpushed flight/train commits), Stop/AfterAgent nudge hook, and `systemd --user` 30-min backup timer.
+  - `vault-log` (lock-safe daily log appender), `vault-recall <topic>` (one-call < 8 KB recall), `vault-sync` (offline-safe commit/rebase/push that catches up unpushed flight/train commits), a non-blocking Stop reminder after edits, and `systemd --user` 30-min backup timer.
 - **Personal Voice Profile (`Projects/Voice Profile.md` + `voice-refresh` skill):**
   - Seeds `~/vault/Projects/Voice Profile.md` (never overwrites an existing profile) and skips it during unrelated `vault-recall` queries (`recall_skip_pages`).
   - Agents read it before drafting external text (GitHub comments, Discord, mod portal posts, email), present paste-ready fenced drafts, and append your edits to `## Corrections log`; `voice-refresh` folds repeated lessons offline and can refresh from pasted samples or hand-written GitHub comments via `gh`.
@@ -71,6 +72,8 @@ Works seamlessly with either direction ($0 API keys):
 - **Google AI Pro / Ultra + ChatGPT Plus / Pro:** Antigravity CLI (`agy`) as your primary driver, Codex CLI as `$0`-API `cross-review` reviewer (or vice versa).
 - **Antigravity sign-in:** `agy login` once (`agy login --status` to check). It reads the workbench rules from `~/.gemini/GEMINI.md`, skills from `~/.agents/skills/`, and hooks from `~/.gemini/config/hooks.json` (list them with `/hooks`).
 - **Codex one-time hook trust:** After `./install.sh`, run `/hooks` once inside `codex` to review and trust `~/.codex/hooks.json` (Codex scans `~/.agents/skills` and `~/.codex/AGENTS.md` automatically).
+
+After changing harnesses, use `./install.sh --prune-unselected-harnesses --dry-run` to preview cleanup of workbench rules, hooks and skills in inactive harnesses. Omit `--dry-run` to apply it. Plain upgrades retain ownership of matching systemd user units without activating them.
 
 ## Factorio Agent Lab
 
@@ -90,7 +93,7 @@ Re-run `./install.sh` after cloning the lab by hand.
 - `wb-archive-lab <src-dir> <dest-vault-dir> [--dry-run] [--overwrite]` — `/tmp` lab archiver (secret-scrubbed, no symlinks/dotfiles, staged SHA-256 `ARCHIVE_MANIFEST.json`)
 - `wb-memory add "<title>" --tags "..." [--global]` / `wb-memory import --preview|--apply` — private project-scoped FTS5 memory store (`~/.local/share/factorio-workbench/memory/`)
 - `vault-compact <Topic> [--dry-run]` — lockfile-serialized, fence-aware `Projects/<Topic>.md` compactor archiving older dated blocks to `Projects/<Topic> - History.md`
-- `wb-clean [--dry-run] [--prune-worktrees]` — sweep stale Cargo build artifacts, caches, and merged clean idle Orca worktrees
+- `wb-clean [--dry-run] [--prune-worktrees]` — sweep stale Cargo build artifacts, workbench logs, stale cards and optionally merged clean idle Orca worktrees
 - `orca-install-ubuntu` — install or update Orca desktop + CLI `.deb` on Ubuntu
 - `vault-recall <topic>` — pull project status, start-here block, recent logs, open threads
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)

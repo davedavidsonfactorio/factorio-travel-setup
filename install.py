@@ -2,7 +2,7 @@
 """Portable installer for factorio-travel-setup (Ubuntu/Linux + macOS).
 
 Usage:
-  ./install.sh [install] [--harnesses antigravity,codex] [--symlink] [--systemd] [--dry-run]
+  ./install.sh [install] [--harnesses antigravity,codex] [--symlink] [--systemd] [--prune-unselected-harnesses] [--dry-run]
   ./install.sh check
   ./install.sh uninstall
 """
@@ -43,6 +43,34 @@ from adapters import gemini as gemini_adapter
 
 BLOCK_BEGIN = "<!-- factorio-workbench: begin -->"
 BLOCK_END = "<!-- factorio-workbench: end -->"
+
+
+SYSTEMD_UNITS = (
+    "vault-backup.service",
+    "vault-backup.timer",
+    "wb-clean.service",
+    "wb-clean.timer",
+)
+# Original vault-backup service from a0ee1b6, before vault-sync.
+LEGACY_UNIT_DIGESTS = {
+    "vault-backup.service": "e8cbba83c66a84b948d5b4fab127c125f31e6dd5e5fd58d1389eb901c22f8205",
+}
+
+
+def _managed_unit(path: Path) -> bool:
+    if path.name not in SYSTEMD_UNITS:
+        return False
+    if path.parent.resolve() != home().resolve() / ".config/systemd/user":
+        return False
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        content = path.read_bytes()
+        return content == (REPO / "systemd" / path.name).read_bytes() or hashlib.sha256(
+            content
+        ).hexdigest() == LEGACY_UNIT_DIGESTS.get(path.name)
+    except OSError:
+        return False
 
 
 def home() -> Path:
@@ -246,7 +274,6 @@ def _upsert_block(path: Path, body: str, dry: bool) -> None:
         _assert_shared_config_unchanged(path)
     block = BLOCK_BEGIN + NL + body.rstrip() + NL + BLOCK_END + NL
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    orig_mode = (path.lstat().st_mode & 0o777) if path.exists() else None
     if BLOCK_BEGIN in existing and BLOCK_END in existing:
         pre, rest = existing.split(BLOCK_BEGIN, 1)
         _, post = rest.split(BLOCK_END, 1)
@@ -264,8 +291,12 @@ def _upsert_block(path: Path, body: str, dry: bool) -> None:
     if dry:
         print(f"  [dry] update marked block in {path}")
         return
+    _write_rules(path, updated)
+
+
+def _write_rules(path: Path, updated: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    target_mode = orig_mode if orig_mode is not None else 0o600
+    target_mode = path.lstat().st_mode & 0o777 if path.exists() else 0o600
     tfd, tmp_s = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp = Path(tmp_s)
     try:
@@ -290,19 +321,25 @@ def _upsert_block(path: Path, body: str, dry: bool) -> None:
             _remove_existing_path(tmp)
 
 
-def _remove_block(path: Path) -> None:
-    if not path.exists() or path.is_symlink():
+def _remove_block(path: Path, dry: bool = False) -> None:
+    if path.is_symlink() or not path.is_file():
         return
-    text = path.read_text(encoding="utf-8")
-    if BLOCK_BEGIN not in text or BLOCK_END not in text:
+    text = path.read_bytes().decode("utf-8")
+    before, begin, rest = text.partition(BLOCK_BEGIN)
+    _, end, after = rest.partition(BLOCK_END)
+    if not begin or not end:
         return
-    pre, rest = text.split(BLOCK_BEGIN, 1)
-    _, post = rest.split(BLOCK_END, 1)
-    cleaned = (pre.rstrip() + NL + NL + post.lstrip()).strip()
-    if cleaned:
-        path.write_text(cleaned + NL, encoding="utf-8")
+    if dry:
+        print(f"  [dry] remove marked block in {path}")
+        return
+    _assert_shared_config_unchanged(path)
+    cleaned = before + after.removeprefix(NL)
+    if cleaned.strip():
+        _write_rules(path, cleaned)
     else:
+        _record_mutation_intent(path, {"kind": "absent"})
         path.unlink()
+        _record_post_state(path)
 
 
 def _load_json(path: Path) -> dict:
@@ -350,7 +387,6 @@ def _save_json(path: Path, data: dict, dry: bool) -> None:
 def _claude_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("UserPromptSubmit", "", str(hooks_dir / "memory-inject.py")),
-        ("PreToolUse", "Bash", str(hooks_dir / "memory-inject.py")),
         ("PreToolUse", "Bash", str(hooks_dir / "helper-hint.sh")),
         ("PreToolUse", "Bash|Monitor", str(hooks_dir / "wait-guard.sh")),
         ("PreToolUse", "Bash", str(hooks_dir / "review-gate.sh")),
@@ -369,7 +405,6 @@ def _claude_legacy_hooks(hooks_dir: Path) -> List[tuple]:
 def _antigravity_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("factorio-workbench-memory-prompt", "PreInvocation", "", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'memory-inject.py'}"),
-        ("factorio-workbench-memory-shell", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'memory-inject.py'}"),
         ("factorio-workbench-helper-hint", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'helper-hint.sh'}"),
         ("factorio-workbench-wait-guard", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'wait-guard.sh'}"),
         ("factorio-workbench-review-gate", "PreToolUse", "run_command", f"WB_HOOK_ADAPTER=antigravity {hooks_dir / 'review-gate.sh'}"),
@@ -384,7 +419,6 @@ def _codex_hooks(hooks_dir: Path) -> List[tuple]:
 def _gemini_hooks(hooks_dir: Path) -> List[tuple]:
     return [
         ("BeforeAgent", "", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
-        ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'memory-inject.py'}"),
         ("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'helper-hint.sh'}"),
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.sh'}"),
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.sh'}"),
@@ -398,6 +432,145 @@ def _gemini_legacy_hooks(hooks_dir: Path) -> List[tuple]:
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'wait-guard.py'}"),
         ("BeforeTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {hooks_dir / 'review-gate.py'}"),
     ]
+
+
+def _retired_memory_hooks(hooks_dir: Path, harness: str) -> List[tuple]:
+    path = hooks_dir / "memory-inject.py"
+    if harness == "gemini":
+        return [("AfterTool", "run_shell_command", f"WB_HOOK_ADAPTER=gemini {path}")]
+    if harness == "antigravity":
+        return [
+            (
+                "factorio-workbench-memory-shell",
+                "PreToolUse",
+                "run_command",
+                f"WB_HOOK_ADAPTER=antigravity {path}",
+            )
+        ]
+    prefix = "WB_HOOK_ADAPTER=codex " if harness == "codex" else ""
+    return [("PreToolUse", "Bash", prefix + str(path))]
+
+
+def _prune_named_hooks(doc: dict, entries: List[tuple]) -> bool:
+    changed = False
+    for name, event, matcher, command in entries:
+        groups = doc.get(name)
+        if not isinstance(groups, dict) or not isinstance(groups.get(event), list):
+            continue
+        if event in antigravity_adapter.MATCHED_EVENTS:
+            wrapped = {"hooks": groups}
+            if _any_hook_present(wrapped, [(event, matcher, command)]):
+                codex_adapter.remove_hook(wrapped, event, matcher, command)
+                changed = True
+        else:
+            kept = [
+                item
+                for item in groups[event]
+                if not isinstance(item, dict) or item.get("command") != command
+            ]
+            if len(kept) == len(groups[event]):
+                continue
+            changed = True
+            if kept:
+                groups[event] = kept
+            else:
+                del groups[event]
+        if not groups:
+            del doc[name]
+    return changed
+
+
+def _prune_hooks(paths, cfg, harnesses, prune_unselected, dry):
+    hooks = paths["hooks"]
+    settings = {
+        "claude": (paths["claude_settings"], _claude_hooks(hooks) + _claude_legacy_hooks(hooks)),
+        "codex": (codex_dir(cfg) / "hooks.json", _codex_hooks(hooks)),
+        "gemini": (
+            gemini_dir(cfg) / "settings.json",
+            _gemini_hooks(hooks) + _gemini_legacy_hooks(hooks),
+        ),
+        "antigravity": (antigravity_dir() / "config/hooks.json", _antigravity_hooks(hooks)),
+    }
+    for harness, (path, current) in settings.items():
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
+        entries = _retired_memory_hooks(hooks, harness)
+        # Inactive Gemini settings have always been cleaned on upgrade.
+        if harness not in harnesses and (prune_unselected or harness == "gemini"):
+            entries.extend(current)
+        doc = _load_json(path)
+        if harness == "antigravity":
+            if not _prune_named_hooks(doc, entries):
+                continue
+        elif _any_hook_present(doc, entries):
+            for event, matcher, command in entries:
+                codex_adapter.remove_hook(doc, event, matcher, command)
+        else:
+            continue
+        if dry:
+            print(f"  [dry] prune legacy workbench hooks from {path}")
+        else:
+            _save_json(path, doc, dry=False)
+
+
+def _prune_skills(root: Path, cfg: dict, previous: dict, dry: bool) -> None:
+    if root.is_symlink() or not root.is_dir():
+        return
+    for source_root in (REPO / "skills", lab_dir(cfg) / "skills"):
+        if not source_root.is_dir():
+            continue
+        for source in source_root.iterdir():
+            template = source / "SKILL.md"
+            if not template.is_file():
+                continue
+            skill = root / source.name
+            if skill.is_symlink():
+                if os.path.realpath(skill) != os.path.realpath(source):
+                    continue
+                target = skill
+            else:
+                target = skill / "SKILL.md"
+                if target.is_symlink() or not target.is_file():
+                    continue
+                if _verify_skill_dir_managed_for_install(source, skill, previous) is not None:
+                    continue
+            if dry:
+                print(f"  [dry] prune managed skill {target}")
+                continue
+            _assert_shared_config_unchanged(skill)
+            _record_mutation_intent(target, {"kind": "absent"})
+            target.unlink()
+            if target != skill and not any(skill.iterdir()):
+                _record_mutation_intent(skill, {"kind": "absent"})
+                skill.rmdir()
+            _record_post_state(skill)
+
+
+def _prune_unselected(paths, cfg, harnesses, dry):
+    gemini = gemini_dir(cfg)
+    agy = antigravity_dir()
+    rules = {
+        "claude": paths["claude_md"],
+        "codex": codex_dir(cfg) / "AGENTS.md",
+        "gemini": gemini / "GEMINI.md",
+        "antigravity": agy / "GEMINI.md",
+    }
+    # Gemini and Antigravity share a rule file under the default configuration.
+    active_rules = {path.resolve() for name, path in rules.items() if name in harnesses}
+    for path in set(rules.values()):
+        if not path.parent.is_symlink() and path.resolve() not in active_rules:
+            _remove_block(path, dry)
+
+    previous = _load_json(paths["manifest"])
+    roots = {
+        "claude": paths["claude_skills"],
+        "codex": codex_dir(cfg) / "skills",
+        "gemini": gemini / "skills",
+        "antigravity": agy / "config/skills",
+    }
+    for harness, root in roots.items():
+        if harness not in harnesses and not root.parent.is_symlink():
+            _prune_skills(root, cfg, previous, dry)
 
 
 CLAUDE_ALLOW = [
@@ -670,38 +843,103 @@ def _verify_skill_dir_managed_for_install(src:Path,dst:Path,prev_manifest:dict)-
   return f'customized or pre-existing unmanaged file {rel!r}'
  return None
 
-def _validate_install_destination_roots(enable_systemd=False,harnesses_arg=None):
- p=install_paths();h=home();a=_load_json(p['config'])if p['config'].is_file()and(not p['config'].is_symlink())else dict(wbconf.DEFAULTS);g=_load_json(p['manifest'])if p['manifest'].is_file()and(not p['manifest'].is_symlink())else{};e=[x.strip().lower()for x in harnesses_arg.split(',')if x.strip()]if harnesses_arg else a.get('harnesses')or list(DEFAULT_HARNESSES);i=codex_dir(a);b=gemini_dir(a);c=antigravity_dir();d=[p['config'].parent,p['share'],p['share']/'git-hooks',p['lib'],p['hooks'],p['bin'],h/'.cargo',h/'.agents',p['agents_skills'],h/'.claude',p['claude_skills'],c,c/'config',c/'config'/'skills',i,b]
- if 'gemini' in e and b.parent.resolve()!=h.resolve():d.append(b/'skills')
- if enable_systemd:d.extend([h/'.config',h/'.config'/'systemd',p['systemd_user']])
- for rcand in d:
-  if rcand.is_symlink():raise RuntimeError(f'refused writing through symlinked install destination root: {rcand}')
- f=[p['agents_skills'],p['claude_skills']]
- if 'gemini' in e and b.parent.resolve()!=h.resolve():f.append(b/'skills')
- bundled_names=set()
- for sk_src in sorted((REPO/'skills').iterdir()):
-  if sk_src.is_dir():
-   bundled_names.add(sk_src.name)
-   for sroot in f:
-    sk_err=_verify_skill_dir_managed_for_install(sk_src,sroot/sk_src.name,g)
-    if sk_err is not None:raise RuntimeError(f'refusing to overwrite skill directory {sroot/sk_src.name} ({sk_err})')
- lab_sk=lab_dir(a)/'skills';prev_skills=set(g.get('skills')or[])if isinstance(g.get('skills'),list)else set()
- if lab_sk.is_dir():
-  for lsrc in sorted((d_l for d_l in lab_sk.iterdir()if(d_l/'SKILL.md').is_file())):
-   if lsrc.name in bundled_names:continue
-   for sroot in(p['agents_skills'],p['claude_skills']):
-    ldst=sroot/lsrc.name
-    if ldst.is_symlink():
-     l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
-     if l_err is not None:raise RuntimeError(f'refusing to overwrite external symlinked skill {ldst} ({l_err})')
-    elif os.path.lexists(ldst):
-     l_err=_verify_skill_dir_managed_for_install(lsrc,ldst,g)
-     if l_err is not None or str(ldst)not in prev_skills:raise RuntimeError(f'refusing to overwrite pre-existing non-symlink skill {ldst}')
- for bsrc in sorted((REPO/'bin').iterdir()):
-  if bsrc.is_file():
-   b_err=_verify_bin_file_managed_for_install(bsrc,p['bin']/bsrc.name,g)
-   if b_err is not None:raise RuntimeError(f"refusing to overwrite executable {p['bin']/bsrc.name} ({b_err})")
- if enable_systemd and platform.system()=='Linux' and(not shutil.which('systemctl')):raise RuntimeError('--systemd requested, but systemctl is not available on PATH')
+def _skill_roots(paths, harnesses, gemini_home, *, include_gemini=True):
+    roots = [paths["agents_skills"]]
+    if "claude" in harnesses:
+        roots.append(paths["claude_skills"])
+    if (
+        include_gemini
+        and "gemini" in harnesses
+        and gemini_home.parent.resolve() != home().resolve()
+    ):
+        roots.append(gemini_home / "skills")
+    return roots
+
+
+def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None):
+    paths = install_paths()
+    config = paths["config"]
+    cfg = (
+        _load_json(config)
+        if config.is_file() and not config.is_symlink()
+        else dict(wbconf.DEFAULTS)
+    )
+    manifest = paths["manifest"]
+    previous = _load_json(manifest) if manifest.is_file() and not manifest.is_symlink() else {}
+    harnesses = cfg.get("harnesses") or DEFAULT_HARNESSES
+    if harnesses_arg:
+        harnesses = [name.strip().lower() for name in harnesses_arg.split(",") if name.strip()]
+    elif harnesses in LEGACY_DEFAULT_HARNESSES and not cfg.get("harnesses_explicit"):
+        harnesses = DEFAULT_HARNESSES
+    agy = antigravity_dir()
+    gemini = gemini_dir(cfg)
+    roots = _skill_roots(paths, harnesses, gemini)
+    destinations = [
+        config.parent,
+        paths["share"],
+        paths["share"] / "git-hooks",
+        paths["lib"],
+        paths["hooks"],
+        paths["bin"],
+        home() / ".cargo",
+        home() / ".agents",
+        agy,
+        agy / "config",
+        agy / "config/skills",
+        codex_dir(cfg),
+        gemini,
+        *roots,
+    ]
+    if "claude" in harnesses:
+        destinations.append(paths["claude_dir"])
+    if enable_systemd:
+        destinations.extend([home() / ".config", home() / ".config/systemd", paths["systemd_user"]])
+    for destination in destinations:
+        if destination.is_symlink():
+            raise RuntimeError(
+                f"refused writing through symlinked install destination root: {destination}"
+            )
+
+    bundled_names = set()
+    for source in sorted((REPO / "skills").iterdir()):
+        if not source.is_dir():
+            continue
+        bundled_names.add(source.name)
+        for root in roots:
+            target = root / source.name
+            error = _verify_skill_dir_managed_for_install(source, target, previous)
+            if error is not None:
+                raise RuntimeError(f"refusing to overwrite skill directory {target} ({error})")
+
+    lab_skills = lab_dir(cfg) / "skills"
+    previous_skills = previous.get("skills") if isinstance(previous.get("skills"), list) else []
+    if lab_skills.is_dir():
+        for source in sorted(lab_skills.iterdir()):
+            if source.name in bundled_names or not (source / "SKILL.md").is_file():
+                continue
+            for root in _skill_roots(paths, harnesses, gemini, include_gemini=False):
+                target = root / source.name
+                if not os.path.lexists(target):
+                    continue
+                error = _verify_skill_dir_managed_for_install(source, target, previous)
+                if target.is_symlink():
+                    if error is not None:
+                        raise RuntimeError(
+                            f"refusing to overwrite external symlinked skill {target} ({error})"
+                        )
+                elif error is not None or str(target) not in previous_skills:
+                    raise RuntimeError(
+                        f"refusing to overwrite pre-existing non-symlink skill {target}"
+                    )
+    for source in sorted((REPO / "bin").iterdir()):
+        if source.is_file():
+            target = paths["bin"] / source.name
+            error = _verify_bin_file_managed_for_install(source, target, previous)
+            if error is not None:
+                raise RuntimeError(f"refusing to overwrite executable {target} ({error})")
+    if enable_systemd and platform.system() == "Linux" and not shutil.which("systemctl"):
+        raise RuntimeError("--systemd requested, but systemctl is not available on PATH")
+
 
 def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=(),scan_all_home=True,include_bare=True,explicit_repos=()):
  g=[code_root,home_dir/'orca'/'workspaces',vault_dir,*[Path(os.path.expanduser(str(r)))for r in(extra_roots or())if r]]
@@ -754,7 +992,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
     cfg = wbconf.load(str(p["config"]))
     if req_gh_mode in ("global", "repo"):
         cfg["git_hooks_mode"] = req_gh_mode
-    if args.dry_run and p["config"].exists():
+    if args.dry_run:
         cfg["harnesses"] = _load_json(p["config"]).get("harnesses") or cfg.get("harnesses")
         if getattr(args, "harnesses", None):
             cfg["harnesses"] = chosen
@@ -793,10 +1031,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
             _place(src, dst, args.symlink, executable=True, dry=args.dry_run)
             _record_installed_file(src, dst)
 
-    skill_roots = [p["agents_skills"], p["claude_skills"]]
-    if "gemini" in harnesses and gd.parent.resolve() != home().resolve():
-        skill_roots.append(gd / "skills")
-
+    skill_roots = _skill_roots(p, harnesses, gd)
     skill_names = sorted(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
     installed_skills: List[str] = []
     installed_skill_files: Dict[str, Dict[str, str]] = {}
@@ -822,7 +1057,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
         for src in sorted(d for d in lab_skills.iterdir() if (d / "SKILL.md").is_file()):
             if src.name in skill_names:
                 continue
-            for root in (p["agents_skills"], p["claude_skills"]):
+            for root in _skill_roots(p, harnesses, gd, include_gemini=False):
                 dst = root / src.name
                 _place(src, dst, symlink=True, executable=False, dry=args.dry_run)
                 installed_skills.append(str(dst))
@@ -830,6 +1065,11 @@ def cmd_install(args, journal: dict | None = None) -> int:
                     installed_skill_links[str(dst)] = os.readlink(dst)
     else:
         print(f"Note: {lab_dir(cfg)} not found; lab skills skipped (bootstrap-ubuntu.sh clones it).")
+
+    prune = getattr(args, "prune_unselected_harnesses", False)
+    _prune_hooks(p, cfg, harnesses, prune, args.dry_run)
+    if prune:
+        _prune_unselected(p, cfg, harnesses, args.dry_run)
 
     rules = (REPO / "AGENTS.md").read_text(encoding="utf-8")
 
@@ -873,17 +1113,6 @@ def cmd_install(args, journal: dict | None = None) -> int:
         for ev, matcher, cmd in _gemini_hooks(p["hooks"]):
             gemini_adapter.add_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, args.dry_run)
-    elif (gd / "settings.json").is_file():
-        gs_path = gd / "settings.json"
-        gs = _load_json(gs_path)
-        stale_gemini = _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])
-        if _any_hook_present(gs, stale_gemini):
-            if args.dry_run:
-                print(f"  [dry] prune legacy workbench hooks from {gs_path}")
-            else:
-                for ev, matcher, cmd in stale_gemini:
-                    gemini_adapter.remove_hook(gs, ev, matcher, cmd)
-                _save_json(gs_path, gs, dry=False)
 
     vault_dir = Path(os.path.expanduser(cfg["vault_dir"]))
     voice_profile = Path(os.path.expanduser(cfg["voice_profile"]))
@@ -1135,17 +1364,14 @@ def cmd_install(args, journal: dict | None = None) -> int:
         elif c_action == "skipped-symlink":
             print(f"Note: {c_path} is a symlink; keeping managed Cargo config skipped.")
 
-    systemd_installed: List[str] = []
-    systemd_units = ("vault-backup.service", "vault-backup.timer", "wb-clean.service", "wb-clean.timer")
+    unit_paths = [p["systemd_user"] / name for name in SYSTEMD_UNITS]
     if args.systemd:
         if platform.system() != "Linux":
             raise RuntimeError("--systemd is only supported on Linux")
         if not shutil.which("systemctl"):
             raise RuntimeError("--systemd requested, but systemctl is not available on PATH")
-        for fname in systemd_units:
-            dst = p["systemd_user"] / fname
-            _place(REPO / "systemd" / fname, dst, symlink=False, executable=False, dry=args.dry_run)
-            systemd_installed.append(str(dst))
+        for dst in unit_paths:
+            _place(REPO / "systemd" / dst.name, dst, symlink=False, executable=False, dry=args.dry_run)
         if not args.dry_run:
             if isinstance(journal, dict):
                 journal["systemd_activated"] = True
@@ -1177,7 +1403,8 @@ def cmd_install(args, journal: dict | None = None) -> int:
                 "codex_dir": str(cd),
                 "gemini_dir": str(gd),
                 "antigravity_dir": str(antigravity_dir()),
-                "systemd": systemd_installed,
+                # Rebuild ownership even when an earlier plain upgrade lost the list.
+                "systemd": [str(path) for path in unit_paths if _managed_unit(path)],
                 "cargo_config_managed": cargo_managed,
                 "git_hooks": git_hooks_state,
             },
@@ -1287,7 +1514,8 @@ def cmd_uninstall(_args) -> int:
     _remove_block(p["claude_md"])
     if p["claude_settings"].exists():
         s = _load_json(p["claude_settings"])
-        for ev, matcher, cmd in _claude_hooks(p["hooks"]) + _claude_legacy_hooks(p["hooks"]):
+        entries = _claude_hooks(p["hooks"]) + _claude_legacy_hooks(p["hooks"])
+        for ev, matcher, cmd in entries + _retired_memory_hooks(p["hooks"], "claude"):
             claude_adapter.remove_hook(s, ev, matcher, cmd)
         allow = (s.get("permissions") or {}).get("allow")
         if isinstance(allow, list):
@@ -1298,7 +1526,8 @@ def cmd_uninstall(_args) -> int:
     _remove_block(cd / "AGENTS.md")
     if (cd / "hooks.json").exists():
         cs = _load_json(cd / "hooks.json")
-        for ev, matcher, cmd in _codex_hooks(p["hooks"]):
+        entries = _codex_hooks(p["hooks"]) + _retired_memory_hooks(p["hooks"], "codex")
+        for ev, matcher, cmd in entries:
             codex_adapter.remove_hook(cs, ev, matcher, cmd)
         if cs:
             _save_json(cd / "hooks.json", cs, dry=False)
@@ -1312,27 +1541,32 @@ def cmd_uninstall(_args) -> int:
     agy_hooks_path = ad / "config" / "hooks.json"
     if agy_hooks_path.exists():
         ahs = _load_json(agy_hooks_path)
-        for name, _, _, _ in _antigravity_hooks(p["hooks"]):
-            antigravity_adapter.remove_hook(ahs, name)
+        entries = _antigravity_hooks(p["hooks"]) + _retired_memory_hooks(p["hooks"], "antigravity")
+        _prune_named_hooks(ahs, entries)
         if ahs:
             _save_json(agy_hooks_path, ahs, dry=False)
         else:
             agy_hooks_path.unlink()
     if (gd / "settings.json").exists():
         gs = _load_json(gd / "settings.json")
-        for ev, matcher, cmd in _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"]):
+        entries = _gemini_hooks(p["hooks"]) + _gemini_legacy_hooks(p["hooks"])
+        for ev, matcher, cmd in entries + _retired_memory_hooks(p["hooks"], "gemini"):
             gemini_adapter.remove_hook(gs, ev, matcher, cmd)
         _save_json(gd / "settings.json", gs, dry=False)
 
     wbclean.remove_cargo_config_block(home())
 
-    if manifest.get("systemd"):
-        if shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "disable", "--now", "vault-backup.timer", "wb-clean.timer"], check=False)
-        for sf in manifest["systemd"]:
-            sp = Path(sf)
-            if sp.exists():
-                sp.unlink()
+    recorded = manifest.get("systemd") or []
+    units = [p["systemd_user"] / name for name in SYSTEMD_UNITS]
+    managed = [path for path in units if str(path) in recorded and _managed_unit(path)]
+    if managed and shutil.which("systemctl"):
+        subprocess.run(
+            ["systemctl", "--user", "disable", "--now", *(path.name for path in managed)],
+            check=False,
+        )
+    for path in managed:
+        if _managed_unit(path):
+            path.unlink()
 
     if p["manifest"].exists():
         p["manifest"].unlink()
@@ -1447,6 +1681,23 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
         for w in _harness_warnings(harnesses):
             line(False, "harnesses", w, warn_only=True)
 
+    for harness, config_path in (
+        ("claude", p["claude_settings"]),
+        ("codex", codex_dir(cfg) / "hooks.json"),
+        ("gemini", gemini_dir(cfg) / "settings.json"),
+        ("antigravity", antigravity_dir() / "config/hooks.json"),
+    ):
+        if harness not in harnesses:
+            continue
+        doc = _load_json(config_path)
+        retired = _retired_memory_hooks(p["hooks"], harness)
+        stale = (
+            _antigravity_hooks_present(doc, retired) if harness == "antigravity"
+            else _any_hook_present(doc, retired)
+        )
+        if stale:
+            line(False, f"{harness}-memory", f"stale tool hook in {config_path}")
+
     if "antigravity" in harnesses:
         ad = antigravity_dir()
         gemini_md = ad / "GEMINI.md"
@@ -1539,15 +1790,14 @@ def managed_inventory_paths()->List[Path]:
   if e.is_file():a.append(p['bin']/e.name)
  for i in l.get('files')or[]:
   if isinstance(i,str)and i:a.append(Path(i))
- q=[p['agents_skills'],p['claude_skills'],g/'config'/'skills']
- if f.parent.resolve()!=h.resolve():q.append(f/'skills')
+ q = [p["agents_skills"], p["claude_skills"], g / "config/skills", f / "skills", m / "skills"]
  j=set(wbconf.ORCA_SKILLS);j.update((d.name for d in(REPO/'skills').iterdir()if d.is_dir()));lab_sk=lab_dir(b)/'skills'
  if lab_sk.is_dir():j.update((d.name for d in lab_sk.iterdir()if d.is_dir()))
  for v in sorted(j):
   for w in q:a.append(w/v)
  for k in l.get('skills')or[]:
   if isinstance(k,str)and k:a.append(Path(k))
- for x in('vault-backup.service','vault-backup.timer','wb-clean.service','wb-clean.timer'):a.append(p['systemd_user']/x)
+ a.extend(p["systemd_user"] / name for name in SYSTEMD_UNITS)
  a.append(Path(os.path.expanduser(b['vault_dir']))/'.gitignore');r=[];s=set()
  for t in a:
   c=os.path.abspath(str(t))
@@ -2034,9 +2284,62 @@ def run_install_with_rollback(args,_before_replace_hook=None)->int:
    else:_save_pending_rollback_bundle(tx_dir,snapshot,post_snapshot or snapshot_managed_inventory(enable_systemd=enable_sys),journal,tx_id='rollback-recovery',rollback_incomplete=True)
    if isinstance(exc,KeyboardInterrupt):raise
    return 1
-def main(argv:List[str])->int:
- ap=argparse.ArgumentParser(description='Install, check, or uninstall factorio-travel-setup.');ap.add_argument('action',nargs='?',default='install',choices=('install','check','uninstall'));ap.add_argument('--symlink',action='store_true',help='Symlink files into repo instead of copying');ap.add_argument('--systemd',action='store_true',help='Enable systemd --user vault-backup.timer on Linux');ap.add_argument('--harnesses',default=None,help='Comma-separated harnesses to save in config.json (e.g. antigravity,codex)');ap.add_argument('--dry-run',action='store_true',help='Print actions without changing anything')
- ap.add_argument('--check-after',action='store_true',help='Run `check` immediately after install and roll back full inventory on failure');ap.add_argument('--tx-id',default='',help='Optional transaction identifier pairing install and check');ap.add_argument('--read-only',action='store_true',help='Run diagnostic check without consuming or rolling back any pending install transaction');ap.add_argument('--git-hooks',choices=('global','repo'),default=None,help='Git pre-push hook scope: global core.hooksPath (default) or repo-scoped');ap.add_argument('--repo',action='append',default=[],help='Explicit repository path to include in --git-hooks repo installation (repeatable)');args=ap.parse_args(argv)
+def _parse_args(argv):
+    ap = argparse.ArgumentParser(description="Install, check, or uninstall factorio-travel-setup.")
+    ap.add_argument(
+        "action", nargs="?", default="install", choices=("install", "check", "uninstall")
+    )
+    ap.add_argument(
+        "--symlink", action="store_true", help="Symlink files into repo instead of copying"
+    )
+    ap.add_argument(
+        "--systemd",
+        action="store_true",
+        help="Enable the vault-backup and wb-clean user timers on Linux",
+    )
+    ap.add_argument(
+        "--harnesses",
+        default=None,
+        help="Comma-separated harnesses to save in config.json (e.g. antigravity,codex)",
+    )
+    ap.add_argument(
+        "--dry-run", action="store_true", help="Print actions without changing anything"
+    )
+    ap.add_argument(
+        "--check-after",
+        action="store_true",
+        help="Run `check` immediately after install and roll back full inventory on failure",
+    )
+    ap.add_argument(
+        "--tx-id", default="", help="Optional transaction identifier pairing install and check"
+    )
+    ap.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Run diagnostic check without consuming or rolling back any pending install transaction",
+    )
+    ap.add_argument(
+        "--git-hooks",
+        choices=("global", "repo"),
+        default=None,
+        help="Git pre-push hook scope: global core.hooksPath (default) or repo-scoped",
+    )
+    ap.add_argument(
+        "--repo",
+        action="append",
+        default=[],
+        help="Explicit repository path to include in --git-hooks repo installation (repeatable)",
+    )
+    ap.add_argument(
+        "--prune-unselected-harnesses",
+        action="store_true",
+        help="Remove managed rules, hooks and skills from inactive harnesses",
+    )
+    return ap.parse_args(argv)
+
+
+def main(argv: List[str]) -> int:
+ args = _parse_args(argv)
  if args.dry_run and args.action!='install':
   print(f"ERROR: --dry-run is only supported for 'install' (got action {args.action!r}).",file=sys.stderr);return 2
  if args.action=='check':

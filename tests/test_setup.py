@@ -5,10 +5,14 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+import pytest
 
 NL = chr(10)
 EM_DASH = chr(0x2014)
@@ -16,12 +20,76 @@ REPO = Path(__file__).resolve().parent.parent
 _REAL_HOME = Path(os.environ.get("HOME") or os.path.expanduser("~")).resolve()
 
 
+_HOST_KEYS = (
+    "DBUS_SESSION_BUS_ADDRESS", "ORCA_CLI_COMMAND", "ORCA_PANE_KEY",
+    "ORCA_AGENT_PANE", "ORCA_TERMINAL_HANDLE", "ORCA_TASK_ID", "ORCA_DISPATCH_ID",
+)
+
+
+def _ensure_fast_host_stubs(base: Path) -> Path:
+    stubs = base / ".wb-fast-host-stubs"
+    if stubs.is_dir():
+        return stubs
+    stage = Path(tempfile.mkdtemp(dir=base, prefix=".wb-stubs-stage-"))
+    try:
+        for tool in ("orca", "orca-ide"):
+            _stub(stage / tool, """#!/bin/sh
+case "$1" in
+    --help) echo 'orca worktree agent-context' ;;
+    --version) echo '1.4.312' ;;
+    skills) exit 0 ;;
+    *) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+esac
+""")
+        _stub(stage / "systemctl", """#!/bin/sh
+if [ -n "$WB_TEST_SYSTEMCTL_LOG" ]; then
+    echo "$@" >> "$WB_TEST_SYSTEMCTL_LOG"
+fi
+exit 0
+""")
+        for tool in ("codex", "blender", "nvidia-smi"):
+            _stub(stage / tool, "#!/bin/sh\nexit 0\n")
+        os.replace(stage, stubs)
+    except OSError:
+        shutil.rmtree(stage, ignore_errors=True)
+        if not stubs.is_dir():
+            raise
+    return stubs
+
+
+def _isolated_paths(root: Path) -> dict:
+    runtime = root / ".runtime"
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime.chmod(0o700)
+    stubs = _ensure_fast_host_stubs(root)
+    rest = [
+        entry for entry in os.get_exec_path()
+        if entry and "linux-orca-cli-shim" not in entry
+        and Path(entry).resolve() != _REAL_HOME / ".local/bin"
+    ]
+    paths = [str(root / ".local/bin"), str(stubs), *rest]
+    return {"PATH": os.pathsep.join(dict.fromkeys(paths)), "XDG_RUNTIME_DIR": str(runtime)}
+
+
+@pytest.fixture(autouse=True)
+def _isolate_in_process_tools(monkeypatch, tmp_path):
+    for key in (*_HOST_KEYS, "WB_CLEAN_SKIP_USER_CACHES"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in _isolated_paths(tmp_path).items():
+        monkeypatch.setenv(key, value)
+
+
+def _ec(home: Path) -> dict:
+    return _env(home, {"CODEX_HOME": str(home / ".codex")})
+
+
 def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)
     env["XDG_DATA_HOME"] = str(tmp_path / ".local" / "share")
-    env["PATH"] = f"{tmp_path / '.local' / 'bin'}:{env.get('PATH', '')}"
+    env.update(_isolated_paths(tmp_path))
     for k in (
+        *_HOST_KEYS, "WB_CLEAN_SKIP_USER_CACHES", "AGY_DISABLE_AUTO_MEMORY",
         "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
         "FACTORIO_WB_CONFIG", "FACTORIO_WB_STATE", "FACTORIO_WB_MEMORY_DIR", "WB_ALLOW_UNTAGGED_MEMORIES",
         "GEMINI_CLI", "GEMINI_CLI_HOME", "VAULT_DIR",
@@ -602,17 +670,22 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
                                "tool_input": {"command": "gh " + "issue create"}}),
         env=env, capture_output=True, text=True,
     )
-    assert "deny" in other.stdout
+    assert other.returncode == 0 and other.stdout == ""
 
     pane_env = dict(env, GEMINI_SESSION_ID="inherited", ORCA_PANE_KEY="pane-A", WB_HOOK_ADAPTER="antigravity")
     subprocess.run([cr, "--kind", "plan", "--goal", "check", "--file", str(sample)],
                    env=pane_env, capture_output=True, check=True)
     payload = json.dumps({"hookEventName": "PreToolUse", "conversationId": "conv",
                           "toolCall": {"name": "run_command", "args": {"CommandLine": "gh " + "issue create"}}})
-    for pane, allowed in [("pane-A", True), ("pane-B", False)]:
+    import hashlib
+
+    for pane in ("pane-A", "pane-B"):
+        digest = hashlib.sha256(pane.encode()).hexdigest()[:48]
+        marker = last_md.parent / f"pane-{digest}.json"
+        assert marker.exists() == (pane == "pane-A")
         gate = subprocess.run([rg], input=payload, env=dict(pane_env, ORCA_PANE_KEY=pane),
                               capture_output=True, text=True, check=True)
-        assert (gate.stdout == "") if allowed else json.loads(gate.stdout)["decision"] == "deny"
+        assert gate.stdout == ""
 
 
 def test_factorio_run_lua_check_traceback_and_timeout(tmp_path: Path):
@@ -747,7 +820,7 @@ def test_daily_log_stop_hook(tmp_path: Path):
         input=json.dumps({"session_id": "d1", "transcript_path": str(t_real)}),
         env=env, capture_output=True, text=True,
     )
-    assert json.loads(r1.stdout)["decision"] == "block"
+    assert r1.returncode == 0 and "vault-log" in json.loads(r1.stdout)["systemMessage"]
     r2 = subprocess.run(
         [hook],
         input=json.dumps({"session_id": "d1", "transcript_path": str(t_real)}),
@@ -775,7 +848,10 @@ def test_lab_skills_and_shim(tmp_path: Path):
     (lab / "workbench" / "lab.py").write_text("import sys; print('LAB', sys.argv[1:])", encoding="utf-8")
     env = _env(tmp_path)
 
-    r = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    r = subprocess.run(
+        [str(REPO / "install.sh"), "--harnesses", "antigravity,codex,claude"],
+        env=env, capture_output=True, text=True,
+    )
     assert r.returncode == 0, r.stdout + r.stderr
     for root in (".claude", ".agents"):
         linked = tmp_path / root / "skills" / "headless-testing"
@@ -1079,7 +1155,6 @@ def test_vault_seed_ships_gitignore_and_respects_skip(tmp_path: Path):
 
     env2 = _env(tmp_path / "h2")
     env2["WB_SKIP_VAULT_SEED"] = "1"
-    (tmp_path / "h2").mkdir()
     subprocess.run([str(REPO / "install.sh")], env=env2, check=True, capture_output=True)
     assert not (tmp_path / "h2" / "vault").exists()
 
@@ -1090,7 +1165,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     hooks = tmp_path / ".local" / "share" / "factorio-workbench" / "hooks"
     c_env = dict(env, WB_HOOK_ADAPTER="codex")
 
-    # memory-inject on UserPromptSubmit & PreToolUse Bash under codex adapter
+    # memory-inject on UserPromptSubmit under the Codex adapter
     mem_dir = tmp_path / "mem"
     mem_dir.mkdir()
     c_env["FACTORIO_WB_MEMORY_DIR"] = str(mem_dir)
@@ -1112,16 +1187,15 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     r_mem = subprocess.run(
         [str(hooks / "memory-inject.py")],
         input=json.dumps({
-            "hook_event_name": "PreToolUse",
+            "hook_event_name": "UserPromptSubmit",
             "session_id": "cs1",
-            "tool_name": "Bash",
-            "tool_input": {"command": "factorio --test-scenario mod/s1"},
+            "prompt": "factorio --test-scenario mod/s1",
         }),
         env=c_env, capture_output=True, text=True,
     )
     assert r_mem.returncode == 0
     out_mem = json.loads(r_mem.stdout)
-    assert out_mem["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert out_mem["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     assert "lua-check" in out_mem["hookSpecificOutput"]["additionalContext"]
 
     # wait-guard denies foreground sleep >= 20s using Codex PreToolUse schema
@@ -1133,7 +1207,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
     assert r_wg.returncode == 0
     assert json.loads(r_wg.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # review-gate blocks gh issue create, then unblocks after cross-review with CODEX_SESSION_ID
+    # Issue creation remains available before and after a review.
     r_rg1 = subprocess.run(
         [str(hooks / "review-gate.sh")],
         input=json.dumps({
@@ -1144,7 +1218,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
         }),
         env=c_env, capture_output=True, text=True,
     )
-    assert json.loads(r_rg1.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert r_rg1.returncode == 0 and r_rg1.stdout == ""
 
     _stub(tmp_path / ".local" / "bin" / "agy", AGY_STUB)
     agy_log = tmp_path / "agy-args.json"
@@ -1243,7 +1317,7 @@ def test_codex_hooks_adapter_and_rollout_stop_hook(tmp_path: Path):
         input=json.dumps({"hook_event_name": "Stop", "session_id": "cdx1", "transcript_path": str(t_codex_write)}),
         env=env, capture_output=True, text=True,
     )
-    assert json.loads(rs1.stdout)["decision"] == "block"
+    assert rs1.returncode == 0 and "vault-log" in json.loads(rs1.stdout)["systemMessage"]
 
     # Headless env skips stop nudge
     rs_hl = subprocess.run(
@@ -1508,12 +1582,12 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     assert rc.returncode == 0, rc.stdout + rc.stderr
     assert "[OK  ] orca-skills" in rc.stdout, rc.stdout
     assert "[WARN] git-identity" in rc.stdout, rc.stdout
-    assert "[WARN] codex-hooks-trust" in rc.stdout and "0/6" in rc.stdout, rc.stdout
+    assert "[WARN] codex-hooks-trust" in rc.stdout and "0/5" in rc.stdout, rc.stdout
 
     ws = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
     assert ws.returncode == 0, ws.stderr
     assert "orca     : 1.4.999" in ws.stdout and "skills: orca-cli, orchestration" in ws.stdout, ws.stdout
-    assert "git-identity:MISSING" in ws.stdout and "codex-hooks:0/6 trust entries" in ws.stdout, ws.stdout
+    assert "git-identity:MISSING" in ws.stdout and "codex-hooks:0/5 trust entries" in ws.stdout, ws.stdout
 
     # Removing an Antigravity-linked Orca skill triggers warnings in check and wb-status
     (tmp_path / ".gemini" / "config" / "skills" / "orchestration" / "SKILL.md").unlink()
@@ -1536,9 +1610,9 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
         encoding="utf-8",
     )
     rc_part = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
-    assert "[WARN] codex-hooks-trust" in rc_part.stdout and "1/6" in rc_part.stdout, rc_part.stdout
+    assert "[WARN] codex-hooks-trust" in rc_part.stdout and "1/5" in rc_part.stdout, rc_part.stdout
 
-    # Setting git identity and trust entries for all 6 workbench hook slots clears warnings in both tools
+    # Setting git identity and trust entries for all 5 workbench hook slots clears warnings in both tools
     subprocess.run(["git", "config", "--global", "user.name", "Test User"], env=env, check=True)
     subprocess.run(["git", "config", "--global", "user.email", "test@example.com"], env=env, check=True)
     slots = [
@@ -1546,7 +1620,6 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
         "pre_tool_use:0:0",
         "pre_tool_use:1:0",
         "pre_tool_use:2:0",
-        "pre_tool_use:3:0",
         "stop:0:0",
     ]
     (tmp_path / ".codex" / "config.toml").write_text(
@@ -1556,11 +1629,11 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
     rc_ok = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
     assert rc_ok.returncode == 0, rc_ok.stdout + rc_ok.stderr
     assert "[OK  ] git-identity" in rc_ok.stdout, rc_ok.stdout
-    assert "[OK  ] codex-hooks-trust" in rc_ok.stdout and "6/6" in rc_ok.stdout, rc_ok.stdout
+    assert "[OK  ] codex-hooks-trust" in rc_ok.stdout and "5/5" in rc_ok.stdout, rc_ok.stdout
     ws_ok = subprocess.run([str(tmp_path / ".local" / "bin" / "wb-status")], env=env, capture_output=True, text=True)
-    assert "git-identity:ok" in ws_ok.stdout and "codex-hooks:6/6 trust entries" in ws_ok.stdout, ws_ok.stdout
+    assert "git-identity:ok" in ws_ok.stdout and "codex-hooks:5/5 trust entries" in ws_ok.stdout, ws_ok.stdout
 
-    # Explicitly disabling one workbench hook in config.toml drops trust back to 5/6 (WARN)
+    # Explicitly disabling one workbench hook in config.toml drops trust back to 4/5 (WARN)
     (tmp_path / ".codex" / "config.toml").write_text(
         NL.join(
             f'[hooks.state."{codex_hooks}:{sl}"]{NL}trusted_hash = "sha256:ok"'
@@ -1570,7 +1643,7 @@ def test_install_configures_orca_skills_and_checks_post_install_config(tmp_path:
         encoding="utf-8",
     )
     rc_dis = subprocess.run([str(REPO / "install.sh"), "check"], env=env, capture_output=True, text=True)
-    assert "[WARN] codex-hooks-trust" in rc_dis.stdout and "5/6" in rc_dis.stdout, rc_dis.stdout
+    assert "[WARN] codex-hooks-trust" in rc_dis.stdout and "4/5" in rc_dis.stdout, rc_dis.stdout
 
     # Fallback TOML parser handles inline comments conservatively (Python 3.9-3.10 path)
     sys.path.insert(0, str(REPO / "lib"))
@@ -2386,33 +2459,6 @@ def _stub_cdx_ok(h):
  _stub(h/'.local'/'bin'/_A0,"#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: OK\\n### Blocker\\nNone\\n'\n")
 def _run_ok(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,check=True,**kw)
 def _run_t(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,capture_output=True,text=True,**kw)
-def _ensure_fast_host_stubs(base: Path) -> Path:
-    import shutil as _sh
-    import tempfile as _tf
-    d = base / ".wb-fast-host-stubs"
-    if not d.is_dir():
-        stage = Path(_tf.mkdtemp(dir=str(base), prefix=".wb-stubs-stage-"))
-        try:
-            _stub(
-                stage / "orca-ide",
-                "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; elif [ \"$1\" = --version ]; then echo '1.4.312'; elif [ \"$1\" = skills ]; then exit 0; else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",
-            )
-            for tool in ("codex", "blender", "nvidia-smi"):
-                _stub(stage / tool, _S12)
-            os.replace(stage, d)
-        except OSError:
-            _sh.rmtree(stage, ignore_errors=True)
-    return d
-
-def _ec(h):
-    e = _env(h)
-    e[_S74] = str(h / _S60)
-    stubs = _ensure_fast_host_stubs(h.parent if h.parent.is_dir() else h)
-    lbin_prefix = f"{h / '.local' / 'bin'}:"
-    raw_rest = e["PATH"][len(lbin_prefix):] if e["PATH"].startswith(lbin_prefix) else e["PATH"]
-    rest = os.pathsep.join(p for p in raw_rest.split(os.pathsep) if p and "linux-orca-cli-shim" not in p)
-    e["PATH"] = f"{h / '.local' / 'bin'}:{stubs}:{rest}"
-    return e
 def _inst_ok(env_d):return subprocess.run([str(REPO/_S5)],env=env_d,check=True,capture_output=True)
 def _init_bare(b_p,env_d):return subprocess.run([REAL_GIT,"init",_G5,"-q","-b","main",str(b_p)],env=env_d,check=True)
 def _setup_repo_cfg(r_p,b_p,env_d):_g(REAL_GIT,r_p,env_d,_S31,_S50,"t@example.com");_g(REAL_GIT,r_p,env_d,_S31,_S52,"T");_g(REAL_GIT,r_p,env_d,_B1,"add",_S34,str(b_p))
@@ -2459,7 +2505,41 @@ def test_w3_wb_run_cargo_clippy_and_verified_bevy_adapters(tmp_path:Path):
 def test_w4_orca_path_guard_wb_rm_worktree_and_wb_archive_lab(tmp_path):
  c=tmp_path;import hashlib;A=_env(c);_inst_ok(A);g=_lbin(c,_S80);f=_lbin(c,_S14);l=_lbin(c,'wt');y=_lbin(c,_S27);z=str(c/_S4/_N8);assert Path(g).is_file();assert Path(f).is_file();B=c/'early-bin';C=c/'late-bin';B.mkdir();C.mkdir();_stub(B/'orca',"#!/bin/sh\necho 'GNOME Orca screen reader 46.0'\n");_stub(C/'orca-ide','#!/bin/sh\nif [ "$1" = --help ]; then echo \'orca worktree agent-context\'; elif [ "$1" = --version ]; then echo \'1.4.312\'; else echo \'{"ok":true,"result":{"worktrees":[]}}\'; fi\n');m=dict(A,PATH=f"{B}:{C}:{A['PATH']}");n=_run_t([str(REPO/_S5),_A4],m);assert '[WARN] orca' in n.stdout and 'screen reader' in n.stdout.lower();o=_run_t([y],m);assert 'screen reader' in o.stdout.lower()or 'orca:WARN' in o.stdout;ar=_run_t([z],A,input=json.dumps({_S13:'w4-h1',_S19:'Bash',_S15:{_S36:'orca worktree rm --worktree id:abc --delete-branch'}}));assert _S80 in json.loads(ar.stdout)[_S87][_C6];d=c/'code'/'skyfoundry';d.mkdir(parents=True);_g('git',str(d),A,'init','-q','-b','main');_g('git',str(d),A,_S31,_S50,_B3);_g('git',str(d),A,_S31,_S52,'T');(d/_S95).write_text('/dist/\n/release/\n');(d/'main.rs').write_text(_F1);_g('git',str(d),A,'add','.');_g('git',str(d),A,_S49,'-q','-m','init');am=_run_ok([l,_Q9,str(d),_J6],A,capture_output=True,text=True);e=Path(am.stdout.strip());assert e.is_dir();h=b'LINUX64_RELEASE_TAR_GZ_PAYLOAD_V1';ab=hashlib.sha256(h).hexdigest();(e/'dist').mkdir();(e/'dist'/_S61).write_bytes(h);j=_run_t([g,_J6,_H2],A);assert j.returncode!=0;assert _S61 in j.stderr+j.stdout;assert e.is_dir();_t=e/'backup';at=_run_t([g,_J6,_S96,str(_t)],A);assert at.returncode!=0 and e.is_dir();p=c/'sym-into-wt';p.symlink_to(e);_y=_run_t([g,_J6,_S96,str(p/'saved')],A);assert _y.returncode!=0 and e.is_dir();i=c/'preserve-conflict';(i/'dist').mkdir(parents=True);(i/'dist'/_S61).write_bytes(b'OLDER_DIFFERENT_BUILD');af=_run_t([g,_J6,_S96,str(i)],A);assert af.returncode!=0 and e.is_dir();assert(i/'dist'/_S61).read_bytes()==b'OLDER_DIFFERENT_BUILD';(d/'dist').mkdir();(d/'dist'/_S61).write_bytes(b'STALE_PRIMARY_DIST');ag=_run_t([g,_J6],A);assert ag.returncode!=0 and e.is_dir();q=c/'preserved-artifacts';ah=_run_t([g,_J6,_S96,str(q),_H2],A);assert ah.returncode==0;assert not e.exists();r=q/'dist'/_S61;assert r.is_file()and hashlib.sha256(r.read_bytes()).hexdigest()==ab;ai=_run_ok([l,_Q9,str(d),'pkg-same'],A,capture_output=True,text=True);k=Path(ai.stdout.strip());(d/'dist'/_S61).write_bytes(h);(k/'dist').mkdir();(k/'dist'/_S61).write_bytes(h);aj=_run_t([g,'pkg-same',_H2],A);assert aj.returncode==0;assert not k.exists();a=c/'ashbreak-lab';a.mkdir();(a/_K0).write_text('# Spec\nLuma 19/75/167\n');(a/'boards').mkdir();(a/'boards'/'07-crossing.png').write_bytes(_valid_png());(a/'target'/'debug').mkdir(parents=True);(a/'target'/'debug'/'huge.rlib').write_bytes(b'X'*4096);(a/'.venv'/'bin').mkdir(parents=True);(a/'.venv'/'bin'/'python').write_text('venv');(a/'__pycache__').mkdir();(a/'__pycache__'/'x.pyc').write_bytes(b'pyc');(a/'raw.exr').write_bytes(b'EXR_FLOAT_BUFFER');(a/'depth.npy').write_bytes(b'NUMPY_ARRAY');(a/'scene.blend1').write_bytes(b'BLEND_BACKUP');(a/'scratch.tmp').write_bytes(b'TMP');_r=c/_S39;s=c/'outside-vault';b=_r/'2026-12-26-ashbreak-lab';an=_run_t([f,str(a),str(s)],A);assert an.returncode!=0 and(not s.exists());t=a/'.env';t.write_text('FOO=bar\n');ao=_run_t([f,str(a),str(b)],A);assert ao.returncode!=0 and(not b.exists());t.unlink();u=a/'boards'/'escape.png';u.symlink_to(a/_K0);_w=_run_t([f,str(a),str(b)],A);assert _w.returncode!=0 and(not b.exists());u.unlink();v=a/'pipe.fifo';os.mkfifo(v);ak=_run_t([f,str(a),str(b)],A);assert ak.returncode!=0 and(not b.exists());v.unlink();w=a/'lab_config.json';w.write_text(json.dumps({'token':'ghp_'+'Z'*30}));ap=_run_t([f,str(a),str(b)],A);assert ap.returncode==3 and(not b.exists());w.unlink();aq=_run_t([f,str(a),str(b),_C9],A);assert aq.returncode==0 and(not b.exists());al=_run_t([f,str(a),str(b)],A);assert al.returncode==0;assert(b/_K0).is_file();assert(b/'boards'/'07-crossing.png').is_file();assert not(b/'target').exists();assert not(b/'.venv').exists();assert not(b/'raw.exr').exists();assert not(b/'depth.npy').exists();x=json.loads((b/_S55).read_text());assert _K0 in x['files'];assert 'boards/07-crossing.png' in x['files'];ac=_run_t([f,str(a),str(b)],A);assert ac.returncode!=0;(a/'Measurements.md').write_text('Mean error 2.01/255\n');au=_run_t([f,str(a),str(b),_S75],A);assert au.returncode==0;assert(b/'Measurements.md').is_file()
 def test_w5_canonical_project_scoped_memory_import_and_dual_harness_hooks(tmp_path:Path):
- tp=tmp_path;import datetime;import statistics;import time;l=_env(tp);u=tp/_S60;l[_S74]=str(u);_inst_ok(l);c=_lbin(tp,_S76);aa=_lbin(tp,_S27);U=_lbin(tp,"memory-stale");f=str(tp/_S4/_S71);assert Path(c).is_file();b=tp/_S26;J=_run_t([aa],l);assert J.returncode==0;assert ".claude" not in J.stdout;assert str(b)in J.stdout or _S99 in J.stdout;v=json.loads((tp/_P0/_F4).read_text());assert v["factorio-workbench-memory-prompt"]["PreInvocation"][0][_S36].endswith(_S71);assert v["factorio-workbench-memory-shell"][_H6][0]["matcher"]==_T4;w=json.loads((u/_F4).read_text());assert any("WB_HOOK_ADAPTER=codex" in h[_S36]and h[_S36].endswith(_S71)for g in w[_F2][_B2]for h in g[_F2]);assert any(g.get("matcher")=="Bash" and any(_S71 in h[_S36]for h in g[_F2])for g in w[_F2][_H6]);i=tp/"code"/"skyfoundry";m=tp/"code"/"factorio-mod";a=tp/"unrecognized-scratch";a.mkdir(parents=True)
+ import datetime
+ import statistics
+ import time
+
+ tp = tmp_path
+ l = _ec(tp)
+ _inst_ok(l)
+ c = _lbin(tp, "wb-memory")
+ U = _lbin(tp, "memory-stale")
+ f = str(tp / ".local/share/factorio-workbench/hooks/memory-inject.py")
+ assert Path(c).is_file()
+ b = tp / ".local/share/factorio-workbench/memory"
+ status = _run_t([_lbin(tp, "wb-status")], l)
+ assert status.returncode == 0
+ assert ".claude" not in status.stdout
+ assert str(b) in status.stdout or "memory" in status.stdout
+
+ agy = json.loads((tp / ".gemini/config/hooks.json").read_text())
+ prompt = agy["factorio-workbench-memory-prompt"]["PreInvocation"][0]
+ assert prompt["command"].endswith("memory-inject.py")
+ assert "factorio-workbench-memory-shell" not in agy
+ hooks = json.loads((tp / ".codex/hooks.json").read_text())["hooks"]
+ assert any(
+     hook["command"] == f"WB_HOOK_ADAPTER=codex {f}"
+     for group in hooks["UserPromptSubmit"] for hook in group["hooks"]
+ )
+ assert all(
+     "memory-inject.py" not in hook["command"]
+     for group in hooks["PreToolUse"] for hook in group["hooks"]
+ )
+
+ i = tp / "code/skyfoundry"
+ m = tp / "code/factorio-mod"
+ a = tp / "unrecognized-scratch"
+ a.mkdir(parents=True)
  for rp in(i,m):rp.mkdir(parents=True);_g("git",str(rp),l,"init","-q","-b","main");_g("git",str(rp),l,_S31,_S50,_B3);_g("git",str(rp),l,_S31,_S52,"T");(rp/_J9).write_text("# p\n");_g("git",str(rp),l,"add",".");_g("git",str(rp),l,_S49,"-q","-m","init")
  P=tp/"orca-wt"/"skyfoundry-slice";P.parent.mkdir(parents=True);_g("git",str(i),l,_S58,"add","-q","-b","feat/slice",str(P),"main");V=_run_t([c,"add","Orphan note",_R1,"shader,pipeline"],l,cwd=str(a));assert V.returncode!=0;ab=_run_t([c,"add","Skyfoundry shader pipeline rule",_R1,"shader,pipeline,ash","--triggers",r"cargo\s+run.*--smoke",_J3,"SKYFOUNDRY_SECRET_RULE_ALPHA: clamp pre-AgX match.wgsl luma."],l,cwd=str(i));assert ab.returncode==0;ac=_run_t([c,"add","Factorio shader pipeline rule",_R1,"shader,pipeline,ash","--triggers",r"factorio-run\s+blender",_J3,"FACTORIO_SECRET_RULE_BETA: use 45-deg ortho sprite bounces."],l,cwd=str(m));assert ac.returncode==0;ad=_run_t([c,"add","Global Linux shader pipeline rule",_R1,"shader,pipeline","--global",_J3,"GLOBAL_RULE_GAMMA: never commit API keys."],l,cwd=str(a));assert ad.returncode==0;assert not list((tp/_A1).rglob("*.sqlite"));Q=_run_t([U],l);assert Q.returncode==0 and "unlinked memory file" not in Q.stdout;R=dict(l,WB_HOOK_ADAPTER=_E4);x=json.dumps({_G0:"PreInvocation","conversationId":"agy-conv-1","cwd":str(P),"lastUserInput":"tune shader pipeline ash luma in engine",});y=_run_t([f],R,input=x);assert y.returncode==0 and y.stdout.strip();W=json.loads(y.stdout);z=W["injectSteps"][0]["systemMessage"]["systemMessage"];assert _S94 in z;assert "GLOBAL_RULE_GAMMA" in z;assert _D9 not in z;K=json.dumps({_G0:_H6,"conversationId":"agy-conv-2","cwd":str(P),"toolCall":{"name":_T4,"args":{"CommandLine":"cargo run --release -- --smoke"}},});A=_run_t([f],R,input=K);assert A.returncode==0 and A.stdout.strip();q=json.loads(A.stdout);assert q["decision"]=="allow";assert _S94 in q[_Q6];assert _D9 not in q[_Q6];s=dict(l,WB_HOOK_ADAPTER=_A0);B=json.dumps({_E3:_B2,_S13:"cdx-sess-1","cwd":str(m),_A9:"tune shader pipeline ash luma in sprites",});C=_run_t([f],s,input=B);assert C.returncode==0 and C.stdout.strip();D=json.loads(C.stdout);E=D[_S87][_C6];assert D[_S87][_G0]==_B2;assert _D9 in E;assert "GLOBAL_RULE_GAMMA" in E;assert _S94 not in E;L=json.dumps({_E3:_H6,_S13:"cdx-sess-2","cwd":str(m),_S19:"Bash",_S15:{_S36:"factorio-run blender -b -P render.py"},});F=_run_t([f],s,input=L);assert F.returncode==0 and F.stdout.strip();r=json.loads(F.stdout);assert r[_S87][_G0]==_H6;assert _D9 in r[_S87][_C6];assert _S94 not in r[_S87][_C6];Y=json.dumps({_E3:_B2,_S13:"cdx-unrec","cwd":str(a),_A9:_B7,});S=_run_t([f],s,input=Y);assert S.returncode==0 and S.stdout=="";T=json.dumps({_E3:_B2,_S13:"cdx-sbx","cwd":str(i),_A9:_B7,});ae=_run_t([f],dict(s,WB_REVIEW_SANDBOX="1"),input=T);assert ae.returncode==0 and ae.stdout==""
  def _claude_slug(p:Path)->str:import re as _re;return _re.sub(_S77,"-",str(p.resolve()))
@@ -3301,8 +3381,126 @@ def test_r39_reg(tmp_path:Path):
   try:
    _wbcl39.clean_dev_caches(home_dir=o,tmp_dir=tp/'t3',now=_t39.time() +9999);assert b.is_file()and _run_t([str(REPO/_S5),_A4],C).returncode!=0 and b.is_file()
   finally:os.chmod(b,384)
- b.unlink();_d=tp/'h-m2';E=_ec(_d);q=_d/'code/pm2';q.parent.mkdir(parents=True,exist_ok=True);_g(a,tp,E,'init','-q','-b','main',str(q));_stub(q/_S25,_S12);F=f"import os,sys;sys.path.insert(0,{str(REPO)!r});import install,wbconf;orig_aw=wbconf.atomic_write_json\ndef _haw(p,*a,**kw):\n if str(p).endswith('.wb-preserved-hookspath.json'): os._exit(94)\n return orig_aw(p,*a,**kw)\nwbconf.atomic_write_json=_haw;install.run_install_with_rollback(install.argparse.Namespace(action='install',symlink=False,systemd=False,harnesses=None,dry_run=False,check_after=False,tx_id='',read_only=False))";assert _run_c([_E8,'-c',F],E).returncode==94;assert _run_t([a,'-C',str(q),_S31,_S37,_A3,_S2],E).returncode==0;assert not(q/_D4).exists();assert _run_t([str(REPO/_S5),_A4],E).returncode!=0;assert _run_t([a,'-C',str(q),_S31,_S37,_A3,_S2],E).returncode!=0;assert not(q/_S40).exists()and(q/_S25).is_file();hs=tp/'h-sh39';es=_ec(hs);_inst_ok(es);bs=tp/'bs39.git';_init_bare(bs,es);ps=hs/'code/ps39';ps.parent.mkdir(parents=True,exist_ok=True);_g(a,tp,es,'init','-q','-b','main',str(ps));_setup_repo_cfg(ps,bs,es);(ps/'a.rs').write_text('pub fn f()->i32{1}\n');_gac(ps,es,'init','.');(ps/_G8).write_text('STALE_V0\n');_stub(ps/_S40,'#!/bin/sh\n[ "$(basename "$0")" = "pre-push" ] || exit 13\nd=$(dirname "$0")\necho ATOMIC_V2 > "$d/.st.tmp" && mv "$d/.st.tmp" "$d/state.txt"\nexit 0\n');assert _rc0([_lbin(hs,_S7),_S38,_S30,str(ps),_S16],es);assert _rc0([a,'-C',str(ps),'push','-u',_S34,'main'],dict(es,REVIEW_SKIP='seed'));assert(ps/_G8).read_text() =='ATOMIC_V2\n';G=b'glTF\x02\x00\x00\x00'+b'\x00'* (3*1024*1024);(ps/'asset.glb').write_bytes(G);(ps/'a.rs').write_text('pub fn f()->i32{2}\n');_gac(ps,es,'glb+rs','asset.glb','a.rs');f=subprocess.check_output([a,'-C',str(ps),_S41,'HEAD:asset.glb'],env=es).decode().strip();w= {};H=k._classify_textual_blobs_batch(str(ps), [f], {'PATH':es['PATH'],'GIT_NO_REPLACE_OBJECTS':'1'},_status_out=w,max_inline_blob_bytes=65536);assert H.get(f)is False and w.get('bytes_read',999999) <=65536;I= {};P=k._classify_textual_blobs_batch(str(ps), [f], {'PATH':'','GIT_NO_REPLACE_OBJECTS':'1'},_status_out=I);assert I.get('complete')is False and f not in P;_h,_i,_j,_k,_l,aa=k.read_diff_detailed(str(ps),_S1,allow_tree_bind=True);assert len(aa) >=40;m=tp/'orca-slow-bin';m.mkdir();u=tp/'orca-nested.pids';_stub(m/'orca-ide',f'#!/bin/sh\nif [ "$1" = "--help" ]; then echo "orca worktree agent-context"; exit 0; fi\nsleep 30 &\ncp=$!\necho "$$ $cp" > {str(u)!r}\nsleep 30\n');_inv39="import runpy, sys; sys.exit(runpy.run_path(sys.argv[1])['main']([]))";_run_t([_sys.executable,'-c',_inv39,_lbin(hs,_S27)],dict(es,PATH=f"{m}:{es['PATH']}",WB_STATUS_BUDGET_MS='95'));assert u.is_file()
- for op in(int(x)for x in u.read_text().split()if x.isdigit()):
+ review = k
+ b.unlink()
+ recovery_home = tmp_path / "h-m2"
+ recovery_env = _ec(recovery_home)
+ repo = recovery_home / "code/pm2"
+ repo.parent.mkdir(parents=True, exist_ok=True)
+ _g(REAL_GIT, tmp_path, recovery_env, "init", "-q", "-b", "main", str(repo))
+ _stub(repo / ".git/hooks/push-to-checkout", "#!/bin/sh\nexit 0\n")
+ simulate_crash = f"""
+import os
+import sys
+
+sys.path.insert(0, {str(REPO)!r})
+import install
+import wbconf
+
+original_write = wbconf.atomic_write_json
+
+
+def crash_before_metadata(path, *args, **kwargs):
+    if str(path).endswith(".wb-preserved-hookspath.json"):
+        os._exit(94)
+    return original_write(path, *args, **kwargs)
+
+
+wbconf.atomic_write_json = crash_before_metadata
+install.run_install_with_rollback(install.argparse.Namespace(
+    action="install", symlink=False, systemd=False, harnesses=None,
+    dry_run=False, check_after=False, tx_id="", read_only=False,
+))
+"""
+ assert _run_c(["python3", "-c", simulate_crash], recovery_env).returncode == 94
+ assert (
+     _run_t(
+         [REAL_GIT, "-C", str(repo), "config", "--local", "--get", "core.hooksPath"], recovery_env
+     ).returncode
+     == 0
+ )
+ assert not (repo / ".git/hooks/.wb-preserved-hookspath.json").exists()
+ assert _run_t([str(REPO / "install.sh"), "check"], recovery_env).returncode != 0
+ assert (
+     _run_t(
+         [REAL_GIT, "-C", str(repo), "config", "--local", "--get", "core.hooksPath"], recovery_env
+     ).returncode
+     != 0
+ )
+ assert (
+     not (repo / ".git/hooks/pre-push").exists() and (repo / ".git/hooks/push-to-checkout").is_file()
+ )
+ hs = tmp_path / "h-sh39"
+ es = _ec(hs)
+ _inst_ok(es)
+ origin = tmp_path / "bs39.git"
+ _init_bare(origin, es)
+ ps = hs / "code/ps39"
+ ps.parent.mkdir(parents=True, exist_ok=True)
+ _g(REAL_GIT, tmp_path, es, "init", "-q", "-b", "main", str(ps))
+ _setup_repo_cfg(ps, origin, es)
+ (ps / "a.rs").write_text("pub fn f()->i32{1}\n")
+ _gac(ps, es, "init", ".")
+ (ps / ".git/hooks/state.txt").write_text("STALE_V0\n")
+ _stub(
+     ps / ".git/hooks/pre-push",
+     '#!/bin/sh\n[ "$(basename "$0")" = "pre-push" ] || exit 13\nd=$(dirname "$0")\necho ATOMIC_V2 > "$d/.st.tmp" && mv "$d/.st.tmp" "$d/state.txt"\nexit 0\n',
+ )
+ assert _rc0(
+     [_lbin(hs, "wb-git-pre-push"), "install", "--repo", str(ps), "--preserve-local-hooks"], es
+ )
+ assert _rc0(
+     [REAL_GIT, "-C", str(ps), "push", "-u", "origin", "main"], dict(es, REVIEW_SKIP="seed")
+ )
+ assert (ps / ".git/hooks/state.txt").read_text() == "ATOMIC_V2\n"
+ glb = b"glTF\x02\x00\x00\x00" + b"\x00" * (3 * 1024 * 1024)
+ (ps / "asset.glb").write_bytes(glb)
+ (ps / "a.rs").write_text("pub fn f()->i32{2}\n")
+ _gac(ps, es, "glb+rs", "asset.glb", "a.rs")
+ blob_oid = (
+     subprocess.check_output([REAL_GIT, "-C", str(ps), "rev-parse", "HEAD:asset.glb"], env=es)
+     .decode()
+     .strip()
+ )
+ status = {}
+ classification = review._classify_textual_blobs_batch(
+     str(ps),
+     [blob_oid],
+     {"PATH": es["PATH"], "GIT_NO_REPLACE_OBJECTS": "1"},
+     _status_out=status,
+     max_inline_blob_bytes=65536,
+ )
+ assert classification.get(blob_oid) is False and status.get("bytes_read", 999999) <= 65536
+ missing_status = {}
+ missing_result = review._classify_textual_blobs_batch(
+     str(ps),
+     [blob_oid],
+     {"PATH": "", "GIT_NO_REPLACE_OBJECTS": "1"},
+     _status_out=missing_status,
+ )
+ assert missing_status.get("complete") is False and blob_oid not in missing_result
+ _h, _i, _j, _k, _l, tree_oid = review.read_diff_detailed(
+     str(ps), "origin/main...HEAD", allow_tree_bind=True
+ )
+ assert len(tree_oid) >= 40
+ slow_bin = tmp_path / "orca-slow-bin"
+ pid_file = tmp_path / "orca-nested.pids"
+ _stub(slow_bin / "orca", f"""#!/bin/sh
+if [ "$1" = "--help" ]; then
+    echo "orca worktree agent-context"
+    exit 0
+fi
+sleep 30 &
+echo "$$ $!" > {str(pid_file)!r}
+sleep 30
+""")
+ invoke = "import runpy, sys\nsys.exit(runpy.run_path(sys.argv[1])['main']([]))"
+ _run_t(
+     [sys.executable, "-c", invoke, _lbin(hs, "wb-status")],
+     dict(es, PATH=f"{slow_bin}:{es['PATH']}", WB_STATUS_BUDGET_MS="95"),
+ )
+ assert pid_file.is_file()
+ for op in (int(x) for x in pid_file.read_text().split() if x.isdigit()):
   _t39.sleep(0.05);ab=True
   try:
    os.kill(op,0)
@@ -4232,7 +4430,10 @@ def test_r56_audit_fixes(tmp_path: Path):
         # Non-executable live agy -> nothing deleted
         live_agy.write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
         live_agy.chmod(0o644)
-        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        _wbc56.clean_dev_caches(
+            home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp",
+            prune_cli_backups=True, dry_run=False, now=now_ts,
+        )
         assert aged_backup.is_file() and newest_backup.is_file()
         # Damaged (non-executable) newer backup must NOT evict the older executable rollback copy
         damaged_newer_ns = int((now_ts - 36 * 3600) * 1_000_000_000)
@@ -4241,14 +4442,20 @@ def test_r56_audit_fixes(tmp_path: Path):
         damaged_newer.chmod(0o644)
         newest_backup.unlink()
         live_agy.chmod(0o755)
-        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        _wbc56.clean_dev_caches(
+            home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp",
+            prune_cli_backups=True, dry_run=False, now=now_ts,
+        )
         assert aged_backup.is_file(), "valid older executable rollback must be retained when newer backup is non-executable"
         assert not damaged_newer.exists()
         # Executable newer rollback -> aged extra swept, newest executable rollback preserved
         newest_backup.write_bytes(b"#!/bin/sh\necho newest\n")
         newest_backup.chmod(0o755)
         os.utime(newest_backup, (now_ts - 90 * 3600, now_ts - 90 * 3600))
-        cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        cres = _wbc56.clean_dev_caches(
+            home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp",
+            prune_cli_backups=True, dry_run=False, now=now_ts,
+        )
         assert live_agy.is_file() and newest_backup.is_file()
         assert not aged_backup.exists()
         assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
@@ -4259,7 +4466,10 @@ def test_r56_audit_fixes(tmp_path: Path):
             extra_bf.write_bytes(b"#!/bin/sh\necho keep\n")
             extra_bf.chmod(0o755)
             os.utime(extra_bf, (now_ts - 90 * 3600, now_ts - 90 * 3600))
-        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", keep_newest_cli_backups=0, dry_run=False, now=now_ts)
+        _wbc56.clean_dev_caches(
+            home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp",
+            prune_cli_backups=True, keep_newest_cli_backups=0, dry_run=False, now=now_ts,
+        )
         assert newest_backup.is_file() and usec_recent.is_file() and unknown_suffix.is_file()
 
     # 7. wb-status zero-repo bootstrap completion + 14-worktree cold/warm zero-deferral check
@@ -4903,9 +5113,14 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     )
 
     real_home = _REAL_HOME
+    # Keep nextest coverage without reintroducing the host CLI directory.
+    nextest = real_home / ".local/bin/cargo-nextest"
+    if nextest.is_file() and os.access(nextest, os.X_OK):
+        (h / ".local/bin").mkdir(parents=True, exist_ok=True)
+        (h / ".local/bin/cargo-nextest").symlink_to(nextest)
     cargo_env = dict(
         env,
-        PATH=f"{real_home / '.local' / 'bin'}:{real_home / '.cargo' / 'bin'}:{env['PATH']}",
+        PATH=f"{env['PATH']}:{real_home / '.cargo' / 'bin'}",
         RUSTUP_HOME=str(real_home / ".rustup"),
         CARGO_HOME=str(real_home / ".cargo"),
         CARGO_TARGET_DIR=str(tmp_path / "ws-target"),

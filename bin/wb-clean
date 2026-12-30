@@ -2,7 +2,7 @@
 """wb-clean: safe disk hygiene for Rust/Bevy target dirs, merged Orca worktrees, and dev caches.
 
 Usage:
-  wb-clean                     Safe interactive cleanup (Cargo artifacts, caches, stale wt cards)
+  wb-clean                     Safe interactive cleanup (Cargo artifacts, logs, stale wt cards)
   wb-clean --prune-worktrees   Also remove merged, clean, idle Orca worktrees immediately
   wb-clean --auto [--quiet]    Hourly timer mode (auto-prunes merged remote-integrated Orca worktrees
                                idle >= 24h; tightens thresholds at >= 85% / < 30G and >= 92% / < 15G)
@@ -37,6 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting anything")
     ap.add_argument("--auto", action="store_true", help="Automated timer mode (24h worktree grace period + disk-pressure tightening)")
+    ap.add_argument("--prune-user-caches", action="store_true", help="Also run uv cache prune")
+    ap.add_argument("--prune-cli-backups", action="store_true", help="Also prune stale agy CLI backups")
     ap.add_argument("--prune-worktrees", action="store_true", help="Also prune merged, clean, idle Orca worktrees")
     ap.add_argument("--worktree-min-age-hours", type=float, default=None, help="Grace period before removing merged Orca worktrees")
     ap.add_argument("--artifact-max-age-days", type=float, default=None, help="Max age (days) for stale Cargo build/deps/incremental hashes")
@@ -211,7 +213,11 @@ def _run_clean(args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
     )
 
-    cache_res = wbclean.clean_dev_caches(dry_run=args.dry_run)
+    cache_res = wbclean.clean_dev_caches(
+        dry_run=args.dry_run,
+        prune_user_caches=args.prune_user_caches,
+        prune_cli_backups=args.prune_cli_backups,
+    )
     disk_after = wbclean.disk_usage_info(code_dir)
 
     all_errors = (

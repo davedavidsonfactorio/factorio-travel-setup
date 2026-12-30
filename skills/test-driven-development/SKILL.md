@@ -1,6 +1,6 @@
 ---
 name: test-driven-development
-description: Use when implementing any feature, simulation rule, or bugfix: write a failing test first, verify it fails for the right reason, implement the minimal fix, and confirm green.
+description: "Use when implementing any feature, simulation rule, or bugfix: write a failing test first, verify it fails for the right reason, implement the minimal fix, and confirm green."
 ---
 
 # Test-Driven Development

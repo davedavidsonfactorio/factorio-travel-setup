@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""PreToolUse / BeforeTool hook: gates `gh pr create` / `gh issue create` on a recent `cross-review`."""
+"""PreToolUse / BeforeTool hook: gates `gh pr create` on a recent `cross-review`."""
 from __future__ import annotations
-import json
 import os
 import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 for p in (os.path.expanduser('~/.local/share/factorio-workbench/lib'), os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')):
  if os.path.isdir(p):
   if p in sys.path:
@@ -24,8 +23,8 @@ ALLOWED_INLINE_ENV_KEYS = frozenset(('REVIEW_SKIP', 'GH_PROMPT_DISABLED', 'NO_CO
 GH_GLOBAL_VALUE_FLAGS = ('-R', '--repo', '--hostname')
 EXEC_WRAPPERS = ('command', 'env', 'builtin', 'nohup', 'exec', 'sudo', 'nice', 'stdbuf', 'timeout', 'time')
 NESTED_SHELLS = ('sh', 'bash', 'dash', 'zsh', 'ksh', 'eval', 'python', 'python3', 'perl', 'ruby')
-EMBEDDED_GH_CREATE_RX = re.compile('\\bgh\\b.*\\b(?:pr|issue)\\b.*\\bcreate\\b', re.DOTALL)
-EMBEDDED_DYNAMIC_GH_RX = re.compile('\\bgh\\s+(?:(?:-[^\\s$]+\\s+)*(?:\\$|--[^\\s=]*=\\$|-R\\$)|(?:-[^\\s$]+\\s+)*(?:pr|issue)\\s+(?:-[^\\s$]+\\s+)*\\$)')
+EMBEDDED_GH_CREATE_RX = re.compile('\\bgh\\b.*\\bpr\\b.*\\bcreate\\b', re.DOTALL)
+EMBEDDED_DYNAMIC_GH_RX = re.compile('\\bgh\\s+(?:(?:-[^\\s$]+\\s+)*(?:\\$|--[^\\s=]*=\\$|-R\\$)|(?:-[^\\s$]+\\s+)*pr\\s+(?:-[^\\s$]+\\s+)*\\$)')
 
 def _tokenize_posix_shell(cmd:str) ->Dict[str,Any]:
  tokens:List[Tuple[str,str,bool,bool]] = [];buf:List[str] = [];in_word=False;word_quoted=False;word_qvar=False;word_uvar=False;has_cmd_subst=False;parse_error=False;n=len(cmd);i=0
@@ -120,273 +119,474 @@ def _tokenize_posix_shell(cmd:str) ->Dict[str,Any]:
  _flush_word()
  return{'tokens':tokens,'parse_error':parse_error,'has_cmd_subst':has_cmd_subst}
 
-def _analyze_gh_create_command(cmd:str) ->Dict[str,Any]:
- lex=_tokenize_posix_shell(cmd)
- tokens:List[Tuple[str,str,bool,bool]] =lex['tokens'];_v=any((k=='REDIR' for k,_t,_qv,_uv in tokens));_l=any((k=='OP' and t!='\n' for k,t,_qv,_uv in tokens));segments:List[List[Tuple[str,bool,bool]]] = [];cur_seg:List[Tuple[str,bool,bool]] = [];_e=False
- for kind,ag,_w,_z in tokens:
-  if kind=='REDIR':_e=True;continue
-  if kind=='OP':
-   _e=False
-   if cur_seg:segments.append(cur_seg);cur_seg= []
-   if ag in('(',')'):_l=True
-  elif kind=='WORD':
-   if _e:_e=False;continue
-   cur_seg.append((ag,_w,_z))
- if cur_seg:segments.append(cur_seg)
- all_words:List[Tuple[str,bool,bool]] = [(txt,qv,uv)for kind,txt,qv,uv in tokens if kind=='WORD']
- if any((txt in('{','}','!')for txt,_qv,_uv in all_words)):_l=True
- gated_segments:List[Dict[str,Any]] = [];_f=False;_j=False;_g=False
+def _analyze_gh_create_command(cmd: str) -> Dict[str, Any]:
+    lex = _tokenize_posix_shell(cmd)
+    tokens: List[Tuple[str, str, bool, bool]] = lex["tokens"]
+    has_redirection = any((k == "REDIR" for k, _t, _qv, _uv in tokens))
+    has_operator = any((k == "OP" and t != "\n" for k, t, _qv, _uv in tokens))
+    segments: List[List[Tuple[str, bool, bool]]] = []
+    cur_seg: List[Tuple[str, bool, bool]] = []
+    skip_target = False
+    for kind, token, quoted_var, unquoted_var in tokens:
+        if kind == "REDIR":
+            skip_target = True
+            continue
+        if kind == "OP":
+            skip_target = False
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+            if token in ("(", ")"):
+                has_operator = True
+        elif kind == "WORD":
+            if skip_target:
+                skip_target = False
+                continue
+            cur_seg.append((token, quoted_var, unquoted_var))
+    if cur_seg:
+        segments.append(cur_seg)
+    all_words: List[Tuple[str, bool, bool]] = [
+        (txt, qv, uv) for kind, txt, qv, uv in tokens if kind == "WORD"
+    ]
+    if any((txt in ("{", "}", "!") for txt, _qv, _uv in all_words)):
+        has_operator = True
+    gated_segments: List[Dict[str, Any]] = []
+    nested = False
+    wrapped = False
+    dynamic = False
 
- def _tokens_contain_gh_create(word_items:List[Tuple[str,bool,bool]],check_embedded:bool=True) ->bool:
-  seen_gh=False
-  sub_topic=''
-  skip_global_val=False
-  for wtxt,qv,uv in word_items:
-   has_var=qv or uv or '$' in wtxt
-   if check_embedded:
-    probe=re.sub('[\'"\\\\]','',wtxt)
-    if EMBEDDED_GH_CREATE_RX.search(wtxt)or EMBEDDED_GH_CREATE_RX.search(probe)or EMBEDDED_DYNAMIC_GH_RX.search(probe):return True
-   bname=os.path.basename(wtxt)
-   if not seen_gh:
-    if bname=='gh':seen_gh=True;sub_topic='';skip_global_val=False
-    continue
-   if skip_global_val:
-    skip_global_val=False
-    if has_var:return True
-    continue
-   if not sub_topic:
-    if has_var:return True
-    if wtxt in GH_GLOBAL_VALUE_FLAGS:skip_global_val=True;continue
-    if wtxt.startswith('-'):continue
-    sub_topic=wtxt
-    if sub_topic not in('pr','issue'):seen_gh=False
-    continue
-   if has_var:return True
-   if wtxt in GH_GLOBAL_VALUE_FLAGS:skip_global_val=True;continue
-   if wtxt.startswith('-'):continue
-   if wtxt=='create':return True
-   seen_gh=False
-  return False
- _q=any((_tokens_contain_gh_create(seg,check_embedded=False)for seg in segments))
- for seg in segments:
-  env_map:Dict[str,str] = {};_r=False;idx=0
-  while idx<len(seg):
-   aa=ENV_ASSIGN_RX.match(seg[idx][0])
-   if not aa:break
-   env_map[aa.group(1)] =aa.group(2)
-   if seg[idx][1]or seg[idx][2]:_r=True
-   idx+=1
-  _b=seg[idx:]
-  if not _b:continue
-  if os.path.basename(_b[0][0])in EXEC_WRAPPERS:
-   if _tokens_contain_gh_create(_b[1:]):_j=True
-   continue
-  _x=os.path.basename(_b[0][0])
-  if _x in NESTED_SHELLS:
-   for _y,_qv,_uv in _b[1:]:
-    _m=re.sub('[\'"\\\\]','',_y)
-    if EMBEDDED_GH_CREATE_RX.search(_y)or EMBEDDED_GH_CREATE_RX.search(_m)or EMBEDDED_DYNAMIC_GH_RX.search(_m):_f=True
-   continue
-  if _x!='gh':continue
-  _c=''
-  _k=False
-  _n=''
-  _a=bool(_b[0][1]or _b[0][2])
-  sub_topic=''
-  _s=False
-  _u=''
-  _o=False
-  i=1
-  while i<len(_b):
-   w,_w,_z=_b[i]
-   _h=_w or _z
-   if not sub_topic:
-    if w in GH_GLOBAL_VALUE_FLAGS:
-     if w in('-R','--repo'):_c=_b[i+1][0]if i+1<len(_b)else '<missing>'
-     i+=2
-     continue
-    if w.startswith('--repo='):_c=w.split('=',1)[1]or '<empty>';i+=1;continue
-    if w.startswith('-R')and len(w) >2:_c=w[2:];i+=1;continue
-    if w.startswith('--hostname='):i+=1;continue
-    if w.startswith('-'):
-     if _h:_a=True
-     i+=1
-     continue
-    sub_topic=w
-    if _h:_s=True;_a=True
-    i+=1
-    continue
-   if not _u:
-    if w in GH_GLOBAL_VALUE_FLAGS:
-     if _h:_a=True
-     if i+1<len(_b):
-      if _b[i+1][1]or _b[i+1][2]:_a=True
-      if w in('-R','--repo'):_c=_b[i+1][0]
-     elif w in('-R','--repo'):_c='<missing>'
-     i+=2
-     continue
-    if w.startswith('--repo='):
-     if _h:_a=True
-     _c=w.split('=',1)[1]or '<empty>'
-     i+=1
-     continue
-    if w.startswith('-R')and len(w) >2:
-     if _h:_a=True
-     _c=w[2:]
-     i+=1
-     continue
-    if w.startswith('--hostname='):
-     if _h:_a=True
-     i+=1
-     continue
-    if w.startswith('-'):
-     if _h:_a=True
-     i+=1
-     continue
-    _u=w
-    if _h:_o=True;_a=True
-    i+=1
-    continue
-   if w.startswith('-')and(not w.startswith('--'))and(len(w) >1):
-    if _z:_a=True
-    _d=False
-    for ac in range(1,len(w)):
-     ch=w[ac]
-     rem=w[ac+1:]
-     if ch in('d','f','w'):
-      if _w:_a=True
-      continue
-     if ch in('t','b'):
-      if not rem:
-       _d=True
-       if i+1<len(_b):
-        if _b[i+1][2]:_a=True
-       else:_a=True
-      break
-     if ch=='H':
-      _k=True
-      if _w:_a=True
-      if not rem:
-       _d=True
-       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
-      break
-     if ch=='R':
-      if _w:_a=True
-      if rem:_c=rem
-      else:
-       _d=True
-       _c=_b[i+1][0]if i+1<len(_b)else '<missing>'
-       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
-      break
-     if ch=='B':
-      if _w:_a=True
-      if rem:_n=rem
-      else:
-       _d=True
-       if i+1<len(_b):
-        _n=_b[i+1][0]
-        if _b[i+1][1]or _b[i+1][2]:_a=True
-       else:_a=True
-      break
-     if ch in('F','T','a','m','l','p','r'):
-      if _w:_a=True
-      if not rem:
-       _d=True
-       if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
-      break
-     _a=True
-     break
-    i+=2 if _d else 1
-    continue
-   if w=='--':
-    for ah,ad,ae in _b[i+1:]:
-     if ad or ae or '$' in ah:_a=True
-    break
-   if w in('--title','--body'):
-    if _h:_a=True
-    if i+1<len(_b):
-     ai,af,ab=_b[i+1]
-     if ab:_a=True
-    else:_a=True
-    i+=2
-    continue
-   if w.startswith(('--title=','--body=')):
-    if _z:_a=True
-    i+=1
-    continue
-   if _h:_a=True
-   if w=='--repo':
-    _c=_b[i+1][0]if i+1<len(_b)else '<missing>'
-    if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
-    i+=2
-    continue
-   if w.startswith('--repo='):_c=w.split('=',1)[1]or '<empty>';i+=1;continue
-   if w=='--head' or w.startswith('--head='):_k=True;i+=2 if w=='--head' else 1;continue
-   if w=='--base':
-    if i+1<len(_b):
-     _n=_b[i+1][0]
-     if _b[i+1][1]or _b[i+1][2]:_a=True
-    else:_a=True
-    i+=2
-    continue
-   if w.startswith('--base='):_n=w.split('=',1)[1];i+=1;continue
-   if w in('--assignee','--body-file','--label','--milestone','--project','--recover','--reviewer','--template','--hostname'):
-    if i+1>=len(_b)or _b[i+1][1]or _b[i+1][2]:_a=True
-    i+=2
-    continue
-   if w.startswith(('--assignee=','--body-file=','--label=','--milestone=','--project=','--recover=','--reviewer=','--template=','--hostname=')):i+=1;continue
-   if w in('--draft','--fill','--fill-first','--fill-verbose','--no-maintainer-edit','--web','--dry-run'):i+=1;continue
-   if w.startswith('--'):_a=True;i+=1;continue
-   i+=1
-  if _s or(sub_topic in('pr','issue')and _o):_g=True
-  if sub_topic in('pr','issue')and _u=='create':gated_segments.append({'topic':sub_topic,'env_map':env_map,'env_vars_used':_r,'wrapped':False,'repo_override':_c,'has_head_flag':_k,'base_ref':_n,'flag_has_var':_a})
- _p=bool((lex['parse_error']or lex['has_cmd_subst'])and EMBEDDED_GH_CREATE_RX.search(re.sub('[\'"\\\\]','',cmd)))
- _i=bool(_q and len(gated_segments) !=1)
- return{'gated':bool(gated_segments)or _g or _i or _j or _f or _p,'dynamic_gh_subcmd':_g,'ambiguous_gh_syntax':_i,'wrapped_gated':_j,'nested_shell_gated':_f,'raw_suspicious':_p,'parse_error':lex['parse_error'],'has_cmd_subst':lex['has_cmd_subst'],'has_redirection':_v,'has_operator':_l,'total_segments':len(segments),'gated_segments':gated_segments}
+    def _tokens_contain_gh_create(
+        word_items: List[Tuple[str, bool, bool]], check_embedded: bool = True
+    ) -> bool:
+        seen_gh = False
+        sub_topic = ""
+        skip_global_val = False
+        for wtxt, qv, uv in word_items:
+            has_var = qv or uv or "$" in wtxt
+            if check_embedded:
+                probe = re.sub("['\"\\\\]", "", wtxt)
+                if (
+                    EMBEDDED_GH_CREATE_RX.search(wtxt)
+                    or EMBEDDED_GH_CREATE_RX.search(probe)
+                    or EMBEDDED_DYNAMIC_GH_RX.search(probe)
+                ):
+                    return True
+            bname = os.path.basename(wtxt)
+            if not seen_gh:
+                if bname == "gh":
+                    seen_gh = True
+                    sub_topic = ""
+                    skip_global_val = False
+                continue
+            if skip_global_val:
+                skip_global_val = False
+                if has_var:
+                    return True
+                continue
+            if not sub_topic:
+                if has_var:
+                    return True
+                if wtxt in GH_GLOBAL_VALUE_FLAGS:
+                    skip_global_val = True
+                    continue
+                if wtxt.startswith("-"):
+                    continue
+                sub_topic = wtxt
+                if sub_topic != "pr":
+                    seen_gh = False
+                continue
+            if has_var:
+                return True
+            if wtxt in GH_GLOBAL_VALUE_FLAGS:
+                skip_global_val = True
+                continue
+            if wtxt.startswith("-"):
+                continue
+            if wtxt == "create":
+                return True
+            seen_gh = False
+        return False
 
-def has_fresh_review(session_id: str, ttl_minutes: float) -> bool:
- state = wbconf.state_dir('cross-review')
- now = time.time()
- max_age = ttl_minutes * 60.0
- sid = re.sub('[^A-Za-z0-9_-]', '', session_id or '')[:64]
- candidates = [f'{sid}.json'] if sid and sid != 'latest' else []
- for name in candidates:
-  path = os.path.join(state, name)
-  try:
-   with open(path, encoding='utf-8') as f:
-    data = json.load(f)
-   if 0 <= now - float(data.get('ts') or 0) <= max_age:
-    return True
-  except (OSError, ValueError, TypeError):
-   continue
- return False
+    possible_create = any(
+        (_tokens_contain_gh_create(seg, check_embedded=False) for seg in segments)
+    )
+    for seg in segments:
+        env_map: Dict[str, str] = {}
+        env_vars_used = False
+        idx = 0
+        while idx < len(seg):
+            assignment = ENV_ASSIGN_RX.match(seg[idx][0])
+            if not assignment:
+                break
+            env_map[assignment.group(1)] = assignment.group(2)
+            if seg[idx][1] or seg[idx][2]:
+                env_vars_used = True
+            idx += 1
+        words = seg[idx:]
+        if not words:
+            continue
+        if os.path.basename(words[0][0]) in EXEC_WRAPPERS:
+            if _tokens_contain_gh_create(words[1:]):
+                wrapped = True
+            continue
+        executable = os.path.basename(words[0][0])
+        if executable in NESTED_SHELLS:
+            for argument, _qv, _uv in words[1:]:
+                unquoted = re.sub("['\"\\\\]", "", argument)
+                if (
+                    EMBEDDED_GH_CREATE_RX.search(argument)
+                    or EMBEDDED_GH_CREATE_RX.search(unquoted)
+                    or EMBEDDED_DYNAMIC_GH_RX.search(unquoted)
+                ):
+                    nested = True
+            continue
+        if executable != "gh":
+            continue
+        repo_override = ""
+        has_head = False
+        base_ref = ""
+        unsafe_flags = bool(words[0][1] or words[0][2])
+        sub_topic = ""
+        dynamic_topic = False
+        action = ""
+        dynamic_action = False
+        i = 1
+        while i < len(words):
+            w, quoted_var, unquoted_var = words[i]
+            has_variable = quoted_var or unquoted_var
+            if not sub_topic:
+                if w in GH_GLOBAL_VALUE_FLAGS:
+                    if w in ("-R", "--repo"):
+                        repo_override = words[i + 1][0] if i + 1 < len(words) else "<missing>"
+                    i += 2
+                    continue
+                if w.startswith("--repo="):
+                    repo_override = w.split("=", 1)[1] or "<empty>"
+                    i += 1
+                    continue
+                if w.startswith("-R") and len(w) > 2:
+                    repo_override = w[2:]
+                    i += 1
+                    continue
+                if w.startswith("--hostname="):
+                    i += 1
+                    continue
+                if w.startswith("-"):
+                    if has_variable:
+                        unsafe_flags = True
+                    i += 1
+                    continue
+                sub_topic = w
+                if has_variable:
+                    dynamic_topic = True
+                    unsafe_flags = True
+                i += 1
+                continue
+            if not action:
+                if w in GH_GLOBAL_VALUE_FLAGS:
+                    if has_variable:
+                        unsafe_flags = True
+                    if i + 1 < len(words):
+                        if words[i + 1][1] or words[i + 1][2]:
+                            unsafe_flags = True
+                        if w in ("-R", "--repo"):
+                            repo_override = words[i + 1][0]
+                    elif w in ("-R", "--repo"):
+                        repo_override = "<missing>"
+                    i += 2
+                    continue
+                if w.startswith("--repo="):
+                    if has_variable:
+                        unsafe_flags = True
+                    repo_override = w.split("=", 1)[1] or "<empty>"
+                    i += 1
+                    continue
+                if w.startswith("-R") and len(w) > 2:
+                    if has_variable:
+                        unsafe_flags = True
+                    repo_override = w[2:]
+                    i += 1
+                    continue
+                if w.startswith("--hostname="):
+                    if has_variable:
+                        unsafe_flags = True
+                    i += 1
+                    continue
+                if w.startswith("-"):
+                    if has_variable:
+                        unsafe_flags = True
+                    i += 1
+                    continue
+                action = w
+                if has_variable:
+                    dynamic_action = True
+                    unsafe_flags = True
+                i += 1
+                continue
+            if w.startswith("-") and (not w.startswith("--")) and (len(w) > 1):
+                if unquoted_var:
+                    unsafe_flags = True
+                takes_value = False
+                for index in range(1, len(w)):
+                    ch = w[index]
+                    rem = w[index + 1 :]
+                    if ch in ("d", "f", "w"):
+                        if quoted_var:
+                            unsafe_flags = True
+                        continue
+                    if ch in ("t", "b"):
+                        if not rem:
+                            takes_value = True
+                            if i + 1 < len(words):
+                                if words[i + 1][2]:
+                                    unsafe_flags = True
+                            else:
+                                unsafe_flags = True
+                        break
+                    if ch == "H":
+                        has_head = True
+                        if quoted_var:
+                            unsafe_flags = True
+                        if not rem:
+                            takes_value = True
+                            if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
+                                unsafe_flags = True
+                        break
+                    if ch == "R":
+                        if quoted_var:
+                            unsafe_flags = True
+                        if rem:
+                            repo_override = rem
+                        else:
+                            takes_value = True
+                            repo_override = words[i + 1][0] if i + 1 < len(words) else "<missing>"
+                            if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
+                                unsafe_flags = True
+                        break
+                    if ch == "B":
+                        if quoted_var:
+                            unsafe_flags = True
+                        if rem:
+                            base_ref = rem
+                        else:
+                            takes_value = True
+                            if i + 1 < len(words):
+                                base_ref = words[i + 1][0]
+                                if words[i + 1][1] or words[i + 1][2]:
+                                    unsafe_flags = True
+                            else:
+                                unsafe_flags = True
+                        break
+                    if ch in ("F", "T", "a", "m", "l", "p", "r"):
+                        if quoted_var:
+                            unsafe_flags = True
+                        if not rem:
+                            takes_value = True
+                            if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
+                                unsafe_flags = True
+                        break
+                    unsafe_flags = True
+                    break
+                i += 2 if takes_value else 1
+                continue
+            if w == "--":
+                for value, has_quoted, has_unquoted in words[i + 1 :]:
+                    if has_quoted or has_unquoted or "$" in value:
+                        unsafe_flags = True
+                break
+            if w in ("--title", "--body"):
+                if has_variable:
+                    unsafe_flags = True
+                if i + 1 < len(words):
+                    _value, _quoted, expanded = words[i + 1]
+                    if expanded:
+                        unsafe_flags = True
+                else:
+                    unsafe_flags = True
+                i += 2
+                continue
+            if w.startswith(("--title=", "--body=")):
+                if unquoted_var:
+                    unsafe_flags = True
+                i += 1
+                continue
+            if has_variable:
+                unsafe_flags = True
+            if w == "--repo":
+                repo_override = words[i + 1][0] if i + 1 < len(words) else "<missing>"
+                if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
+                    unsafe_flags = True
+                i += 2
+                continue
+            if w.startswith("--repo="):
+                repo_override = w.split("=", 1)[1] or "<empty>"
+                i += 1
+                continue
+            if w == "--head" or w.startswith("--head="):
+                has_head = True
+                i += 2 if w == "--head" else 1
+                continue
+            if w == "--base":
+                if i + 1 < len(words):
+                    base_ref = words[i + 1][0]
+                    if words[i + 1][1] or words[i + 1][2]:
+                        unsafe_flags = True
+                else:
+                    unsafe_flags = True
+                i += 2
+                continue
+            if w.startswith("--base="):
+                base_ref = w.split("=", 1)[1]
+                i += 1
+                continue
+            if w in (
+                "--assignee",
+                "--body-file",
+                "--label",
+                "--milestone",
+                "--project",
+                "--recover",
+                "--reviewer",
+                "--template",
+                "--hostname",
+            ):
+                if i + 1 >= len(words) or words[i + 1][1] or words[i + 1][2]:
+                    unsafe_flags = True
+                i += 2
+                continue
+            if w.startswith(
+                (
+                    "--assignee=",
+                    "--body-file=",
+                    "--label=",
+                    "--milestone=",
+                    "--project=",
+                    "--recover=",
+                    "--reviewer=",
+                    "--template=",
+                    "--hostname=",
+                )
+            ):
+                i += 1
+                continue
+            if w in (
+                "--draft",
+                "--fill",
+                "--fill-first",
+                "--fill-verbose",
+                "--no-maintainer-edit",
+                "--web",
+                "--dry-run",
+            ):
+                i += 1
+                continue
+            if w.startswith("--"):
+                unsafe_flags = True
+                i += 1
+                continue
+            i += 1
+        if dynamic_topic or (sub_topic == "pr" and dynamic_action):
+            dynamic = True
+        if sub_topic == "pr" and action == "create":
+            gated_segments.append(
+                {
+                    "topic": sub_topic,
+                    "env_map": env_map,
+                    "env_vars_used": env_vars_used,
+                    "wrapped": False,
+                    "repo_override": repo_override,
+                    "has_head_flag": has_head,
+                    "base_ref": base_ref,
+                    "flag_has_var": unsafe_flags,
+                }
+            )
+    suspicious = bool(
+        (lex["parse_error"] or lex["has_cmd_subst"])
+        and EMBEDDED_GH_CREATE_RX.search(re.sub("['\"\\\\]", "", cmd))
+    )
+    ambiguous = bool(possible_create and len(gated_segments) != 1)
+    return {
+        "gated": bool(gated_segments) or dynamic or ambiguous or wrapped or nested or suspicious,
+        "dynamic_gh_subcmd": dynamic,
+        "ambiguous_gh_syntax": ambiguous,
+        "wrapped_gated": wrapped,
+        "nested_shell_gated": nested,
+        "raw_suspicious": suspicious,
+        "parse_error": lex["parse_error"],
+        "has_cmd_subst": lex["has_cmd_subst"],
+        "has_redirection": has_redirection,
+        "has_operator": has_operator,
+        "total_segments": len(segments),
+        "gated_segments": gated_segments,
+    }
+
 
 _PR_GATE_BUDGET_S = 5.0
 _MONOTONIC = time.monotonic
 
+
 def handle(event):
- if event.get('tool') !='shell':return None
- cmd=event.get('command')or ''
- info=_analyze_gh_create_command(cmd)
- if not info['gated']:return None
- if info['dynamic_gh_subcmd']or info['ambiguous_gh_syntax']or info['wrapped_gated']or info['nested_shell_gated']or info['raw_suspicious']or info['parse_error']or info['has_cmd_subst']or info['has_redirection']or info['has_operator']or(info['total_segments'] !=1)or(len(info['gated_segments']) !=1):
-  return{'decision':'deny','reason':'Refusing wrapped, compound, nested-shell, redirected, command-substituted, or malformed `gh pr/issue create` command; run a single direct `gh pr create` command inside the reviewed repository working directory.'}
- gseg=info['gated_segments'][0]
- if gseg['wrapped']or gseg['flag_has_var']or gseg['env_vars_used']:return{'decision':'deny','reason':'Refusing wrapped or variable-expanded `gh pr/issue create` invocation; pass literal flags directly to `gh`.'}
- disallowed_inline= [k for k in gseg['env_map']if k not in ALLOWED_INLINE_ENV_KEYS]
- if disallowed_inline:return{'decision':'deny','reason':f"Refusing inline environment override(s) ({', '.join(sorted(disallowed_inline))}) on `gh {gseg['topic']} create`; remove the disallowed inline Git/GitHub configuration override(s) and run `gh` directly."}
- skip_val=gseg['env_map'].get('REVIEW_SKIP','').strip()
- if skip_val:return None
- forbidden_env= [k for k in os.environ if os.environ.get(k)and(k in FORBIDDEN_ENV_KEYS or k.startswith(FORBIDDEN_ENV_PREFIXES))]
- is_pr=gseg['topic'] =='pr'
- if is_pr and(forbidden_env or gseg['repo_override']or gseg['has_head_flag']):
-  return{'decision':'deny','reason':"Cannot verify committed-range `cross-review --kind code` coverage when `-R/--repo`, `-H/--head`, or `GH_REPO`/`GIT_DIR` overrides are present (remote branch tips can diverge from local refs). Run `gh pr create` directly from the reviewed branch checkout without `--head`/`--repo`, or use `REVIEW_SKIP='<reason>'`."}
- cfg=wbconf.load()
- ttl=float(cfg.get('review_ttl_minutes')or 45)
- raw_cwd=event.get('cwd')
- cwd=raw_cwd.strip()if isinstance(raw_cwd,str)else ''
- if is_pr and(not cwd):return{'decision':'deny','reason':'Hook event did not provide a trusted working directory (`cwd`); cannot verify PR review coverage.'}
- if cwd and is_pr:
+    if event.get("tool") != "shell":
+        return None
+    cmd = event.get("command") or ""
+    info = _analyze_gh_create_command(cmd)
+    if not info["gated"]:
+        return None
+    if (
+        info["dynamic_gh_subcmd"]
+        or info["ambiguous_gh_syntax"]
+        or info["wrapped_gated"]
+        or info["nested_shell_gated"]
+        or info["raw_suspicious"]
+        or info["parse_error"]
+        or info["has_cmd_subst"]
+        or info["has_redirection"]
+        or info["has_operator"]
+        or (info["total_segments"] != 1)
+        or (len(info["gated_segments"]) != 1)
+    ):
+        return {
+            "decision": "deny",
+            "reason": "Refusing wrapped, compound, nested-shell, redirected, command-substituted, or malformed `gh pr create` command; run a single direct `gh pr create` command inside the reviewed repository working directory.",
+        }
+    gseg = info["gated_segments"][0]
+    if gseg["wrapped"] or gseg["flag_has_var"] or gseg["env_vars_used"]:
+        return {
+            "decision": "deny",
+            "reason": "Refusing wrapped or variable-expanded `gh pr create` invocation; pass literal flags directly to `gh`.",
+        }
+    disallowed_inline = [k for k in gseg["env_map"] if k not in ALLOWED_INLINE_ENV_KEYS]
+    if disallowed_inline:
+        return {
+            "decision": "deny",
+            "reason": f"Refusing inline environment override(s) ({', '.join(sorted(disallowed_inline))}) on `gh {gseg['topic']} create`; remove the disallowed inline Git/GitHub configuration override(s) and run `gh` directly.",
+        }
+    skip_val = gseg["env_map"].get("REVIEW_SKIP", "").strip()
+    if skip_val:
+        return None
+    forbidden_env = [
+        k
+        for k in os.environ
+        if os.environ.get(k) and (k in FORBIDDEN_ENV_KEYS or k.startswith(FORBIDDEN_ENV_PREFIXES))
+    ]
+    if forbidden_env or gseg["repo_override"] or gseg["has_head_flag"]:
+        return {
+            "decision": "deny",
+            "reason": "Cannot verify committed-range `cross-review --kind code` coverage when `-R/--repo`, `-H/--head`, or `GH_REPO`/`GIT_DIR` overrides are present (remote branch tips can diverge from local refs). Run `gh pr create` directly from the reviewed branch checkout without `--head`/`--repo`, or use `REVIEW_SKIP='<reason>'`.",
+        }
+    cfg = wbconf.load()
+    ttl = float(cfg.get("review_ttl_minutes") or 45)
+    raw_cwd = event.get("cwd")
+    cwd = raw_cwd.strip() if isinstance(raw_cwd, str) else ""
+    if not cwd:
+        return {
+            "decision": "deny",
+            "reason": "Hook event did not provide a trusted working directory (`cwd`); cannot verify PR review coverage.",
+        }
+    return _verify_pr_review(cwd, gseg, ttl)
+
+
+def _verify_pr_review(cwd, gseg, ttl):
   if not os.path.isdir(cwd):return{'decision':'deny','reason':f'Working directory {cwd!r} does not exist; cannot verify PR review coverage.'}
   rem_deadline=_MONOTONIC()+float(_PR_GATE_BUDGET_S)
   def _rem_to(cap:float=2.0)->float:
@@ -566,12 +766,6 @@ def handle(event):
   if tree_oid and head_oid and base_oid and(base_oid!=head_oid)and wbconf.has_authorizing_code_review(common_dir,tree_oid,ttl_minutes=ttl,base_oid=base_oid,target_commit_oid=head_oid):return None
   suggest_base=resolved_base_ref[len('refs/remotes/'):]if resolved_base_ref.startswith('refs/remotes/')else resolved_base_ref or f'{base_remote}/main'
   return{'decision':'deny','reason':f"No authorizing `cross-review --kind code` marker covers HEAD ({(head_oid or '?')[:12]}) from merge-base ({(base_oid or '?')[:12]}) within {int(ttl)} minutes. Run `cross-review --kind code --goal '...' --repo . --diff {suggest_base}...HEAD` (Verdict: OK or Round-2 0-Blocker pass), or prefix with `REVIEW_SKIP='<reason>'`."}
- sid=event.get('session_id')or ''
- if os.environ.get('WB_HOOK_ADAPTER') =='antigravity':
-  scope=wbconf.review_scope()
-  if not scope and(not has_fresh_review(sid,ttl)):return{'decision':'deny','reason':'Cannot pair this review with an Orca pane or agy process. Run cross-review in the same Orca pane or use REVIEW_SKIP=<reason> for trivial changes.'}
-  sid=scope or sid
- if has_fresh_review(sid,ttl):return None
- return{'decision':'deny','reason':f"No `cross-review` ran for this session in the last {int(ttl)} minutes. Run `cross-review --kind code --goal '...' --diff origin/main...HEAD` first, or prefix with `REVIEW_SKIP='<reason>'` for one-line/trivial changes."}
+
 if __name__ == '__main__':
  wbhook.main(handle, 'pre_tool', fail_open=False)
