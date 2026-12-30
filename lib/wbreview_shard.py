@@ -1473,9 +1473,16 @@ def compact_verified_generated_files(
     blobs_to_read: list[str] = []
     for entry in ordered_entries:
         cand_kind = _candidate_compaction_kind(entry.path)
-        if cand_kind is None:
+        file_patch_cand = patches[entry.path]
+        is_reg_binary_probe = (
+            cand_kind is None
+            and file_patch_cand.is_binary
+            and entry.mode_old not in ("120000", "160000")
+            and entry.mode_new not in ("120000", "160000")
+        )
+        if cand_kind is None and not is_reg_binary_probe:
             continue
-        if (
+        if is_reg_binary_probe or (
             entry.mode_old in REGULAR_COMPACTABLE_MODES
             and entry.mode_new in REGULAR_COMPACTABLE_MODES
             and entry.status in ("A", "M", "D")
@@ -1589,8 +1596,23 @@ def compact_verified_generated_files(
             and entry.mode_old != "160000"
             and entry.mode_new != "160000"
         ):
-            notice_text = _format_binary_notice(entry, file_patch.raw_text)
-            tentative_results.append((entry, "binary_notice", notice_text, None, None))
+            is_true_text = False
+            if blob_map is not None:
+                probe_oids = [
+                    oid
+                    for oid in (entry.oid_old, entry.oid_new)
+                    if not _ZERO_OID_RX.fullmatch(oid)
+                ]
+                if probe_oids and all(
+                    oid in blob_map and b"\x00" not in blob_map[oid] for oid in probe_oids
+                ):
+                    is_true_text = True
+            if is_true_text:
+                binary_fallback_manifest_paths.append(entry.path)
+                tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
+            else:
+                notice_text = _format_binary_notice(entry, file_patch.raw_text)
+                tentative_results.append((entry, "binary_notice", notice_text, None, None))
         else:
             tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
 
@@ -1803,11 +1825,13 @@ def _match_tests_to_sources(
 
 def _utf8_safe_cut(buf: bytes, start: int, target_end: int) -> int:
     end = min(len(buf), target_end)
-    while end > start and end < len(buf) and (buf[end] & 0xC0) == 0x80:
+    max_back = max(start, end - 3)
+    while end > max_back and end < len(buf) and (buf[end] & 0xC0) == 0x80:
         end -= 1
     if end <= start:
         end = min(len(buf), start + 1)
-        while end < len(buf) and (buf[end] & 0xC0) == 0x80:
+        max_fwd = min(len(buf), start + 4)
+        while end < max_fwd and (buf[end] & 0xC0) == 0x80:
             end += 1
     return end
 
@@ -1856,6 +1880,8 @@ def _split_oversized_line_into_byte_slices(
             next_hi = _utf8_safe_cut(content_bytes, offset, offset + shrunk)
             if next_hi >= hi:
                 next_hi = _utf8_safe_cut(content_bytes, offset, hi - 1)
+            if next_hi >= hi:
+                next_hi = hi - 1
             if next_hi <= offset:
                 break
             hi = next_hi

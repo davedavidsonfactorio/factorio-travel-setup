@@ -172,7 +172,7 @@ _INLINE_BLOCKER_RX = re.compile(
 _ANY_BLOCKER_WORD_RX = re.compile(r"\bblockers?\b", re.IGNORECASE)
 _EXPLICIT_NO_BLOCKER_LINE_RX = re.compile(
     r"^\s*(?:[-*+#>]|\d+[.)])?\s*(?:[*_`]*blockers?[*_`]*\s*[:\-—]\s*(?:none|n/?a|nil|0)\.?|"
-    r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+(?:unresolved\s+|new\s+|remaining\s+)?blockers?\b.*)$",
+    r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+blockers?\b(?![^#\n]*\bblockers?\b).*)$",
     re.IGNORECASE,
 )
 _NONE_TEXT_RX = re.compile(r"^\s*[-*+]?\s*(?:none|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$", re.IGNORECASE)
@@ -1690,25 +1690,30 @@ def _is_verdict_ok(review_text: str) -> bool:
 
 
 def _has_unresolved_blocker(review_text):
- a=False;sec_lines=[]
+ a=False;in_non_blk=False;sec_lines=[]
  for b in(review_text or '').splitlines():
   e=b.strip();d=_BLOCKER_HEADING_RX.match(b)
   if d:
    if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
    c=(d.group(1)or d.group(2)or '').strip()
    if c and(not _NONE_TEXT_RX.match(c)):return True
-   a=True;sec_lines=[c]if c else[];continue
+   a=True;in_non_blk=False;sec_lines=[c]if c else[];continue
   if _BARE_BLOCKER_HEADER_RX.match(b):
    if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
-   a=True;sec_lines=[];continue
-  if a:
+   a=True;in_non_blk=False;sec_lines=[];continue
+  if _NON_BLOCKER_HEADING_RX.match(b)or _BARE_NON_BLOCKER_HEADER_RX.match(b):
+   if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
+   a=False;in_non_blk=True;sec_lines=[]
+  elif a:
    if _OTHER_HEADING_RX.match(b):
     if not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines)):return True
     a=False;sec_lines=[]
    elif e:sec_lines.append(e)
+  elif in_non_blk and _OTHER_HEADING_RX.match(b):
+   in_non_blk=False
   f=_INLINE_BLOCKER_RX.match(b)
   if f and(not _NONE_TEXT_RX.match(f.group(1))):return True
-  if not a and _ANY_BLOCKER_WORD_RX.search(b)and(not _EXPLICIT_NO_BLOCKER_LINE_RX.match(b)):return True
+  if not a and not in_non_blk and _ANY_BLOCKER_WORD_RX.search(b)and(not _EXPLICIT_NO_BLOCKER_LINE_RX.match(b)):return True
  if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
  return False
 
@@ -2578,6 +2583,21 @@ def _shard_needs_round2_notes(
     return False
 
 
+def _filter_notes_for_shard(shard: wbreview_shard.ReviewShard, notes_val: str) -> str:
+    if shard.is_synthesis or not notes_val:
+        return notes_val
+    slug_low = shard.slug.lower()
+    needle_a = f":{slug_low}.f"
+    needle_b = f"[{slug_low}.f"
+    kept = [
+        ln
+        for ln in notes_val.splitlines()
+        if needle_a in ln.lower() or needle_b in ln.lower() or not _NOTES_FID_RX.search(ln)
+    ]
+    filtered = NL.join(ln for ln in kept if ln.strip())
+    return filtered if filtered.strip() else notes_val
+
+
 def _assemble_shard_prompt(
     args: argparse.Namespace,
     resolved_range: str,
@@ -2610,7 +2630,9 @@ def _assemble_shard_prompt(
         NL + f"## Range Context (shard {shard.index}/{shard.total} ({shard.slug}))" + NL + range_hdr,
     ]
     if include_notes and notes_val:
-        blocks.append(NL + "## Round-2 Adjudication Notes" + NL + notes_val)
+        shard_notes = _filter_notes_for_shard(shard, notes_val)
+        if shard_notes:
+            blocks.append(NL + "## Round-2 Adjudication Notes" + NL + shard_notes)
     section_title = f"Git diff ({resolved_range}) - shard {shard.index}/{shard.total} ({shard.slug})"
     sec_err = check_secrets("prompt section header", section_title)
     if sec_err:
@@ -2970,7 +2992,7 @@ def _execute_code_range_sharded(
             return 3
         try:
             notes_val, notes_truncated = _read_bounded_regular_file_checked(
-                args.notes, "--notes", max_chars=min(MAX_CHARS // 4, 24000)
+                args.notes, "--notes", max_chars=min(MAX_CHARS // 4, 65536)
             )
         except _InputFileError as exc:
             print(f"cross-review: {exc}", file=sys.stderr)
@@ -3332,7 +3354,8 @@ def _execute_code_range_sharded(
     for (shard, _s_prompt), (rc_s, s_outcomes, s_elapsed, hit_cache, s_ts) in zip(
         shard_pairs, raw_shard_results
     ):
-        contributing_shard_ts.append(s_ts)
+        if not hit_cache:
+            contributing_shard_ts.append(s_ts)
         if rc_s == 3:
             for out in s_outcomes:
                 if out.kind == "secret":

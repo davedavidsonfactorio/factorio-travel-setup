@@ -237,7 +237,15 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
     branch = entry.get("branch", "")
     if branch and not branch.startswith("refs/heads/"):
         raise ValueError("invalid checkout branch")
-    if branch and branch in (target_branch, f"refs/heads/{args.merged_into}"):
+    remote_local_branch = (
+        f"refs/heads/{target_branch.split('/', 3)[3]}"
+        if target_branch.startswith("refs/remotes/") and target_branch.count("/") >= 3
+        else ""
+    )
+    if branch and (
+        branch in (target_branch, f"refs/heads/{args.merged_into}", remote_local_branch)
+        or (args.all_integrated and branch in ("refs/heads/main", "refs/heads/master"))
+    ):
         raise ValueError("target branch checkout")
     if any(path in other.parents for other in inventory.entries):
         raise ValueError("contains a nested worktree")

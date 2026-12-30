@@ -1030,22 +1030,11 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if name.startswith(".env") or name in {".git", "private", "captures"}:
             raise ValueError(f"protected cache artifact: {entry}")
         if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
-            if name.endswith((".blend", ".blend1", ".clms", ".sav", ".key", ".pem", ".p12")):
-                raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
             in_doc_or_crit = (
                 ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1])
                 and name.endswith((".png", ".svg", ".md"))
             )
-            in_build_out = (
-                len(rel_parts) >= 4
-                and any(
-                    rel_parts[idx] == "build" and idx + 2 < len(rel_parts) - 1 and rel_parts[idx + 2] == "out"
-                    for idx in range(len(rel_parts) - 3)
-                )
-                and ".tar." not in name
-                and not name.endswith(".zip")
-            )
-            if not (in_doc_or_crit or in_build_out):
+            if not in_doc_or_crit:
                 raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
         if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
@@ -1058,8 +1047,18 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if not is_dir and len(rel_parts) >= 2 and rel_parts[0] in {"v", "d"} and "." not in entry_stem_name(name):
             return
         raise ValueError(f"unrecognized or protected file inside .pytest_cache: {entry}")
-    if cache_kind in {".mypy_cache", ".ruff_cache"} and rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
-        return
+    if cache_kind == ".ruff_cache":
+        if rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
+            return
+        if is_dir or "." not in entry_stem_name(name):
+            return
+        raise ValueError(f"unrecognized or protected file inside .ruff_cache: {entry}")
+    if cache_kind == ".mypy_cache":
+        if rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
+            return
+        if is_dir or name.endswith(".json"):
+            return
+        raise ValueError(f"unrecognized or protected file inside .mypy_cache: {entry}")
     if (
         name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name
         or name.startswith(".env") or name in {".git", "private", "captures"}
@@ -1068,7 +1067,9 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
     if not is_dir:
         if cache_kind == "__pycache__" and not name.endswith((".pyc", ".pyo")):
             raise ValueError(f"unexpected file in __pycache__: {entry}")
-        if name.endswith((".json", ".txt")) and cache_kind not in {".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", "cache"}:
+        if name.endswith((".py", ".rs", ".lua", ".sh", ".toml", ".yaml", ".yml", ".sql", ".csv", ".ts", ".js")):
+            raise ValueError(f"unrecognized source file in cache: {entry}")
+        if name.endswith((".json", ".txt")) and cache_kind not in {".pytest_cache", ".mypy_cache", ".cache", "cache"}:
             raise ValueError(f"unrecognized cache metadata: {entry}")
 
 
