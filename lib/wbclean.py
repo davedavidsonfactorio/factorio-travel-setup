@@ -1227,19 +1227,23 @@ def clean_dev_caches(
                     if st.st_uid != uid:
                         continue
                     digits = m_old.group(1)
-                    name_ts = 0.0
+                    name_ts: Optional[float] = None
                     try:
                         raw_num = int(digits)
-                        if len(digits) >= 18:
+                        if 18 <= len(digits) <= 20:
                             name_ts = raw_num / 1_000_000_000.0
-                        elif len(digits) >= 12:
+                        elif 15 <= len(digits) <= 17:
+                            name_ts = raw_num / 1_000_000.0
+                        elif 12 <= len(digits) <= 14:
                             name_ts = raw_num / 1_000.0
-                        elif len(digits) >= 9:
+                        elif 9 <= len(digits) <= 11:
                             name_ts = float(raw_num)
                     except ValueError:
-                        name_ts = 0.0
-                    valid_name_ts = name_ts if (0.0 < name_ts <= now + 3600.0) else 0.0
-                    eff_ts = valid_name_ts if valid_name_ts > 0.0 else float(st.st_mtime)
+                        name_ts = None
+                    if name_ts is None or not (946_684_800.0 <= name_ts <= now + 3600.0):
+                        # Unrecognized or implausible suffix: retain conservatively rather than trusting preserved mtime.
+                        continue
+                    eff_ts = name_ts
                     usable_rb = st.st_size > 0 and bool(st.st_mode & 0o111) and os.access(entry, os.X_OK)
                     candidates.append((eff_ts, entry.name, entry, usable_rb))
                 candidates.sort(key=lambda item: (item[0], item[1]))

@@ -43,6 +43,11 @@ case "$input" in
         *gh*create*|*gh*'$'*|*'$'*gh*) ;;
         *) exit 0 ;;
       esac
+    else
+      case "$input" in
+        *c*r*e*a*t*e*|*'$'*|*'\u'*) ;;
+        *) exit 0 ;;
+      esac
     fi
     ;;
   *) exit 0 ;;
@@ -55,6 +60,9 @@ if [ -n "$py" ]; then
   if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
     exit "$rc"
   fi
+fi
+if [ "${#input}" -gt 4096 ] && command -v grep >/dev/null 2>&1; then
+  printf '%s\n' "$input" | grep -Eq "(^|[^A-Za-z0-9_])g(['\"\\\\]|\\\\n|\\\\r)*h(['\"\\\\]|\\\\n|\\\\r|[^A-Za-z0-9_]).*(p(['\"\\\\]|\\\\n|\\\\r)*r|i(['\"\\\\]|\\\\n|\\\\r)*s(['\"\\\\]|\\\\n|\\\\r)*s(['\"\\\\]|\\\\n|\\\\r)*u(['\"\\\\]|\\\\n|\\\\r)*e).*c(['\"\\\\]|\\\\n|\\\\r)*r(['\"\\\\]|\\\\n|\\\\r)*e(['\"\\\\]|\\\\n|\\\\r)*a(['\"\\\\]|\\\\n|\\\\r)*t(['\"\\\\]|\\\\n|\\\\r)*e|\\$|\\\\u" || exit 0
 fi
 msg="Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr/issue create."
 if [ "${WB_HOOK_ADAPTER:-}" = "antigravity" ]; then

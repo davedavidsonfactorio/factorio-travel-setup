@@ -4041,7 +4041,7 @@ def test_r56_audit_fixes(tmp_path: Path):
     # Fail-closed fallback with python3 deliberately unavailable must still block line-continued and repeated-quote gh commands
     nopy_bin = tmp_path / "nopy-bin"
     nopy_bin.mkdir()
-    for tool in ("dirname", "printf", "cat"):
+    for tool in ("dirname", "grep", "printf", "cat"):
         found = shutil.which(tool)
         if found:
             (nopy_bin / tool).symlink_to(found)
@@ -4061,6 +4061,8 @@ def test_r56_audit_fixes(tmp_path: Path):
     t0_big = _t56.perf_counter()
     r_big = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=big_pl, env=spy_env, capture_output=True, text=True)
     assert r_big.returncode == 0 and r_big.stdout == "" and (_t56.perf_counter() - t0_big) < 0.5
+    r_big_nopy = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=big_pl, env=nopy_env, capture_output=True, text=True)
+    assert r_big_nopy.returncode == 0 and r_big_nopy.stdout == ""
 
     # helper-hint.sh reaches Python for all supported command variants (including literal tabs)
     for idx_hh, hh_cmd in enumerate((
@@ -4219,9 +4221,15 @@ def test_r56_audit_fixes(tmp_path: Path):
         assert live_agy.is_file() and newest_backup.is_file()
         assert not aged_backup.exists()
         assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
-        # Even with keep_newest_cli_backups=0, recent backup (<24h by filename epoch despite old mtime) is preserved
+        # Even with keep_newest_cli_backups=0, recent backup (<24h by filename epoch despite old mtime) and microsecond/unknown suffixes are preserved
+        usec_recent = lbin / f"agy.{int((now_ts - 600) * 1_000_000)}.old"
+        unknown_suffix = lbin / "agy.42.old"
+        for extra_bf in (usec_recent, unknown_suffix):
+            extra_bf.write_bytes(b"#!/bin/sh\necho keep\n")
+            extra_bf.chmod(0o755)
+            os.utime(extra_bf, (now_ts - 90 * 3600, now_ts - 90 * 3600))
         _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", keep_newest_cli_backups=0, dry_run=False, now=now_ts)
-        assert newest_backup.is_file()
+        assert newest_backup.is_file() and usec_recent.is_file() and unknown_suffix.is_file()
 
     # 7. wb-status zero-repo bootstrap completion + 14-worktree cold/warm zero-deferral check
     wbs_mod = _load_script("wbs_r56", REPO / "bin" / "wb-status")
