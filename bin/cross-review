@@ -58,12 +58,31 @@ SECRET_PATTERNS = list(wbconf.SECRET_PATTERNS)
 
 AGY_DENIED_PERMISSIONS = [
     "command(*)",
+    "run_command(*)",
     "read_file(*)",
     "write_file(*)",
+    "edit_file(*)",
+    "sed_file(*)",
+    "multi_replace_file_content(*)",
     "read_url(*)",
+    "read_url_content(*)",
     "execute_url(*)",
     "download_url(*)",
+    "search_web(*)",
+    "open_browser_url(*)",
+    "browser_subagent(*)",
     "mcp(*)",
+    "call_mcp_tool(*)",
+    "invoke_subagent(*)",
+    "define_subagent(*)",
+    "manage_subagents(*)",
+    "run_workflow(*)",
+    "schedule(*)",
+    "send_message(*)",
+    "generate_image(*)",
+    "delete_knowledge(*)",
+    "notebook_edit(*)",
+    "notebook_execution(*)",
 ]
 
 SYSTEM_PROMPT = """You are a senior engineer giving a second-opinion review on work produced by another AI coding agent

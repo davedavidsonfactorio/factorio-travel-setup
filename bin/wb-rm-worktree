@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-from __future__ import annotations;import argparse;import json;import os;import subprocess;import sys;from pathlib import Path;from typing import Any,Dict,List,Optional,Tuple
+from __future__ import annotations
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any,Dict,List,Optional,Tuple
 for p in(os.path.expanduser("~/.local/share/factorio-workbench/lib"),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"lib"),):
  if os.path.isdir(p)and p not in sys.path:sys.path.insert(0,p)
-import wbclean;import wbconf
+import wbclean
+import wbconf
 def _load_wt_cards():
  a=os.path.join(wbconf.state_dir('wt'),'cards.json')
  if not os.path.isfile(a):return{}
@@ -11,7 +19,9 @@ def _load_wt_cards():
   return b if isinstance(b,dict)else{}
  except(OSError,ValueError):return{}
 def _clean_git_env():
- env=wbconf.scrub_git_context_env();env['GIT_NO_REPLACE_OBJECTS']='1';return env
+ env=wbconf.scrub_git_context_env()
+ env['GIT_NO_REPLACE_OBJECTS']='1'
+ return env
 def _checkout_identity_snapshot(wt_path):
  try:
   st=wt_path.lstat()
@@ -20,7 +30,8 @@ def _checkout_identity_snapshot(wt_path):
   if e.is_symlink()or not e.is_file():return None
   m=e.read_text(encoding='utf-8',errors='replace').splitlines()[0].strip()
   if not m.startswith('gitdir:'):return None
-  g=m[len('gitdir:'):].strip();h=os.path.realpath(g if os.path.isabs(g)else os.path.join(str(wt_path),g))
+  g=m[len('gitdir:'):].strip()
+  h=os.path.realpath(g if os.path.isabs(g)else os.path.join(str(wt_path),g))
   if not os.path.isdir(h):return None
   i=os.path.join(h,'gitdir')
   if os.path.isfile(i):
@@ -28,29 +39,42 @@ def _checkout_identity_snapshot(wt_path):
    if c:
     d=c if os.path.isabs(c)else os.path.join(h,c)
     if os.path.realpath(os.path.dirname(d))!=os.path.realpath(wt_path):return None
-  n=_clean_git_env();o=subprocess.run(['git','-C',str(wt_path),'rev-parse','--git-dir'],capture_output=True,text=True,env=n,timeout=5)
+  n=_clean_git_env()
+  o=subprocess.run(['git','-C',str(wt_path),'rev-parse','--git-dir'],capture_output=True,text=True,env=n,timeout=5)
   if o.returncode!=0 or not o.stdout.strip():return None
-  j=o.stdout.strip();f=os.path.realpath(j if os.path.isabs(j)else os.path.join(str(wt_path),j))
+  j=o.stdout.strip()
+  f=os.path.realpath(j if os.path.isabs(j)else os.path.join(str(wt_path),j))
   if f!=h:return None
-  k=os.path.join(h,'HEAD');a=open(k,encoding='utf-8',errors='replace').readline().strip()if os.path.isfile(k)else '';hr=subprocess.run(['git','-C',str(wt_path),'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=n,timeout=5);b=hr.stdout.strip()if hr.returncode==0 else ''
+  k=os.path.join(h,'HEAD')
+  a=open(k,encoding='utf-8',errors='replace').readline().strip()if os.path.isfile(k)else ''
+  hr=subprocess.run(['git','-C',str(wt_path),'rev-parse','--verify','--quiet','HEAD^{commit}'],capture_output=True,text=True,env=n,timeout=5)
+  b=hr.stdout.strip()if hr.returncode==0 else ''
   if not b:return None
   return(st.st_dev,st.st_ino,h,a,b)
  except(OSError,subprocess.SubprocessError,IndexError):return None
 def _resolve_target(selector):
  D=selector.strip()
  if not D:return(None,'','','empty worktree selector')
- a=D[len('path:'):]if D.startswith('path:')else D;b=os.path.expanduser(a);f=os.path.realpath(b)if os.path.exists(b)else '';d={};g,_=wbconf.find_orca_cli()
+ a=D[len('path:'):]if D.startswith('path:')else D
+ b=os.path.expanduser(a)
+ f=os.path.realpath(b)if os.path.exists(b)else ''
+ d={}
+ g,_=wbconf.find_orca_cli()
  if g:
   c=False
   try:
    r=subprocess.run([g,'worktree','list','--json'],capture_output=True,text=True,timeout=15)
    if r.returncode==0:
-    E=json.loads(r.stdout);j=E.get('result')if isinstance(E,dict)else None;m=j.get('worktrees')if isinstance(j,dict)else None
+    E=json.loads(r.stdout)
+    j=E.get('result')if isinstance(E,dict)else None
+    m=j.get('worktrees')if isinstance(j,dict)else None
     if isinstance(m,list):
      c=True
      for w in m:
       if not isinstance(w,dict)or w.get('hostId')not in(None,'local'):continue
-      F=str(w.get('id')or '');t=str(w.get('path')or '');u=os.path.realpath(t)if t else ''
+      F=str(w.get('id')or '')
+      t=str(w.get('path')or '')
+      u=os.path.realpath(t)if t else ''
       if not u:continue
       y=str(w.get('displayName')or os.path.basename(u))
       if D.startswith('id:'):n=bool(F and f'id:{F}'==D)
@@ -58,14 +82,17 @@ def _resolve_target(selector):
       else:n=F and D==F or(f and u==f)or D in(y,os.path.basename(u))
       if n:
        if w.get('isMainWorktree'):return(None,'','',f'refusing to remove primary repository worktree: {t}')
-       C=f'id:{F}'if F else f'path:{u}';d[u]=(Path(u),'orca',C,f'orca ({C}) -> {u}')
+       C=f'id:{F}'if F else f'path:{u}'
+       d[u]=(Path(u),'orca',C,f'orca ({C}) -> {u}')
   except(OSError,subprocess.SubprocessError,ValueError,TypeError,AttributeError):c=False
   if not c and(not D.startswith('path:'))and(not f):return(None,'','',f'Orca CLI query failed while resolving name selector {selector!r}; pass explicit `path:<worktree-dir>` or retry once Orca runtime is reachable.')
  if not D.startswith('id:'):
-  o=_load_wt_cards();z=D.lower()
+  o=_load_wt_cards()
+  z=D.lower()
   for k,v in sorted(o.items()):
    if not isinstance(v,dict)or not v.get('path'):continue
-   q=os.path.realpath(str(v['path']));e=not D.startswith('path:')and(k.lower()==z or os.path.basename(q)==D)or(f and q==f)
+   q=os.path.realpath(str(v['path']))
+   e=not D.startswith('path:')and(k.lower()==z or os.path.basename(q)==D)or(f and q==f)
    if e and q not in d:d[q]=(Path(q),'wt',k,f'wt ({k}) -> {q}')
  if len(d)>1:h='; '.join((B for _p,_b,_s,B in sorted(d.values(),key=lambda x:x[3])));return(None,'','',f'ambiguous worktree selector {selector!r} matches {len(d)} distinct checkouts: {h} (pass explicit `id:<orca-id>` or `path:<abs-path>`)')
  if len(d)==1:p,i,A,s=next(iter(d.values()));return(p,i,A,None)
@@ -77,7 +104,15 @@ def _resolve_target(selector):
    return(p,'git',str(p),None)
  return(None,'','',f'worktree not found for selector {selector!r}')
 def main(argv:List[str])->int:
- ap=argparse.ArgumentParser(description='Safely remove an Orca or wt worktree after verifying dist/ & release/ artifacts.');ap.add_argument('target',nargs='?',default=None,help='Worktree selector (id:..., path:..., task name, or path)');ap.add_argument('--worktree',dest='worktree_opt',default=None,help='Orca-compatible --worktree selector');ap.add_argument('--preserve-dist',default=None,help='Destination directory to copy unique dist/ & release/ files before removal');ap.add_argument('-d','--delete-branch',action='store_true',help="Also delete the worktree's branch");ap.add_argument('--force',action='store_true',help='Pass --force to underlying worktree rm (never bypasses dist/ guard)');ap.add_argument('--dry-run',action='store_true',help='Inspect dist/ & preview removal without deleting anything');args=ap.parse_args(argv);k=args.worktree_opt or args.target
+ ap=argparse.ArgumentParser(description='Safely remove an Orca or wt worktree after verifying dist/ & release/ artifacts.')
+ ap.add_argument('target',nargs='?',default=None,help='Worktree selector (id:..., path:..., task name, or path)')
+ ap.add_argument('--worktree',dest='worktree_opt',default=None,help='Orca-compatible --worktree selector')
+ ap.add_argument('--preserve-dist',default=None,help='Destination directory to copy unique dist/ & release/ files before removal')
+ ap.add_argument('-d','--delete-branch',action='store_true',help="Also delete the worktree's branch")
+ ap.add_argument('--force',action='store_true',help='Pass --force to underlying worktree rm (never bypasses dist/ guard)')
+ ap.add_argument('--dry-run',action='store_true',help='Inspect dist/ & preview removal without deleting anything')
+ args=ap.parse_args(argv)
+ k=args.worktree_opt or args.target
  if not k:ap.error('provide a worktree selector (positional or --worktree)')
  t,v,c,G=_resolve_target(k)
  if G or t is None:print(f'wb-rm-worktree: {G}',file=sys.stderr);return 2
@@ -99,7 +134,8 @@ def main(argv:List[str])->int:
  elif d['unique']:
   print(f"wb-rm-worktree: BLOCKED removal of {t}: found {len(d['unique'])} unique dist/ or release/ artifact(s) not matching primary repo ({d['primary_repo']or 'none'}):",file=sys.stderr)
   for D in d['unique']:print(f"  - {D['rel_path']} ({wbclean.format_bytes(D['bytes'])}, {D['reason']}, sha256={D['sha256'][:12]}...)",file=sys.stderr)
-  print(f"Pass `--preserve-dist <safe-dest-dir>` (or copy to {d['primary_repo']or 'primary repo'}) and re-run.",file=sys.stderr);return 2
+  print(f"Pass `--preserve-dist <safe-dest-dir>` (or copy to {d['primary_repo']or 'primary repo'}) and re-run.",file=sys.stderr)
+  return 2
  if args.dry_run:print(f'[dry-run] wb-rm-worktree: would remove {t} via {v} ({c})');return 0
  p=wbclean.inspect_unique_dist_artifacts(t)
  if p['unsafe']:print(f"wb-rm-worktree: ABORTED: unsafe dist/release entry appeared before removal: {p['unsafe'][0]}",file=sys.stderr);return 2
@@ -115,29 +151,39 @@ def main(argv:List[str])->int:
   E,h,x,C=_resolve_target(c)
   if C or E is None or h!='orca' or(os.path.realpath(E)!=os.path.realpath(t)):print(f'wb-rm-worktree: ABORTED: Orca selector {c!r} changed target path or could not be re-verified before removal (expected {os.path.realpath(t)}, got {(os.path.realpath(E)if E else C)})',file=sys.stderr);return 2
   if _checkout_identity_snapshot(t)!=m:print(f'wb-rm-worktree: ABORTED: worktree identity/HEAD commit changed concurrently before Orca removal: {t}',file=sys.stderr);return 2
-  a=f'path:{os.path.realpath(t)}';F=[o,'--json','worktree','rm','--worktree',a]
+  a=f'path:{os.path.realpath(t)}'
+  F=[o,'--json','worktree','rm','--worktree',a]
   if args.delete_branch:F.append('--delete-branch')
   if args.force:F.append('--force')
   r=subprocess.run(F,capture_output=True,text=True)
   if r.returncode!=0:sys.stderr.write(r.stderr or r.stdout or f'orca worktree rm exited {r.returncode}\n');return r.returncode
-  print(f'wb-rm-worktree: removed Orca worktree {a} ({t})');return 0
+  print(f'wb-rm-worktree: removed Orca worktree {a} ({t})')
+  return 0
  if v=='wt':
-  b=_load_wt_cards();g=b.get(c)
+  b=_load_wt_cards()
+  g=b.get(c)
   if not isinstance(g,dict)or os.path.realpath(str(g.get('path')or ''))!=os.path.realpath(t):print(f'wb-rm-worktree: ABORTED: wt card {c!r} changed target path concurrently', file=sys.stderr);return 2
-  z=os.path.join(os.path.dirname(os.path.realpath(__file__)),'wt');F=[sys.executable,z,'rm',c]
+  z=os.path.join(os.path.dirname(os.path.realpath(__file__)),'wt')
+  F=[sys.executable,z,'rm',c]
   if args.force:F.append('--force')
   if args.delete_branch:F.append('--delete-branch')
   r=subprocess.run(F,capture_output=True,text=True)
   if r.returncode!=0:sys.stderr.write(r.stderr or r.stdout);return r.returncode
-  sys.stdout.write(r.stdout);return 0
- q=wbclean.resolve_primary_repo_root(t);e=wbconf.git_common_dir(t)if not q else ''
+  sys.stdout.write(r.stdout)
+  return 0
+ q=wbclean.resolve_primary_repo_root(t)
+ e=wbconf.git_common_dir(t)if not q else ''
  if not q and(not(e and os.path.isdir(e)and os.path.isfile(os.path.join(e,'HEAD')))):print(f'wb-rm-worktree: cannot locate primary or common Git repository for {t}',file=sys.stderr);return 1
- f=['-C',str(q)]if q else['--git-dir',e];y='';s=_clean_git_env()
+ f=['-C',str(q)]if q else['--git-dir',e]
+ y=''
+ s=_clean_git_env()
  if args.delete_branch:br=subprocess.run(['git','-C',str(t),'symbolic-ref','--short','-q','HEAD'],capture_output=True,text=True,env=s);y=br.stdout.strip()if br.returncode==0 else ''
- F=['git']+f+['worktree','remove']+(['--force']if args.force else[])+[str(t)];r=subprocess.run(F,capture_output=True,text=True,env=s)
+ F=['git']+f+['worktree','remove']+(['--force']if args.force else[])+[str(t)]
+ r=subprocess.run(F,capture_output=True,text=True,env=s)
  if r.returncode!=0:sys.stderr.write(r.stderr or r.stdout);return r.returncode
  if y:
   A=subprocess.run(['git']+f+['branch','-D' if args.force else '-d',y],capture_output=True,text=True,env=s)
   if A.returncode!=0:print(f'wb-rm-worktree: removed worktree {t}, but failed deleting branch {y!r}: {(A.stderr or A.stdout).strip()}',file=sys.stderr);return A.returncode
- print(f'wb-rm-worktree: removed git worktree {t}');return 0
+ print(f'wb-rm-worktree: removed git worktree {t}')
+ return 0
 if __name__=="__main__":sys.exit(main(sys.argv[1:]))

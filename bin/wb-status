@@ -4,17 +4,56 @@
 Usage:
   wb-status [--deep]
 """
-from __future__ import annotations;import time;NL=chr(10);_BOOT_T0=time.perf_counter();import glob;import hashlib;import json;import os;import platform;import re;import shlex;import shutil;import subprocess;import sys;import threading;from pathlib import Path;from typing import Any,Callable,Dict,List,Optional,Set,Tuple
+from __future__ import annotations
+import time
+NL=chr(10)
+_BOOT_T0=time.perf_counter()
+import glob
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any,Callable,Dict,List,Optional,Set,Tuple
 for p in(os.path.expanduser('~/.local/share/factorio-workbench/lib'),os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),'lib')):
  if os.path.isdir(p):
   if p in sys.path:sys.path.remove(p)
   sys.path.insert(0,p)
-import wbclean;import wbconf;import wbhook;import wbvault;import wbverify;DEFAULT_BUDGET_MS=115.0;COLD_BOOTSTRAP_BUDGET_MS=580.0;DEFAULT_REPO_TIMEOUT_S=0.075;DEFAULT_TOOL_TIMEOUT_S=0.05;COLD_TOOL_TIMEOUT_S=0.22;DEEP_REPO_TIMEOUT_S=20.0;DEEP_LAB_MIN_BYTES=10*1024*1024
+import wbclean
+import wbconf
+import wbhook
+import wbvault
+import wbverify
+DEFAULT_BUDGET_MS=125.0
+COLD_BOOTSTRAP_BUDGET_MS=1100.0
+DEFAULT_REPO_TIMEOUT_S=0.095
+DEFAULT_TOOL_TIMEOUT_S=0.05
+COLD_TOOL_TIMEOUT_S=0.25
+DEEP_REPO_TIMEOUT_S=20.0
+DEEP_LAB_MIN_BYTES=10*1024*1024
 
 class _Deadline:
 
- def __init__(self,started:float,budget_ms:float,deep:bool,cold_bootstrap:bool=False) ->None:
-  self.started=started;self.deep=deep;self.cold_bootstrap=cold_bootstrap;self.deadline=started+60.0 if deep else started+max(0.0,budget_ms) /1000.0;self.hard_deadline=self.deadline+(0.0 if deep else 0.025)
+ def __init__(self,started:float,budget_ms:float,deep:bool,cold_bootstrap:bool=False,explicit_budget:bool=False) ->None:
+  self.started=started
+  self.budget_ms=budget_ms
+  self.deep=deep
+  self.cold_bootstrap=cold_bootstrap
+  self.explicit_budget=explicit_budget
+  self.deadline=started+60.0 if deep else started+max(0.0,budget_ms) /1000.0
+  self.hard_deadline=self.deadline+(0.0 if deep else 0.045)
+
+ def extend_for_checkout_count(self,n_checkouts:int) ->None:
+  if self.deep or self.cold_bootstrap or self.explicit_budget or self.budget_ms<=0.0 or n_checkouts<=10:return
+  extra_s=min(0.180, (n_checkouts-10) *0.0065)
+  self.deadline=max(self.deadline,self.started+(self.budget_ms/1000.0)+extra_s)
+  self.hard_deadline=self.deadline+0.045
 
  def tool_cap(self,deep_cap:float=2.5) ->float:
   if self.deep:return deep_cap
@@ -25,13 +64,18 @@ class _Deadline:
 
  def remaining(self,cap_s:float) ->float:
   if self.deep:return cap_s
-  rem=self.deadline-time.perf_counter();return 0.0 if rem<=0.0 else min(cap_s,rem)
-_CACHE_LOCK=threading.Lock();_PROBE_PROCS_LOCK=threading.Lock();_PROBE_TASK_GROUP_LOCAL=threading.local()
+  rem=self.deadline-time.perf_counter()
+  return 0.0 if rem<=0.0 else min(cap_s,rem)
+_CACHE_LOCK=threading.Lock()
+_PROBE_PROCS_LOCK=threading.Lock()
+_PROBE_TASK_GROUP_LOCAL=threading.local()
 
 class _ProbeGroup:
 
  def __init__(self,parent:Optional['_ProbeGroup']=None) ->None:
-  self.parent=parent;self.cancelled=False;self.entries:Set[Tuple[subprocess.Popen,int]] =set()
+  self.parent=parent
+  self.cancelled=False
+  self.entries:Set[Tuple[subprocess.Popen,int]] =set()
 
  def chain(self) ->List['_ProbeGroup']:
   out:List[_ProbeGroup] = [];cur:Optional[_ProbeGroup] =self
@@ -65,11 +109,14 @@ def _terminate_probe_procs_batch(entries,reap_budget_s=0.012):
   except subprocess.SubprocessError:pass
 
 def _run_tracked_probe(cmd,timeout,env=None):
- a=getattr(_PROBE_TASK_GROUP_LOCAL,'group',None);groups=a.chain()if a is not None else[]
+ a=getattr(_PROBE_TASK_GROUP_LOCAL,'group',None)
+ groups=a.chain()if a is not None else[]
  if groups:
   with _PROBE_PROCS_LOCK:
    if any((g.cancelled for g in groups)):raise subprocess.TimeoutExpired(cmd,timeout)
- b=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,start_new_session=True);c=b.pid;f=(b,c)
+ b=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env,start_new_session=True)
+ c=b.pid
+ f=(b,c)
  if groups:
   h=False
   with _PROBE_PROCS_LOCK:
@@ -97,8 +144,11 @@ def _run_daemon_tasks(tasks:Dict[Any,Callable[[],Any]],timeout_s:float,max_worke
    with _PROBE_PROCS_LOCK:grp_cancelled=any((g.cancelled for g in group_chain))
    with lock:
     if closed[0]or grp_cancelled or time.perf_counter() >=worker_deadline or(cursor[0] >=len(items)):return
-    idx=cursor[0];cursor[0] =idx+1
-   k,fn=items[idx];val=None;ok=False
+    idx=cursor[0]
+    cursor[0] =idx+1
+   k,fn=items[idx]
+   val=None
+   ok=False
    try:val=fn();ok=True
    except Exception:ok=False
    with lock:
@@ -116,7 +166,8 @@ def _run_daemon_tasks(tasks:Dict[Any,Callable[[],Any]],timeout_s:float,max_worke
    lingering= []
    if parent_group is not None:
     for anc_g in parent_group.chain():anc_g.entries.difference_update(group.entries)
- _terminate_probe_procs_batch(lingering);return(snap_res,snap_done)
+ _terminate_probe_procs_batch(lingering)
+ return(snap_res,snap_done)
 
 def _fast_git_common_dir(path):
  a=os.path.realpath(os.path.expanduser(str(path)))
@@ -128,7 +179,9 @@ def _fast_git_common_dir(path):
    try:d=open(b,encoding='utf-8',errors='replace').readline().strip()
    except OSError:d=''
    if d.startswith('gitdir:'):
-    e=d[len('gitdir:'):].strip();f=os.path.realpath(e if os.path.isabs(e)else os.path.join(a,e));g=os.path.join(f,'commondir')
+    e=d[len('gitdir:'):].strip()
+    f=os.path.realpath(e if os.path.isabs(e)else os.path.join(a,e))
+    g=os.path.join(f,'commondir')
     if os.path.isfile(g):
      try:
       c=open(g,encoding='utf-8',errors='replace').readline().strip()
@@ -157,7 +210,9 @@ def _save_json_dict(path,data):
 
 def _exe_fingerprint(path,snap_root='/snap'):
  try:
-  real=os.path.realpath(path);st=os.stat(real);extra=''
+  real=os.path.realpath(path)
+  st=os.stat(real)
+  extra=''
   if st.st_size<=65536:
    with open(real,'rb')as f:extra=':'+hashlib.sha256(f.read()).hexdigest()[:16]
   b=snap_root.rstrip(os.sep)+os.sep+'bin'+os.sep
@@ -168,13 +223,16 @@ def _exe_fingerprint(path,snap_root='/snap'):
  except OSError:return path
 
 def _no_replace_git_env():
- a=wbconf.scrub_git_context_env();a['GIT_NO_REPLACE_OBJECTS']='1';return a
+ a=wbconf.scrub_git_context_env()
+ a['GIT_NO_REPLACE_OBJECTS']='1'
+ return a
 
 def _run_line_checked(cmd,timeout=2.0):
  a=list(cmd)
  if a and a[0]=='git' and('--no-replace-objects' not in a):a.insert(1,'--no-replace-objects')
  try:
-  d,e,f=_run_tracked_probe(a,timeout=timeout,env=_no_replace_git_env());b=''
+  d,e,f=_run_tracked_probe(a,timeout=timeout,env=_no_replace_git_env())
+  b=''
   for c in e.splitlines():
    if c.strip():b=c.strip();break
   return(d,b,False)
@@ -191,7 +249,9 @@ def _cached_orca_status(probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline)
  now_s=time.time()
 
  def _is_ide(cand:str) ->Optional[bool]:
-  fp=_exe_fingerprint(cand);key=f'orca_ide:{fp}';cached=probes.get(key)
+  fp=_exe_fingerprint(cand)
+  key=f'orca_ide:{fp}'
+  cached=probes.get(key)
   if not dl.deep:
    if isinstance(cached,bool):return cached
    if isinstance(cached,dict)and now_s-float(cached.get('deferred_ts')or 0) <60.0:return None
@@ -199,7 +259,10 @@ def _cached_orca_status(probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline)
   try:_rc_o,out_o,err_o=_run_tracked_probe([cand,'--help'],timeout=dl.remaining(dl.tool_cap(3.0)));out_low= (out_o+err_o).lower();val='worktree' in out_low or 'agent-context' in out_low;probes[key] =val;dirty_flag[0] =True;return val
   except subprocess.TimeoutExpired:probes[key] = {'deferred_ts':now_s};dirty_flag[0] =True;return None
   except(OSError,subprocess.SubprocessError):return False
- h=Path(os.path.expanduser('~'));which_orca=shutil.which('orca');saw_non_ide=False;shadowed=False
+ h=Path(os.path.expanduser('~'))
+ which_orca=shutil.which('orca')
+ saw_non_ide=False
+ shadowed=False
  if which_orca:
   verdict=_is_ide(which_orca)
   if verdict is True:return{'cli':which_orca,'which_orca':which_orca,'path_ok':True,'shadowed':False,'saw_non_ide':False}
@@ -214,7 +277,10 @@ def _cached_orca_status(probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline)
  return{'cli':None,'which_orca':which_orca,'path_ok':False,'shadowed':shadowed,'saw_non_ide':saw_non_ide}
 
 def _cached_ver(probes,dirty_flag,tag,exe,args,dl):
- e=time.time();fp=_exe_fingerprint(exe);a=f'ver:{tag}:{fp}';b=probes.get(a)
+ e=time.time()
+ fp=_exe_fingerprint(exe)
+ a=f'ver:{tag}:{fp}'
+ b=probes.get(a)
  if not dl.deep:
   if isinstance(b,str)and b:return b
   if isinstance(b,dict)and e-float(b.get('deferred_ts')or 0)<60.0:return '[deferred: use --deep]'
@@ -231,44 +297,61 @@ def _cached_ver(probes,dirty_flag,tag,exe,args,dl):
  if dl.expired():return '[deferred: use --deep]'
  j,h,k=_run_line_checked([exe]+args,timeout=dl.remaining(dl.tool_cap(2.5)))
  if k:probes[a]={'deferred_ts':e};dirty_flag[0]=True;return '[deferred: use --deep]'
- d=h if j==0 and h else 'installed';probes[a]=d;dirty_flag[0]=True;return d
+ d=h if j==0 and h else 'installed'
+ probes[a]=d
+ dirty_flag[0]=True
+ return d
 
 def _cached_gpu(probes,dirty_flag,nv_exe,dl):
- c=time.time();a=probes.get('gpu_info')
+ c=time.time()
+ a=probes.get('gpu_info')
  if not dl.deep and isinstance(a,dict):
   if a.get('line')and c-float(a.get('ts')or 0)<3600.0:return str(a['line'])
   if a.get('deferred_ts')and c-float(a.get('deferred_ts')or 0)<60.0:return '[deferred: use --deep]'
  if dl.expired():return '[deferred: use --deep]'
  e,d,f=_run_line_checked([nv_exe,'--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],timeout=dl.remaining(dl.tool_cap(2.0)))
  if f:probes['gpu_info']={'deferred_ts':c};dirty_flag[0]=True;return '[deferred: use --deep]'
- b=d if e==0 and d else 'nvidia-smi error';probes['gpu_info']={'ts':c,'line':b};dirty_flag[0]=True;return b
+ b=d if e==0 and d else 'nvidia-smi error'
+ probes['gpu_info']={'ts':c,'line':b}
+ dirty_flag[0]=True
+ return b
 
 def _cached_git_identity(probes,dirty_flag,dl):
- f=os.path.expanduser(os.environ.get('XDG_CONFIG_HOME')or '~/.config');b=[]
+ f=os.path.expanduser(os.environ.get('XDG_CONFIG_HOME')or '~/.config')
+ b=[]
  for c in(os.path.expanduser('~/.gitconfig'),os.path.join(f,'git','config')):
   if os.path.isfile(c):b.append(_exe_fingerprint(c))
- fp_key='|'.join(b)if b else 'no-gitconfig';a=f'git_id:{fp_key}'
+ fp_key='|'.join(b)if b else 'no-gitconfig'
+ a=f'git_id:{fp_key}'
  if not dl.deep and isinstance(probes.get(a),list)and(len(probes[a])==2):return(str(probes[a][0]),str(probes[a][1]))
  if dl.expired():return None
- d,e=wbconf.git_global_identity();probes[a]=[d,e];dirty_flag[0]=True;return(d,e)
+ d,e=wbconf.git_global_identity()
+ probes[a]=[d,e]
+ dirty_flag[0]=True
+ return(d,e)
 
 def _systemd_timers_status(probes,dirty_flag,dl):
  a={'vault-backup.timer':'inactive','wb-clean.timer':'inactive'}
  if platform.system()!='Linux' or not shutil.which('systemctl'):return a
- d=time.time();b=probes.get('systemd_timers')
- if not dl.deep and isinstance(b,dict)and(d-float(b.get('ts')or 0)<30.0)and isinstance(b.get('states'),dict):return dict(b['states'])
+ d=time.time()
+ b=probes.get('systemd_timers')
+ if not dl.deep and isinstance(b,dict)and(d-float(b.get('ts')or 0)<300.0)and isinstance(b.get('states'),dict)and('[deferred' not in str(b['states'])):return dict(b['states'])
  if dl.expired():return{'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'}
  try:
-  f,out_sy,g=_run_tracked_probe(['systemctl','--user','is-active','vault-backup.timer','wb-clean.timer'],timeout=dl.remaining(0.045 if not dl.deep else 1.5));c=[ln.strip()for ln in out_sy.splitlines()if ln.strip()]
+  f,out_sy,g=_run_tracked_probe(['systemctl','--user','is-active','vault-backup.timer','wb-clean.timer'],timeout=dl.remaining(0.045 if not dl.deep else 1.5))
+  c=[ln.strip()for ln in out_sy.splitlines()if ln.strip()]
   if len(c)>=1:a['vault-backup.timer']=c[0]
   if len(c)>=2:a['wb-clean.timer']=c[1]
-  probes['systemd_timers']={'ts':d,'states':dict(a)};dirty_flag[0]=True
+  probes['systemd_timers']={'ts':d,'states':dict(a)}
+  dirty_flag[0]=True
  except subprocess.TimeoutExpired:e={'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'};probes['systemd_timers']={'ts':d,'states':e};dirty_flag[0]=True;return e
  except(OSError,subprocess.SubprocessError):pass
  return a
 
 def section_tools(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],orca_st:Dict[str,Any],dl:_Deadline,prefetched:Optional[Dict[str,Any]]=None) ->List[str]:
- pf=prefetched or{};lines= ['## Tools & GPU'];fbin=pf.get('fbin')if 'fbin' in pf else _find_factorio_fast(cfg)
+ pf=prefetched or{}
+ lines= ['## Tools & GPU']
+ fbin=pf.get('fbin')if 'fbin' in pf else _find_factorio_fast(cfg)
  if fbin:fver=pf['fver']if 'fver' in pf else _cached_ver(probes,dirty_flag,'factorio',fbin, ['--version'],dl);lines.append(f'  factorio : {fbin}  ({fver[:60]})')
  else:lines.append('  factorio : NOT FOUND (run `factorio-fetch-headless` or set FACTORIO_BIN)')
  blender_exe=pf.get('blender_exe')if 'blender_exe' in pf else shutil.which('blender')
@@ -283,9 +366,11 @@ def section_tools(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],orca_st:Di
    if orca_st['shadowed']and orca_st['cli']:return 'WARN'
    return 'ok' if orca_st['cli']else '-'
   return 'ok' if shutil.which(name)else '-'
- harnesses=cfg.get('harnesses')or['antigravity','codex'];cli=orca_st['cli']
+ harnesses=cfg.get('harnesses')or['antigravity','codex']
+ cli=orca_st['cli']
  if cli:
-  over=pf['over']if 'over' in pf else _cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl);missing_orca=wbconf.missing_orca_skills(os.path.expanduser('~'),harnesses)
+  over=pf['over']if 'over' in pf else _cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl)
+  missing_orca=wbconf.missing_orca_skills(os.path.expanduser('~'),harnesses)
   if missing_orca:orca_skills=f"skills missing: {', '.join(missing_orca)} (run ./install.sh)"
   else:orca_skills=f"skills: {', '.join(wbconf.ORCA_SKILLS)}"
   lines.append(f'  orca     : {over}  ({orca_skills})')
@@ -293,17 +378,25 @@ def section_tools(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],orca_st:Di
  tools= ['agy','codex']
  for extra in('claude','gemini'):
   if extra in harnesses or shutil.which(extra):tools.append(extra)
- tools+= ['gh','lua5.2','luac5.2','luacheck','rg','orca','tmux'];cli_parts= [f'{tool}:{_tool_badge(tool)}' for tool in tools];lines.append('  clis     : '+'  '.join(cli_parts));cfg_bits:List[str] = [];git_id_pair=pf['git_id']if 'git_id' in pf else _cached_git_identity(probes,dirty_flag,dl)
+ tools+= ['gh','lua5.2','luac5.2','luacheck','rg','orca','tmux']
+ cli_parts= [f'{tool}:{_tool_badge(tool)}' for tool in tools]
+ lines.append('  clis     : '+'  '.join(cli_parts))
+ cfg_bits:List[str] = [];git_id_pair=pf['git_id']if 'git_id' in pf else _cached_git_identity(probes,dirty_flag,dl)
  if git_id_pair is None:cfg_bits.append('git-identity:[deferred: use --deep]')
  else:g_name,g_email=git_id_pair;cfg_bits.append('git-identity:ok' if g_name and g_email else 'git-identity:MISSING')
  if 'codex' in harnesses:
-  codex_home=os.path.expanduser(str(cfg.get('codex_home')or os.environ.get('CODEX_HOME')or '~/.codex'));hooks_dir=os.path.expanduser(wbconf.HOOKS_DIR);trusted_n,total_n=wbconf.codex_hooks_trust_status(os.path.join(codex_home,'config.toml'),os.path.join(codex_home,'hooks.json'),wbconf.codex_expected_hooks(hooks_dir))
+  codex_home=os.path.expanduser(str(cfg.get('codex_home')or os.environ.get('CODEX_HOME')or '~/.codex'))
+  hooks_dir=os.path.expanduser(wbconf.HOOKS_DIR)
+  trusted_n,total_n=wbconf.codex_hooks_trust_status(os.path.join(codex_home,'config.toml'),os.path.join(codex_home,'hooks.json'),wbconf.codex_expected_hooks(hooks_dir))
   if total_n>0 and trusted_n==total_n:cfg_bits.append(f'codex-hooks:{trusted_n}/{total_n} trust entries')
   else:cfg_bits.append(f'codex-hooks:{trusted_n}/{total_n} trust entries (run /hooks in codex)')
- lines.append('  config   : '+'  '.join(cfg_bits));return lines
+ lines.append('  config   : '+'  '.join(cfg_bits))
+ return lines
 
 def section_disk(cfg:dict,timers:Dict[str,str]) ->List[str]:
- code_dir=cfg.get('code_dir')or os.path.expanduser('~/code');du=wbclean.disk_usage_info(code_dir);badge=''
+ code_dir=cfg.get('code_dir')or os.path.expanduser('~/code')
+ du=wbclean.disk_usage_info(code_dir)
+ badge=''
  if du['used_pct'] >=92.0:badge='  [CRITICAL]'
  elif du['used_pct'] >=85.0:badge='  [WARN]'
  lines= ['## Disk & Cleanup',f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}"]
@@ -313,22 +406,31 @@ def section_disk(cfg:dict,timers:Dict[str,str]) ->List[str]:
  last=wbclean.load_last_run()
  if last and last.get('ts'):age_h=max(0.0, (time.time() -float(last['ts'])) /3600.0);age_s=f'{age_h*60:.0f}m ago' if age_h<1.0 else f'{age_h:.1f}h ago';cleanup_bits.append(f"last {last.get('mode','?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes')or 0))})")
  else:cleanup_bits.append('no wb-clean run yet')
- lines.append('  cleanup  : '+', '.join(cleanup_bits));return lines
+ lines.append('  cleanup  : '+', '.join(cleanup_bits))
+ return lines
 
 def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
- vault=cfg['vault_dir'];lines= [f'## Vault ({vault})']
+ vault=cfg['vault_dir']
+ lines= [f'## Vault ({vault})']
  if not os.path.isdir(vault):lines.append('  MISSING (run install.sh)');return lines
  if dl.expired():lines.append('  notes    : [deferred: use --deep]');lines.append('  git      : [deferred: use --deep]');return lines
- logs=sorted(glob.glob(os.path.join(vault,'Log','20*.md')));latest_log=os.path.basename(logs[-1])[:-3]if logs else 'none';skip= {p.lower()for p in cfg.get('recall_skip_pages')or[]};projects= [p for p in sorted(glob.glob(os.path.join(vault,'Projects','*.md')))if not p.endswith(' - History.md')and os.path.basename(p)[:-3].lower()not in skip];open_count=0;ot=os.path.join(vault,'Open Threads.md')
+ logs=sorted(glob.glob(os.path.join(vault,'Log','20*.md')))
+ latest_log=os.path.basename(logs[-1])[:-3]if logs else 'none'
+ skip= {p.lower()for p in cfg.get('recall_skip_pages')or[]}
+ projects= [p for p in sorted(glob.glob(os.path.join(vault,'Projects','*.md')))if not p.endswith(' - History.md')and os.path.basename(p)[:-3].lower()not in skip]
+ open_count=0
+ ot=os.path.join(vault,'Open Threads.md')
  if not dl.expired()and os.path.isfile(ot):
   try:
    with open(ot,encoding='utf-8',errors='replace')as f:open_count=sum((1 for ln in f if ln.startswith('- [ ]')))
   except OSError:pass
- lines.append(f'  notes    : {len(projects)} projects, latest log {latest_log}, {open_count} open threads');bloated= []
+ lines.append(f'  notes    : {len(projects)} projects, latest log {latest_log}, {open_count} open threads')
+ bloated= []
  if not dl.expired():
   for p in projects:
    if dl.expired():break
-   max_parse=None if dl.deep else 0 if dl.remaining(1.0) <0.025 else 262144;b=wbvault.project_bloat_info(p,max_sync_parse_bytes=max_parse)
+   max_parse=None if dl.deep else 0 if dl.remaining(1.0) <0.025 else 262144
+   b=wbvault.project_bloat_info(p,max_sync_parse_bytes=max_parse)
    if b is not None:bloated.append(b)
  if bloated:b_desc=', '.join((f"{b['topic']} ({b['size_human']}, start-here lines [deferred: use --deep])" if b.get('lines_deferred')else f"{b['topic']} ({b['size_human']}, {b['start_here_lines']} start-here lines)" for b in bloated));lines.append(f'  compact  : WARN - {b_desc} -> run `vault-compact "<Topic>"`')
  vp=cfg.get('voice_profile')or os.path.join(vault,'Projects','Voice Profile.md')
@@ -346,11 +448,15 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
  if os.path.isdir(vgit):
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
-   st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0));refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
-    head_branch,head_oid,_det=_read_checkout_head(vault,vgit,refs);up_ref='';up_to=False;up_deferred=False
+    head_branch,head_oid,_det=_read_checkout_head(vault,vgit,refs)
+    up_ref=''
+    up_to=False
+    up_deferred=False
     if head_branch:
      if dl.expired():up_deferred=True
      else:
@@ -369,7 +475,8 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
      if up_oid==head_oid:bits.append('synced')
      elif dl.expired():bits.append('[deferred: use --deep]')
      else:
-      lr_rc,lr_line,lr_to=_run_line_checked(['git','--git-dir',vgit,'rev-list','--left-right','--count',f'{up_oid}...{head_oid}'],timeout=dl.remaining(0.05 if not dl.deep else 2.0));parts_lr=lr_line.split()if lr_rc==0 and(not lr_to)and lr_line else[]
+      lr_rc,lr_line,lr_to=_run_line_checked(['git','--git-dir',vgit,'rev-list','--left-right','--count',f'{up_oid}...{head_oid}'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+      parts_lr=lr_line.split()if lr_rc==0 and(not lr_to)and lr_line else[]
       if len(parts_lr) ==2 and parts_lr[0].isdigit()and parts_lr[1].isdigit():
        behind_n,ahead_n= (int(parts_lr[0]),int(parts_lr[1]))
        if behind_n==0 and ahead_n==0:bits.append('synced')
@@ -444,7 +551,8 @@ def _read_refs_pure_python(common_dir:str,commit_trees:Dict[str,str],dl:Optional
   if not val or val.startswith('@'):
    if rname.startswith('refs/heads/'):return None
    continue
-  tree_oid=commit_trees.get(val,'');resolved[rname] = (val,tree_oid)
+  tree_oid=commit_trees.get(val,'')
+  resolved[rname] = (val,tree_oid)
  return resolved if resolved else None
 
 def _collect_common_refs(common_dir,timeout,commit_trees=None,cache_dirty_flag=None,dl=None,skip_pure_python=False):
@@ -461,7 +569,8 @@ def _collect_common_refs(common_dir,timeout,commit_trees=None,cache_dirty_flag=N
   for h in g.splitlines():
    b=h.split('\t')
    if len(b)>=3:
-    c,d=(b[1].strip(),b[2].strip());a[b[0]]=(c,d)
+    c,d=(b[1].strip(),b[2].strip())
+    a[b[0]]=(c,d)
     if commit_trees is not None and c and d and(commit_trees.get(c)!=d):
      commit_trees[c]=d
      if cache_dirty_flag is not None:cache_dirty_flag[0]=True
@@ -469,7 +578,8 @@ def _collect_common_refs(common_dir,timeout,commit_trees=None,cache_dirty_flag=N
  except(OSError,subprocess.SubprocessError):return None
 
 def _read_checkout_head(checkout_path,common_dir,refs):
- d=_resolve_gitdir(checkout_path)or common_dir;e=os.path.join(d,'HEAD')
+ d=_resolve_gitdir(checkout_path)or common_dir
+ e=os.path.join(d,'HEAD')
  try:a=open(e,encoding='utf-8',errors='replace').readline().strip()
  except OSError:return('','',False)
  if a.startswith('ref:'):b=a[4:].strip();f=b[len('refs/heads/'):]if b.startswith('refs/heads/')else b;c=refs.get(b,('',''))[0];return(f,c,False)
@@ -524,7 +634,9 @@ def _checkout_status_counts(checkout_path,include_untracked,check_ignored,timeou
  try:
   e,f,h=_run_tracked_probe(a,timeout=timeout,env=_no_replace_git_env())
   if e!=0:return None
-  c=0;d=False;g=Path(checkout_path)
+  c=0
+  d=False
+  g=Path(checkout_path)
   for b in f.splitlines():
    if not b.strip():continue
    if b.startswith('!! '):
@@ -535,7 +647,10 @@ def _checkout_status_counts(checkout_path,include_untracked,check_ignored,timeou
 
 def _orca_worktree_items(cli,probes,dirty_flag,dl):
  if not cli:return([],False)
- c=time.time();f=_exe_fingerprint(cli);j=os.path.expanduser('~/orca/workspaces');e=''
+ c=time.time()
+ f=_exe_fingerprint(cli)
+ j=os.path.expanduser('~/orca/workspaces')
+ e=''
  if os.path.isdir(j):
   try:
    l=[]
@@ -546,24 +661,36 @@ def _orca_worktree_items(cli,probes,dirty_flag,dl):
   except OSError:pass
  a=probes.get('orca_wt_list')
  if not dl.deep and isinstance(a,dict)and(a.get('fp')==f)and(a.get('ow_sig')==e):
-  g=float(a.get('ts')or 0.0);h=float(a.get('deferred_ts')or 0.0)
+  g=float(a.get('ts')or 0.0)
+  h=float(a.get('deferred_ts')or 0.0)
   if h>0 and h>=g and(c-h<60.0):return(a.get('items')if isinstance(a.get('items'),list)else[],True)
-  if g>0 and g>h and(c-g<90.0)and isinstance(a.get('items'),list):return(a['items'],False)
+  if g>0 and g>h and(c-g<600.0)and isinstance(a.get('items'),list):return(a['items'],False)
  if dl.expired():return(a.get('items',[])if isinstance(a,dict)else[],True)
- p=dl.remaining(dl.tool_cap(4.0));m=float(a.get('ts')or 0.0)if isinstance(a,dict)else 0.0;i=a.get('items')if isinstance(a,dict)and isinstance(a.get('items'),list)else[]
+ p=dl.remaining(dl.tool_cap(4.0))
+ m=float(a.get('ts')or 0.0)if isinstance(a,dict)else 0.0
+ i=a.get('items')if isinstance(a,dict)and isinstance(a.get('items'),list)else[]
  try:
   q,r,s=_run_tracked_probe([cli,'worktree','list','--json'],timeout=p)
   if q==0:
-   n=json.loads(r);o=n.get('result')if isinstance(n,dict)else None;k=o.get('worktrees')if isinstance(o,dict)else None
+   n=json.loads(r)
+   o=n.get('result')if isinstance(n,dict)else None
+   k=o.get('worktrees')if isinstance(o,dict)else None
    if isinstance(k,list):probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':c,'deferred_ts':0.0,'items':k};dirty_flag[0]=True;return(k,False)
  except subprocess.TimeoutExpired:probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':m,'deferred_ts':c,'items':i};dirty_flag[0]=True;return(i,True)
  except(OSError,subprocess.SubprocessError,ValueError,TypeError,AttributeError):pass
- probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':m,'deferred_ts':c,'items':i};dirty_flag[0]=True;return(i,True)
+ probes['orca_wt_list']={'fp':f,'ow_sig':e,'ts':m,'deferred_ts':c,'items':i}
+ dirty_flag[0]=True
+ return(i,True)
 
 def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline,prefetched_orca_items:Optional[List[Dict[str,Any]]]=None,orca_deferred:bool=False) ->List[str]:
- now_s=time.time();ttl_min=float(cfg.get('review_ttl_minutes')or 45.0);repo_timeout_cap=DEEP_REPO_TIMEOUT_S if dl.deep else float(os.environ.get('WB_STATUS_REPO_TIMEOUT_S')or DEFAULT_REPO_TIMEOUT_S);code_dir=Path(os.path.expanduser(str(cfg.get('code_dir')or '~/code')));primary_repos:List[Path] = [];discovery_deferred=False
+ now_s=time.time()
+ ttl_min=float(cfg.get('review_ttl_minutes')or 45.0)
+ repo_timeout_cap=DEEP_REPO_TIMEOUT_S if dl.deep else float(os.environ.get('WB_STATUS_REPO_TIMEOUT_S')or DEFAULT_REPO_TIMEOUT_S)
+ code_dir=Path(os.path.expanduser(str(cfg.get('code_dir')or '~/code')))
+ primary_repos:List[Path] = [];discovery_deferred=False
  extra_roots=[Path(os.path.expanduser(str(r)))for r in(cfg.get('extra_repo_roots')or[])if r]+[Path(os.path.expanduser(x.strip()))for x in(os.environ.get('WB_EXTRA_REPO_ROOTS')or '').split(os.pathsep)if x.strip()]
- scan_roots=[code_dir,*extra_roots];code_real=os.path.realpath(code_dir)if code_dir.exists()else str(code_dir)
+ scan_roots=[code_dir,*extra_roots]
+ code_real=os.path.realpath(code_dir)if code_dir.exists()else str(code_dir)
  def _repo_label(rp_p:Path)->str:
   rr=os.path.realpath(rp_p)
   if rr.startswith(code_real+os.sep):return rr[len(code_real)+1:].replace(os.sep,'/')
@@ -575,7 +702,8 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    if sr.is_dir()and(not sr.is_symlink()):
     try:sig_parts.append(f'{os.path.realpath(sr)}:{sr.stat().st_mtime_ns}')
     except OSError:pass
-  disc_sig='|'.join(sig_parts);cached_disc=probes.get('discovered_repos')
+  disc_sig='|'.join(sig_parts)
+  cached_disc=probes.get('discovered_repos')
   if not dl.deep and isinstance(cached_disc,dict)and cached_disc.get('sig')==disc_sig and(now_s-float(cached_disc.get('ts')or 0.0))<60.0 and isinstance(cached_disc.get('paths'),list):
    primary_repos=[Path(p_s)for p_s in cached_disc['paths']if os.path.exists(os.path.join(p_s,'.git'))]
   else:
@@ -583,7 +711,9 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    if disc_def:discovery_deferred=True
    primary_repos=sorted(found_rp,key=_repo_label)
    if not disc_def:probes['discovered_repos']={'sig':disc_sig,'ts':now_s,'paths':[str(p_o)for p_o in primary_repos]};dirty_flag[0]=True
- cards_file=os.path.join(wbconf.state_dir('wt'),'cards.json');cards=_load_json_dict(cards_file);card_key_by_real:Dict[str,str] = {}
+ cards_file=os.path.join(wbconf.state_dir('wt'),'cards.json')
+ cards=_load_json_dict(cards_file)
+ card_key_by_real:Dict[str,str] = {}
  for ck,cv in cards.items():
   if dl.expired():discovery_deferred=True;break
   if isinstance(cv,dict)and isinstance(cv.get('path'),str)and cv['path']:card_key_by_real.setdefault(os.path.realpath(cv['path']),ck)
@@ -600,7 +730,12 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
         if dl.expired():discovery_deferred=True;break
         if e_wt.is_symlink()or not e_wt.is_dir(follow_symlinks=False):continue
         if not os.path.isfile(os.path.join(e_wt.path,'.git')):continue
-        real_wt=os.path.realpath(e_wt.path);key=card_key_by_real.get(real_wt,real_wt);card_key_by_real[real_wt] =key;c=cards.setdefault(key, {});c.setdefault('path',real_wt);c['orca'] =True
+        real_wt=os.path.realpath(e_wt.path)
+        key=card_key_by_real.get(real_wt,real_wt)
+        card_key_by_real[real_wt] =key
+        c=cards.setdefault(key, {})
+        c.setdefault('path',real_wt)
+        c['orca'] =True
      except OSError:continue
   except OSError:pass
  if prefetched_orca_items is not None:orca_items=prefetched_orca_items
@@ -612,7 +747,12 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if item.get('isMainWorktree')or item.get('hostId')not in(None,'local'):continue
   path=os.path.realpath(item['path'])
   if not os.path.isfile(os.path.join(path,'.git')):continue
-  key=card_key_by_real.get(path,path);card_key_by_real[path] =key;card=cards.setdefault(key, {});card.update(path=path,orca=True);card['branch'] = (item.get('branch')or card.get('branch')or '').removeprefix('refs/heads/');card['comment'] =item.get('comment')or card.get('comment')or ''
+  key=card_key_by_real.get(path,path)
+  card_key_by_real[path] =key
+  card=cards.setdefault(key, {})
+  card.update(path=path,orca=True)
+  card['branch'] = (item.get('branch')or card.get('branch')or '').removeprefix('refs/heads/')
+  card['comment'] =item.get('comment')or card.get('comment')or ''
  common_dirs:Set[str] =set();repo_common:Dict[str,str] = {}
  for rp in primary_repos:
   if dl.expired():discovery_deferred=True;break
@@ -624,13 +764,19 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if not isinstance(c,dict):continue
   p=str(c.get('path')or '')
   if p and os.path.isdir(p):
-   wt_is_orca[p] =bool(c.get('orca'));cd=_fast_git_common_dir(p)
+   wt_is_orca[p] =bool(c.get('orca'))
+   cd=_fast_git_common_dir(p)
    if cd:common_dirs.add(cd);wt_common[p] =cd
- tree_cache_file=os.path.join(wbconf.state_dir('tree-manifests'),'cache.json');raw_tree_doc= {}if dl.deep else _load_json_dict(tree_cache_file)
+ dl.extend_for_checkout_count(len(primary_repos) +len(cards))
+ tree_cache_file=os.path.join(wbconf.state_dir('tree-manifests'),'cache.json')
+ saved_tree_doc=_load_json_dict(tree_cache_file)
+ raw_tree_doc= {}if dl.deep else saved_tree_doc
  if raw_tree_doc.get('schema') !=3:raw_tree_doc= {}
  tree_cache:Dict[str,Any] =raw_tree_doc.get('trees')if isinstance(raw_tree_doc.get('trees'),dict)else{};commit_trees:Dict[str,str] =raw_tree_doc.get('commit_trees')if isinstance(raw_tree_doc.get('commit_trees'),dict)else{};ahead_cache:Dict[str,int] =raw_tree_doc.get('ahead_counts')if isinstance(raw_tree_doc.get('ahead_counts'),dict)else{};mb_cache:Dict[str,str] =raw_tree_doc.get('merge_bases')if isinstance(raw_tree_doc.get('merge_bases'),dict)else{};tree_cache_dirty_flag= [False];refs_by_common:Dict[str,Optional[Dict[str,Tuple[str,str]]]] = {};status_by_path:Dict[str,Optional[Tuple[int,bool]]] = {}
  if not dl.expired()and(common_dirs or primary_repos or wt_common):
-  pool_timeout=dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S);per_call_to=min(repo_timeout_cap,pool_timeout);tasks:Dict[Tuple[str,str],Callable[[],Any]] = {}
+  pool_timeout=dl.remaining(repo_timeout_cap if not dl.deep else DEEP_REPO_TIMEOUT_S)
+  per_call_to=min(repo_timeout_cap,pool_timeout)
+  tasks:Dict[Tuple[str,str],Callable[[],Any]] = {}
   for cd in sorted(common_dirs):
    fast_r=None if dl.deep else _read_refs_pure_python(cd,commit_trees,dl=dl)
    if fast_r is not None and all((toid for _coid,toid in fast_r.values())):refs_by_common[cd] =fast_r
@@ -638,7 +784,7 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   for rp in primary_repos:rp_s=str(rp);tasks['st',rp_s] =lambda p=rp_s:_checkout_status_counts(p,True,False,per_call_to)
   for wp in wt_is_orca:
    if('st',wp)not in tasks:tasks['st',wp] =lambda p=wp:_checkout_status_counts(p,True,True,per_call_to)
-  res_map,done_keys=_run_daemon_tasks(tasks,timeout_s=dl.remaining(60.0 if dl.deep else 0.2 if dl.cold_bootstrap else 0.11),max_workers=6)
+  res_map,done_keys=_run_daemon_tasks(tasks,timeout_s=dl.remaining(60.0 if dl.deep else 0.55 if dl.cold_bootstrap else 0.22),max_workers=12)
   for cd in common_dirs:
    if cd not in refs_by_common:refs_by_common[cd] =res_map.get(('ref',cd))if('ref',cd)in done_keys else None
   for rp in primary_repos:rp_s=str(rp);status_by_path[rp_s] =res_map.get(('st',rp_s))if('st',rp_s)in done_keys else None
@@ -657,7 +803,8 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
 
  def _check_manifest_for(checkout_path:str,commit_oid:str,tree_oid:str) ->Optional[Dict[str,Any]]:
   if dl.expired():return None
-  to_s=dl.remaining(repo_timeout_cap);dl_mono=None if dl.deep else dl.deadline
+  to_s=dl.remaining(repo_timeout_cap)
+  dl_mono=None if dl.deep else dl.deadline
   if dl.deep:res_deep=wbverify.verify_committed_tree_manifests(checkout_path,rev='HEAD',verify_hashes=True,check_disk_hashes=True,timeout=to_s,deadline_mono=None);return None if res_deep.get('timed_out')else res_deep
   tree_oid=_resolve_cached_tree_oid(checkout_path,commit_oid,tree_oid)
   if not tree_oid:return None
@@ -666,14 +813,24 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if dl.expired():return None
   res=wbverify.verify_committed_tree_manifests(checkout_path,rev=commit_oid or 'HEAD',verify_hashes=False,check_disk_hashes=False,timeout=dl.remaining(repo_timeout_cap),deadline_mono=dl_mono,max_manifest_blob_bytes=262144)
   if res.get('timed_out')or res.get('transient_error'):return None
-  entry= {'ok':res['ok'],'tree_oid':tree_oid,'manifests_checked':res['manifests_checked'],'assets_checked':res['assets_checked'],'errors':res['errors'][:10],'ts':now_s};tree_cache[tree_oid] =entry;tree_cache_dirty_flag[0] =True;return entry
+  entry= {'ok':res['ok'],'tree_oid':tree_oid,'manifests_checked':res['manifests_checked'],'assets_checked':res['assets_checked'],'errors':res['errors'][:10],'ts':now_s}
+  tree_cache[tree_oid] =entry
+  tree_cache_dirty_flag[0] =True
+  return entry
  repo_alerts:List[str] = [];global_hook_issue='' if dl.expired()else wbverify.inspect_global_pre_push_hook(timeout=dl.remaining(0.04))
  if global_hook_issue:repo_alerts.append(f"  - {'[global-hooks]':20} {global_hook_issue}")
  for idx_rp,rp in enumerate(primary_repos):
   if dl.expired():rem_rp=len(primary_repos) -idx_rp;repo_alerts.append(f"  - {'[deferred]':20} {rem_rp} repo(s) deferred: use --deep");break
-  rp_s=str(rp);rp_lbl=_repo_label(rp);cd=repo_common.get(rp_s,'');refs=refs_by_common.get(cd);st_tuple=status_by_path.get(rp_s)
+  rp_s=str(rp)
+  rp_lbl=_repo_label(rp)
+  cd=repo_common.get(rp_s,'')
+  refs=refs_by_common.get(cd)
+  st_tuple=status_by_path.get(rp_s)
   if refs is None or st_tuple is None:repo_alerts.append(f'  - {rp_lbl:20} [deferred: use --deep]');continue
-  dirty_n,_ign=st_tuple;branch,head_oid,is_det=_read_checkout_head(rp_s,cd,refs);tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'');flags:List[str] = []
+  dirty_n,_ign=st_tuple
+  branch,head_oid,is_det=_read_checkout_head(rp_s,cd,refs)
+  tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'')
+  flags:List[str] = []
   if is_det:flags.append(f'DETACHED HEAD @ {head_oid[:8]}')
   elif not head_oid:flags.append('HEAD unknown/unborn')
   if dirty_n>0:flags.append(f'{dirty_n} dirty')
@@ -681,13 +838,16 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if up_ref and up_ref in refs and head_oid:
    up_oid=refs[up_ref][0]
    if head_oid!=up_oid:
-    cached_ahead=ahead_cache.get(f'{up_oid}..{head_oid}')if not dl.deep else None;ahead_n=int(cached_ahead)if isinstance(cached_ahead,int)else None if dl.expired()else _count_ahead(cd,up_oid,head_oid,dl.remaining(repo_timeout_cap),ahead_cache,tree_cache_dirty_flag)
+    cached_ahead=ahead_cache.get(f'{up_oid}..{head_oid}')if not dl.deep else None
+    ahead_n=int(cached_ahead)if isinstance(cached_ahead,int)else None if dl.expired()else _count_ahead(cd,up_oid,head_oid,dl.remaining(repo_timeout_cap),ahead_cache,tree_cache_dirty_flag)
     if ahead_n is None:flags.append('[deferred: use --deep]')
     elif ahead_n>0:fetch_age=_fetch_age_label(cd,now_s);eff_tree=_resolve_cached_tree_oid(rp_s,head_oid,tree_oid);has_rev=bool(eff_tree and wbconf.has_authorizing_code_review(cd,eff_tree,ttl_minutes=ttl_min,base_oid=up_oid,target_commit_oid=head_oid));rev_tag='review:ok' if has_rev else 'needs cross-review';flags.append(f'{branch} +{ahead_n} ahead of origin/{branch} ({fetch_age}; {rev_tag})')
   if branch!='main' and 'refs/heads/main' in refs and('refs/remotes/origin/main' in refs):
-   main_oid,main_tree=refs['refs/heads/main'];orig_main_oid=refs['refs/remotes/origin/main'][0]
+   main_oid,main_tree=refs['refs/heads/main']
+   orig_main_oid=refs['refs/remotes/origin/main'][0]
    if main_oid and orig_main_oid and(main_oid!=orig_main_oid):
-    cached_ma=ahead_cache.get(f'{orig_main_oid}..{main_oid}')if not dl.deep else None;main_ahead_n=int(cached_ma)if isinstance(cached_ma,int)else None if dl.expired()else _count_ahead(cd,orig_main_oid,main_oid,dl.remaining(repo_timeout_cap),ahead_cache,tree_cache_dirty_flag)
+    cached_ma=ahead_cache.get(f'{orig_main_oid}..{main_oid}')if not dl.deep else None
+    main_ahead_n=int(cached_ma)if isinstance(cached_ma,int)else None if dl.expired()else _count_ahead(cd,orig_main_oid,main_oid,dl.remaining(repo_timeout_cap),ahead_cache,tree_cache_dirty_flag)
     if main_ahead_n is None:flags.append('[deferred: use --deep]')
     elif main_ahead_n>0:fetch_age=_fetch_age_label(cd,now_s);eff_mtree=_resolve_cached_tree_oid(rp_s,main_oid,main_tree);has_mrev=bool(eff_mtree and wbconf.has_authorizing_code_review(cd,eff_mtree,ttl_minutes=ttl_min,base_oid=orig_main_oid,target_commit_oid=main_oid));mrev_tag='review:ok' if has_mrev else 'needs cross-review';flags.append(f'main +{main_ahead_n} ahead of origin/main ({fetch_age}; {mrev_tag})')
   if head_oid:
@@ -703,17 +863,28 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   shadowed_hooks=h_diag.get('shadowed_special_hooks')or[]
   if shadowed_hooks:flags.append(f"SHADOWED HOOK: local {', '.join(shadowed_hooks)} shadowed by global core.hooksPath (run `wb-git-pre-push install --repo {rp_s} --preserve-local-hooks`)")
   if flags:repo_alerts.append(f'  - {rp_lbl:20} '+' | '.join(flags))
- disc_def_note=' [discovery deferred: use --deep]' if discovery_deferred else '';orca_def_note= (' [Orca query deferred: use --deep]' if orca_deferred else '') +disc_def_note;wt_lines= [f'## Worktrees ({len(cards)}){orca_def_note}']
+ disc_def_note=' [discovery deferred: use --deep]' if discovery_deferred else ''
+ orca_def_note= (' [Orca query deferred: use --deep]' if orca_deferred else '') +disc_def_note
+ wt_lines= [f'## Worktrees ({len(cards)}){orca_def_note}']
  if not cards:wt_lines.append('  none tracked (use `wt create <repo> <task>` or `orca worktree create`)')
  else:
-  merged_orca=0;merged_wt=0;sorted_cards= [(rn,c)for rn,c in sorted(cards.items())if isinstance(c,dict)]
+  merged_orca=0
+  merged_wt=0
+  sorted_cards= [(rn,c)for rn,c in sorted(cards.items())if isinstance(c,dict)]
   for idx_c, (raw_name,c)in enumerate(sorted_cards):
    if dl.expired():rem_wt=len(sorted_cards) -idx_c;wt_lines.append(f"  - {'...':20} [{'DEFERRED':8}] {rem_wt} worktree(s) deferred: use --deep");break
-   path=str(c.get('path')or '');is_orca=bool(c.get('orca'));disp_name='Orca '+os.path.basename(path)if is_orca else str(raw_name)
+   path=str(c.get('path')or '')
+   is_orca=bool(c.get('orca'))
+   disp_name='Orca '+os.path.basename(path)if is_orca else str(raw_name)
    if not path or not os.path.isdir(path):wt_lines.append(f"  - {disp_name:20} [{'MISSING':8}] {str(c.get('branch')or ''):24} {c.get('comment','')}");continue
-   cd=wt_common.get(path)or _fast_git_common_dir(path);refs=refs_by_common.get(cd)if cd else None;st_tuple=status_by_path.get(path)
+   cd=wt_common.get(path)or _fast_git_common_dir(path)
+   refs=refs_by_common.get(cd)if cd else None
+   st_tuple=status_by_path.get(path)
    if refs is None or st_tuple is None:wt_lines.append(f"  - {disp_name:20} [{'DEFERRED':8}] [deferred: use --deep]");continue
-   dirty_n,has_nondisp_ignored=st_tuple;branch,head_oid,is_det=_read_checkout_head(path,cd,refs);tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'');base_oid=''
+   dirty_n,has_nondisp_ignored=st_tuple
+   branch,head_oid,is_det=_read_checkout_head(path,cd,refs)
+   tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'')
+   base_oid=''
    for bref in('refs/remotes/origin/main','refs/remotes/origin/master','refs/heads/main','refs/heads/master'):
     if bref in refs:base_oid=refs[bref][0];break
    ahead_n:Optional[int] =None
@@ -736,7 +907,9 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    elif not base_oid:state='clean'
    elif ahead_n is None:state='deferred';extra_badges.append('[deferred: use --deep]')
    elif ahead_n>0:
-    state='unmerged';eff_tree=_resolve_cached_tree_oid(path,head_oid,tree_oid);mb_oid='' if dl.expired()else _resolve_merge_base(cd,base_oid,head_oid,dl.remaining(repo_timeout_cap),mb_cache,tree_cache_dirty_flag)
+    state='unmerged'
+    eff_tree=_resolve_cached_tree_oid(path,head_oid,tree_oid)
+    mb_oid='' if dl.expired()else _resolve_merge_base(cd,base_oid,head_oid,dl.remaining(repo_timeout_cap),mb_cache,tree_cache_dirty_flag)
     if not mb_oid:extra_badges.append(f'[+{ahead_n}, [deferred: use --deep]]')
     else:has_rev=bool(eff_tree and wbconf.has_authorizing_code_review(cd,eff_tree,ttl_minutes=ttl_min,base_oid=mb_oid,target_commit_oid=head_oid));extra_badges.append(f"[+{ahead_n}, {('review:ok' if has_rev else 'needs cross-review')}]")
    else:
@@ -750,32 +923,40 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
      if mres is None:extra_badges.append('[deferred: use --deep]')
      elif not mres.get('ok'):first_err= (mres.get('errors')or['manifest gap'])[0];extra_badges.append(f'[MANIFEST GAP: {first_err}]')
     else:extra_badges.append('[deferred: use --deep]')
-   shown_branch=branch or str(c.get('branch')or '')or(head_oid[:8]if is_det else '');pr=f"  PR:{c['pr']}" if c.get('pr')else '';tail_badges=' '+' '.join(extra_badges)if extra_badges else '';wt_lines.append(f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment','')}{pr}{tail_badges}".rstrip())
+   shown_branch=branch or str(c.get('branch')or '')or(head_oid[:8]if is_det else '')
+   pr=f"  PR:{c['pr']}" if c.get('pr')else ''
+   tail_badges=' '+' '.join(extra_badges)if extra_badges else ''
+   wt_lines.append(f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment','')}{pr}{tail_badges}".rstrip())
   merged_n=merged_orca+merged_wt
   if merged_n:
    cmds= []
    if merged_orca:cmds.append('`wb-clean --prune-worktrees`')
    if merged_wt:cmds.append('`wb-rm-worktree <task>`')
    wt_lines[0] =f"## Worktrees ({len(cards)}, {merged_n} merged - run {' / '.join(cmds)}){orca_def_note}"
- if tree_cache_dirty_flag[0]and(not dl.deep):
-  if len(tree_cache) >512:ordered=sorted(tree_cache.items(),key=lambda kv:float(kv[1].get('ts')or 0.0)if isinstance(kv[1],dict)else 0.0,reverse=True)[:384];tree_cache=dict(ordered)
+ if tree_cache_dirty_flag[0]:
+  save_trees= (saved_tree_doc.get('trees')if isinstance(saved_tree_doc.get('trees'),dict)else {})if dl.deep else tree_cache
+  if len(save_trees) >512:ordered=sorted(save_trees.items(),key=lambda kv:float(kv[1].get('ts')or 0.0)if isinstance(kv[1],dict)else 0.0,reverse=True)[:384];save_trees=dict(ordered)
   if len(commit_trees) >1024:commit_trees=dict(list(commit_trees.items())[-768:])
   if len(ahead_cache) >1024:ahead_cache=dict(list(ahead_cache.items())[-768:])
   if len(mb_cache) >1024:mb_cache=dict(list(mb_cache.items())[-768:])
-  _save_json_dict(tree_cache_file, {'schema':3,'trees':tree_cache,'commit_trees':commit_trees,'ahead_counts':ahead_cache,'merge_bases':mb_cache})
+  _save_json_dict(tree_cache_file, {'schema':3,'trees':save_trees,'commit_trees':commit_trees,'ahead_counts':ahead_cache,'merge_bases':mb_cache})
  out_lines:List[str] = []
  if repo_alerts:out_lines.append(f'## Repo Triage ({len(repo_alerts)} attention item(s))');out_lines.extend(repo_alerts);out_lines.append('')
- out_lines.extend(wt_lines);return out_lines
+ out_lines.extend(wt_lines)
+ return out_lines
 
 def _lab_eligible_inventory(lab_root:Path) ->Optional[Dict[str,Tuple[int,str,bool]]]:
- excluded_dirs= {'target','node_modules','__pycache__','.venv'};excluded_suffixes= ('.exr','.npy','.blend1','.tmp');inv:Dict[str,Tuple[int,str,bool]] = {};walk_failed= [False]
+ excluded_dirs= {'target','node_modules','__pycache__','.venv'}
+ excluded_suffixes= ('.exr','.npy','.blend1','.tmp')
+ inv:Dict[str,Tuple[int,str,bool]] = {};walk_failed= [False]
 
  def _on_err(_exc:OSError) ->None:
   walk_failed[0] =True
  try:
   for root,dirs,files in os.walk(lab_root,followlinks=False,onerror=_on_err):
    if walk_failed[0]:return None
-   root_p=Path(root);next_dirs:List[str] = []
+   root_p=Path(root)
+   next_dirs:List[str] = []
    for d in sorted(dirs):
     dp=root_p/d
     if dp.is_symlink():return None
@@ -789,50 +970,64 @@ def _lab_eligible_inventory(lab_root:Path) ->Optional[Dict[str,Tuple[int,str,boo
     if fn.startswith('.'):return None
     fp=root_p/fn
     if fp.is_symlink()or not fp.is_file():return None
-    st=fp.lstat();sha=wbclean._sha256_regular_file(fp)
+    st=fp.lstat()
+    sha=wbclean._sha256_regular_file(fp)
     if not sha:return None
     inv[fp.relative_to(lab_root).as_posix()] = (st.st_size,sha,bool(st.st_mode&73))
   return None if walk_failed[0]else inv
  except OSError:return None
 
 def section_deep_tmp_labs(cfg:dict)->List[str]:
- import errno as _errno;tmp_root=Path(os.path.expanduser(os.environ.get('WB_TMP_DIR')or '/tmp'));min_bytes=int(os.environ.get('WB_DEEP_LAB_MIN_BYTES')or str(DEEP_LAB_MIN_BYTES));g=os.path.expanduser(os.environ.get('VAULT_DIR')or str(cfg.get('vault_dir')or '~/vault'));vault_plans=Path(g)/'Plans';audit_errors=[];valid_archives=[]
+ import errno as _errno
+ tmp_root=Path(os.path.expanduser(os.environ.get('WB_TMP_DIR')or '/tmp'))
+ min_bytes=int(os.environ.get('WB_DEEP_LAB_MIN_BYTES')or str(DEEP_LAB_MIN_BYTES))
+ g=os.path.expanduser(os.environ.get('VAULT_DIR')or str(cfg.get('vault_dir')or '~/vault'))
+ vault_plans=Path(g)/'Plans'
+ audit_errors=[]
+ valid_archives=[]
  if vault_plans.is_symlink():audit_errors.append(f'symlinked vault Plans dir: {vault_plans}')
  elif vault_plans.is_dir():
   try:
    for s,dirnames,t in os.walk(vault_plans,followlinks=False,onerror=lambda e:audit_errors.append(f'cannot scan {vault_plans}: {e.strerror or type(e).__name__}')):
-    dp_root=Path(s);dirnames[:]=[d for d in sorted(dirnames)if not d.startswith('.')and '.wb-stage-' not in d and(not(dp_root/d).is_symlink())]
+    dp_root=Path(s)
+    dirnames[:]=[d for d in sorted(dirnames)if not d.startswith('.')and '.wb-stage-' not in d and(not(dp_root/d).is_symlink())]
     if dp_root!=vault_plans and(dp_root.name.startswith('.')or '.wb-stage-' in dp_root.name):continue
     if 'ARCHIVE_MANIFEST.json' not in t:continue
-    e=dp_root;mf=e/'ARCHIVE_MANIFEST.json'
+    e=dp_root
+    mf=e/'ARCHIVE_MANIFEST.json'
     if not mf.is_file()or mf.is_symlink():continue
     try:
      l,m,u=wbverify.parse_archive_manifest_strict(mf.read_text(encoding='utf-8'),str(mf))
      if l is None or u or(not m):continue
      decl_b={wbverify.normalize_manifest_relpath(it.get('path')or it.get('file')or it.get('rel_path')or ''):it.get('bytes')for it in(l.get('assets')or[])if isinstance(it,dict)and isinstance(it.get('bytes'),int)}
-     amap={};h=True
+     amap={}
+     h=True
      for z,b,c,n in m:
-      i=e;o=False
+      i=e
+      o=False
       for v in b.split('/'):
        i=i/v
        if i.is_symlink():o=True;break
       j=e/b
       if o or not j.is_file()or wbclean._sha256_regular_file(j)!=c:h=False;break
-      p=j.lstat();q=bool(p.st_mode&73)
+      p=j.lstat()
+      q=bool(p.st_mode&73)
       if(n is not None and n!=q)or(b in decl_b and p.st_size!=decl_b[b]):h=False;break
       amap[b]=(p.st_size,c,q)
      if h and amap:sb=str(l.get('source_basename')or '').strip().lower();valid_archives.append((e.name.lower(),sb,amap))
     except(OSError,ValueError)as exc:audit_errors.append(f'cannot inspect archive manifest {mf}: {type(exc).__name__}');continue
   except OSError as exc:audit_errors.append(f'cannot scan {vault_plans}: {exc.strerror or type(exc).__name__}')
  elif os.path.lexists(vault_plans):audit_errors.append(f'non-directory vault Plans path: {vault_plans}')
- k=os.getuid()if hasattr(os,'getuid')else 0;a=[]
+ k=os.getuid()if hasattr(os,'getuid')else 0
+ a=[]
  if tmp_root.is_symlink():audit_errors.append(f'symlinked tmp dir: {tmp_root}')
  elif not tmp_root.exists()or not tmp_root.is_dir():audit_errors.append(f'unavailable tmp dir: {tmp_root}')
  else:
   try:
    with os.scandir(tmp_root)as w:
     for entry in w:
-     low=entry.name.lower();r='lab' in low and(not low.startswith(('factorio-sandbox-','wb-logs')))
+     low=entry.name.lower()
+     r='lab' in low and(not low.startswith(('factorio-sandbox-','wb-logs')))
      try:
       if entry.is_symlink():continue
       if not entry.is_dir(follow_symlinks=False):continue
@@ -859,11 +1054,13 @@ def section_deep_tmp_labs(cfg:dict)->List[str]:
  return f
 
 def section_runtime(cfg:dict,dl:Optional[_Deadline]=None) ->List[str]:
- lines= ['## Reviews, Memory & Hooks'];cr_latest=os.path.join(wbconf.state_dir('cross-review'),'latest.json')
+ lines= ['## Reviews, Memory & Hooks']
+ cr_latest=os.path.join(wbconf.state_dir('cross-review'),'latest.json')
  if os.path.isfile(cr_latest):
   try:
    with open(cr_latest,encoding='utf-8')as f:d=json.load(f)
-   age_min=max(0.0, (time.time() -float(d.get('ts')or 0)) /60.0);lines.append(f"  review   : last via {d.get('reviewer','?')} ({d.get('kind','?')}) {age_min:.0f}m ago")
+   age_min=max(0.0, (time.time() -float(d.get('ts')or 0)) /60.0)
+   lines.append(f"  review   : last via {d.get('reviewer','?')} ({d.get('kind','?')}) {age_min:.0f}m ago")
   except(OSError,ValueError,TypeError):lines.append('  review   : marker unreadable')
  else:lines.append('  review   : no cross-review recorded yet')
  cooldowns=wbconf.load_active_quota_cooldowns()
@@ -872,7 +1069,9 @@ def section_runtime(cfg:dict,dl:Optional[_Deadline]=None) ->List[str]:
  mem_dir=wbconf.memory_dir(cfg)
  if dl is not None and dl.expired():lines.append(f'  memory   : [deferred: use --deep] ({mem_dir})')
  elif os.path.isdir(mem_dir):
-  files= [f for f in os.listdir(mem_dir)if f.endswith('.md')and f!='MEMORY.md'];idx=os.path.join(mem_dir,'MEMORY.md');idx_lines=0
+  files= [f for f in os.listdir(mem_dir)if f.endswith('.md')and f!='MEMORY.md']
+  idx=os.path.join(mem_dir,'MEMORY.md')
+  idx_lines=0
   if os.path.isfile(idx):
    with open(idx,encoding='utf-8',errors='replace')as mf:
     for _ in mf:idx_lines+=1
@@ -888,46 +1087,70 @@ def section_runtime(cfg:dict,dl:Optional[_Deadline]=None) ->List[str]:
  return lines
 
 def _prefetch_probes_parallel(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline) ->Tuple[Dict[str,Any],Dict[str,str],Dict[str,Any],List[Dict[str,Any]],bool]:
- fbin=_find_factorio_fast(cfg);blender_exe=shutil.which('blender');nv_exe=shutil.which('nvidia-smi');pf:Dict[str,Any] = {'fbin':fbin,'blender_exe':blender_exe,'nv_exe':nv_exe}
+ fbin=_find_factorio_fast(cfg)
+ blender_exe=shutil.which('blender')
+ nv_exe=shutil.which('nvidia-smi')
+ pf:Dict[str,Any] = {'fbin':fbin,'blender_exe':blender_exe,'nv_exe':nv_exe}
 
  def _orca_bundle() ->Tuple[Dict[str,Any],str,List[Dict[str,Any]],bool]:
-  ost=_cached_orca_status(probes,dirty_flag,dl);cli=ost['cli']
+  ost=_cached_orca_status(probes,dirty_flag,dl)
+  cli=ost['cli']
   if not cli:return(ost,'', [],False)
-  sub_res,sub_done=_run_daemon_tasks({'over':lambda:_cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl),'items':lambda:_orca_worktree_items(cli,probes,dirty_flag,dl)},timeout_s=dl.remaining(5.0 if dl.deep else 0.26 if dl.cold_bootstrap else 0.085));over=sub_res['over']if 'over' in sub_done else '[deferred: use --deep]'
+  sub_res,sub_done=_run_daemon_tasks({'over':lambda:_cached_ver(probes,dirty_flag,'orca',cli, ['--version'],dl),'items':lambda:_orca_worktree_items(cli,probes,dirty_flag,dl)},timeout_s=dl.remaining(5.0 if dl.deep else 0.28 if dl.cold_bootstrap else 0.115))
+  over=sub_res['over']if 'over' in sub_done else '[deferred: use --deep]'
   if 'items' in sub_done:items,o_def=sub_res['items']
   else:items,o_def= ([],True)
   return(ost,over,items,o_def)
  if dl.expired():
-  orca_st= {'cli':None,'which_orca':shutil.which('orca'),'path_ok':False,'shadowed':False,'saw_non_ide':False};timers= {'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'}
+  orca_st= {'cli':None,'which_orca':shutil.which('orca'),'path_ok':False,'shadowed':False,'saw_non_ide':False}
+  timers= {'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'}
   if fbin:pf['fver'] ='[deferred: use --deep]'
   if blender_exe:pf['bver'] ='[deferred: use --deep]'
   if nv_exe:pf['gpu'] ='[deferred: use --deep]'
-  pf['git_id'] =None;return(orca_st,timers,pf, [],False)
+  pf['git_id'] =None
+  return(orca_st,timers,pf, [],False)
  tasks:Dict[str,Callable[[],Any]] = {'orca':_orca_bundle,'timers':lambda:_systemd_timers_status(probes,dirty_flag,dl),'git_id':lambda:_cached_git_identity(probes,dirty_flag,dl)}
  if fbin:tasks['fver'] =lambda:_cached_ver(probes,dirty_flag,'factorio',fbin, ['--version'],dl)
  if blender_exe:tasks['bver'] =lambda:_cached_ver(probes,dirty_flag,'blender',blender_exe, ['--version'],dl)
  if nv_exe:tasks['gpu'] =lambda:_cached_gpu(probes,dirty_flag,nv_exe,dl)
- res,done=_run_daemon_tasks(tasks,timeout_s=dl.remaining(10.0 if dl.deep else 0.4 if dl.cold_bootstrap else 0.085));orca_def=False
+ res,done=_run_daemon_tasks(tasks,timeout_s=dl.remaining(10.0 if dl.deep else 0.4 if dl.cold_bootstrap else 0.085))
+ orca_def=False
  if 'orca' in done:
   orca_st,over,orca_items,orca_def=res['orca']
   if orca_st['cli']:pf['over'] =over
  else:orca_st= {'cli':None,'which_orca':shutil.which('orca'),'path_ok':False,'shadowed':False,'saw_non_ide':False};orca_items= [];orca_def=True
- timers=res['timers']if 'timers' in done else{'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'};pf['git_id'] =res['git_id']if 'git_id' in done else None
+ timers=res['timers']if 'timers' in done else{'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'}
+ pf['git_id'] =res['git_id']if 'git_id' in done else None
  if fbin:pf['fver'] =res['fver']if 'fver' in done else '[deferred: use --deep]'
  if blender_exe:pf['bver'] =res['bver']if 'bver' in done else '[deferred: use --deep]'
  if nv_exe:pf['gpu'] =res['gpu']if 'gpu' in done else '[deferred: use --deep]'
  return(orca_st,timers,pf,orca_items,orca_def)
 
 def main(argv:Optional[List[str]]=None) ->int:
- cmd_t0=_BOOT_T0 if argv is None else time.perf_counter();raw_args=list(argv if argv is not None else sys.argv[1:]);deep=False
+ cmd_t0=_BOOT_T0 if argv is None else time.perf_counter()
+ raw_args=list(argv if argv is not None else sys.argv[1:])
+ deep=False
  for a in raw_args:
   if a=='--deep':deep=True
   elif a in('-h','--help'):print('Usage: wb-status [--deep]\nFast workbench session-triage cockpit.');return 0
   else:print(f'wb-status: unrecognized argument: {a}',file=sys.stderr);return 2
- cfg=wbconf.load();probe_file=_probe_cache_path();probes=_load_json_dict(probe_file);dirty_flag= [False];env_budget=os.environ.get('WB_STATUS_BUDGET_MS');cold_bootstrap=not deep and env_budget is None and(not probes);budget_ms=float(env_budget)if env_budget is not None else COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS;dl=_Deadline(cmd_t0,budget_ms,deep=deep,cold_bootstrap=cold_bootstrap);orca_st,timers,pf,orca_items,orca_def=_prefetch_probes_parallel(cfg,probes,dirty_flag,dl);mode_tag=' [DEEP]' if deep else '';print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})");blocks= [section_tools(cfg,probes,dirty_flag,orca_st,dl,prefetched=pf),section_disk(cfg,timers),section_vault(cfg,timers,dl),section_triage_and_worktrees(cfg,orca_st['cli'],probes,dirty_flag,dl,prefetched_orca_items=orca_items,orca_deferred=orca_def)]
+ cfg=wbconf.load()
+ probe_file=_probe_cache_path()
+ probes=_load_json_dict(probe_file)
+ tree_cache_file=os.path.join(wbconf.state_dir('tree-manifests'),'cache.json')
+ dirty_flag= [False]
+ env_budget=os.environ.get('WB_STATUS_BUDGET_MS')
+ has_warm_probes=bool(probes)and any((not(isinstance(v,dict)and v.get('deferred_ts')and(not v.get('ts'))and(not v.get('line'))and(not v.get('states')))for v in probes.values()))
+ cold_bootstrap=not deep and env_budget is None and(not has_warm_probes or not os.path.isfile(tree_cache_file))
+ budget_ms=float(env_budget)if env_budget is not None else COLD_BOOTSTRAP_BUDGET_MS if cold_bootstrap else DEFAULT_BUDGET_MS
+ dl=_Deadline(cmd_t0,budget_ms,deep=deep,cold_bootstrap=cold_bootstrap,explicit_budget=(env_budget is not None))
+ orca_st,timers,pf,orca_items,orca_def=_prefetch_probes_parallel(cfg,probes,dirty_flag,dl)
+ mode_tag=' [DEEP]' if deep else ''
+ print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})")
+ blocks= [section_tools(cfg,probes,dirty_flag,orca_st,dl,prefetched=pf),section_disk(cfg,timers),section_vault(cfg,timers,dl),section_triage_and_worktrees(cfg,orca_st['cli'],probes,dirty_flag,dl,prefetched_orca_items=orca_items,orca_deferred=orca_def)]
  if deep:blocks.append(section_deep_tmp_labs(cfg))
  blocks.append(section_runtime(cfg,dl=dl))
- if dirty_flag[0]and(deep or cold_bootstrap or time.perf_counter()<dl.hard_deadline):_save_json_dict(probe_file,probes)
+ if dirty_flag[0]and(deep or budget_ms>0.0)and(deep or cold_bootstrap or time.perf_counter()<dl.hard_deadline):_save_json_dict(probe_file,probes)
  for block in blocks:print('');print(NL.join(block))
  return 0
 if __name__=='__main__':sys.exit(main())

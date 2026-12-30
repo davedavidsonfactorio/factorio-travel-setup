@@ -19,7 +19,8 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)
     env["XDG_DATA_HOME"] = str(tmp_path / ".local" / "share")
-    env["PATH"] = f"{tmp_path / '.local' / 'bin'}:{env.get('PATH', '')}"
+    clean_path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and "linux-orca-cli-shim" not in p]
+    env["PATH"] = f"{tmp_path / '.local' / 'bin'}:{os.pathsep.join(clean_path_parts)}"
     for k in (
         "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
         "FACTORIO_WB_CONFIG", "FACTORIO_WB_STATE", "FACTORIO_WB_MEMORY_DIR", "WB_ALLOW_UNTAGGED_MEMORIES",
@@ -255,14 +256,14 @@ def test_vault_log_recall_and_offline_sync(tmp_path: Path):
 
     vault = tmp_path / "vault"
     bare = tmp_path / "vault-remote.git"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
-    subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], check=True)
-    subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], check=True)
-    subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], check=True)
-    subprocess.run(["git", "-C", str(vault), "remote", "add", "origin", str(bare)], check=True)
-    subprocess.run(["git", "-C", str(vault), "add", "-A"], check=True)
-    subprocess.run(["git", "-C", str(vault), "commit", "-q", "-m", "seed"], check=True)
-    subprocess.run(["git", "-C", str(vault), "push", "-q", "-u", "origin", "main"], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "init", "-q", "-b", "main"], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.email", "t@example.com"], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "config", "user.name", "T"], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "remote", "add", "origin", str(bare)], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "add", "-A"], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "commit", "-q", "-m", "seed"], env=env, check=True)
+    subprocess.run(["git", "-C", str(vault), "push", "-q", "-u", "origin", "main"], env=env, check=True)
 
     proj = vault / "Projects" / "First Bloom.md"
     proj.write_text(
@@ -321,7 +322,7 @@ def test_vault_log_recall_and_offline_sync(tmp_path: Path):
     assert "pushed" in r_on.stdout
 
     # Remote now has the commit
-    rem_log = subprocess.run(["git", "-C", str(bare), "log", "--oneline"], capture_output=True, text=True)
+    rem_log = subprocess.run(["git", "-C", str(bare), "log", "--oneline"], env=env, capture_output=True, text=True)
     assert "vault backup" in rem_log.stdout
 
 
@@ -500,12 +501,12 @@ def test_cross_review_routing_secrets_auto_diff_and_gate(tmp_path: Path):
     # Test --diff auto + Factorio binary exclusion
     repo = tmp_path / "code" / "mod"
     repo.mkdir(parents=True)
-    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
-    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], env=env, check=True)
     (repo / "control.lua").write_text("local x = 1" + NL, encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+    subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
     (repo / "control.lua").write_text("local x = 2" + NL, encoding="utf-8")
     (repo / "sprite.blend").write_bytes(b"BLENDER_BINARY_DATA")
     rd_auto = subprocess.run(
@@ -2385,7 +2386,26 @@ def _stub_cdx_ok(h):
  _stub(h/'.local'/'bin'/_A0,"#!/bin/sh\ncat >/dev/null\nprintf 'Verdict: OK\\n### Blocker\\nNone\\n'\n")
 def _run_ok(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,check=True,**kw)
 def _run_t(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,capture_output=True,text=True,**kw)
-def _ec(h):e=_env(h);e[_S74]=str(h/_S60);return e
+def _ensure_fast_host_stubs(base: Path) -> Path:
+    d = base / ".wb-fast-host-stubs"
+    if not d.is_dir():
+        d.mkdir(parents=True, exist_ok=True)
+        _stub(
+            d / "orca-ide",
+            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; elif [ \"$1\" = --version ]; then echo '1.4.312'; elif [ \"$1\" = skills ]; then exit 0; else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",
+        )
+        for tool in ("codex", "blender", "nvidia-smi"):
+            _stub(d / tool, _S12)
+    return d
+
+def _ec(h):
+    e = _env(h)
+    e[_S74] = str(h / _S60)
+    stubs = _ensure_fast_host_stubs(h.parent if h.parent.is_dir() else h)
+    lbin_prefix = f"{h / '.local' / 'bin'}:"
+    rest = e["PATH"][len(lbin_prefix):] if e["PATH"].startswith(lbin_prefix) else e["PATH"]
+    e["PATH"] = f"{h / '.local' / 'bin'}:{stubs}:{rest}"
+    return e
 def _inst_ok(env_d):return subprocess.run([str(REPO/_S5)],env=env_d,check=True,capture_output=True)
 def _init_bare(b_p,env_d):return subprocess.run([REAL_GIT,"init",_G5,"-q","-b","main",str(b_p)],env=env_d,check=True)
 def _setup_repo_cfg(r_p,b_p,env_d):_g(REAL_GIT,r_p,env_d,_S31,_S50,"t@example.com");_g(REAL_GIT,r_p,env_d,_S31,_S52,"T");_g(REAL_GIT,r_p,env_d,_B1,"add",_S34,str(b_p))
@@ -3944,3 +3964,150 @@ def test_fast_w2_w6_dict_glb_manifest_and_markdown_link_dates(tmp_path):
  )
  rc_c,msg_c=_wbvault.compact_project(str(v),'Skyblock')
  assert rc_c==0 and '2026-12-27' in(v/'Projects/Skyblock.md').read_text()and '2026-12-25' in(v/'Projects/Skyblock - History.md').read_text()
+
+
+def test_r56_audit_fixes(tmp_path: Path):
+    import hashlib
+    import shutil
+    env = _ec(tmp_path)
+    rg = REAL_GIT
+
+    # 1. Real Antigravity payload (with WaitMsBeforeAsync, conversationId, factorio cwd, transcriptPath)
+    # must stay on the pure /bin/sh fast-path without spawning python3.
+    spy_bin = tmp_path / "spy-bin"
+    spy_bin.mkdir()
+    py_log = tmp_path / "python-spawned.log"
+    real_py = shutil.which("python3")
+    assert real_py
+    _stub(
+        spy_bin / "python3",
+        f"#!/bin/sh\necho \"$*\" >> {str(py_log)!r}\nexec {real_py!r} \"$@\"\n",
+    )
+    for tool in ("dirname", "grep", "printf", "cat"):
+        found = shutil.which(tool)
+        if found:
+            (spy_bin / tool).symlink_to(found)
+    sh_exe = "/bin/dash" if os.path.isfile("/bin/dash") else "/bin/sh"
+    real_agy_payload = json.dumps({
+        "hookEventName": "PreToolUse",
+        "conversationId": "afc90efd-be07-40fe-8cd5-5d016678ce63",
+        "cwd": "/home/user/orca/workspaces/lithogenesis/factorio-travel-setup",
+        "transcriptPath": "/home/user/.gemini/antigravity-cli/brain/afc90efd/transcript.jsonl",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": "git status -sb && pytest -q tests/test_sim.py",
+                "WaitMsBeforeAsync": 5000,
+                "toolSummary": "Check status and run unit tests",
+            },
+        },
+    })
+    spy_env = dict(env, PATH=f"{spy_bin}:/bin:/usr/bin", WB_HOOK_ADAPTER="antigravity")
+    for hook_sh in ("wait-guard.sh", "review-gate.sh", "helper-hint.sh"):
+        res = subprocess.run([sh_exe, str(REPO / "hooks" / hook_sh)], input=real_agy_payload, env=spy_env, capture_output=True, text=True)
+        assert res.returncode == 0 and res.stdout == ""
+    assert not py_log.exists(), f"fast-path leaked to python3: {py_log.read_text()}"
+
+    # Genuine triggers must still run Python and enforce blocks/hints (including quoted gh bypasses and C-style for((;;)))
+    cfor_payload = json.dumps({
+        "hookEventName": "PreToolUse",
+        "conversationId": "c1",
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "for ((;;)); do echo poll; done", "WaitMsBeforeAsync": 5000}},
+    })
+    r_cfor = subprocess.run([sh_exe, str(REPO / "hooks" / "wait-guard.sh")], input=cfor_payload, env=spy_env, capture_output=True, text=True)
+    assert json.loads(r_cfor.stdout)["decision"] == "deny"
+
+    for gh_cmd in ("gh pr create --title x", "g'h' p\"r\" c'r'eate --title x", "gh $sub --title x"):
+        gh_pl = json.dumps({
+            "hookEventName": "PreToolUse",
+            "conversationId": "c1",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": gh_cmd, "WaitMsBeforeAsync": 5000}},
+        })
+        r_gh = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=gh_pl, env=spy_env, capture_output=True, text=True)
+        assert json.loads(r_gh.stdout)["decision"] == "deny", f"failed to block {gh_cmd}"
+
+    # 2. agy 1.6.6 tool-denial hardening in cross-review
+    cr_mod = _load_script("cr_r56", REPO / "bin" / "cross-review")
+    for pat in ("edit_file(*)", "sed_file(*)", "multi_replace_file_content(*)", "run_command(*)", "invoke_subagent(*)", "run_workflow(*)", "schedule(*)"):
+        assert pat in cr_mod.AGY_DENIED_PERMISSIONS
+
+    # 3. memory-inject skips sqlite open once all eligible memories are already injected in session
+    mem_mod = _load_script("mi_r56", REPO / "hooks" / "memory-inject.py")
+    mem_dir = tmp_path / "mem56"
+    mem_dir.mkdir(mode=0o700)
+    (mem_dir / "feedback_global_rule.md").write_text(
+        "---\nname: Global slice rule\ntype: feedback\nscope: global\ntags: slice, subagent\n---\nSplit >5-file tracks.\n",
+        encoding="utf-8",
+    )
+    st_dir = tmp_path / "mem_state56"
+    st_dir.mkdir(mode=0o700)
+    proj_dir = tmp_path / "code" / "game56"
+    proj_dir.mkdir(parents=True)
+    _g(rg, proj_dir, env, "init", "-q", "-b", "main")
+    cfg56 = dict(mem_mod.wbconf.DEFAULTS, name="User", memory_trigger_ask=False)
+    now56 = mem_mod.datetime.datetime(2026, 12, 30, 11, 0, 0)
+    with _inproc_env(env, {"FACTORIO_WB_MEMORY_DIR": str(mem_dir)}):
+        hit1 = mem_mod.decide({"event": "prompt", "prompt": "split subagent slice", "session_id": "s56", "cwd": str(proj_dir)}, cfg56, str(st_dir), now56)
+        assert hit1 is not None
+        orig_open = mem_mod.wbmemory.open_cache
+        open_calls = []
+        mem_mod.wbmemory.open_cache = lambda *a, **kw: (open_calls.append(1), orig_open(*a, **kw))[1]
+        try:
+            hit2 = mem_mod.decide({"event": "pre_tool", "tool": "shell", "command": "cargo test", "session_id": "s56", "cwd": str(proj_dir)}, cfg56, str(st_dir), now56)
+            assert hit2 is None
+            assert len(open_calls) == 0, "expected session-exhausted fast-path to skip sqlite open_cache"
+        finally:
+            mem_mod.wbmemory.open_cache = orig_open
+
+    # 4. wb-verify default verifies committed-blob SHA-256 hashes (matching wb-git-pre-push)
+    wbv_cli = _load_script("wbv_cli_r56", REPO / "bin" / "wb-verify")
+    assets_dir = proj_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "keep.glb").write_bytes(b"NEW_R34_GLB_BYTES")
+    (assets_dir / "r33_phase1_glb_manifest.json").write_text(
+        json.dumps({"assets": [{"path": "keep.glb", "sha256": hashlib.sha256(b"OLD_R33_GLB_BYTES").hexdigest()}]}),
+        encoding="utf-8",
+    )
+    _g(rg, proj_dir, env, "config", "user.email", "t@e.com")
+    _g(rg, proj_dir, env, "config", "user.name", "T")
+    _gac(proj_dir, env, "stale r33 manifest", ".")
+    assert wbv_cli.main(["--repo", str(proj_dir)]) == 1
+    assert wbv_cli.main(["--repo", str(proj_dir), "--path-only"]) == 0
+
+    # 5. wbvault.project_bloat_info skips false warning when >25KB comes from static sections and start-here is already compact
+    import sys as _sys
+    if str(REPO / "lib") not in _sys.path:
+        _sys.path.insert(0, str(REPO / "lib"))
+    import importlib
+    import wbclean as _wbc56
+    import wbvault as _wbv56
+    importlib.reload(_wbv56)
+    importlib.reload(_wbc56)
+    compact_big = tmp_path / "Skyblock.md"
+    static_tail = "## Concept Summary\n\n" + ("Static architecture reference line.\n" * 800)
+    compact_big.write_text(
+        "# Skyblock\n\n## Next session (start here)\n\n- **2026-12-30, Wave 19.** Active single block.\n  - Step 1.\n\n" + static_tail,
+        encoding="utf-8",
+    )
+    assert compact_big.stat().st_size > 28_000
+    assert _wbv56.project_bloat_info(compact_big) is None
+    uncompact_big = tmp_path / "SkyblockUncompact.md"
+    uncompact_big.write_text(
+        "# Skyblock\n\n## Next session (start here)\n\n- **2026-12-30, Wave 19.** Active.\n\n- **2026-12-27, Wave 18.** Older.\n\n" + static_tail,
+        encoding="utf-8",
+    )
+    assert _wbv56.project_bloat_info(uncompact_big) is not None
+
+    # 6. wbclean.clean_dev_caches sweeps stale ~/.local/bin/agy.<digits>.old backups while preserving live agy
+    fake_home = tmp_path / "clean-home"
+    lbin = fake_home / ".local" / "bin"
+    lbin.mkdir(parents=True)
+    live_agy = lbin / "agy"
+    old_agy = lbin / "agy.1798622639098430601.old"
+    _stub(live_agy, "#!/bin/sh\necho 1.6.6\n")
+    old_agy.write_bytes(b"O" * 4096)
+    cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False)
+    assert live_agy.is_file()
+    assert not old_agy.exists()
+    assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
+

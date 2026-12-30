@@ -24,6 +24,8 @@ if os.environ.get("WB_HOOK_ADAPTER") == "antigravity" or "hookEventName" in d or
     harness = "antigravity"
 elif d.get("hook_event_name") == "AfterAgent":
     harness = "gemini"
+elif os.environ.get("WB_HOOK_ADAPTER") == "codex" or os.environ.get("CODEX_THREAD_ID") or "rollout" in str(d.get("transcript_path") or ""):
+    harness = "codex"
 else:
     harness = "claude"
 state = os.environ["STATE_DIR"]

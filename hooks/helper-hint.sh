@@ -6,7 +6,7 @@ while IFS= read -r _ln || [ -n "$_ln" ]; do
 $_ln"
 done
 case "$input" in
-  *worktree*|*'wt rm'*|*'wt\trm'*|*factorio*|*blender*|*'cargo test'*|*'cargo clippy'*|*'\u'*) ;;
+  *worktree*add*|*worktree*rm*|*'wt rm'*|*'wt\trm'*|*'wt '*rm*|*factorio*--*|*blender*-b*|*'cargo '*test*|*'cargo\t'*test*|*'cargo '*clippy*|*'cargo\t'*clippy*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 here=$(dirname "$0")

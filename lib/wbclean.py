@@ -1202,6 +1202,27 @@ def clean_dev_caches(
         except OSError as exc:
             errors.append(f"tmp scan failed {tdir}: {exc}")
 
+    local_bin = h / ".local" / "bin"
+    live_agy = local_bin / "agy"
+    if local_bin.is_dir() and not local_bin.is_symlink() and live_agy.is_file() and not live_agy.is_symlink():
+        lbin_root = os.path.realpath(local_bin)
+        try:
+            uid = os.getuid()
+            for entry in sorted(local_bin.iterdir(), key=lambda p: p.name):
+                if not re.fullmatch(r"agy\.\d+\.old", entry.name):
+                    continue
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                st = entry.lstat()
+                if st.st_uid != uid:
+                    continue
+                sz = _delete_path(entry, lbin_root, dry_run=dry_run, errors=errors)
+                if sz > 0:
+                    freed_bytes += sz
+                    actions.append({"kind": "stale-cli-backup", "path": str(entry), "bytes": sz})
+        except OSError as exc:
+            errors.append(f"local bin scan failed {local_bin}: {exc}")
+
     cards_file = Path(wbconf.state_dir("wt")) / "cards.json"
     if cards_file.is_file():
         try:

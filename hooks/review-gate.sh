@@ -10,7 +10,7 @@ case "$input" in
   *) exit 0 ;;
 esac
 case "$input" in
-  *g*h*c*r*e*a*t*e*|*g*h*'$'*|*'$'*g*h*|*'\u'*) ;;
+  *gh*c*r*e*a*t*e*|*gh*'$'*|*'$'*gh*|*g[\'\"\\]h*|*g[\'\"\\][\'\"\\]h*|*g[\'\"\\][\'\"\\][\'\"\\]h*|*g[\'\"\\][\'\"\\][\'\"\\][\'\"\\]h*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 here=$(dirname "$0")
@@ -22,7 +22,7 @@ if [ -n "$py" ]; then
     exit "$rc"
   fi
 fi
-if printf '%s\n' "$input" | grep -Eq "g.*h.*(p.*r|i.*s.*s.*u.*e).*c.*r.*e.*a.*t.*e|g.*h.*\\$|\\\\u"; then
+if printf '%s\n' "$input" | grep -Eq "(^|[^A-Za-z0-9_])g['\"\\\\]*h(['\"\\\\]|[^A-Za-z0-9_]).*(p['\"\\\\]*r|i['\"\\\\]*s['\"\\\\]*s['\"\\\\]*u['\"\\\\]*e).*c['\"\\\\]*r['\"\\\\]*e['\"\\\\]*a['\"\\\\]*t['\"\\\\]*e|(^|[^A-Za-z0-9_])g['\"\\\\]*h[^A-Za-z0-9_].*\\$|\\$.*g['\"\\\\]*h|\\\\u"; then
   msg="Review gate: review-gate.py could not run (python3 unavailable or crashed), refusing gh pr/issue create."
   if [ "${WB_HOOK_ADAPTER:-}" = "antigravity" ]; then
     # Antigravity ignores a non-zero exit (fails open): a deny must be JSON on stdout with exit 0.

@@ -105,6 +105,14 @@ def decide(event, cfg, state, now):
         started = time.monotonic()
         path = os.path.join(state, session + ".json")
         already = _read_state(path)
+        try:
+            disk_stems = [fn[:-3] for fn in os.listdir(mem_dir) if fn.endswith(".md") and fn != "MEMORY.md"]
+        except OSError:
+            return None
+        if not disk_stems:
+            return None
+        if not (kind == "bash" and cfg.get("memory_trigger_ask")) and all(st in already for st in disk_stems):
+            return None
         cache_path = os.path.join(state, "fts-cache.sqlite")
         all_memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
         if untagged_fallback_only:
