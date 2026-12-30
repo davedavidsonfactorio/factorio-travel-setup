@@ -122,8 +122,29 @@ def clean(root):
         return False
     if git(root, "for-each-ref", "--format=%(refname)", "refs/replace", optional=True).strip():
         return False
-    tracked = git(root, "ls-files", "-v", "-z")
-    return all(entry.startswith("H ") for entry in tracked.split("\0") if entry)
+    tracked = git(root, "ls-files", "-v", "--stage", "-z")
+    for entry in tracked.split("\0"):
+        if not entry:
+            continue
+        if not entry.startswith("H "):
+            return False
+        if not entry.startswith("H 160000 "):
+            continue
+        meta, sep, sub_rel = entry.partition("\t")
+        if not sep or not sub_rel:
+            return False
+        parts = meta.split()
+        if len(parts) < 3:
+            return False
+        expected_oid = parts[2]
+        sub_dir = root / sub_rel
+        if not (sub_dir / ".git").exists():
+            return False
+        if git(sub_dir, "rev-parse", "HEAD", optional=True) != expected_oid:
+            return False
+        if not clean(sub_dir):
+            return False
+    return True
 
 
 class InvalidBase(ValueError):
@@ -719,6 +740,37 @@ def _active_root_pytest_config(root):
     return None
 
 
+def _validate_conftest_ast(label, cf_path):
+    import ast
+
+    safe_hooks = {"pytest_report_header"}
+    forbidden_names = {"collect_ignore", "collect_ignore_glob", "pytest_plugins"}
+    try:
+        source = cf_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(cf_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise ValueError(f"{label} cannot be parsed safely: {exc}") from exc
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (node.name.startswith("pytest_") and node.name not in safe_hooks) or node.name in forbidden_names:
+                raise ValueError(f"{label} defines restricted pytest hook or symbol: {node.name}")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            if (node.id.startswith("pytest_") and node.id not in safe_hooks) or node.id in forbidden_names:
+                raise ValueError(f"{label} assigns restricted pytest hook or symbol: {node.id}")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    raise ValueError(f"{label} uses wildcard import that may inject pytest hooks")
+                bound = (alias.asname or alias.name).split(".", 1)[0]
+                if (bound.startswith("pytest_") and bound not in safe_hooks) or bound in forbidden_names:
+                    raise ValueError(f"{label} imports restricted pytest hook or symbol: {bound}")
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in {"globals", "setattr", "exec", "eval"}:
+                raise ValueError(f"{label} uses dynamic symbol mutation ({node.func.id})")
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "register":
+                raise ValueError(f"{label} dynamically registers pytest plugins")
+
+
 def _pytest_executable_runs_optimized(pytest_exe):
     import shlex
 
@@ -773,11 +825,7 @@ def check_pytest_selection(root, non_ignored=None):
             raise ValueError(f"{source_name} addopts override restricted pytest ini key: {expr}")
 
     for label, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
-        if re.search(
-            rb"\b(?:collect_ignore(?:_glob)?|pytest_plugins|pytest_(?:ignore_collect|collect_file|collect_directory|pycollect_makemodule|pycollect_makeitem|make_collect_report|collection|collection_modifyitems|itemcollected|deselected|runtestloop|runtest_protocol|runtest_call))\b",
-            cf.read_bytes(),
-        ):
-            raise ValueError(f"{label} modifies or restricts pytest collection")
+        _validate_conftest_ast(label, cf)
     sources = {"PYTEST_ADDOPTS": shlex.split(os.getenv("PYTEST_ADDOPTS", ""))}
     active_root_cfg = _active_root_pytest_config(root)
     active_root_overrides_norecursedirs = False
@@ -1170,13 +1218,7 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False):
             try:
                 is_symlink = entry.is_symlink()
                 if not is_symlink and entry.is_dir(follow_symlinks=False):
-                    dst = entry.stat(follow_symlinks=False)
-                    dkey = (dst.st_dev, dst.st_ino)
-                    if dkey not in visited_dirs:
-                        visited_dirs.add(dkey)
-                        stack.append((entry.path, rel))
-                    else:
-                        entries.append(f"{rel}:CYCLE")
+                    stack.append((entry.path, rel))
                     continue
                 st = entry.stat(follow_symlinks=False)
             except OSError as exc:
@@ -1338,21 +1380,34 @@ def pytest_runtime_signature(root, pytest_exe, cache, env=None):
             raise ValueError(f"invalid site-packages payload from {py_exe}")
         cache[cache_key] = cached_probe
     site_dirs = cached_probe["active"]
+    import stat as stat_mod
+
     extra_editable_dirs = _discover_editable_and_pth_dirs([*pypath_dirs, *site_dirs])
     resolved_root = root.resolve()
     external_dists = []
     in_repo_pypath = []
     for sdir in dict.fromkeys([*pypath_dirs, *site_dirs, *extra_editable_dirs]):
         sp = Path(sdir)
-        if not sp.is_dir():
+        if not sp.exists() and not sp.is_symlink():
+            external_dists.append([f"missing:{sdir}", ""])
             continue
-        sp_res = sp.resolve()
+        try:
+            st = sp.stat()
+            sp_res = sp.resolve()
+        except OSError as exc:
+            raise ValueError(f"broken or unreadable Python import path: {sdir}") from exc
         is_in_repo = sp_res == resolved_root or sp_res.is_relative_to(resolved_root)
-        if is_in_repo:
-            rel_tag = sp_res.relative_to(resolved_root).as_posix()
-            in_repo_pypath.append([rel_tag, _walk_package_dir_signature(sp_res, cache, in_repo=True)])
+        if stat_mod.S_ISDIR(st.st_mode):
+            if is_in_repo:
+                rel_tag = sp_res.relative_to(resolved_root).as_posix()
+                in_repo_pypath.append([rel_tag, _walk_package_dir_signature(sp_res, cache, in_repo=True)])
+            else:
+                external_dists.append([str(sp_res), _walk_package_dir_signature(sp_res, cache, in_repo=False)])
+        elif stat_mod.S_ISREG(st.st_mode):
+            fsha = _cached_file_sha256(sp_res, st, cache, direct_max=65536)
+            external_dists.append([f"file:{sp_res}", fsha])
         else:
-            external_dists.append([str(sp_res), _walk_package_dir_signature(sp_res, cache, in_repo=False)])
+            raise ValueError(f"unsupported non-regular Python import path: {sdir}")
     sig_obj = {"interpreter": py_id, "distributions": external_dists}
     if pyvenv_cfgs:
         sig_obj["pyvenv_cfgs"] = pyvenv_cfgs
@@ -1430,10 +1485,18 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None):
         dep_dirs, target_files = _extract_cargo_dep_dirs_and_target_files(parsed)
         for rel_dep in dep_dirs:
             dep_dir = (mdir / rel_dep).resolve()
+            if not dep_dir.is_dir():
+                raise ValueError(f"missing Cargo path dependency: {dep_dir}")
             is_inside_repo = dep_dir == resolved_root or dep_dir.is_relative_to(resolved_root)
-            if not is_inside_repo:
-                if not dep_dir.is_dir():
-                    raise ValueError(f"missing external Cargo path dependency: {dep_dir}")
+            rel_manifest_tracked = (
+                is_inside_repo
+                and (dep_dir / "Cargo.toml").relative_to(resolved_root).as_posix() in non_ignored
+                and not git(
+                    root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                    "--", dep_dir.relative_to(resolved_root).as_posix(),
+                )
+            )
+            if not rel_manifest_tracked:
                 dep_key = f"dir:{dep_dir}"
                 if dep_key not in external_sigs:
                     external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True)
@@ -1443,13 +1506,26 @@ def _collect_external_cargo_path_deps(root, cache, non_ignored=None):
                 pending.append(dep_manifest)
         for rel_file in target_files:
             tfile = (mdir / rel_file).resolve()
+            if not tfile.is_file():
+                raise ValueError(f"missing Cargo target file: {tfile}")
             is_inside_repo = tfile == resolved_root or tfile.is_relative_to(resolved_root)
-            if not is_inside_repo:
-                if not tfile.is_file():
-                    raise ValueError(f"missing external Cargo target file: {tfile}")
+            file_tracked = (
+                is_inside_repo
+                and tfile.relative_to(resolved_root).as_posix() in non_ignored
+            )
+            if not file_tracked:
                 fkey = f"file:{tfile}"
                 if fkey not in external_sigs:
                     external_sigs[fkey] = _cached_file_sha256(tfile, tfile.stat(), cache, direct_max=65536)
+                tparent = tfile.parent.resolve()
+                parent_in_repo = tparent == resolved_root or tparent.is_relative_to(resolved_root)
+                if not parent_in_repo or git(
+                    root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+                    "--", ("." if tparent == resolved_root else tparent.relative_to(resolved_root).as_posix()),
+                ):
+                    pkey = f"target_dir:{tparent}"
+                    if pkey not in external_sigs:
+                        external_sigs[pkey] = _walk_package_dir_signature(tparent, cache, in_repo=True)
     return external_sigs
 
 
@@ -1759,6 +1835,11 @@ def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
         with _with_tree_receipt_lock(state, common, tree):
             if not clean(root) or snapshot(root) != before:
                 raise ValueError("worktree, HEAD or tree changed during verification")
+            fresh_non_ignored = list_non_ignored(root)
+            if "python" in report["stacks"]:
+                check_pytest_selection(root, non_ignored=fresh_non_ignored)
+            if fingerprint(root, report["stacks"], state, sharded, non_ignored=fresh_non_ignored) != fp:
+                continue
             wm_final = _read_valid_watermark(_watermark_path(state, common, tree))
             receipt_final = read_object(path)
         if wm_final is None or receipt_final != receipt:
