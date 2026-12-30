@@ -13,6 +13,7 @@ from pathlib import Path
 NL = chr(10)
 EM_DASH = chr(0x2014)
 REPO = Path(__file__).resolve().parent.parent
+_REAL_HOME = Path(os.environ.get("HOME") or os.path.expanduser("~")).resolve()
 
 
 def _env(tmp_path: Path, extra: dict | None = None) -> dict:
@@ -4898,7 +4899,7 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         encoding="utf-8",
     )
 
-    real_home = Path(os.path.expanduser("~"))
+    real_home = _REAL_HOME
     cargo_env = dict(
         env,
         PATH=f"{real_home / '.local' / 'bin'}:{real_home / '.cargo' / 'bin'}:{env['PATH']}",
@@ -5003,6 +5004,31 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     assert subprocess.run([str(wbrun_bin), "clippy", "--fast", "-p", "pm-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode == 0
     assert subprocess.run([str(wbrun_bin), "cargo-test", "-p", "pm-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode != 0
 
+    # Round-2 regressions:
+    # (a) Member --manifest-path crates/core-lib/Cargo.toml in full mode MUST NOT inject --workspace (sibling pm-lib has broken doctest!)
+    r_member_mp = subprocess.run(
+        [str(wbrun_bin), "cargo-test", "--manifest-path", str(ws / "crates" / "core-lib" / "Cargo.toml")],
+        cwd=str(ws), env=cargo_env, capture_output=True, text=True,
+    )
+    assert r_member_mp.returncode == 0, r_member_mp.stdout + r_member_mp.stderr
+
+    # (b) --fast --workspace --exclude game-bevy strips workspace/exclude selectors and skips excluded game-bevy in both clippy & cargo-test!
+    orig_bevy_lib = (ws / "crates" / "game-bevy" / "src" / "lib.rs").read_text(encoding="utf-8")
+    (ws / "crates" / "game-bevy" / "src" / "lib.rs").write_text("compile_error!(\"excluded game-bevy must not compile\");\n", encoding="utf-8")
+    try:
+        r_excl_clip = subprocess.run(
+            [str(wbrun_bin), "clippy", "--fast", "--workspace", "--exclude", "game-bevy"],
+            cwd=str(ws), env=cargo_env, capture_output=True, text=True,
+        )
+        assert r_excl_clip.returncode == 0, r_excl_clip.stdout + r_excl_clip.stderr
+        r_excl_test = subprocess.run(
+            [str(wbrun_bin), "cargo-test", "--fast", "--workspace", "--exclude", "game-bevy"],
+            cwd=str(ws), env=cargo_env, capture_output=True, text=True,
+        )
+        assert r_excl_test.returncode == 0, r_excl_test.stdout + r_excl_test.stderr
+    finally:
+        (ws / "crates" / "game-bevy" / "src" / "lib.rs").write_text(orig_bevy_lib, encoding="utf-8")
+
     # 2. wb-pin-sync & wbverify preview-GLB rejection
     prepo = h / "code" / "pinrepo"
     (prepo / "assets" / "glb").mkdir(parents=True)
@@ -5095,6 +5121,21 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     assert "[a].glb" in pin_file.read_text(encoding="utf-8")
     assert _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)["ok"]
 
+    # Self-pinning the manifest itself MUST be rejected in --paths --add-new AND manifest parsing!
+    pin_before_self = pin_file.read_text(encoding="utf-8")
+    r_self_pin = subprocess.run(
+        [str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/SHA256SUMS.pinned", "--add-new"],
+        env=env, capture_output=True, text=True,
+    )
+    assert r_self_pin.returncode == 2 and pin_file.read_text(encoding="utf-8") == pin_before_self, r_self_pin.stderr
+
+    # Staged deletion of the manifest itself (`git rm --cached assets/SHA256SUMS.pinned` while file remains on disk) MUST fail closed!
+    _g(rg, prepo, env, "rm", "-q", "--cached", "assets/SHA256SUMS.pinned")
+    assert pin_file.is_file()
+    r_rm_cached_m = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True, text=True)
+    assert r_rm_cached_m.returncode == 2, r_rm_cached_m.stdout + r_rm_cached_m.stderr
+    _g(rg, prepo, env, "reset", "-q", "HEAD")
+
     # 3. wb-viewer UDS client: per-worktree 0700 overlay isolation, auto-start, binary-mtime restart, error propagation, stop
     wt2 = tmp_path / "pinrepo-wt2"
     _g(rg, prepo, env, "worktree", "add", "-q", "-b", "wt2", str(wt2), "main")
@@ -5139,6 +5180,12 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             "            def _ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)",
             "            bad_png = b'\\x89PNG\\r\\n\\x1a\\n' + _ck(b'IHDR', struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)) + _ck(b'IDAT', b'NOT_VALID_ZLIB') + _ck(b'IEND', b'')",
             "            with open(req['out'], 'wb') as f: f.write(bad_png)",
+            "            resp = {'ok': True, 'path': req['out'], 'pid': os.getpid(), 'elapsed_ms': 1.0}",
+            "        elif req.get('shot') == 'empty_zlib_idat':",
+            "            import struct, zlib",
+            "            def _ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)",
+            "            bad_empty_png = b'\\x89PNG\\r\\n\\x1a\\n' + _ck(b'IHDR', struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)) + _ck(b'IDAT', zlib.compress(b'')) + _ck(b'IEND', b'')",
+            "            with open(req['out'], 'wb') as f: f.write(bad_empty_png)",
             "            resp = {'ok': True, 'path': req['out'], 'pid': os.getpid(), 'elapsed_ms': 1.0}",
             "        else:",
             "            import struct, zlib",
@@ -5201,6 +5248,9 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         assert r_noop.returncode != 0
         r_corrupt_png = subprocess.run([str(viewer_bin), "shot", "corrupt_idat", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_corrupt_png.returncode != 0
+        good_png_bytes = out_png.read_bytes()
+        r_empty_idat = subprocess.run([str(viewer_bin), "shot", "empty_zlib_idat", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_empty_idat.returncode != 0 and out_png.read_bytes() == good_png_bytes
 
         # Direct unit test of forged _peer_pid when SO_PEERCRED verification fails (F1)!
         wbv_cli_mod = _load_script("wbviewer_f1", viewer_bin)
@@ -5237,6 +5287,72 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         finally:
             innocent_proc.kill(); innocent_proc.wait()
             fsrv.kill(); fsrv.wait()
+
+        # Round-2 regressions on wb-viewer:
+        # (a) Daemon unlinking socket on shutdown while staying alive + failed pidfd acquisition (EMFILE) MUST fail closed!
+        linger_sock = forged_sock_dir / "linger.sock"
+        lsrv = subprocess.Popen([
+            _sys.executable, "-c",
+            NL.join([
+                "import json, os, socket, time",
+                f"sp = {str(linger_sock)!r}",
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                "s.bind(sp); s.listen(2)",
+                "c, _ = s.accept()",
+                "c.recv(1024)",
+                "c.sendall((json.dumps({'ok': True}) + '\\n').encode())",
+                "c.close(); s.close()",
+                "if os.path.lexists(sp): os.unlink(sp)",
+                "time.sleep(30)",
+            ]),
+        ])
+        try:
+            dl_ls = _tm.monotonic() + 3.0
+            while not linger_sock.exists() and _tm.monotonic() < dl_ls:
+                _tm.sleep(0.02)
+            import errno as _errno
+            orig_pidfd_open = getattr(wbv_cli_mod.os, "pidfd_open", None)
+            orig_peer_pidfd = getattr(wbv_cli_mod, "_try_so_peerpidfd", None)
+            def _fail_emfile(*_a, **_kw):
+                raise OSError(_errno.EMFILE, "simulated EMFILE")
+            if orig_pidfd_open is not None:
+                wbv_cli_mod.os.pidfd_open = _fail_emfile
+            if orig_peer_pidfd is not None:
+                wbv_cli_mod._try_so_peerpidfd = lambda _sock: (None, "unavailable")
+            try:
+                confirmed_ok = wbv_cli_mod._shutdown_confirmed(str(linger_sock), grace_s=0.35)
+            finally:
+                if orig_pidfd_open is not None:
+                    wbv_cli_mod.os.pidfd_open = orig_pidfd_open
+                if orig_peer_pidfd is not None:
+                    wbv_cli_mod._try_so_peerpidfd = orig_peer_pidfd
+            assert not confirmed_ok and lsrv.poll() is None, "must fail closed when socket unlinked, process alive, and pidfd fails with EMFILE"
+        finally:
+            lsrv.kill(); lsrv.wait()
+
+        # (b) Drip-feeding or >1 MiB oversized RPC responses MUST abort via monotonic deadline / size cap!
+        big_sock = forged_sock_dir / "big.sock"
+        bsrv = subprocess.Popen([
+            _sys.executable, "-c",
+            NL.join([
+                "import socket",
+                f"sp = {str(big_sock)!r}",
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                "s.bind(sp); s.listen(2)",
+                "c, _ = s.accept()",
+                "c.recv(1024)",
+                "c.sendall(b'A' * (1200 * 1024))",
+                "c.close(); s.close()",
+            ]),
+        ])
+        try:
+            dl_bs = _tm.monotonic() + 3.0
+            while not big_sock.exists() and _tm.monotonic() < dl_bs:
+                _tm.sleep(0.02)
+            st_big, doc_big, _ = wbv_cli_mod._uds_rpc_detailed(str(big_sock), {"op": "ping"}, timeout_s=1.0)
+            assert st_big == "busy" and doc_big is None
+        finally:
+            bsrv.kill(); bsrv.wait()
 
         # Error propagation from rolled-back WESL error without killing daemon
         r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)

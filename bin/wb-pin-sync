@@ -59,7 +59,7 @@ def _sha256_regular(path: str) -> str:
     return h.hexdigest()
 
 
-def _parse_pinned_manifest(manifest_abs: str, manifest_dir_rel: str) -> Tuple[List[dict], Dict[str, Tuple[int, str, str]]]:
+def _parse_pinned_manifest(manifest_abs: str, manifest_dir_rel: str, norm_manifest: str = "") -> Tuple[List[dict], Dict[str, Tuple[int, str, str]]]:
     """Return (raw_line_records, {repo_rel_path: (record_idx, expected_sha, manifest_entry_rel)})."""
     records: List[dict] = []
     entries: Dict[str, Tuple[int, str, str]] = {}
@@ -78,6 +78,8 @@ def _parse_pinned_manifest(manifest_abs: str, manifest_dir_rel: str) -> Tuple[Li
             if not entry_rel:
                 raise ValueError(f"{manifest_abs}:{lineno}: invalid path {m.group(2)!r}")
             repo_rel = f"{manifest_dir_rel}/{entry_rel}" if manifest_dir_rel else entry_rel
+            if norm_manifest and repo_rel == norm_manifest:
+                raise ValueError(f"{manifest_abs}:{lineno}: manifest {norm_manifest!r} cannot pin itself")
             if repo_rel in entries:
                 raise ValueError(f"{manifest_abs}:{lineno}: duplicate entry for {repo_rel!r}")
             idx = len(records)
@@ -131,7 +133,54 @@ def _atomic_write_manifest(manifest_abs: str, records: List[dict]) -> None:
             os.unlink(tmp)
 
 
-def _git_staged_blobs(toplevel: str, pinned_paths: Set[str]) -> Tuple[Dict[str, str], Set[str]]:
+def _verify_staged_manifest_parity(toplevel: str, norm_manifest: str, manifest_abs: str) -> None:
+    """Require a regular stage-0 index entry for norm_manifest matching working-copy manifest_abs byte-for-byte."""
+    env = wbverify._no_replace_env()
+    r_m_diff = subprocess.run(
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "diff", "--name-only", "-z", "--", norm_manifest],
+        capture_output=True, env=env, timeout=5.0,
+    )
+    if r_m_diff.returncode != 0:
+        raise ValueError(f"git diff probe failed for manifest {norm_manifest!r}")
+    if any(p for p in r_m_diff.stdout.split(b"\x00") if p):
+        raise ValueError(f"refused --staged sync while manifest {norm_manifest!r} has unstaged working-tree edits")
+
+    r_ls = subprocess.run(
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "ls-files", "-s", "-z", "--", norm_manifest],
+        capture_output=True, env=env, timeout=5.0,
+    )
+    if r_ls.returncode != 0:
+        raise ValueError(f"git ls-files probe failed for manifest {norm_manifest!r}")
+    m_recs: List[Tuple[str, str, str]] = []
+    for rec in r_ls.stdout.split(b"\x00"):
+        if not rec:
+            continue
+        tab = rec.find(b"\t")
+        if tab <= 0:
+            continue
+        path_s = rec[tab + 1:].decode("utf-8", errors="surrogateescape")
+        if path_s != norm_manifest:
+            continue
+        parts = rec[:tab].decode("ascii", errors="replace").split()
+        if len(parts) >= 3:
+            m_recs.append((parts[0], parts[1], parts[2]))
+    if len(m_recs) != 1 or m_recs[0][2] != "0" or m_recs[0][0] not in ("100644", "100755"):
+        raise ValueError(
+            f"refused --staged sync because manifest {norm_manifest!r} lacks a regular stage-0 index entry (staged deletion, unmerged, or untracked)"
+        )
+    r_cat = subprocess.run(
+        ["git", "--no-replace-objects", "-C", toplevel, "cat-file", "blob", m_recs[0][1]],
+        capture_output=True, env=env, timeout=5.0,
+    )
+    if r_cat.returncode != 0:
+        raise ValueError(f"git cat-file failed reading index blob for {norm_manifest!r}")
+    with open(manifest_abs, "rb") as f:
+        disk_bytes = f.read()
+    if r_cat.stdout != disk_bytes:
+        raise ValueError(f"refused --staged sync while manifest {norm_manifest!r} differs between index and working copy")
+
+
+def _git_staged_blobs(toplevel: str, pinned_paths: Set[str], norm_manifest: str = "") -> Tuple[Dict[str, str], Set[str]]:
     """Return ({repo_rel: staged_blob_oid_for_modified_or_added}, {repo_rel_with_unstaged_worktree_diff}).
 
     Inspects full staged name-status (including D/R/T/U) so deletions, renames, or typechanges on pinned
@@ -170,14 +219,14 @@ def _git_staged_blobs(toplevel: str, pinned_paths: Set[str]) -> Tuple[Dict[str, 
             old_p = tokens[idx].decode("utf-8", errors="surrogateescape")
             new_p = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
             idx += 2
-            if code == "R" and old_p in pinned_paths:
+            if code == "R" and (old_p in pinned_paths or (norm_manifest and old_p == norm_manifest)):
                 blocked_ops.append(f"renamed ({old_p} -> {new_p})")
             staged_set.add(new_p)
         else:
             p_s = tokens[idx].decode("utf-8", errors="surrogateescape")
             idx += 1
             if code in ("D", "T", "U"):
-                if p_s in pinned_paths or code in ("T", "U"):
+                if p_s in pinned_paths or code in ("T", "U") or (norm_manifest and p_s == norm_manifest):
                     blocked_ops.append(f"{code} ({p_s})")
             elif code in ("A", "M"):
                 staged_set.add(p_s)
@@ -282,7 +331,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest_dir_rel = posixpath.dirname(norm_manifest)
 
     try:
-        records, entries = _parse_pinned_manifest(manifest_abs, manifest_dir_rel)
+        records, entries = _parse_pinned_manifest(manifest_abs, manifest_dir_rel, norm_manifest)
     except ValueError as exc:
         print(f"wb-pin-sync: {exc}", file=sys.stderr)
         return 2
@@ -311,19 +360,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if do_staged:
         try:
-            # First ensure the manifest file itself has no unstaged working-tree edits hiding deleted pinned entries!
-            env_git = wbverify._no_replace_env()
-            r_m_diff = subprocess.run(
-                ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "diff", "--name-only", "-z", "--", norm_manifest],
-                capture_output=True, env=env_git, timeout=5.0,
-            )
-            if r_m_diff.returncode == 0 and any(p for p in r_m_diff.stdout.split(b"\x00") if p):
-                print(
-                    f"wb-pin-sync: refused --staged sync while manifest {norm_manifest!r} has unstaged working-tree edits",
-                    file=sys.stderr,
-                )
-                return 2
-            staged_oids, unstaged = _git_staged_blobs(toplevel, set(entries.keys()))
+            _verify_staged_manifest_parity(toplevel, norm_manifest, manifest_abs)
+            staged_oids, unstaged = _git_staged_blobs(toplevel, set(entries.keys()), norm_manifest)
         except ValueError as exc:
             print(f"wb-pin-sync: {exc}", file=sys.stderr)
             return 2
@@ -379,6 +417,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         approved_set = {_normalize_arg_to_repo_rel(p, toplevel, restore_cwd := probe_repo if repo_arg else cwd, manifest_dir_rel) for p in raw_paths}
     except ValueError as exc:
         print(f"wb-pin-sync: {exc}", file=sys.stderr)
+        return 2
+    if norm_manifest in approved_set:
+        print(f"wb-pin-sync: manifest {norm_manifest!r} cannot pin itself", file=sys.stderr)
         return 2
 
     # 1. Fail closed on unrelated working-tree drift among non-approved pinned entries

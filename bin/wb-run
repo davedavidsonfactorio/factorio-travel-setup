@@ -685,6 +685,7 @@ def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
   before_dd.append(tok)
   i+=1
  pkgs:List[str]=[]
+ excludes:List[str]=[]
  has_ws=False
  has_target=False
  has_doc=False
@@ -700,6 +701,10 @@ def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
    pkgs.append(before_dd[j+1]);doc_compat_args.extend([t,before_dd[j+1]]);j+=2;continue
   if t.startswith('--package='):
    pkgs.append(t.split('=',1)[1]);doc_compat_args.append(t);j+=1;continue
+  if t=='--exclude' and j+1<len(before_dd):
+   excludes.append(before_dd[j+1]);doc_compat_args.extend([t,before_dd[j+1]]);j+=2;continue
+  if t.startswith('--exclude='):
+   excludes.append(t.split('=',1)[1]);doc_compat_args.append(t);j+=1;continue
   if t in('--workspace','--all'):
    has_ws=True;doc_compat_args.append(t);j+=1;continue
   if t=='--manifest-path' and j+1<len(before_dd):
@@ -731,7 +736,7 @@ def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
   j+=1
  return{
   'timeout_s':timeout_s,'fast':fast,'before_dd':before_dd,'after_dd':after_dd,'has_dd':has_dd,
-  'pkgs':pkgs,'has_ws':has_ws,'has_target':has_target,'has_doc':has_doc,
+  'pkgs':pkgs,'excludes':excludes,'has_ws':has_ws,'has_target':has_target,'has_doc':has_doc,
   'has_non_doc_target':has_non_doc_target,'manifest_path':manifest_path,
   'doc_compat_args':doc_compat_args,'pos_filters':pos_filters,'doc_unsupported':doc_unsupported,
  }
@@ -792,13 +797,14 @@ def _select_pkg_fast_target(po:dict,for_test:bool=True)->List[str]:
  if _pkg_has_kind(po,'bin'):return['--bins']
  return['--tests']if for_test else['--all-targets']
 
-def _strip_pkg_selectors(tokens:List[str])->List[str]:
+def _strip_pkg_and_ws_selectors(tokens:List[str])->List[str]:
  out:List[str]=[]
  k=0
  while k<len(tokens):
   t=tokens[k]
-  if t in('-p','--package')and k+1<len(tokens):k+=2;continue
-  if t.startswith('--package='):k+=1;continue
+  if t in('-p','--package','--exclude')and k+1<len(tokens):k+=2;continue
+  if t.startswith(('--package=','--exclude=')):k+=1;continue
+  if t in('--workspace','--all'):k+=1;continue
   out.append(t);k+=1
  return out
 
@@ -808,6 +814,8 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  after_dd=list(parsed['after_dd']) # type: ignore[arg-type]
  has_dd=bool(parsed['has_dd'])
  pkgs=list(parsed['pkgs']) # type: ignore[arg-type]
+ excludes=list(parsed.get('excludes')or[]) # type: ignore[arg-type]
+ excl_set=set(excludes)
  has_ws=bool(parsed['has_ws'])
  has_target=bool(parsed['has_target'])
  manifest_path=parsed['manifest_path'] # type: ignore[assignment]
@@ -829,26 +837,46 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  meta=_load_cargo_metadata(cargo_bin,env,str(manifest_path)if manifest_path else None,deadline=deadline)
  ws_pkgs=[]
  pkg_by_name:Dict[str,dict]={}
+ is_ws_root_target=True
+ member_pkg_only:Optional[dict]=None
  if meta:
   ws_ids=set(meta.get('workspace_members')or[])
   ws_pkgs=[p for p in meta['packages']if isinstance(p,dict)and(not ws_ids or p.get('id')in ws_ids)]
   pkg_by_name={str(p.get('name')):p for p in ws_pkgs if p.get('name')}
+  ws_root=str(meta.get('workspace_root')or '')
+  if ws_root:
+   ws_root_mp=os.path.realpath(os.path.join(ws_root,'Cargo.toml'))
+   probe_mp=os.path.realpath(os.path.abspath(str(manifest_path)))if manifest_path else os.path.realpath(os.path.join(os.getcwd(),'Cargo.toml'))
+   if probe_mp!=ws_root_mp:
+    is_ws_root_target=False
+    mp_matches=[p for p in ws_pkgs if p.get('manifest_path')and os.path.realpath(str(p['manifest_path']))==probe_mp]
+    if mp_matches:member_pkg_only=mp_matches[0]
+ eff_pkgs=[n for n in pkgs if n not in excl_set]
+ base_ws_pkgs=ws_pkgs if(has_ws or is_ws_root_target or member_pkg_only is None)else[member_pkg_only]
+ eff_ws_pkgs=[p for p in base_ws_pkgs if str(p.get('name'))not in excl_set]
+ base_clean=_strip_pkg_and_ws_selectors(before_dd)
 
  if sub=='clippy':
   if not meta:return[[cargo_bin,'clippy']+before_dd+['--lib']+dd_tail]
   if pkgs:
-   base_no_p=_strip_pkg_selectors(before_dd)
-   lib_sel=[n for n in pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')]
-   bin_sel=[n for n in pkgs if n not in lib_sel]
+   if not eff_pkgs:return[[cargo_bin,'clippy']+before_dd+dd_tail]
+   lib_sel=[n for n in eff_pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')]
+   bin_sel=[n for n in eff_pkgs if n not in lib_sel]
    cmds:List[List[str]]=[]
-   if lib_sel:cmds.append([cargo_bin,'clippy']+base_no_p+[x for n in lib_sel for x in('-p',n)]+['--lib']+dd_tail)
-   if bin_sel:cmds.append([cargo_bin,'clippy']+base_no_p+[x for n in bin_sel for x in('-p',n)]+['--bins']+dd_tail)
+   if lib_sel:cmds.append([cargo_bin,'clippy']+base_clean+[x for n in lib_sel for x in('-p',n)]+['--lib']+dd_tail)
+   if bin_sel:cmds.append([cargo_bin,'clippy']+base_clean+[x for n in bin_sel for x in('-p',n)]+['--bins']+dd_tail)
    return cmds or[[cargo_bin,'clippy']+before_dd+['--bins']+dd_tail]
-  lib_pkgs=[str(p['name'])for p in ws_pkgs if _pkg_has_kind(p,'lib')]
+  if excludes and not eff_ws_pkgs:
+   return[[cargo_bin,'clippy']+before_dd+dd_tail]
+  lib_pkgs=[str(p['name'])for p in eff_ws_pkgs if _pkg_has_kind(p,'lib')]
   if lib_pkgs:
    p_args=[x for n in lib_pkgs for x in('-p',n)]
-   return[[cargo_bin,'clippy']+before_dd+p_args+['--lib']+dd_tail]
-  return[[cargo_bin,'clippy']+before_dd+['--bins']+dd_tail]
+   return[[cargo_bin,'clippy']+base_clean+p_args+['--lib']+dd_tail]
+  bin_pkgs=[str(p['name'])for p in eff_ws_pkgs if _pkg_has_kind(p,'bin')]
+  if bin_pkgs:
+   b_args=[x for n in bin_pkgs for x in('-p',n)]
+   return[[cargo_bin,'clippy']+base_clean+b_args+['--bins']+dd_tail]
+  return[[cargo_bin,'clippy']+base_clean+['--bins']+dd_tail]
 
  # sub == 'cargo-test'
  use_nx=(meta is not None)and _can_use_nextest(env,before_dd,after_dd)and not doc_unsupported
@@ -857,43 +885,46 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
   no_def_feat='--no-default-features' in before_dd
   if has_target:
    extra_f:List[str]=[]
-   if not no_def_feat and len(pkgs)==1 and pkgs[0]in pkg_by_name:
-    feats=pkg_by_name[pkgs[0]].get('features')or{}
-    if isinstance(feats,dict)and 'fast_dev' in feats:extra_f=['--features',f'{pkgs[0]}/fast_dev']
+   tp=eff_pkgs[0]if len(eff_pkgs)==1 else(str(eff_ws_pkgs[0]['name'])if(not pkgs and len(eff_ws_pkgs)==1)else '')
+   if not no_def_feat and tp and tp in pkg_by_name:
+    feats=pkg_by_name[tp].get('features')or{}
+    if isinstance(feats,dict)and 'fast_dev' in feats:extra_f=['--features',f'{tp}/fast_dev']
    return[_test_inv(before_dd+extra_f)]
   if pkgs:
    if not meta:return[_test_inv(before_dd+['--lib'])]
-   base_no_p=_strip_pkg_selectors(before_dd)
+   if not eff_pkgs:return[_test_inv(before_dd)]
    cmds=[]
-   lib_group=[n for n in pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')and not('fast_dev' in(pkg_by_name[n].get('features')or{}))]
-   other_group=[n for n in pkgs if n not in lib_group]
+   lib_group=[n for n in eff_pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')and not('fast_dev' in(pkg_by_name[n].get('features')or{}))]
+   other_group=[n for n in eff_pkgs if n not in lib_group]
    if lib_group:
-    cmds.append(_test_inv(base_no_p+[x for n in lib_group for x in('-p',n)]+['--lib']))
+    cmds.append(_test_inv(base_clean+[x for n in lib_group for x in('-p',n)]+['--lib']))
    for n in other_group:
     po=pkg_by_name.get(n)
     t_sel=_select_pkg_fast_target(po,for_test=True)if po else['--bins']
     feats=(po or{}).get('features')or{}
     ef=['--features',f'{n}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
-    cmds.append(_test_inv(base_no_p+['-p',n]+t_sel+ef))
+    cmds.append(_test_inv(base_clean+['-p',n]+t_sel+ef))
    return cmds or[_test_inv(before_dd+['--bins'])]
-  if ws_pkgs:
-   bevy_ps=[p for p in ws_pkgs if _is_bevy_pkg(p)]
-   core_lib_ps=[p for p in ws_pkgs if not _is_bevy_pkg(p)and _pkg_has_kind(p,'lib')]
+  if excludes and not eff_ws_pkgs:
+   return[_test_inv(before_dd)]
+  if eff_ws_pkgs:
+   bevy_ps=[p for p in eff_ws_pkgs if _is_bevy_pkg(p)]
+   core_lib_ps=[p for p in eff_ws_pkgs if not _is_bevy_pkg(p)and _pkg_has_kind(p,'lib')]
    cmds=[]
    if core_lib_ps:
     c_args=[x for p in core_lib_ps for x in('-p',str(p['name']))]+['--lib']
-    cmds.append(_test_inv(before_dd+c_args))
+    cmds.append(_test_inv(base_clean+c_args))
    for bp in bevy_ps:
     bn=str(bp['name'])
     b_sel=_select_pkg_fast_target(bp,for_test=True)
     feats=bp.get('features')or{}
     bf=['--features',f'{bn}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
-    cmds.append(_test_inv(before_dd+['-p',bn]+b_sel+bf))
+    cmds.append(_test_inv(base_clean+['-p',bn]+b_sel+bf))
    if cmds:return cmds
-   bin_only_ps=[p for p in ws_pkgs if _pkg_has_kind(p,'bin')]
+   bin_only_ps=[p for p in eff_ws_pkgs if _pkg_has_kind(p,'bin')]
    if bin_only_ps:
     b_args=[x for p in bin_only_ps for x in('-p',str(p['name']))]+['--bins']
-    return[_test_inv(before_dd+b_args)]
+    return[_test_inv(base_clean+b_args)]
   return[_test_inv(before_dd+['--lib'])]
 
  # Full mode cargo-test
@@ -902,14 +933,14 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
   use_nx=False
  added_ws=False
  eff_before=list(before_dd)
- if not pkgs and not has_ws and not has_target and ws_pkgs and len(ws_pkgs)>1:
+ if not pkgs and not has_ws and not has_target and is_ws_root_target and ws_pkgs and len(ws_pkgs)>1:
   eff_before=['--workspace']+eff_before
   added_ws=True
  if not use_nx:
   return[[cargo_bin,'test']+eff_before+dd_tail]
  cmds=[_test_inv(eff_before)]
  if not has_target:
-  selected_ps=[pkg_by_name[n]for n in pkgs if n in pkg_by_name]if pkgs else ws_pkgs
+  selected_ps=[pkg_by_name[n]for n in eff_pkgs if n in pkg_by_name]if pkgs else eff_ws_pkgs
   has_any_doctest=(not meta)or any(_pkg_has_doctest_target(p)for p in selected_ps)
   if has_any_doctest:
    doc_args=list(doc_compat_args)
