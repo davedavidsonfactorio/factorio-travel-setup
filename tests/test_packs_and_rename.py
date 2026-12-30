@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from _wb_test_helpers import REPO, _env, _stub
 
 sys.path.insert(0, str(REPO / "lib"))
@@ -177,6 +178,47 @@ def test_detect_only_strong_signals(tmp_path):
     assert wbpacks.detect_repo_packs(tmp_path) == {"core", "rust-bevy", "blender-3d"}
 
 
+@pytest.mark.parametrize(
+    "name,limit", [("rust-bevy-wesl", 95), ("blender-lookdev", 115)]
+)
+def test_game_skill_frontmatter(name, limit):
+    lines = (REPO / "skills" / name / "SKILL.md").read_text().splitlines()
+    assert len(lines) <= limit
+    assert lines[0] == "---"
+    end = lines.index("---", 1)
+    header = "\n".join(lines[1:end])
+    fields = yaml.safe_load(header)
+    assert set(fields) == {"name", "description"}
+    # PyYAML silently overwrites duplicate mapping keys when constructing a dict.
+    assert len(yaml.compose(header, Loader=yaml.SafeLoader).value) == len(fields)
+    assert fields["name"] == name
+    assert isinstance(fields["description"], str) and fields["description"].strip()
+    assert any(line.strip() for line in lines[end + 1 :])
+
+
+@pytest.mark.parametrize(
+    "cargo,packs",
+    [
+        (None, ["core"]),
+        ('[package]\nname = "cli"\n', ["core", "rust"]),
+        ('[dependencies]\nbevy = "0.20"\n', ["core", "rust-bevy"]),
+    ],
+)
+def test_sync_bevy_skill_only_for_bevy(env, repo, cargo, packs):
+    if cargo is not None:
+        (repo / "Cargo.toml").write_text(cargo)
+        run(env, "git", "add", "Cargo.toml", cwd=repo)
+        run(env, "git", "commit", "-qm", "cargo", cwd=repo)
+    result = run(env, BIN / "wb-pack", "sync", "--json", cwd=repo)
+    assert json.loads(result.stdout)["packs"] == packs
+    link = repo / ".agents/skills/rust-bevy-wesl"
+    if "rust-bevy" in packs:
+        assert link.is_symlink() and link.samefile(REPO / "skills/rust-bevy-wesl")
+    else:
+        assert not os.path.lexists(link)
+    assert not run(env, "git", "status", "--porcelain", cwd=repo).stdout
+
+
 def seed_lab(tmp_path):
     lab = tmp_path / "code/factorio-agent-lab/skills"
     for name in wbpacks.LAB_SKILLS:
@@ -218,6 +260,10 @@ def test_installed_worktree_lifecycle_mints_receipt(env, repo, tmp_path):
     exclude = repo / ".git/info/exclude"
     original = exclude.read_bytes()
     run(env, pack, "enable", "factorio", "blender-3d", "--repo", repo)
+    before_bevy = exclude.read_bytes()
+    run(env, pack, "enable", "rust-bevy", "--repo", repo)
+    assert "rust-bevy-wesl" in wbpacks.DOMAIN_SKILLS
+    assert "/.agents/skills/rust-bevy-wesl" in exclude.read_text().splitlines()
     linked = tmp_path / "linked"
     run(env, "git", "worktree", "add", "-qb", "feature", linked, cwd=repo)
     run(env, tools / "wb-worktree-setup", "--repo", linked)
@@ -236,6 +282,12 @@ def test_installed_worktree_lifecycle_mints_receipt(env, repo, tmp_path):
     result = run(env, tools / "wb-test", "--slice", "--json", cwd=linked)
     receipt = json.loads(result.stdout)
     assert receipt["receipt"], receipt
+    run(env, pack, "disable", "rust-bevy", "--repo", linked)
+    assert exclude.read_bytes() == before_bevy
+    for root in (linked, repo):
+        assert not os.path.lexists(root / ".agents/skills/rust-bevy-wesl")
+        assert (root / ".agents/skills/blender-lookdev").is_symlink()
+        assert not run(env, "git", "status", "--porcelain", cwd=root).stdout
     run(env, pack, "disable", "--all", "--repo", linked)
     assert exclude.read_bytes() == original
     assert not (repo / ".agents").exists() and not (linked / ".agents").exists()

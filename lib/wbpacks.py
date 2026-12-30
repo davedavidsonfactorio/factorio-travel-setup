@@ -23,7 +23,11 @@ CORE_SKILLS = (
     "voice-refresh",
     "writing-plans",
 )
-BUNDLED = {"factorio": "factorio-2-1-dev", "blender-3d": "blender-lookdev"}
+BUNDLED = {
+    "factorio": "factorio-2-1-dev",
+    "blender-3d": "blender-lookdev",
+    "rust-bevy": "rust-bevy-wesl",
+}
 LAB_SKILLS = ("factorio-2-1-api", "headless-testing", "mod-audit", "blender-sprites")
 DOMAIN_SKILLS = set(BUNDLED.values()).union(LAB_SKILLS)
 BEGIN = "# agent-workbench-packs: begin"
