@@ -1257,7 +1257,10 @@ def clean_dev_caches(
         except OSError as exc:
             errors.append(f"local bin scan failed {local_bin}: {exc}")
 
-    cards_file = Path(wbconf.state_dir("wt")) / "cards.json"
+    if home_dir is not None and not os.environ.get("FACTORIO_WB_STATE"):
+        cards_file = h / ".local" / "share" / "factorio-workbench" / "state" / "wt" / "cards.json"
+    else:
+        cards_file = Path(wbconf.state_dir("wt")) / "cards.json"
     if cards_file.is_file():
         try:
             cards = json.loads(cards_file.read_text(encoding="utf-8"))

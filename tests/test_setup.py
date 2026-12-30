@@ -4194,32 +4194,34 @@ def test_r56_audit_fixes(tmp_path: Path):
         bf.write_bytes(b"#!/bin/sh\necho old\n" + (b"#" * 4096))
         bf.chmod(0o755)
         os.utime(bf, (now_ts - 90 * 3600, now_ts - 90 * 3600))
-    # Non-executable live agy -> nothing deleted
-    live_agy.write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
-    live_agy.chmod(0o644)
-    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
-    assert aged_backup.is_file() and newest_backup.is_file()
-    # Damaged (non-executable) newer backup must NOT evict the older executable rollback copy
-    damaged_newer_ns = int((now_ts - 36 * 3600) * 1_000_000_000)
-    damaged_newer = lbin / f"agy.{damaged_newer_ns}.old"
-    damaged_newer.write_bytes(b"corrupt")
-    damaged_newer.chmod(0o644)
-    newest_backup.unlink()
-    live_agy.chmod(0o755)
-    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
-    assert aged_backup.is_file(), "valid older executable rollback must be retained when newer backup is non-executable"
-    assert not damaged_newer.exists()
-    # Executable newer rollback -> aged extra swept, newest executable rollback preserved
-    newest_backup.write_bytes(b"#!/bin/sh\necho newest\n")
-    newest_backup.chmod(0o755)
-    os.utime(newest_backup, (now_ts - 90 * 3600, now_ts - 90 * 3600))
-    cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
-    assert live_agy.is_file() and newest_backup.is_file()
-    assert not aged_backup.exists()
-    assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
-    # Even with keep_newest_cli_backups=0, recent backup (<24h by filename epoch despite old mtime) is preserved
-    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", keep_newest_cli_backups=0, dry_run=False, now=now_ts)
-    assert newest_backup.is_file()
+    with _inproc_env(_ec(fake_home)):
+        assert str(fake_home) in _wbc56.wbconf.state_dir("wt")
+        # Non-executable live agy -> nothing deleted
+        live_agy.write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
+        live_agy.chmod(0o644)
+        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        assert aged_backup.is_file() and newest_backup.is_file()
+        # Damaged (non-executable) newer backup must NOT evict the older executable rollback copy
+        damaged_newer_ns = int((now_ts - 36 * 3600) * 1_000_000_000)
+        damaged_newer = lbin / f"agy.{damaged_newer_ns}.old"
+        damaged_newer.write_bytes(b"corrupt")
+        damaged_newer.chmod(0o644)
+        newest_backup.unlink()
+        live_agy.chmod(0o755)
+        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        assert aged_backup.is_file(), "valid older executable rollback must be retained when newer backup is non-executable"
+        assert not damaged_newer.exists()
+        # Executable newer rollback -> aged extra swept, newest executable rollback preserved
+        newest_backup.write_bytes(b"#!/bin/sh\necho newest\n")
+        newest_backup.chmod(0o755)
+        os.utime(newest_backup, (now_ts - 90 * 3600, now_ts - 90 * 3600))
+        cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+        assert live_agy.is_file() and newest_backup.is_file()
+        assert not aged_backup.exists()
+        assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
+        # Even with keep_newest_cli_backups=0, recent backup (<24h by filename epoch despite old mtime) is preserved
+        _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", keep_newest_cli_backups=0, dry_run=False, now=now_ts)
+        assert newest_backup.is_file()
 
     # 7. wb-status zero-repo bootstrap completion + 14-worktree cold/warm zero-deferral check
     wbs_mod = _load_script("wbs_r56", REPO / "bin" / "wb-status")
