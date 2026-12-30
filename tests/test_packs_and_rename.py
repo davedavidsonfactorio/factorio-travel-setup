@@ -364,6 +364,7 @@ def test_helper_hints_require_tool_and_repo(env, repo):
 def test_viewer_selection(repo, monkeypatch, tmp_path):
     from _wb_test_helpers import _load_script
 
+    monkeypatch.setenv("HOME", str(tmp_path))
     viewer = _load_script("test_viewer_selection", BIN / "wb-viewer")
     runner = viewer._load_wbrun()
     tools = tmp_path / "fake-tools"
