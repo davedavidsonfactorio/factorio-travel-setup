@@ -1583,34 +1583,27 @@ def test_t2_v2_round2_discovery_allowlist_watermarks_rust_and_perf(repo, tmp_pat
     run(del_repo, VERIFY, code=1)
 
 
-def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(repo, tmp_path, monkeypatch):
-    import importlib
-    import statistics
-    import time
+def _mk_git_repo(target, files):
+    target.mkdir(parents=True, exist_ok=True)
+    git(target, "init", "-q", "-b", "main")
+    git(target, "config", "user.name", "T")
+    git(target, "config", "user.email", "t@example.invalid")
+    for rel, content in files.items():
+        write(target / rel, content)
+    commit(target, "init")
+    return target
+
+
+def _build_bounded_pytest_venv(base_dir, name="real_symlink_venv", system_site_packages=False):
+    import importlib.metadata as importlib_metadata
     import venv
 
-    sys.path.insert(0, str(ROOT / "lib"))
-    wbtest = importlib.import_module("wbtest")
-
-    def mk_repo(target, files):
-        target.mkdir(parents=True, exist_ok=True)
-        git(target, "init", "-q", "-b", "main")
-        git(target, "config", "user.name", "T")
-        git(target, "config", "user.email", "t@example.invalid")
-        for rel, content in files.items():
-            write(target / rel, content)
-        commit(target, "init")
-        return target
-
-    # 1. F1 + F5 + F7 + Minor #9: real symlinked venv (system_site_packages=False) with bounded .pth pytest provider
-    import importlib.metadata as importlib_metadata
-
-    venv_dir = tmp_path / "real_symlink_venv"
-    venv.EnvBuilder(system_site_packages=False, symlinks=True, with_pip=False).create(venv_dir)
+    venv_dir = base_dir / name
+    venv.EnvBuilder(system_site_packages=system_site_packages, symlinks=True, with_pip=False).create(venv_dir)
     venv_py = venv_dir / "bin/python"
     assert venv_py.is_symlink()
     venv_site = next((venv_dir / "lib").glob("python*/site-packages"))
-    bounded_provider = tmp_path / "bounded_pytest_provider"
+    bounded_provider = base_dir / "bounded_pytest_provider"
     bounded_provider.mkdir(parents=True, exist_ok=True)
     for mod_name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging", "py", "pygments"):
         try:
@@ -1640,6 +1633,15 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
         f"#!{venv_py}\nimport pytest, sys\nsys.exit(pytest.console_main())\n",
     )
     venv_pytest.chmod(0o755)
+    return venv_dir, venv_py, venv_site, bounded_provider
+
+
+def test_real_symlinked_venv_warm_verify_and_pyvenv_mutation(repo, tmp_path, monkeypatch):
+    import statistics
+    import time
+
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, venv_site, _ = _build_bounded_pytest_venv(tmp_path)
     for idx in range(60):
         write(venv_site / f"vdep_{idx // 10}/mod_{idx % 10}.py", f"VAL = {idx}\n")
     # Symlinked dependency pointing outside site-packages (with cycle back-link inside target)
@@ -1749,6 +1751,16 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     monkeypatch.setenv("PYTHONPATH", str(fifo_dir))
     assert "non-regular file" in run(f3_repo, "--full", code=1)["error"]
     monkeypatch.delenv("PYTHONPATH")
+
+
+def test_rustup_proxies_testless_rust_toctou_and_barrier_relock(repo, tmp_path, monkeypatch):
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, _, _, _ = _build_bounded_pytest_venv(tmp_path)
+    saved_path = os.environ["PATH"]
 
     # 5. F5: both hard-linked and symlinked cargo/rustc -> rustup basename-dispatched proxies work
     for link_mode in ("symlink", "hardlink"):
@@ -1984,6 +1996,20 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     assert Path(resolved_fb).is_symlink()
     monkeypatch.delenv("FACTORIO_WB_CONFIG")
 
+
+def test_conftest_hooks_per_module_slice_usersite_and_external_cargo_targets(repo, tmp_path, monkeypatch):
+    import importlib
+    import threading
+    import time
+    import venv
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, _, _, bounded_provider = _build_bounded_pytest_venv(tmp_path)
+    saved_path = os.environ["PATH"]
+    orig_validate_payload = wbtest._validate_receipt_payload
+
     # 13. t2a-split F1: pytest_pycollect_makeitem and pytest_plugins in conftest.py rejected (real pytest)
     monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
     makeitem_repo = mk_repo(tmp_path / "t2a_f1_makeitem/repo", {
@@ -2147,10 +2173,51 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     run(f5_fin_repo, VERIFY, code=1)
     monkeypatch.delenv("PYTEST_ADDOPTS")
 
+
+def test_pyfunc_call_zip_pythonpath_ignored_cargo_submodules_and_plugins(repo, tmp_path, monkeypatch):
+    import importlib
+    import threading
+    import time
+    import zipfile
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, _, venv_site, _ = _build_bounded_pytest_venv(tmp_path)
+    saved_path = os.environ["PATH"]
+    orig_validate_payload = wbtest._validate_receipt_payload
+    orig_fp_fn = wbtest.fingerprint
+
+    # Prepare cargo_f6_repo and f5_fin_repo fixtures locally for this independent test
+    ext_lib_rs = tmp_path / "t2a_f6_cargo/shared_lib.rs"
+    write(ext_lib_rs, "pub fn v() -> i32 { 1 }\n")
+    cargo_f6_repo = mk_repo(tmp_path / "t2a_f6_cargo/crate", {
+        "Cargo.toml": '[package]\nname = "extlib"\nversion = "0.1.0"\n[lib]\npath = "../shared_lib.rs"\n',
+    })
+    f6_c_meta = json.dumps({
+        "workspace_members": ["extlib"],
+        "packages": [{
+            "id": "extlib", "name": "extlib",
+            "manifest_path": str((cargo_f6_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{f6_c_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+
+    f5_fin_repo = mk_repo(tmp_path / "t2a_f5_finlock/repo", {
+        "tests/test_fl.py": "def test_fl(): pass\n",
+    })
+    _, f5_common = git(
+        f5_fin_repo, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    _, f5_tree = wbtest.snapshot(f5_fin_repo)
+    f5_state = Path(os.environ["FACTORIO_WB_STATE"]) / "test-receipts"
+
     # 20. Round-2 follow-ups: pytest_pyfunc_call AST rejection (real pytest), ignored vendor/shared Cargo crate,
     # sibling implementation.rs next to external [lib] path, uninitialized submodule in linked worktree,
     # external dependency mutated while verify() waits on final lock, and ZIP archive on PYTHONPATH.
-    import zipfile
 
     monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
     pyfunc_repo = mk_repo(tmp_path / "r2_pyfunc/repo", {
@@ -2477,3 +2544,301 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     wbtest.fingerprint(c_cfg_repo, ["rust"], st_dir)
     monkeypatch.setattr(wbtest, "_hash_regular_file", orig_hash_fn)
     assert len(hash_calls) == 1
+
+
+def test_t2a_v3_f1_f4_f5_conftest_locals_audit_unhandled_async_and_shell_wrapped_pytest(
+    repo, tmp_path, monkeypatch
+):
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+    venv_dir, venv_py, venv_site, _ = _build_bounded_pytest_venv(tmp_path)
+    saved_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+
+    # F1a: conftest.py mutating locals()["collect_ignore"] = ["test_beta.py"] rejected by AST check
+    f1_locals_repo = mk_repo(tmp_path / "t2a_v3_f1_locals/repo", {
+        "conftest.py": 'locals()["collect_ignore"] = ["test_beta.py"]\n',
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "def test_b(): assert False\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert "locals" in run(f1_locals_repo, "--full", code=1)["error"]
+
+    # F1b: runtime _wbtest_pytest_audit catches collection omission even if AST check were bypassed
+    f1_audit_repo = mk_repo(tmp_path / "t2a_v3_f1_audit/repo", {
+        "tests/conftest.py": 'locals()["collect_ignore"] = ["test_beta.py"]\n',
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "def test_b(): assert False\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    orig_ast = wbtest._validate_conftest_ast
+    monkeypatch.setattr(wbtest, "_validate_conftest_ast", lambda label, path: None)
+    omitted_err = ""
+    try:
+        wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(f1_audit_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "slice", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+    except ValueError as exc:
+        omitted_err = str(exc)
+    monkeypatch.setattr(wbtest, "_validate_conftest_ast", orig_ast)
+    assert "omitted expected test modules" in omitted_err
+
+    # F4: mixed synchronous + unawaited async def test_coro() without async plugin fails closed
+    # (on pytest <9 via _wbtest_pytest_audit unhandled_async; on pytest >=9 natively + audit plugin)
+    f4_async_repo = mk_repo(tmp_path / "t2a_v3_f4_async/repo", {
+        "tests/test_mixed_async.py": (
+            "def test_sync_ok():\n    assert True\n\n"
+            "async def test_unawaited_coro():\n    assert False\n"
+        ),
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f4_res = run(f4_async_repo, "--full", code=1)
+    assert f4_res["receipt"] is None
+    assert "async" in f4_res["error"] or "coroutine" in f4_res["error"] or f4_res["error"] == "pytest exited 1"
+    # Directly verify _wbtest_pytest_audit records unhandled_async in audit.json for pytest <9 compatibility
+    audit_probe_dir = tmp_path / "t2a_v3_f4_audit_probe"
+    write(audit_probe_dir / "_wbtest_pytest_audit.py", wbtest._PYTEST_AUDIT_PLUGIN_CODE)
+    audit_out = audit_probe_dir / "audit.json"
+    subprocess.run(
+        [str(venv_dir / "bin/pytest"), "-q", "-p", "_wbtest_pytest_audit"],
+        cwd=f4_async_repo,
+        env=dict(
+            os.environ,
+            PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+            PYTHONPATH=str(audit_probe_dir),
+            WBTEST_AUDIT_JSON=str(audit_out),
+        ),
+        capture_output=True,
+    )
+    audit_payload = json.loads(audit_out.read_text(encoding="utf-8"))
+    assert any("test_unawaited_coro" in item for item in audit_payload["unhandled_async"])
+
+    # F5: shell-wrapped pytest launcher (`#!/bin/sh\nexec "$(dirname "$0")/python" -m pytest "$@"`)
+    # resolves the wrapped venv Python interpreter rather than sys.executable
+    wrap_bin = venv_dir / "bin"
+    write(
+        wrap_bin / "pytest",
+        '#!/bin/sh\nexec "$(dirname "$0")/python" -m pytest "$@"\n',
+    )
+    (wrap_bin / "pytest").chmod(0o755)
+    write(venv_site / "wrapped_pkg.py", "W = 1\n")
+    det_py, det_real = wbtest._detect_pytest_python_interpreter(
+        f4_async_repo, str(wrap_bin / "pytest"), os.environ
+    )
+    assert det_real is True and os.path.abspath(det_py) == str(venv_py)
+    f5_wrap_repo = mk_repo(tmp_path / "t2a_v3_f5_wrap/repo", {
+        "tests/test_wrap.py": "import wrapped_pkg\ndef test_w(): assert wrapped_pkg.W in (1, 2)\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(f5_wrap_repo, "--full")["receipt"]
+    run(f5_wrap_repo, VERIFY)
+    write(venv_site / "wrapped_pkg.py", "W = 2\n")
+    run(f5_wrap_repo, VERIFY, code=1)
+    monkeypatch.setenv("PATH", saved_path)
+
+
+def test_t2a_v3_f2_f3_f6_factorio_ignored_lua_cargo_bridge_and_worktree_toolchain(
+    repo, tmp_path, monkeypatch
+):
+    mk_repo = _mk_git_repo
+
+    # F2: Factorio standalone mod with gitignored extra.lua fingerprints workspace_tree and invalidates on edit
+    tool(repo, "factorio", "echo 'Factorio 2.1.0'")
+    tool(repo, "factorio-run", (
+        'if [ "${1:-}" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0"; exit 0; fi\n'
+        'echo "Loading mod ignmod 0.1.0 (data.lua)"\n'
+        'echo "RESULT: factorio exit=0"\n'
+    ))
+    fac_repo = mk_repo(tmp_path / "t2a_v3_f2_fac/repo", {
+        ".gitignore": "extra.lua\n",
+        "info.json": '{"name": "ignmod", "version": "0.1.0", "factorio_version": "2.1"}\n',
+        "control.lua": "require('extra')\n",
+    })
+    write(fac_repo / "extra.lua", "return { v = 1 }\n")
+    assert run(fac_repo, "--full")["receipt"]
+    run(fac_repo, VERIFY)
+    write(fac_repo / "extra.lua", "return { v = 2 }\n")
+    assert not git(fac_repo, "status", "--porcelain")
+    run(fac_repo, VERIFY, code=1)
+
+    # F3: Cargo app -> bridge (excluded non-member local path crate) -> core selects both core and app
+    bridge_ws = mk_repo(tmp_path / "t2a_v3_f3_bridge/repo", {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/core", "crates/app"]\nexclude = ["crates/bridge"]\n',
+        "crates/core/Cargo.toml": '[package]\nname = "core"\nversion = "0.1.0"\n',
+        "crates/core/src/lib.rs": "pub fn c() -> i32 { 1 }\n",
+        "crates/bridge/Cargo.toml": (
+            '[package]\nname = "bridge"\nversion = "0.1.0"\n'
+            '[dependencies]\ncore = { path = "../core" }\n'
+        ),
+        "crates/bridge/src/lib.rs": "pub fn b() -> i32 { core::c() }\n",
+        "crates/app/Cargo.toml": (
+            '[package]\nname = "app"\nversion = "0.1.0"\n'
+            '[dependencies]\nbridge = { path = "../bridge" }\n'
+        ),
+        "crates/app/src/lib.rs": "pub fn a() -> i32 { bridge::b() }\n",
+    })
+    br_meta = json.dumps({
+        "workspace_members": ["core_id", "app_id"],
+        "packages": [
+            {
+                "id": "core_id", "name": "core",
+                "manifest_path": str((bridge_ws / "crates/core/Cargo.toml").resolve()),
+                "dependencies": [],
+                "targets": [{"kind": ["lib"], "test": True}],
+            },
+            {
+                "id": "app_id", "name": "app",
+                "manifest_path": str((bridge_ws / "crates/app/Cargo.toml").resolve()),
+                "dependencies": [{"name": "bridge", "path": str((bridge_ws / "crates/bridge").resolve())}],
+                "targets": [{"kind": ["lib"], "test": True}],
+            },
+        ],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{br_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    br_base = git(bridge_ws, "rev-parse", "HEAD")
+    git(bridge_ws, "switch", "-qc", "feat-core-bridge")
+    write(bridge_ws / "crates/core/src/lib.rs", "pub fn c() -> i32 { 2 }\n")
+    commit(bridge_ws, "update core behind non-member bridge")
+    br_plan = plan(bridge_ws, "--slice", "--base", br_base)
+    assert br_plan["tier"] == "slice"
+    assert ["wb-run", "cargo-test", "-p", "app"] in br_plan["commands_run"]
+    assert ["wb-run", "cargo-test", "-p", "core"] in br_plan["commands_run"]
+
+    # F6: Rust repo with rust-toolchain.toml + repo-relative .cargo/config.toml runner reuses linked-worktree receipt
+    tc_main = mk_repo(tmp_path / "t2a_v3_f6_tc/main", {
+        "rust-toolchain.toml": '[toolchain]\nchannel = "1.86.0"\n',
+        ".cargo/config.toml": '[target.x86_64-unknown-linux-gnu]\nrunner = "scripts/runner.sh"\n',
+        "scripts/runner.sh": "#!/bin/sh\nexec \"$@\"\n",
+        "Cargo.toml": '[package]\nname = "tcpkg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn t() -> i32 { 1 }\n",
+    })
+    (tc_main / "scripts/runner.sh").chmod(0o755)
+    git(tc_main, "add", "--chmod=+x", "scripts/runner.sh")
+    commit(tc_main, "executable runner")
+    tc_base = git(tc_main, "rev-parse", "HEAD")
+    tc_wt = tmp_path / "t2a_v3_f6_tc/linked"
+    git(tc_main, "worktree", "add", "-q", "-b", "feat-tc", str(tc_wt), "main")
+    # Dynamic cargo metadata stub returning manifest_path matching pwd
+    tool(repo, "cargo", (
+        'if [ "${1:-}" = "metadata" ]; then\n'
+        '  printf \'{"workspace_members":["tcpkg"],"packages":[{"id":"tcpkg","name":"tcpkg","manifest_path":"%s/Cargo.toml","dependencies":[],"targets":[{"kind":["lib"],"test":true}]}]}\\n\' "$(pwd)"\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "cargo 1.86.0"\n'
+    ))
+    write(tc_wt / "src/lib.rs", "pub fn t() -> i32 { 2 }\n")
+    commit(tc_wt, "edit rust crate in linked worktree")
+    assert run(tc_wt, "--slice", "--base", tc_base)["receipt"]
+    git(tc_main, "merge", "--ff-only", "-q", "feat-tc")
+    run(tc_main, VERIFY, "--min-tier", "slice", "--base", tc_base)
+
+
+def test_t2a_v3_f7_f8_large_inventory_cache_stability_and_interrupt_or_dead_pid_watermark(
+    repo, tmp_path, monkeypatch
+):
+    import importlib
+    import statistics
+    import time
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+
+    # F7: >8,500-file inventory exceeds old 8,192 cap without cache eviction or rehashing churn on warm verify
+    big_pkg = tmp_path / "t2a_v3_f7_big_site"
+    for d_idx in range(86):
+        sub = big_pkg / f"pkg_{d_idx:02d}"
+        sub.mkdir(parents=True, exist_ok=True)
+        for f_idx in range(100):
+            (sub / f"m_{f_idx:02d}.py").write_bytes(b"X = 1\n")
+    big_repo = mk_repo(tmp_path / "t2a_v3_f7_repo", {
+        "tests/test_big.py": "def test_b(): pass\n",
+    })
+    monkeypatch.setenv("PYTHONPATH", str(big_pkg))
+    assert run(big_repo, "--full")["receipt"]
+    cache_path = tmp_path / "state/test-receipts/tool-fp-cache.json"
+    cache_entries = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert sum(1 for k in cache_entries if k.startswith("fsha2:")) >= 8600
+
+    rehash_calls = []
+    orig_hash = wbtest._hash_regular_file
+
+    def track_rehash(path_arg):
+        rehash_calls.append(str(path_arg))
+        return orig_hash(path_arg)
+
+    monkeypatch.setattr(wbtest, "_hash_regular_file", track_rehash)
+    warm_ms = []
+    for _ in range(3):
+        t0 = time.monotonic()
+        wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(big_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": True, "min_tier": "slice", "tier": None,
+                "dry_run": False, "json": True,
+            })()
+        )
+        warm_ms.append((time.monotonic() - t0) * 1000.0)
+    monkeypatch.setattr(wbtest, "_hash_regular_file", orig_hash)
+    monkeypatch.delenv("PYTHONPATH")
+    # Zero fsha2 package files are evicted or rehashed on warm verify (only wbtest.py + small tool binaries <= 4 MiB)
+    pkg_rehashes = [p for p in rehash_calls if "t2a_v3_f7_big_site" in p]
+    assert pkg_rehashes == []
+    assert statistics.median(warm_ms) <= (500.0 if RELAXED_PERF else 250.0)
+
+    # F8a: KeyboardInterrupt raised during certifying execute() invalidates prior green receipt
+    f8_repo = mk_repo(tmp_path / "t2a_v3_f8/repo", {
+        "tests/test_int.py": "def test_i(): pass\n",
+    })
+    rec1 = run(f8_repo, "--full")
+    assert rec1["receipt"]
+    run(f8_repo, VERIFY)
+    orig_run_cmd = wbtest.run_command
+
+    def interrupting_run_cmd(*a, **kw):
+        raise KeyboardInterrupt("simulated ctrl-c")
+
+    monkeypatch.setattr(wbtest, "run_command", interrupting_run_cmd)
+    saw_kb = False
+    try:
+        wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(f8_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "slice", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+    except KeyboardInterrupt:
+        saw_kb = True
+    monkeypatch.setattr(wbtest, "run_command", orig_run_cmd)
+    assert saw_kb is True
+    run(f8_repo, VERIFY, code=1)
+
+    # F8b: dead-PID entry in .watermark active_seqs promotes failed_seq and rejects stale receipt
+    rec2 = run(f8_repo, "--full")
+    assert rec2["receipt"]
+    run(f8_repo, VERIFY)
+    wm_file = Path(rec2["receipt"]).parent / ".watermark"
+    wm_doc = json.loads(wm_file.read_text(encoding="utf-8"))
+    # Spawn and reap a short-lived process to obtain a guaranteed dead PID
+    dead_proc = subprocess.Popen(["true"])
+    dead_proc.wait()
+    dead_seq = wm_doc["next_seq"] + 1
+    wm_file.write_text(
+        json.dumps({
+            "next_seq": dead_seq,
+            "failed_seq": wm_doc["failed_seq"],
+            "active_seqs": {str(dead_seq): dead_proc.pid},
+        }),
+        encoding="utf-8",
+    )
+    run(f8_repo, VERIFY, code=1)
