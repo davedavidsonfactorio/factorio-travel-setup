@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/wb-test"
 REAL_CARGO = shutil.which("cargo")
 REAL_RUSTUP_HOME = os.environ.get("RUSTUP_HOME") or str(Path.home() / ".rustup")
-REAL_CARGO_HOME = os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo")
 PYTEST = ["pytest", "-q"]
 SMOKE = PYTEST + ["-k", "test_fast_"]
 VERIFY = "--verify-receipt"
@@ -3249,7 +3248,8 @@ def test_t2a_v4_r2_f1_to_f7_regressions(repo, tmp_path, monkeypatch):
     real_cargo_dir = str(Path(REAL_CARGO).parent)
     monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
     monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
-    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "isolated_cargo_home_f3"))
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "isolated_cargo_target_f3"))
     monkeypatch.setenv("WB_NO_NEXTEST", "1")
     monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
     f3_real_rust = mk_repo(tmp_path / "t2a_v4_r2_f3_real_cargo", {
@@ -3334,7 +3334,7 @@ def test_t2a_v5_intervening_cargo_build_pwd_switched_venvs_notest_broken_crate_a
     assert REAL_CARGO is not None, "real cargo required on workbench host"
     real_cargo_dir = str(Path(REAL_CARGO).parent)
     monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
-    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "isolated_cargo_home_v5"))
     monkeypatch.setenv("WB_NO_NEXTEST", "1")
     monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{venv_a / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
 
@@ -3593,7 +3593,7 @@ def test_t2a_v5_r2_f1_to_f9_regressions(repo, tmp_path, monkeypatch):
     assert REAL_CARGO is not None
     real_cargo_dir = str(Path(REAL_CARGO).parent)
     monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
-    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "isolated_cargo_home_f46"))
     monkeypatch.setenv("WB_NO_NEXTEST", "1")
     monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
     f46_ws = mk_repo(tmp_path / "t2a_v5_r2_f4_f5_f6", {
@@ -3820,7 +3820,8 @@ def test_t2a_v6_inherited_cargo_deps_exec_pth_autoload_noreceipt_usr_bin_rustdoc
     real_cargo_dir = str(Path(REAL_CARGO).parent)
     monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
     monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
-    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "isolated_cargo_home_inh"))
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "isolated_cargo_target_inh"))
     monkeypatch.setenv("WB_NO_NEXTEST", "1")
     monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
     inh_ws = mk_repo(tmp_path / "t2a_v6_b1_inherited", {
@@ -3857,3 +3858,191 @@ def test_t2a_v6_inherited_cargo_deps_exec_pth_autoload_noreceipt_usr_bin_rustdoc
     # `wb-test --slice` touches ONLY `app`, yet MUST traverse `shared.workspace = true`, clean `shared`, and fail (`101`)!
     inh_slice_res = run(inh_ws, "--slice", "--base", inh_base, code=101)
     assert inh_slice_res["receipt"] is None
+
+
+def test_t2a_v6_r2_f1_to_f8_regressions(repo, tmp_path, monkeypatch):
+    mk_repo = _mk_git_repo
+    venv_a, _, site_a, _ = _build_bounded_pytest_venv(tmp_path, name="v6_r2_venv_a")
+    venv_b, _, site_b, _ = _build_bounded_pytest_venv(tmp_path, name="v6_r2_venv_b")
+    saved_path = os.environ["PATH"]
+
+    # F1: `wb-test --fast -- -c /tmp/ext_basetemp.ini` cannot bypass destructive --basetemp guard!
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_a / 'bin'}:{saved_path}")
+    sentinel_dir = tmp_path / "f1_ext_cfg_sentinel"
+    write(sentinel_dir / "keep.txt", "precious\n")
+    ext_ini = tmp_path / "external_evil.ini"
+    write(ext_ini, f"[pytest]\naddopts = --basetemp {sentinel_dir}\n")
+    f1_repo = mk_repo(tmp_path / "t2a_v6_r2_f1/repo", {
+        "bin/app": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_app.py": "def test_a(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f1_res = run(f1_repo, "--fast", "--", "-c", str(ext_ini), code=1)
+    assert "basetemp" in f1_res["error"]
+    assert (sentinel_dir / "keep.txt").read_text() == "precious\n"
+
+    # F5: test module inheriting skipped tests without local `def test...` or `class Test...` header fails closed!
+    f5_inh_repo = mk_repo(tmp_path / "t2a_v6_r2_f5/repo", {
+        "pytest.ini": "[pytest]\npythonpath = .\n",
+        "shared_base.py": (
+            "import pytest\n"
+            "class BaseChecks:\n"
+            "    @pytest.mark.skip(reason='all skipped')\n"
+            "    def test_inherited_skip(self): pass\n"
+        ),
+        "tests/test_ok.py": "def test_ok(): assert True\n",
+        "tests/test_inherited.py": "from shared_base import BaseChecks\nTestSuiteAlias = BaseChecks\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    f5_res = run(f5_inh_repo, "--full", code=1)
+    assert f5_res["receipt"] is None and "executed 0 tests in modules" in f5_res["error"]
+
+    # F6 + F7: entry-point plugin recording import side effects is NEVER imported during fingerprint/verify,
+    # and WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD=1 behaves identically across --jobs 1 and --jobs 2!
+    side_effect_marker = tmp_path / "ep_was_imported.marker"
+    ep_file = site_a / "side_ep.py"
+    write(
+        ep_file,
+        f"import pathlib\npathlib.Path({str(side_effect_marker)!r}).write_text('imported')\n",
+    )
+    ep_dist = site_a / "side_ep-0.1.0.dist-info"
+    write(ep_dist / "METADATA", "Metadata-Version: 2.1\nName: side-ep\nVersion: 0.1.0\n")
+    write(ep_dist / "entry_points.txt", "[pytest11]\nside_ep = side_ep\n")
+    f67_repo = mk_repo(tmp_path / "t2a_v6_r2_f67/repo", {
+        "tests/test_1.py": "def test_1(): assert True\n",
+        "tests/test_2.py": "def test_2(): assert True\n",
+        "tests/test_3.py": "def test_3(): assert True\n",
+        "tests/test_4.py": "def test_4(): assert True\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(f67_repo, "--full")["receipt"]
+    run(f67_repo, VERIFY)
+    assert not side_effect_marker.exists(), "entry-point plugin must not import during certifying run or verify"
+    monkeypatch.setenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD", "1")
+    j1_res = run(f67_repo, "--full", "--jobs", "1")
+    assert j1_res["receipt"] is None and side_effect_marker.is_file()
+    side_effect_marker.unlink()
+    j2_res = run(f67_repo, "--full", "--jobs", "2")
+    assert j2_res["receipt"] is None and side_effect_marker.is_file()
+    monkeypatch.delenv("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD")
+    ep_file.unlink()
+    for p_rm in sorted(ep_dist.rglob("*"), reverse=True):
+        p_rm.unlink()
+    ep_dist.rmdir()
+
+    # F4: higher-priority `python` appearing in an existing unchanged PATH directory behind an indirect launcher
+    hi_prio_dir = tmp_path / "t2a_v6_r2_f4_hiprio"
+    hi_prio_dir.mkdir()
+    launcher_dir = tmp_path / "t2a_v6_r2_f4_launcher"
+    write(launcher_dir / "pytest", '#!/bin/sh\nexec python -m pytest "$@"\n')
+    (launcher_dir / "pytest").chmod(0o755)
+    write(site_a / "prio_mod.py", "WHO = 'A'\n")
+    write(site_b / "prio_mod.py", "WHO = 'B'\n")
+    unchanged_path = f"{launcher_dir}:{hi_prio_dir}:{venv_a / 'bin'}:/usr/bin:/bin"
+    monkeypatch.setenv("PATH", unchanged_path)
+    f4_repo = mk_repo(tmp_path / "t2a_v6_r2_f4_repo", {
+        "tests/test_p.py": "import prio_mod\ndef test_p(): assert prio_mod.WHO in ('A', 'B')\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    assert run(f4_repo, "--full")["receipt"]
+    run(f4_repo, VERIFY)
+    (hi_prio_dir / "python").symlink_to(venv_b / "bin/python")
+    assert os.environ["PATH"] == unchanged_path
+    run(f4_repo, VERIFY, code=1)
+
+    # Minor #9: wrapper emitting both `test totals: 3 passed` and `RESULT: cargo-test exit=0 ... passed=3` counts 3 once
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    monkeypatch.setenv("PATH", saved_path)
+    m9_repo = mk_repo(tmp_path / "t2a_v6_r2_m9/repo", {
+        "Cargo.toml": '[package]\nname = "m9pkg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn f() {}\n",
+    })
+    m9_meta = json.dumps({
+        "workspace_members": ["m9pkg"],
+        "packages": [{
+            "id": "m9pkg", "name": "m9pkg",
+            "manifest_path": str((m9_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{m9_meta}'; exit 0; fi\necho 'cargo 1.86'")
+    tool(repo, "rustc", "echo 'rustc 1.86'")
+    tool(
+        repo, "wb-run",
+        "echo 'test totals: 3 passed; 0 failed'\n"
+        "echo 'RESULT: cargo-test exit=0 suites=1 passed=3 failed=0 ignored=0 elapsed=0.1s'\n",
+    )
+    m9_res = run(m9_repo, "--full")
+    assert m9_res["executed_count"] == 3
+
+    # F2 + F3 + F8 (real Cargo with private CARGO_HOME, explicit CARGO_TARGET_DIR, and sentinel target dir):
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    sentinel_target = tmp_path / "sentinel_host_target"
+    write(sentinel_target / "keep_artifact.rlib", "do_not_clean\n")
+    priv_cargo_home = tmp_path / "priv_cargo_home_v6_r2"
+    priv_target_dir = tmp_path / "priv_cargo_target_v6_r2"
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(priv_cargo_home))
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(priv_target_dir))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    # F2: mixed-target package with passing [lib] + broken [[bin]] test = false fails BOTH --slice and --full!
+    f2_mixed_pkg = mk_repo(tmp_path / "t2a_v6_r2_f2_mixed", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[package]\nname = "mixed_tgt"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[[bin]]\nname = "broken_cli"\npath = "src/main.rs"\ntest = false\n'
+        ),
+        "src/lib.rs": "#[test]\nfn lib_passes() { assert_eq!(2 + 2, 4); }\n",
+        "src/main.rs": "fn main() { BROKEN_BIN_SYMBOL }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f2_mixed_pkg, check=True, capture_output=True)
+    f2_base = commit(f2_mixed_pkg, "lockfile for mixed-target package")
+    git(f2_mixed_pkg, "switch", "-qc", "feat-lib-edit")
+    write(f2_mixed_pkg / "src/lib.rs", "#[test]\nfn lib_passes() { assert_eq!(3 + 3, 6); }\n")
+    commit(f2_mixed_pkg, "edit lib only")
+    assert run(f2_mixed_pkg, "--slice", "--base", f2_base, code=101)["receipt"] is None
+    assert run(f2_mixed_pkg, "--full", code=101)["receipt"] is None
+
+    # F3: virtual workspace with root `[patch."file://..."]` redirecting dependency to excluded local `vendor/pdep`
+    git_dep_origin = mk_repo(tmp_path / "t2a_v6_r2_f3_git_dep", {
+        "Cargo.toml": '[package]\nname = "pdep"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "pub fn pval() -> i32 { 1 }\n",
+    })
+    git_url = f"file://{git_dep_origin}"
+    f3_patch_ws = mk_repo(tmp_path / "t2a_v6_r2_f3_ws", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\n'
+            'members = ["crates/app"]\n'
+            'exclude = ["vendor/pdep"]\n'
+            f'[patch."{git_url}"]\n'
+            'pdep = { path = "vendor/pdep" }\n'
+        ),
+        "crates/app/Cargo.toml": (
+            '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n'
+            f'[dependencies]\npdep = {{ git = "{git_url}" }}\n'
+        ),
+        "crates/app/src/lib.rs": "#[test]\nfn t_patch() { assert_eq!(pdep::pval(), 1); }\n",
+        "vendor/pdep/Cargo.toml": '[package]\nname = "pdep"\nversion = "0.1.0"\nedition = "2021"\n',
+        "vendor/pdep/src/lib.rs": "pub fn pval() -> i32 { 9 }\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=f3_patch_ws, check=True, capture_output=True)
+    f3_p_base = commit(f3_patch_ws, "base with failing patched vendor/pdep=9")
+    git(f3_patch_ws, "switch", "-qc", "feat-patch-app")
+    write(f3_patch_ws / "crates/app/src/lib.rs", "#[test]\nfn t_patch() { assert_eq!(pdep::pval() + 0, 1); }\n")
+    commit(f3_patch_ws, "touch app only")
+    pdep_src = f3_patch_ws / "vendor/pdep/src/lib.rs"
+    old_pdep_stat = pdep_src.stat()
+    write(pdep_src, "pub fn pval() -> i32 { 1 }\n")
+    subprocess.run([REAL_CARGO, "test", "-p", "app", "-q"], cwd=f3_patch_ws, check=True, capture_output=True)
+    write(pdep_src, "pub fn pval() -> i32 { 9 }\n")
+    os.utime(pdep_src, ns=(old_pdep_stat.st_atime_ns, old_pdep_stat.st_mtime_ns))
+    git(f3_patch_ws, "update-index", "--refresh", "-q")
+    assert not git(f3_patch_ws, "status", "--porcelain")
+    assert run(f3_patch_ws, "--slice", "--base", f3_p_base, code=101)["receipt"] is None
+    assert (sentinel_target / "keep_artifact.rlib").read_text() == "do_not_clean\n"
