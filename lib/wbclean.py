@@ -928,7 +928,13 @@ _PROTECTED_SUFFIXES = tuple(
     ".gif .mp4 .webm .wav .ogg .flac .mp3 .glb .gltf .ktx2 .hdr .exr .psd .svg "
     ".md .sqlite .db .scratch".split()
 )
-_SOURCE_SUFFIXES = (".rs", ".py", ".lua", ".wgsl", ".wesl", ".sh", ".c", ".cc", ".cpp", ".h", ".hpp")
+_CARGO_TOP_SUBDIRS = {
+    "debug", "release", "doc", "tmp", "package", "nextest", "criterion", "rust-analyzer", ".devtools",
+}
+_CARGO_ARTIFACT_SUFFIXES = (
+    ".rlib", ".rmeta", ".d", ".o", ".so", ".dylib", ".a", ".dll", ".lib", ".exe", ".pdb",
+    ".ll", ".s", ".bc", ".timestamp", ".cargo-ok", ".lock",
+)
 
 
 def _cache_root(worktree: Path, relative: Path) -> Optional[Path]:
@@ -940,7 +946,7 @@ def _cache_root(worktree: Path, relative: Path) -> Optional[Path]:
             return Path(*relative.parts[:index + 1])
         if name == "target":
             crate_dir = worktree if index == 0 else (worktree / Path(*relative.parts[:index]))
-            if index == 0 or (crate_dir / "Cargo.toml").is_file():
+            if (crate_dir / "Cargo.toml").is_file():
                 return Path(*relative.parts[:index + 1])
     return None
 
@@ -948,7 +954,7 @@ def _cache_root(worktree: Path, relative: Path) -> Optional[Path]:
 def _check_managed_agents_dir(worktree: Path) -> None:
     agents = worktree / ".agents"
     if agents.is_symlink() or not agents.is_dir():
-        raise ValueError(f"ignored path: .agents")
+        raise ValueError("ignored path: .agents")
     import wbpacks
 
     for child in agents.iterdir():
@@ -963,47 +969,68 @@ def _raise_walk_error(error):
     raise error
 
 
+def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_dir: bool) -> bool:
+    if not rel_parts:
+        return True
+    top = rel_parts[0]
+    if len(rel_parts) == 1 and not is_dir:
+        return name in {"cachedir.tag", ".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".rustc_info.json"}
+    is_triple_top = "-" in top and (len(rel_parts) == 1 or rel_parts[1] in _CARGO_TOP_SUBDIRS)
+    if not (top in _CARGO_TOP_SUBDIRS or top.startswith("flycheck") or is_triple_top):
+        return False
+    if is_dir:
+        return True
+    parents = rel_parts[:-1]
+    if "doc" in parents or "criterion" in parents:
+        return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
+    if "rust-analyzer" in parents or "nextest" in parents:
+        return name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
+    if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
+        return True
+    if "build" in parents and "out" in parents and name.endswith(".rs"):
+        return True
+    if name.endswith((".json", ".txt")) and (".fingerprint" in parents or "build" in parents):
+        return True
+    if "." not in entry_stem_name(name) and any(p in parents for p in ("deps", "examples", "incremental", ".fingerprint", "build", "debug", "release")):
+        return True
+    return False
+
+
+def entry_stem_name(name: str) -> str:
+    return name[1:] if name.startswith(".") else name
+
+
 def _check_cache_entry(entry: Path, cache: Path) -> None:
     name = entry.name.lower()
     rel_parts = entry.relative_to(cache).parts
     cache_kind = cache.name
-    if cache_kind == ".pytest_cache" and rel_parts in (("README.md",), ("CACHEDIR.TAG",), (".gitignore",)):
-        if entry.lstat().st_mode and stat.S_ISREG(entry.lstat().st_mode):
-            return
-    if cache_kind in {".mypy_cache", ".ruff_cache"} and rel_parts in (("CACHEDIR.TAG",), (".gitignore",)):
-        if stat.S_ISREG(entry.lstat().st_mode):
-            return
-    if cache_kind == "target" and "criterion" in rel_parts and name.endswith((".svg", ".json", ".html", ".csv")):
-        if stat.S_ISREG(entry.lstat().st_mode):
-            return
+    mode = entry.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        if not entry.resolve(strict=True).is_relative_to(cache):
+            raise ValueError(f"escaping cache symlink: {entry}")
+        return
+    if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+        raise ValueError(f"special cache entry: {entry}")
+    is_dir = stat.S_ISDIR(mode)
+    if cache_kind == "target":
+        if name.startswith(".env") or name in {".git", "private", "captures"}:
+            raise ValueError(f"protected cache artifact: {entry}")
+        if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
+            raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
+        return
+    if cache_kind == ".pytest_cache" and rel_parts in (("README.md",), ("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
+        return
+    if cache_kind in {".mypy_cache", ".ruff_cache"} and rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
+        return
     if (
         name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name
         or name.startswith(".env") or name in {".git", "private", "captures"}
     ):
         raise ValueError(f"protected cache artifact: {entry}")
-    mode = entry.lstat().st_mode
-    if stat.S_ISLNK(mode):
-        if not entry.resolve(strict=True).is_relative_to(cache):
-            raise ValueError(f"escaping cache symlink: {entry}")
-    elif not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
-        raise ValueError(f"special cache entry: {entry}")
-    if stat.S_ISREG(mode):
+    if not is_dir:
         if cache_kind == "__pycache__" and not name.endswith((".pyc", ".pyo")):
             raise ValueError(f"unexpected file in __pycache__: {entry}")
-        if cache_kind == "target":
-            parents = rel_parts[:-1]
-            in_build_out = "build" in parents and "out" in parents
-            if name.endswith(_SOURCE_SUFFIXES) and not in_build_out:
-                raise ValueError(f"source file inside target directory: {entry}")
-            if name.endswith(".toml") and not ("build" in parents or ".fingerprint" in parents or "package" in parents):
-                raise ValueError(f"manifest file inside target directory: {entry}")
-    if name.endswith((".json", ".txt")):
-        parents = rel_parts[:-1]
-        allowed_meta = (
-            (cache_kind == "target" and (".fingerprint" in parents or "build" in parents or "criterion" in parents or name == ".rustc_info.json"))
-            or cache_kind in {".pytest_cache", ".mypy_cache", ".ruff_cache"}
-        )
-        if not allowed_meta:
+        if name.endswith((".json", ".txt")) and cache_kind not in {".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", "cache"}:
             raise ValueError(f"unrecognized cache metadata: {entry}")
 
 

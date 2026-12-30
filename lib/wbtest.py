@@ -2647,17 +2647,19 @@ def _discover_excluded_target_dirs(root, non_ignored=None, extra_dep_dirs=()):
 
 def _collect_target_dir_source_signatures(
     root, cache, touched=None, non_ignored=None, extra_dep_dirs=(), return_hashed_paths=False,
+    include_factorio=False,
 ):
     import stat as stat_mod
 
+    factorio_exts = {".lua", ".cfg", ".json", ".png", ".jpg", ".ogg", ".wav", ".zip"}
     entries = []
     hashed_paths = set()
     for base_label, target_root in _discover_excluded_target_dirs(
         root, non_ignored=non_ignored, extra_dep_dirs=extra_dep_dirs,
     ):
-        stack = [(str(target_root), "")]
+        stack = [(str(target_root), "", False)]
         while stack:
-            cur_fs, cur_rel = stack.pop()
+            cur_fs, cur_rel, factorio_only = stack.pop()
             try:
                 with os.scandir(cur_fs) as it:
                     children = sorted(it, key=lambda e: e.name)
@@ -2667,17 +2669,23 @@ def _collect_target_dir_source_signatures(
                 ename = entry.name
                 if ename in GENERATED_PACKAGE_STATE_DIRS or ename == "CACHEDIR.TAG" or ename.startswith("."):
                     continue
-                if cur_rel == "" and (ename in CARGO_TARGET_ARTIFACT_SUBDIRS or ename.startswith("flycheck")):
+                is_cargo_skip_top = cur_rel == "" and (ename in CARGO_TARGET_ARTIFACT_SUBDIRS or ename.startswith("flycheck"))
+                if is_cargo_skip_top and not include_factorio:
                     continue
                 rel = f"{cur_rel}/{ename}" if cur_rel else ename
                 try:
                     is_sym = entry.is_symlink()
                     if not is_sym and entry.is_dir(follow_symlinks=False):
-                        if _is_cargo_profile_artifact_dir(entry.path):
+                        is_cargo_sub = (
+                            is_cargo_skip_top
+                            or _is_cargo_profile_artifact_dir(entry.path)
+                            or ("/" not in cur_rel and ename in CARGO_TARGET_ARTIFACT_SUBDIRS)
+                        )
+                        if is_cargo_sub:
+                            if include_factorio:
+                                stack.append((entry.path, rel, True))
                             continue
-                        if "/" not in cur_rel and ename in CARGO_TARGET_ARTIFACT_SUBDIRS:
-                            continue
-                        stack.append((entry.path, rel))
+                        stack.append((entry.path, rel, factorio_only))
                         continue
                     st = entry.stat(follow_symlinks=False)
                 except OSError as exc:
@@ -2685,6 +2693,8 @@ def _collect_target_dir_source_signatures(
                 if is_sym:
                     raise ValueError(f"unsupported symlink in workspace target directory: {entry.path}")
                 if not stat_mod.S_ISREG(st.st_mode):
+                    continue
+                if factorio_only and Path(ename).suffix.lower() not in factorio_exts:
                     continue
                 fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
                 entries.append(f"{base_label}/{rel}:{st.st_size}:{fsha}")
@@ -2834,7 +2844,8 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
                     ext_cargo_dep_dirs.append(dep_k[4:])
     if "rust" in stacks or "factorio" in stacks:
         tgt_src_sig = _collect_target_dir_source_signatures(
-            root, cache, touched=touched, non_ignored=non_ignored, extra_dep_dirs=ext_cargo_dep_dirs,
+            root, cache, touched=touched, non_ignored=non_ignored,
+            extra_dep_dirs=ext_cargo_dep_dirs, include_factorio=("factorio" in stacks),
         )
         if tgt_src_sig:
             inputs["target_dir_sources"] = tgt_src_sig
@@ -4931,7 +4942,9 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
             _check_input_path(raw_p, root)
 
     pkg_dir_by_name = {}
-    for mpath in _seed_workspace_cargo_manifests(root):
+    for mpath in (*_seed_workspace_cargo_manifests(root), *(ed / "Cargo.toml" for ed in ext_dirs)):
+        if not mpath.is_file():
+            continue
         try:
             doc_m = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
             pname = ((doc_m.get("package") or {}).get("name") or "").strip()

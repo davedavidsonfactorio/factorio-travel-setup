@@ -108,13 +108,25 @@ def _resolve_target(selector):
 
 def _git(repo, *args):
     result = subprocess.run(
-        ["git", "-C", str(repo), *args], env=_clean_git_env(),
+        ["git", "--no-replace-objects", "-C", str(repo), *args], env=_clean_git_env(),
         capture_output=True, timeout=60,
     )
     if result.returncode:
         reason = os.fsdecode(result.stderr).strip() or f"git {args[0]} failed"
         raise ValueError(reason)
     return result.stdout
+
+
+_ACTIVE_GIT_OP_MARKERS = (
+    "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+    "REVERT_HEAD", "BISECT_LOG", "sequencer",
+)
+
+
+def _check_no_active_git_ops(git_dir_path: str) -> None:
+    for marker in _ACTIVE_GIT_OP_MARKERS:
+        if os.path.lexists(os.path.join(git_dir_path, marker)):
+            raise ValueError(f"active git operation in checkout: {marker}")
 
 
 def _worktrees(repo):
@@ -230,6 +242,11 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
     common = wbconf.git_common_dir(inventory.primary)
     if not common or wbconf.git_common_dir(path) != common:
         raise ValueError("checkout belongs to another repository")
+    if os.path.lexists(os.path.join(common, "info", "grafts")) or _git(
+        path, "for-each-ref", "--count=1", "refs/replace"
+    ).strip():
+        raise ValueError("replacement refs or grafts active in repository")
+    _check_no_active_git_ops(identity[2])
     try:
         _git(path, "merge-base", "--is-ancestor", head, target_oid)
     except ValueError as exc:
@@ -285,6 +302,7 @@ def _remove_integrated(args, initial, path, target, cli):
         raise ValueError("checkout registration or lock changed before removal")
     if _checkout_identity_snapshot(path) != identity:
         raise ValueError("checkout changed before removal")
+    _check_no_active_git_ops(identity[2])
     result = subprocess.run(command, env=_clean_git_env(), capture_output=True, timeout=120)
     if result.returncode or path.exists():
         raise RuntimeError(os.fsdecode(result.stderr or result.stdout).strip() or "removal failed")

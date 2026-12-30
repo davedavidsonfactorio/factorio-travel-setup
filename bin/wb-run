@@ -1001,13 +1001,23 @@ def _scope_cargo_debug(env: dict) -> None:
         "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG": "0",
     }
     cwd = Path.cwd()
+    cfg_candidates = []
     for parent in (cwd, *cwd.parents):
+        if (parent / "Cargo.toml").is_file():
+            cfg_candidates.append(("manifest", parent / "Cargo.toml"))
         folder = parent / ".cargo"
-        path = folder / "config"
-        if not path.is_file():
-            path = folder / "config.toml"
-        if not path.is_file():
-            continue
+        for cname in ("config", "config.toml"):
+            if (folder / cname).is_file():
+                cfg_candidates.append(("config", folder / cname))
+                break
+    ch_raw = env.get("CARGO_HOME")
+    if ch_raw:
+        ch_dir = Path(ch_raw).expanduser()
+        for cname in ("config", "config.toml"):
+            if (ch_dir / cname).is_file():
+                cfg_candidates.append(("config", ch_dir / cname))
+                break
+    for kind, path in cfg_candidates:
         try:
             import tomllib
 
@@ -1017,8 +1027,9 @@ def _scope_cargo_debug(env: dict) -> None:
                 defaults.pop("CARGO_PROFILE_DEV_DEBUG", None)
             if "debug" in dev.get("package", {}).get("*", {}):
                 defaults.pop("CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG", None)
-            for key in config.get("env", {}):
-                defaults.pop(key, None)
+            if kind == "config":
+                for key in config.get("env", {}):
+                    defaults.pop(key, None)
         except (ImportError, OSError, ValueError, AttributeError, TypeError):
             # Leave unreadable or malformed configuration for Cargo to diagnose.
             return

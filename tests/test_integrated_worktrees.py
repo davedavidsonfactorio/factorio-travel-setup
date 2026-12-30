@@ -29,6 +29,7 @@ class Workspace:
         (self.repo / ".gitignore").write_text(
             "target/\n.env*\ndist/\nrelease/\n__pycache__/\n*.pyc\n"
         )
+        (self.repo / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
         self.git("add", ".")
         self.git("commit", "-qm", "base")
         self.target = self.add("feat-integration", "main")
@@ -281,3 +282,44 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     assert not pytest_cache_wt.exists() and "clean-pytest-cache" in out
     assert "masked" in ws.sweep("--candidates", "masked-edit", success=False)
     assert masked_wt.exists()
+
+    # Unknown binary/backup/draft files in Cargo `target/` AND `target/` in non-Cargo checkouts are preserved!
+    for idx_u, rel_u in enumerate(("target/backup.bin", "target/save.dat", "target/design.blend2", "target/draft")):
+        u_wt = ws.add(f"unknown-tgt-{idx_u}", "cache-base")
+        p_u = u_wt / rel_u
+        p_u.parent.mkdir(parents=True, exist_ok=True)
+        p_u.write_bytes(b"precious-user-bytes")
+
+    # Active rebase state (`rebase-merge` in worktree gitdir) blocks removal!
+    rebase_wt = ws.add("paused-rebase", "cache-base")
+    rb_gitdir = ws.git("rev-parse", "--git-dir", cwd=rebase_wt)
+    (rebase_wt / rb_gitdir / "rebase-merge").mkdir(parents=True, exist_ok=True)
+
+    ws.sweep("--all-integrated")
+    for idx_u in range(4):
+        assert (ws.root / f"unknown-tgt-{idx_u}").exists()
+    assert rebase_wt.exists()
+    assert "active git operation" in ws.sweep("--candidates", "paused-rebase", success=False)
+
+    # `refs/replace` fabricating ancestry on a divergent branch blocks the entire sweep!
+    div_wt = ws.add("divergent-replace", "cache-base")
+    (div_wt / "unmerged.txt").write_text("do not lose\n")
+    ws.git("add", "unmerged.txt", cwd=div_wt)
+    ws.git("commit", "-qm", "divergent work", cwd=div_wt)
+    div_oid = ws.git("rev-parse", "HEAD", cwd=div_wt)
+    anc_oid = ws.git("rev-parse", "cache-base")
+    ws.git("replace", div_oid, anc_oid)
+    assert "replace" in ws.sweep("--candidates", "divergent-replace", "--delete-branch", success=False)
+    assert div_wt.exists()
+    ws.git("replace", "-d", div_oid)
+
+    # Non-Cargo checkout (without Cargo.toml) refuses to treat root `target/` as disposable!
+    ws.git("rm", "-q", "Cargo.toml", cwd=ws.target)
+    ws.git("commit", "-qm", "remove-cargo-toml", cwd=ws.target)
+    ws.git("tag", "non-cargo-base", cwd=ws.target)
+    ws.commit("fourth-non-cargo")
+    non_cargo_wt = ws.add("non-cargo-target", "non-cargo-base")
+    (non_cargo_wt / "target/debug/deps").mkdir(parents=True)
+    (non_cargo_wt / "target/debug/deps/libdemo.rlib").write_bytes(b"not-cargo-repo")
+    ws.sweep("--all-integrated")
+    assert non_cargo_wt.exists()

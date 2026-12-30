@@ -133,7 +133,7 @@ def trusted_integration_branch(repo_root: str | Path) -> Optional[str]:
     """Only an explicitly configured local code directory can authorize cleanup."""
     root = Path(repo_root).resolve()
     try:
-        user = json.loads(Path(CONFIG_PATH).expanduser().read_text(encoding="utf-8"))
+        user = json.loads(Path(config_path()).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     code_dir = user.get("code_dir") if isinstance(user, dict) else None

@@ -10,14 +10,15 @@
 - Use `wb-mode release` and `wb-test --full` for release. Run `cross-review --kind code` before freezing heavy media or packaging.
 
 ## Collaboration
-- Pair Codex and Carbon for implementation and independent review. Default to lighter subagents.
+- Pair Codex (Blender/3D/look-dev/visual critique) and Carbon (Rust/Bevy/WGSL/Lua/orchestration) with mutual `cross-review`.
+- Default subagents to lighter models (never `pro`/`xhigh` unless asked); use quiet runners (`wb-run`, `factorio-run`).
 - Split work spanning > 5 files or multiple subsystems into focused slices of < 30 calls or ~15 minutes each.
 - Around 40 calls or 120k tokens, run `wb-wrap <Topic>` and hand off to a fresh session.
 
 ## Cross-family review rounds
 - From Codex request Gemini and Claude (`claude-opus-5-5-high`) in parallel with tools disabled. From Carbon request Codex and Claude.
 - Run `cross-review --kind plan|code|doc|visual` in the background. Adjudicate findings with evidence, at most two rounds.
-- Pushing main requires a fresh committed-range `--kind code --repo . --diff auto` review of `origin/main...HEAD` and committed manifest integrity. Preserve pre-push checks.
+- Pushing main requires a fresh committed-range `--kind code --repo . --diff auto` review of `origin/main...HEAD` and committed manifest integrity (`REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or 1-line fixes and never skips manifests).
 - For visual comparisons use `--kind visual --ref reference.png --image candidate.png` with a vision-capable reviewer.
 
 ## Workspaces and memory

@@ -753,9 +753,12 @@ def _receipt_badge(common, tree, dl):
     canon_common = os.path.realpath(common)
     digest = hashlib.sha256(os.fsencode(canon_common)).hexdigest()
     directory = os.path.join(wbconf.state_root(), "test-receipts", digest, tree)
-    wm_doc = _load_json_dict(os.path.join(directory, ".watermark.json"))
+    wm_doc = _load_json_dict(os.path.join(directory, ".watermark"))
+    if not wm_doc:
+        wm_doc = _load_json_dict(os.path.join(directory, ".watermark.json"))
     failed_seq = wm_doc.get("failed_seq")
-    failed_n = failed_seq if isinstance(failed_seq, int) and not isinstance(failed_seq, bool) else 0
+    has_wm = isinstance(failed_seq, int) and not isinstance(failed_seq, bool)
+    failed_n = failed_seq if has_wm else 0
     latest = None
     try:
         with os.scandir(directory) as entries:
@@ -775,7 +778,7 @@ def _receipt_badge(common, tree, dl):
                     continue
                 if receipt.get("error") or receipt.get("no_receipt"):
                     continue
-                if isinstance(r_seq, int) and not isinstance(r_seq, bool) and r_seq <= failed_n:
+                if has_wm and (not isinstance(r_seq, int) or isinstance(r_seq, bool) or r_seq <= failed_n):
                     continue
                 if receipt.get("git_common_dir", canon_common) != canon_common:
                     continue
@@ -1065,7 +1068,8 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    dirty_n,has_nondisp_ignored=st_tuple
    branch, head_oid, is_det = heads.get(path, ("", "", False))
    tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'')
-   mres = _check_manifest_for(path, head_oid, tree_oid) if head_oid else None
+   wt_cached_hit = not dl.deep and bool(tree_oid) and isinstance(tree_cache.get(tree_oid), dict)
+   mres = _check_manifest_for(path, head_oid, tree_oid) if (head_oid and (wt_cached_hit or not dl.expired())) else None
    badge = _receipt_badge(cd, tree_oid or commit_trees.get(head_oid), dl)
    if (
        not dirty_n and not has_nondisp_ignored and not is_det and mres and mres.get("ok")

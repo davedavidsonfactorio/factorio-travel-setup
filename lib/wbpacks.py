@@ -283,18 +283,17 @@ def _apply(root, gitdir, common, action, names, disable_all):
             for parent in (top / ".agents", top / ".agents/skills"):
                 if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
                     raise ValueError(f"refused unsafe skills directory {parent}")
-    if sources:
-        tracked = _git(root, "ls-files", "--", ".agents/skills")
-        patterns = (
-            [f"/.agents/skills/{name}" for name in sorted(sources)]
-            if tracked
-            else ["/.agents/skills/"]
-        )
-        _update_exclude(common, patterns)
     for top, local in trees:
         _sync_links(top, local, sources)
-    if not sources and action == "disable":
-        _update_exclude(common, [])
+    all_owned = set()
+    link_records = [common / "wb-pack-links.json"]
+    wt_admin = common / "worktrees"
+    if wt_admin.is_dir():
+        link_records.extend(wt_admin.glob("*/wb-pack-links.json"))
+    for rec_path in link_records:
+        if rec_path.is_file() and not rec_path.is_symlink():
+            all_owned.update(k for k in _read_record(rec_path) if k in DOMAIN_SKILLS)
+    _update_exclude(common, [f"/.agents/skills/{name}" for name in sorted(all_owned)])
     if action in ("enable", "disable"):
         wbconf.atomic_write_json(common / "wb-packs.json", {"packs": sorted(packs)})
     if action == "setup" and wbconf.resolve_wb_mode(root, env={})[1] == "default":

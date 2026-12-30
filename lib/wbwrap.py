@@ -87,12 +87,13 @@ def verified_receipt(repo):
     try:
         import wbtest
 
+        raw_jobs = os.getenv("WB_TEST_PYTEST_JOBS")
         args = SimpleNamespace(
             repo=repo.root,
             base=None,
             extra=[],
             verify_receipt=True,
-            jobs=int(os.getenv("WB_TEST_PYTEST_JOBS", "1")),
+            jobs=int(raw_jobs) if raw_jobs is not None else None,
             min_tier="slice",
         )
         code, result = wbtest.dispatch(args)

@@ -5208,3 +5208,31 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     (spoof_wbrun_dir / "wb-run").chmod(0o755)
     flt_res = run(member_tgt_ws, "--slice", "--base", clean_base, code=1)
     assert flt_res["receipt"] is None and "filtered out 1 tests" in flt_res["error"]
+
+    # 6. Codex F4 (Factorio Lua under excluded `target/debug/` directory): hashed and invalidates on mutation!
+    monkeypatch.setenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", "1")
+    fac_tools = tmp_path / "v9_fac_tools"
+    fac_tools.mkdir()
+    for fname, fbody in (
+        ("factorio", "echo 'Version: 2.1.0'"),
+        ("factorio-run", (
+            'case "$1" in\n'
+            '  lua-check) echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s" ;;\n'
+            '  test-load) echo "0.000 Loading mod demo-fac 0.1.0 (data.lua)"; echo "RESULT: factorio exit=0 elapsed=0.1s" ;;\n'
+            'esac'
+        )),
+    ):
+        write(fac_tools / fname, f"#!/bin/sh\n# wb-test-synthetic-runner\n{fbody}\n")
+        (fac_tools / fname).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fac_tools}:/usr/bin:/bin")
+    fac_repo = mk_repo(tmp_path / "v9_fac_target_debug_lua", {
+        ".gitignore": "target/\n",
+        "info.json": '{"name": "demo-fac", "version": "0.1.0", "title": "Demo", "author": "Me", "factorio_version": "2.0"}\n',
+        "control.lua": 'require("target.debug.generated")\n',
+    })
+    write(fac_repo / "target/debug/.fingerprint/marker", "")
+    write(fac_repo / "target/debug/generated.lua", "return { v = 1 }\n")
+    assert run(fac_repo, "--full")["receipt"]
+    run(fac_repo, VERIFY, "--min-tier", "full")
+    write(fac_repo / "target/debug/generated.lua", "return { v = 2 }\n")
+    run(fac_repo, VERIFY, "--min-tier", "full", code=1)
