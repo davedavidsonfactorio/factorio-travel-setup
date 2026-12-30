@@ -4706,6 +4706,10 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     local_closure = _local_cargo_package_closure(root, selected_pkgs=selected_pkgs, env=cert_env)
     if not local_closure:
         return set()
+    full_ws_closure = (
+        _local_cargo_package_closure(root, selected_pkgs=None, env=cert_env)
+        if selected_pkgs else local_closure
+    ) or local_closure
     cert_target_dir.mkdir(parents=True, exist_ok=True)
     state_file = cert_target_dir / ".wbtest-cert-state.json"
     raw_doc = read_object(state_file)
@@ -4713,8 +4717,11 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
     in_prog = set(raw_doc.get("in_progress_closure") or ())
     cur_pair = [tree_oid, fp]
-    stale_pkgs = sorted(pkg for pkg in local_closure if pkg_states.get(pkg) != cur_pair or pkg in in_prog)
-    orphaned_pkgs = (set(pkg_states.keys()) | in_prog) - local_closure
+    stale_pkgs = sorted(
+        {pkg for pkg in local_closure if pkg_states.get(pkg) != cur_pair}
+        | (in_prog & full_ws_closure)
+    )
+    orphaned_pkgs = (set(pkg_states.keys()) | in_prog) - full_ws_closure
     has_artifacts = any(
         p.name not in {".wbtest-cert-state.json", ".cert-build.lock"}
         for p in cert_target_dir.iterdir()
