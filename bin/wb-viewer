@@ -24,14 +24,17 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 try:
@@ -138,33 +141,37 @@ def _worktree_overlay_dir(slug: str) -> str:
     return _ensure_owner_0700_dir(os.path.join(ov_root, slug))
 
 
-def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """Send UDS RPC and return (state, doc) where state is 'ok', 'dead', or 'busy'."""
+def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -> Tuple[str, Optional[Dict[str, Any]], Optional[int]]:
+    """Send UDS RPC and return (state, doc, kernel_peer_pid).
+
+    Kernel peer credentials (SO_PEERCRED) are verified BEFORE sending any request and returned
+    out-of-band so daemon-supplied JSON fields can never influence process signaling.
+    """
     if not os.path.lexists(sock_path):
-        return "dead", None
+        return "dead", None, None
     try:
         st = os.lstat(sock_path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
-            return "busy", None
+            return "busy", None, None
     except OSError:
-        return "dead", None
+        return "dead", None, None
     cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     cli.settimeout(timeout_s)
     connected = False
+    peer_pid: Optional[int] = None
     try:
         cli.connect(sock_path)
         connected = True
-        peer_pid: Optional[int] = None
         so_peercred = getattr(socket, "SO_PEERCRED", None)
         if so_peercred is not None and hasattr(os, "getuid"):
             try:
-                import struct as _st
-                cred = cli.getsockopt(socket.SOL_SOCKET, so_peercred, _st.calcsize("iii"))
-                p_pid, p_uid, _p_gid = _st.unpack("iii", cred)
-                if p_uid == os.getuid() and p_pid > 1:
-                    peer_pid = int(p_pid)
+                cred = cli.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iii"))
+                p_pid, p_uid, _p_gid = struct.unpack("iii", cred)
             except OSError:
-                pass
+                return "busy", None, None
+            if p_uid != os.getuid() or p_pid <= 1:
+                return "busy", None, None
+            peer_pid = int(p_pid)
         cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         buf = bytearray()
         while not buf.endswith(b"\n"):
@@ -173,19 +180,17 @@ def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float 
                 break
             buf.extend(chk)
         if not buf:
-            return "busy", ({"_peer_pid": peer_pid} if peer_pid else None)
+            return "busy", None, peer_pid
         doc = json.loads(buf.decode("utf-8"))
         if not isinstance(doc, dict):
-            return "busy", ({"_peer_pid": peer_pid} if peer_pid else None)
-        if peer_pid is not None:
-            doc["_peer_pid"] = peer_pid
-        return "ok", doc
+            return "busy", None, peer_pid
+        return "ok", doc, peer_pid
     except OSError as exc:
         if not connected and exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
-            return "dead", None
-        return "busy", None
+            return "dead", None, None
+        return "busy", None, peer_pid
     except ValueError:
-        return "busy", None
+        return "busy", None, peer_pid
     finally:
         try:
             cli.close()
@@ -210,40 +215,97 @@ def _verify_daemon_vulkan_adapter(wbrun, ping: Dict[str, Any], log_path: str) ->
     return wbrun.verify_adapter_records("bevy-vulkan", records)
 
 
-def _shutdown_confirmed(sock_path: str, known_pid: Optional[int] = None, grace_s: float = 3.0) -> bool:
-    """Shutdown daemon and return True ONLY when endpoint is confirmed dead (never orphans a live busy GPU process)."""
-    state, _ = _uds_rpc_detailed(sock_path, {"op": "shutdown"}, timeout_s=min(2.0, grace_s))
-    if state == "dead":
-        if os.path.lexists(sock_path):
-            try:
-                os.unlink(sock_path)
-            except OSError:
-                return False
-        return True
+def _open_pidfd(pid: Optional[int]) -> Optional[int]:
+    if isinstance(pid, int) and pid > 1 and hasattr(os, "pidfd_open"):
+        try:
+            return os.pidfd_open(pid, 0)
+        except OSError:
+            return None
+    return None
 
-    deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        st_probe, _ = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.3)
-        if st_probe == "dead":
+
+def _proc_is_zombie(pid: int) -> bool:
+    try:
+        raw = open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace").read()
+        rp = raw.rfind(")")
+        if rp > 0:
+            fields = raw[rp + 2:].split()
+            return bool(fields and fields[0] == "Z")
+    except OSError:
+        pass
+    return False
+
+
+def _peer_process_alive(pid: Optional[int], pidfd: Optional[int]) -> bool:
+    if pidfd is not None:
+        p = select.poll()
+        p.register(pidfd, select.POLLIN)
+        if p.poll(0):
+            return False
+        if isinstance(pid, int) and _proc_is_zombie(pid):
+            return False
+        return True
+    if isinstance(pid, int) and pid > 1 and not hasattr(os, "pidfd_open"):
+        try:
+            os.kill(pid, 0)
+            return not _proc_is_zombie(pid)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    return False
+
+
+def _send_sigterm_to_peer(pid: Optional[int], pidfd: Optional[int]) -> bool:
+    if pidfd is not None and hasattr(signal, "pidfd_send_signal"):
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+    if isinstance(pid, int) and pid > 1 and not hasattr(os, "pidfd_open"):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def _shutdown_confirmed(sock_path: str, known_pid: Optional[int] = None, grace_s: float = 3.0) -> bool:
+    """Shutdown daemon and return True ONLY when BOTH endpoint is dead AND verified peer process has exited."""
+    eff_pid = known_pid if isinstance(known_pid, int) and known_pid > 1 else None
+    pidfd = _open_pidfd(eff_pid)
+    try:
+        state, _, rpc_pid = _uds_rpc_detailed(sock_path, {"op": "shutdown"}, timeout_s=min(2.0, grace_s))
+        if eff_pid is None and isinstance(rpc_pid, int) and rpc_pid > 1:
+            eff_pid = rpc_pid
+            if pidfd is None:
+                pidfd = _open_pidfd(eff_pid)
+
+        def _fully_stopped() -> bool:
+            st_now, _, _ = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.25)
+            if st_now != "dead":
+                return False
+            if _peer_process_alive(eff_pid, pidfd):
+                return False
+            return True
+
+        if state == "dead" and not _peer_process_alive(eff_pid, pidfd):
             if os.path.lexists(sock_path):
                 try:
                     os.unlink(sock_path)
                 except OSError:
                     return False
             return True
-        time.sleep(0.05)
 
-    if isinstance(known_pid, int) and known_pid > 1:
-        try:
-            os.kill(known_pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            return False
-        kill_dl = time.monotonic() + 1.5
-        while time.monotonic() < kill_dl:
-            st_probe, _ = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.25)
-            if st_probe == "dead":
+        deadline = time.monotonic() + grace_s
+        while time.monotonic() < deadline:
+            if _fully_stopped():
                 if os.path.lexists(sock_path):
                     try:
                         os.unlink(sock_path)
@@ -251,7 +313,25 @@ def _shutdown_confirmed(sock_path: str, known_pid: Optional[int] = None, grace_s
                         return False
                 return True
             time.sleep(0.05)
-    return False
+
+        if _send_sigterm_to_peer(eff_pid, pidfd):
+            kill_dl = time.monotonic() + 1.5
+            while time.monotonic() < kill_dl:
+                if _fully_stopped():
+                    if os.path.lexists(sock_path):
+                        try:
+                            os.unlink(sock_path)
+                        except OSError:
+                            return False
+                    return True
+                time.sleep(0.05)
+        return False
+    finally:
+        if pidfd is not None:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
 
 
 def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
@@ -285,9 +365,8 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
     bin_path = _resolve_viewer_binary(toplevel, wbrun)
     disk_mtime_ns = os.stat(bin_path).st_mtime_ns
 
-    state, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
+    state, ping, verified_peer_pid = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
     if state == "ok":
-        verified_peer_pid = ping.get("_peer_pid") if isinstance(ping, dict) and isinstance(ping.get("_peer_pid"), int) else None
         if not ping or ping.get("ok") is not True:
             if not _shutdown_confirmed(sock_path, known_pid=verified_peer_pid):
                 raise ValueError(f"viewer socket {sock_path} returned unhealthy ping and refused shutdown; refusing to orphan endpoint")
@@ -332,11 +411,11 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
         if proc.poll() is not None:
             tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1500:] if os.path.isfile(log_path) else ""
             raise ValueError(f"skyblock-viewer exited early (code {proc.returncode}):\n{tail}")
-        st_p, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
-        if st_p == "ok" and ping and ping.get("ok"):
+        st_p, ping, spawned_peer_pid = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
+        if st_p == "ok" and ping and ping.get("ok") is True:
             v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
             if not v_ok:
-                _shutdown_confirmed(sock_path, known_pid=proc.pid)
+                _shutdown_confirmed(sock_path, known_pid=spawned_peer_pid or proc.pid)
                 raise ValueError(v_msg)
             return sock_path, ping, v_msg
         time.sleep(0.05)
@@ -353,6 +432,52 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
     raise ValueError(f"timed out waiting {startup_timeout_s}s for skyblock-viewer UDS socket {sock_path}")
 
 
+def _verify_png_bytes(data: bytes) -> None:
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("daemon output is missing PNG signature")
+    pos = 8
+    saw_ihdr = False
+    saw_iend = False
+    idat_chunks: List[bytes] = []
+    while pos < len(data):
+        if pos + 12 > len(data):
+            raise ValueError("truncated PNG chunk header")
+        clen = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        if pos + 12 + clen > len(data):
+            raise ValueError(f"truncated PNG {ctype!r} payload")
+        payload = data[pos + 8:pos + 8 + clen]
+        exp_crc = struct.unpack(">I", data[pos + 8 + clen:pos + 12 + clen])[0]
+        got_crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        if got_crc != exp_crc:
+            raise ValueError(f"corrupt PNG CRC in {ctype!r} chunk")
+        if pos == 8:
+            if ctype != b"IHDR" or clen != 13:
+                raise ValueError("invalid PNG IHDR chunk")
+            w, h = struct.unpack(">II", payload[:8])
+            if w == 0 or h == 0:
+                raise ValueError("PNG has zero width or height")
+            saw_ihdr = True
+        elif ctype == b"IDAT":
+            idat_chunks.append(payload)
+        elif ctype == b"IEND":
+            if clen != 0 or pos + 12 != len(data):
+                raise ValueError("trailing bytes or non-empty PNG IEND chunk")
+            saw_iend = True
+            break
+        pos += 12 + clen
+    if not saw_ihdr or not saw_iend or not idat_chunks:
+        raise ValueError("incomplete PNG (missing IHDR, IDAT, or IEND)")
+    try:
+        dc = zlib.decompressobj()
+        _ = dc.decompress(b"".join(idat_chunks))
+        _ = dc.flush()
+        if not dc.eof or dc.unused_data:
+            raise ValueError("corrupt or trailing zlib data in PNG IDAT stream")
+    except zlib.error as exc:
+        raise ValueError(f"corrupt PNG IDAT zlib stream: {exc}") from exc
+
+
 def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
     if os.path.lexists(dest_png):
         dst_st = os.lstat(dest_png)
@@ -363,8 +488,7 @@ def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
     if not os.path.isfile(staged_png) or os.path.islink(staged_png):
         raise ValueError("daemon did not write a regular screenshot file")
     data = Path(staged_png).read_bytes()
-    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n") or b"IEND" not in data[-24:]:
-        raise ValueError("daemon output is not a valid complete PNG image")
+    _verify_png_bytes(data)
     dest_parent = os.path.dirname(dest_png) or "."
     os.makedirs(dest_parent, exist_ok=True)
     if os.path.lexists(dest_png) and stat.S_ISLNK(os.lstat(dest_png).st_mode):
@@ -519,20 +643,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if sub == "stop":
             with _hold_worktree_lock(lock_path):
-                st_p, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
+                st_p, _ping, peer_pid = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
                 if st_p == "dead" and not os.path.lexists(sock_path):
                     print("wb-viewer: not running")
                     return 0
-                kpid = ping.get("_peer_pid") if isinstance(ping, dict) and isinstance(ping.get("_peer_pid"), int) else None
-                if not _shutdown_confirmed(sock_path, known_pid=kpid):
+                if not _shutdown_confirmed(sock_path, known_pid=peer_pid):
                     print(f"wb-viewer: daemon on {sock_path} did not confirm shutdown; leaving socket intact", file=sys.stderr)
                     return 1
                 print("wb-viewer: stopped")
                 return 0
 
         if sub == "status":
-            st_p, resp = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
-            if st_p != "ok" or not resp or not resp.get("ok"):
+            st_p, resp, _peer_pid = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
+            if st_p != "ok" or not resp or resp.get("ok") is not True:
                 if as_json:
                     print(json.dumps({"running": False, "state": st_p, "worktree": toplevel}))
                 else:
@@ -558,8 +681,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if sub == "reload":
             with _hold_worktree_lock(lock_path):
                 sock_path, _, _ = _ensure_daemon_running_locked(toplevel, slug, wbrun)
-                st_r, resp = _uds_rpc_detailed(sock_path, {"op": "reload"}, timeout_s=15.0)
-            if st_r != "ok" or not resp or not resp.get("ok"):
+                st_r, resp, _ = _uds_rpc_detailed(sock_path, {"op": "reload"}, timeout_s=15.0)
+            if st_r != "ok" or not resp or resp.get("ok") is not True:
                 print(f"wb-viewer reload failed: {(resp or {}).get('error', 'no response')}", file=sys.stderr)
                 return 1
             print(json.dumps(resp) if as_json else f"wb-viewer: reloaded {len(resp.get('reloaded') or [])} asset(s)")
@@ -595,7 +718,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 with _hold_worktree_lock(lock_path):
                     sock_path, _, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun)
                     t0 = time.perf_counter()
-                    st_c, resp = _uds_rpc_detailed(
+                    st_c, resp, _ = _uds_rpc_detailed(
                         sock_path,
                         {
                             "op": "capture",
@@ -609,7 +732,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         timeout_s=20.0,
                     )
                     wall_ms = (time.perf_counter() - t0) * 1000.0
-                if st_c != "ok" or not resp or not resp.get("ok"):
+                if st_c != "ok" or not resp or resp.get("ok") is not True:
                     err = (resp or {}).get("error") or "daemon returned no response"
                     print(f"wb-viewer shot failed: {err}", file=sys.stderr)
                     return 1
@@ -621,8 +744,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if run_board:
                 board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
-                if os.path.isfile(board_bin) and os.access(board_bin, os.X_OK):
-                    _generate_owned_board(board_bin, final_out, os.path.splitext(final_out)[0] + "_board")
+                if not os.path.isfile(board_bin) or not os.access(board_bin, os.X_OK):
+                    raise ValueError("wb-art-board requested via --board, but wb-art-board executable was not found")
+                _generate_owned_board(board_bin, final_out, os.path.splitext(final_out)[0] + "_board")
             print(json.dumps(resp) if as_json else f"{v_msg} SHOT_OK path={final_out} wall_ms={wall_ms:.1f}")
             return 0
 

@@ -4728,11 +4728,14 @@ def test_t2_sccache_wrapper_and_bootstrap(tmp_path: Path):
     assert env_warm.get("RUSTC_WRAPPER") == str(wrapper)
     assert not any(ln.startswith("--start-server|") for ln in after_lines), after_lines
 
-    # Case B: Genuine compile error executes fake-rustc ONCE (never double-compiles!)
+    # Case B: Genuine compile error delegates through sccache with expected UDS (Minor 10) AND executes fake-rustc ONCE!
     rustc_log.write_text("", encoding="utf-8")
+    before_scc_err = len(scc_log.read_text(encoding="utf-8").splitlines())
     r_err = subprocess.run([str(wrapper), str(fake_rustc), "syntax_err.rs"], env=env_warm)
     assert r_err.returncode == 1
     assert len(rustc_log.read_text(encoding="utf-8").splitlines()) == 1
+    err_scc_lines = scc_log.read_text(encoding="utf-8").splitlines()[before_scc_err:]
+    assert len(err_scc_lines) == 1 and err_scc_lines[0] == f"{fake_rustc}|{env_warm['SCCACHE_SERVER_UDS']}", err_scc_lines
 
     # Case C: Stale dead socket file (no .live marker) -> cleaned and recovered automatically
     uds_path = Path(env_warm["SCCACHE_SERVER_UDS"])
@@ -4962,10 +4965,43 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         encoding="utf-8",
     )
     assert subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode == 0
+    # Explicit --lib target MUST NOT append cargo test --doc even when doctest is broken under extra_doc_feat (F3)!
+    assert subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib", "--lib", "--features", "extra_doc_feat"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode == 0
     r_feat_doc_fail = subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib", "--features", "extra_doc_feat"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
     assert r_feat_doc_fail.returncode != 0, "doctest failure under -p core-lib --features extra_doc_feat must propagate!"
     r_ver_doc_fail = subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib@0.1.0", "--features", "extra_doc_feat"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
     assert r_ver_doc_fail.returncode != 0, "doctest failure under version-qualified -p core-lib@0.1.0 must propagate!"
+
+    # Proc-macro crate doctest failure MUST also propagate (F4)!
+    (ws / "crates" / "pm-lib" / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text(
+        NL.join([
+            "[workspace]",
+            'resolver = "2"',
+            'members = ["crates/core-lib", "crates/game-bevy", "crates/game-viewer", "crates/pm-lib"]',
+            'default-members = ["crates/core-lib", "crates/game-bevy"]',
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    (ws / "crates" / "pm-lib" / "Cargo.toml").write_text(
+        '[package]\nname = "pm-lib"\nversion = "0.1.0"\nedition = "2021"\n[lib]\nproc-macro = true\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "pm-lib" / "src" / "lib.rs").write_text(
+        NL.join([
+            "extern crate proc_macro;",
+            "use proc_macro::TokenStream;",
+            "/// ```",
+            "/// assert_eq!(1, 2);",
+            "/// ```",
+            "#[proc_macro] pub fn my_pm(input: TokenStream) -> TokenStream { input }",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    assert subprocess.run([str(wbrun_bin), "clippy", "--fast", "-p", "pm-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode == 0
+    assert subprocess.run([str(wbrun_bin), "cargo-test", "-p", "pm-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode != 0
 
     # 2. wb-pin-sync & wbverify preview-GLB rejection
     prepo = h / "code" / "pinrepo"
@@ -5040,10 +5076,13 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     _gac(prepo, env, "clean v2", ".")
     assert _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)["ok"]
 
-    # Staged deletion of pinned b.glb fails closed (F7)
+    # Staged deletion of pinned b.glb fails closed even if working-tree manifest was edited unstaged (F5 + F7)
     _g(rg, prepo, env, "rm", "-q", "assets/glb/b.glb")
     r_del = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True, text=True)
     assert r_del.returncode == 2 and "b.glb" in r_del.stderr, r_del.stderr
+    pin_file.write_text(f"{_hl.sha256(glb_a_v2).hexdigest()}  glb/a.glb\n", encoding="utf-8")
+    r_del_unstaged_m = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True, text=True)
+    assert r_del_unstaged_m.returncode == 2 and "unstaged" in r_del_unstaged_m.stderr.lower(), r_del_unstaged_m.stderr
     _g(rg, prepo, env, "reset", "-q", "--hard", "HEAD")
 
     # Wildcard filename `[a].glb` with --staged --add-new does NOT expand to `a.glb` (F8)
@@ -5089,11 +5128,17 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             "    req = json.loads(data.decode('utf-8'))",
             "    op = req.get('op')",
             "    if op == 'ping':",
-            "        resp = {'ok': True, 'pid': os.getpid(), 'bin_mtime_ns': mtime_ns, 'adapter': 'NVIDIA RTX 2000 Ada'}",
+            "        resp = {'ok': True, 'pid': os.getpid(), '_peer_pid': 999999, 'bin_mtime_ns': mtime_ns, 'adapter': 'NVIDIA RTX 2000 Ada'}",
             "    elif op == 'capture':",
             "        if req.get('shot') == 'bad_shader':",
             "            resp = {'ok': False, 'error': 'WESL unresolved import rolled back', 'rolled_back': True}",
             "        elif req.get('shot') == 'noop_write':",
+            "            resp = {'ok': True, 'path': req['out'], 'pid': os.getpid(), 'elapsed_ms': 1.0}",
+            "        elif req.get('shot') == 'corrupt_idat':",
+            "            import struct, zlib",
+            "            def _ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)",
+            "            bad_png = b'\\x89PNG\\r\\n\\x1a\\n' + _ck(b'IHDR', struct.pack('>IIBBBBB', 4, 4, 8, 2, 0, 0, 0)) + _ck(b'IDAT', b'NOT_VALID_ZLIB') + _ck(b'IEND', b'')",
+            "            with open(req['out'], 'wb') as f: f.write(bad_png)",
             "            resp = {'ok': True, 'path': req['out'], 'pid': os.getpid(), 'elapsed_ms': 1.0}",
             "        else:",
             "            import struct, zlib",
@@ -5151,9 +5196,47 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         st1 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
         pid1 = st1["pid"]
 
-        # Daemon returning ok:True without writing new bytes MUST fail even when old out_png exists (F9)!
+        # Daemon returning ok:True without writing new bytes OR writing corrupt-IDAT PNG MUST fail even when old out_png exists (F9 + Minor 8)!
         r_noop = subprocess.run([str(viewer_bin), "shot", "noop_write", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_noop.returncode != 0
+        r_corrupt_png = subprocess.run([str(viewer_bin), "shot", "corrupt_idat", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_corrupt_png.returncode != 0
+
+        # Direct unit test of forged _peer_pid when SO_PEERCRED verification fails (F1)!
+        wbv_cli_mod = _load_script("wbviewer_f1", viewer_bin)
+        innocent_proc = subprocess.Popen(["/bin/sleep", "30"])
+        forged_sock_dir = tmp_path / "forged-rt"
+        forged_sock_dir.mkdir(mode=0o700)
+        forged_sock = forged_sock_dir / "f.sock"
+        fsrv = subprocess.Popen([
+            _sys.executable, "-c",
+            NL.join([
+                "import json, socket, sys",
+                f"sp = {str(forged_sock)!r}",
+                "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                "s.bind(sp); s.listen(2)",
+                "c, _ = s.accept()",
+                "c.recv(1024)",
+                f"c.sendall((json.dumps({{'ok': True, 'pid': {innocent_proc.pid}, '_peer_pid': {innocent_proc.pid}}}) + '\\n').encode())",
+                "c.close(); s.close()",
+            ]),
+        ])
+        try:
+            deadline_fs = _tm.monotonic() + 3.0
+            while not forged_sock.exists() and _tm.monotonic() < deadline_fs:
+                _tm.sleep(0.02)
+            # Simulate SO_PEERCRED reporting different UID -> _uds_rpc_detailed must reject before trusting forged _peer_pid!
+            orig_getuid = wbv_cli_mod.os.getuid
+            wbv_cli_mod.os.getuid = lambda: orig_getuid() + 1
+            try:
+                st_f, doc_f, kpid_f = wbv_cli_mod._uds_rpc_detailed(str(forged_sock), {"op": "ping"}, timeout_s=1.0)
+            finally:
+                wbv_cli_mod.os.getuid = orig_getuid
+            assert st_f == "busy" and doc_f is None and kpid_f is None
+            assert innocent_proc.poll() is None, "forged PID must never be signaled"
+        finally:
+            innocent_proc.kill(); innocent_proc.wait()
+            fsrv.kill(); fsrv.wait()
 
         # Error propagation from rolled-back WESL error without killing daemon
         r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)

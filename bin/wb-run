@@ -548,7 +548,11 @@ def _uds_socket_is_confirmed_stale(sock_path:str)->bool:
   try:s.close()
   except OSError:pass
 
-def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
+def prepare_cargo_sccache_env(base_env:Optional[dict]=None,deadline:Optional[float]=None)->dict:
+ def _rem(cap:float)->Optional[float]:
+  if deadline is None:return cap
+  r=deadline-time.monotonic()
+  return None if r<=0.02 else min(cap,r)
  env=dict(base_env if base_env is not None else os.environ)
  existing_wrap=(env.get('RUSTC_WRAPPER')or '').strip()
  if existing_wrap and os.path.basename(existing_wrap)=='wb-rustc-wrapper':
@@ -556,6 +560,7 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
   existing_wrap=''
  if existing_wrap:return env
  if env.get('WB_NO_SCCACHE')=='1' or env.get('WB_REVIEW_SANDBOX')=='1':return env
+ if _rem(0.1)is None:return env
  path_env=env.get('PATH')or os.environ.get('PATH','')
  sccache_bin=(env.get('WB_SCCACHE_BIN')or '').strip()or shutil.which('sccache',path=path_env)or ''
  if not sccache_bin or not os.path.isfile(sccache_bin)or not os.access(sccache_bin,os.X_OK):return env
@@ -599,12 +604,23 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
  probe_env['SCCACHE_SERVER_UDS']=uds_sock
  lock_path=os.path.join(rt_dir,'probe.lock')
  lock_fd=-1
+ locked=False
  try:
   lock_fd=os.open(lock_path,os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),0o600)
-  if fcntl is not None:fcntl.flock(lock_fd,fcntl.LOCK_EX)
+  if fcntl is not None:
+   lock_wait=_rem(2.0)
+   if lock_wait is None:return env
+   lock_dl=time.monotonic()+lock_wait
+   while True:
+    try:fcntl.flock(lock_fd,fcntl.LOCK_EX|fcntl.LOCK_NB);locked=True;break
+    except BlockingIOError:
+     if time.monotonic()>=lock_dl:return env
+     time.sleep(0.02)
   def _stats_ok()->bool:
    if not _is_socket_file(uds_sock):return False
-   try:r=subprocess.run([sccache_bin,'--show-stats'],env=probe_env,capture_output=True,timeout=2.5);return r.returncode==0
+   t_s=_rem(2.5)
+   if t_s is None:return False
+   try:r=subprocess.run([sccache_bin,'--show-stats'],env=probe_env,capture_output=True,timeout=t_s);return r.returncode==0
    except(OSError,subprocess.SubprocessError):return False
   healthy=_stats_ok()
   if not healthy:
@@ -612,7 +628,9 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
     if not _uds_socket_is_confirmed_stale(uds_sock):return env
     try:os.unlink(uds_sock)
     except OSError:return env
-   try:subprocess.run([sccache_bin,'--start-server'],env=probe_env,capture_output=True,timeout=4.0)
+   t_start=_rem(4.0)
+   if t_start is None:return env
+   try:subprocess.run([sccache_bin,'--start-server'],env=probe_env,capture_output=True,timeout=t_start)
    except(OSError,subprocess.SubprocessError):return env
    healthy=_stats_ok()
   if not healthy:
@@ -623,7 +641,7 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
  except OSError:return env
  finally:
   if lock_fd>=0:
-   if fcntl is not None:
+   if fcntl is not None and locked:
     try:fcntl.flock(lock_fd,fcntl.LOCK_UN)
     except OSError:pass
    try:os.close(lock_fd)
@@ -718,11 +736,17 @@ def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
   'doc_compat_args':doc_compat_args,'pos_filters':pos_filters,'doc_unsupported':doc_unsupported,
  }
 
-def _load_cargo_metadata(cargo_bin:str,env:dict,manifest_path:Optional[str])->Optional[dict]:
+_LIB_TARGET_KINDS=("lib","rlib","dylib","cdylib","staticlib","proc-macro")
+
+def _load_cargo_metadata(cargo_bin:str,env:dict,manifest_path:Optional[str],deadline:Optional[float]=None)->Optional[dict]:
+ t_cap=10.0
+ if deadline is not None:
+  t_cap=min(10.0,deadline-time.monotonic())
+  if t_cap<=0.02:return None
  cmd=[cargo_bin,'metadata','--no-deps','--format-version','1']
  if manifest_path:cmd.extend(['--manifest-path',manifest_path])
  try:
-  r=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=10.0)
+  r=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=t_cap)
   if r.returncode!=0 or not r.stdout.strip():return None
   doc=json.loads(r.stdout)
   return doc if isinstance(doc,dict)and isinstance(doc.get('packages'),list)else None
@@ -732,7 +756,17 @@ def _pkg_has_kind(pkg:dict,kind:str,name:Optional[str]=None)->bool:
  for t in pkg.get('targets')or[]:
   if not isinstance(t,dict):continue
   kinds=t.get('kind')or[]
-  if kind in kinds and(name is None or t.get('name')==name):return True
+  if kind=='lib':
+   if any(k in _LIB_TARGET_KINDS for k in kinds)and(name is None or t.get('name')==name):return True
+  elif kind in kinds and(name is None or t.get('name')==name):return True
+ return False
+
+def _pkg_has_doctest_target(pkg:dict)->bool:
+ for t in pkg.get('targets')or[]:
+  if not isinstance(t,dict):continue
+  if t.get('doctest')is True:return True
+  kinds=t.get('kind')or[]
+  if t.get('doctest')is not False and any(k in('lib','rlib','dylib','proc-macro')for k in kinds):return True
  return False
 
 def _is_bevy_pkg(pkg:dict)->bool:
@@ -768,7 +802,7 @@ def _strip_pkg_selectors(tokens:List[str])->List[str]:
   out.append(t);k+=1
  return out
 
-def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict)->List[List[str]]:
+def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict,deadline:Optional[float]=None)->List[List[str]]:
  fast=bool(parsed['fast'])
  before_dd=list(parsed['before_dd']) # type: ignore[arg-type]
  after_dd=list(parsed['after_dd']) # type: ignore[arg-type]
@@ -776,8 +810,6 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  pkgs=list(parsed['pkgs']) # type: ignore[arg-type]
  has_ws=bool(parsed['has_ws'])
  has_target=bool(parsed['has_target'])
- has_doc=bool(parsed['has_doc'])
- has_non_doc_target=bool(parsed['has_non_doc_target'])
  manifest_path=parsed['manifest_path'] # type: ignore[assignment]
  doc_compat_args=list(parsed['doc_compat_args']) # type: ignore[arg-type]
  pos_filters=list(parsed['pos_filters']) # type: ignore[arg-type]
@@ -785,11 +817,16 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  dd_tail=(['--']+after_dd)if has_dd else[]
  use_nx=False
 
+ if sub=='clippy' and not fast:
+  return[[cargo_bin,'clippy']+before_dd+dd_tail]
+ if sub=='clippy' and fast and has_target:
+  return[[cargo_bin,'clippy']+before_dd+dd_tail]
+
  def _test_inv(args_list:List[str])->List[str]:
   if use_nx:return[cargo_bin,'nextest','run','--no-fail-fast']+args_list+dd_tail
   return[cargo_bin,'test']+args_list+dd_tail
 
- meta=_load_cargo_metadata(cargo_bin,env,str(manifest_path)if manifest_path else None)
+ meta=_load_cargo_metadata(cargo_bin,env,str(manifest_path)if manifest_path else None,deadline=deadline)
  ws_pkgs=[]
  pkg_by_name:Dict[str,dict]={}
  if meta:
@@ -798,8 +835,6 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
   pkg_by_name={str(p.get('name')):p for p in ws_pkgs if p.get('name')}
 
  if sub=='clippy':
-  if not fast:return[[cargo_bin,'clippy']+before_dd+dd_tail]
-  if has_target:return[[cargo_bin,'clippy']+before_dd+dd_tail]
   if not meta:return[[cargo_bin,'clippy']+before_dd+['--lib']+dd_tail]
   if pkgs:
    base_no_p=_strip_pkg_selectors(before_dd)
@@ -865,18 +900,20 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  unresolved_pkg_spec=bool(pkgs and any(n not in pkg_by_name for n in pkgs))
  if unresolved_pkg_spec:
   use_nx=False
+ added_ws=False
  eff_before=list(before_dd)
  if not pkgs and not has_ws and not has_target and ws_pkgs and len(ws_pkgs)>1:
   eff_before=['--workspace']+eff_before
+  added_ws=True
  if not use_nx:
   return[[cargo_bin,'test']+eff_before+dd_tail]
  cmds=[_test_inv(eff_before)]
- if not has_doc and not has_non_doc_target:
+ if not has_target:
   selected_ps=[pkg_by_name[n]for n in pkgs if n in pkg_by_name]if pkgs else ws_pkgs
-  has_any_lib=(not meta)or any(_pkg_has_kind(p,'lib')for p in selected_ps)
-  if has_any_lib:
+  has_any_doctest=(not meta)or any(_pkg_has_doctest_target(p)for p in selected_ps)
+  if has_any_doctest:
    doc_args=list(doc_compat_args)
-   if not pkgs and not has_ws and ws_pkgs and len(ws_pkgs)>1:
+   if added_ws:
     doc_args=['--workspace']+doc_args
    doc_args.extend(pos_filters)
    cmds.append([cargo_bin,'test','--doc']+doc_args+dd_tail)
@@ -888,18 +925,22 @@ def cmd_cargo(sub:str,argv:List[str])->int:
  try:parsed=_parse_cargo_cli_tokens(argv)
  except ValueError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 2
  _a=float(parsed['timeout_s']) # type: ignore[arg-type]
- cargo_env=prepare_cargo_sccache_env(dict(os.environ))
- cmds=_build_cargo_commands(_d,sub,parsed,cargo_env)
+ t0=time.monotonic()
+ deadline=(t0+_a)if _a>0.0 else None
+ cargo_env=prepare_cargo_sccache_env(dict(os.environ),deadline=deadline)
+ cmds=_build_cargo_commands(_d,sub,parsed,cargo_env,deadline=deadline)
  try:e,d=_open_exclusive_log_fd(sub)
  except OSError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 1
  rc=0
  _c=False
  try:
-  t0=time.monotonic()
   for cmd in cmds:
    rem_to=0.0
-   if _a>0.0:
-    rem_to=max(0.05,_a-(time.monotonic()-t0))
+   if deadline is not None:
+    rem_to=deadline-time.monotonic()
+    if rem_to<=0.0:
+     os.write(e,f'\nTIMEOUT: deadline expired after {_a}s before running {cmd[0]}\n'.encode('utf-8'))
+     _c=True;rc=124;break
    step_rc,step_to=run_process_group_to_log(cmd,cargo_env,rem_to,d,log_fd=e)
    if step_rc!=0 and rc==0:rc=step_rc
    if step_to:_c=True;rc=124;break

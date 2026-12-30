@@ -311,6 +311,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if do_staged:
         try:
+            # First ensure the manifest file itself has no unstaged working-tree edits hiding deleted pinned entries!
+            env_git = wbverify._no_replace_env()
+            r_m_diff = subprocess.run(
+                ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "diff", "--name-only", "-z", "--", norm_manifest],
+                capture_output=True, env=env_git, timeout=5.0,
+            )
+            if r_m_diff.returncode == 0 and any(p for p in r_m_diff.stdout.split(b"\x00") if p):
+                print(
+                    f"wb-pin-sync: refused --staged sync while manifest {norm_manifest!r} has unstaged working-tree edits",
+                    file=sys.stderr,
+                )
+                return 2
             staged_oids, unstaged = _git_staged_blobs(toplevel, set(entries.keys()))
         except ValueError as exc:
             print(f"wb-pin-sync: {exc}", file=sys.stderr)
