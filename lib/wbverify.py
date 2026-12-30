@@ -604,13 +604,70 @@ def _is_ancestor(repo,anc_oid,desc_oid):
  if anc_oid==desc_oid:return True
  try:r=subprocess.run(['git','--no-replace-objects','-C',repo,'merge-base','--is-ancestor',anc_oid,desc_oid],capture_output=True,env=_no_replace_env(),timeout=5.0);return r.returncode==0
  except(OSError,subprocess.SubprocessError):return False
-def _review_covers_outgoing_push(repo,marker,local_oid,remote_oid):
- a=str(marker.get('base_oid')or '').strip()
- b=str(marker.get('target_commit_oid')or '').strip()
- if not a or not b or a==b:return False
- if b!=local_oid:return False
- if ZERO_OID_RX.match(remote_oid):return bool(ZERO_OID_RX.match(a))
- return a==remote_oid
+def _review_covers_outgoing_push(
+    repo: str,
+    marker: Dict[str, Any],
+    local_oid: str,
+    remote_oid: str,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
+    rec_base = str(marker.get("base_oid") or "").strip()
+    rec_target = str(marker.get("target_commit_oid") or "").strip()
+    if not rec_base or not rec_target or rec_base == rec_target:
+        return False
+    if rec_target != local_oid:
+        return False
+    if ZERO_OID_RX.match(remote_oid):
+        if not ZERO_OID_RX.match(rec_base):
+            return False
+        expected_base = rec_base
+    else:
+        if rec_base != remote_oid:
+            return False
+        expected_base = remote_oid
+
+    raw_pv = marker.get("policy_version")
+    if isinstance(raw_pv, bool):
+        return False
+    try:
+        policy_version = int(raw_pv) if raw_pv is not None else 1
+    except (TypeError, ValueError):
+        return False
+
+    eff_env = os.environ if env is None else env
+    allow_legacy_v1 = str(eff_env.get("WB_ALLOW_LEGACY_V1_MARKER") or "").strip() == "1"
+    if policy_version < 2:
+        if not allow_legacy_v1 or policy_version != 1:
+            return False
+        raw_legacy_inv = marker.get("range_inventory_sha256")
+        if raw_legacy_inv is not None and not isinstance(raw_legacy_inv, str):
+            return False
+        rec_inv = (raw_legacy_inv or "").strip().lower()
+        if not rec_inv:
+            return True
+        if not re.fullmatch(r"[0-9a-f]{64}", rec_inv):
+            return False
+    else:
+        raw_inv = marker.get("range_inventory_sha256")
+        if not isinstance(raw_inv, str):
+            return False
+        rec_inv = raw_inv.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", rec_inv):
+            return False
+
+    import wbreview_shard
+
+    try:
+        entries, live_inv_sha256 = wbreview_shard.compute_range_inventory(
+            repo, expected_base, local_oid
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+    if not entries or not live_inv_sha256:
+        return False
+    return rec_inv == live_inv_sha256.lower()
+
+
 def evaluate_workbench_pre_push(repo:str,stdin_bytes:bytes,env:Optional[Dict[str,str]]=None,cfg:Optional[Dict[str,Any]]=None)->Tuple[int,List[str]]:
  i=env if env is not None else os.environ
  j=cfg if cfg is not None else wbconf.load()
@@ -645,7 +702,7 @@ def evaluate_workbench_pre_push(repo:str,stdin_bytes:bytes,env:Optional[Dict[str
    r=f'EMPTY..{q[:12]}'if ZERO_OID_RX.match(n)else f'{n[:12]}..{q[:12]}'
    v=wbconf.load_authorizing_code_review(g,s,ttl_minutes=t)
    if v is None:u.append(f"[wb-pre-push] BLOCKED push of {q[:12]} (tree {s[:12]}) -> {o}: no fresh authorizing `cross-review --kind code` marker found within {int(t)}m.\n  Run: cross-review --kind code --goal '...' --repo . --diff {r}\n  (Or prefix trivial one-line/offline pushes with REVIEW_SKIP='<reason>'.)")
-   elif not _review_covers_outgoing_push(repo,v,q,n):u.append(f"[wb-pre-push] BLOCKED push of {q[:12]} -> {o}: recorded review base {str(v.get('base_oid',''))[:12]} does not cover remote tip {n[:12]}.\n  Re-run against the full outgoing range: cross-review --kind code --goal '...' --repo . --diff {r}")
+   elif not _review_covers_outgoing_push(repo,v,q,n,env=i):u.append(f"[wb-pre-push] BLOCKED push of {q[:12]} -> {o}: recorded review marker (base {str(v.get('base_oid',''))[:12]}, policy v{v.get('policy_version', 1)}) does not cover remote tip {n[:12]} or range inventory changed.\n  Re-run against the full outgoing range: cross-review --kind code --goal '...' --repo . --diff {r}")
   h=verify_committed_tree_manifests(repo,rev=q,verify_hashes=True,check_disk_hashes=False)
   if not h['ok']:
    u.append(f'[wb-pre-push] BLOCKED push of {q[:12]} -> {o}: committed-tree asset manifest integrity failed (NEVER bypassed by REVIEW_SKIP):')

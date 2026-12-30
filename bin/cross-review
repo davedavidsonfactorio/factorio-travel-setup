@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
+import hashlib
 import json
 import os
 import re
@@ -30,8 +31,11 @@ for p in (
         sys.path.insert(0, p)
 
 import wbconf
+import wbreview_shard
 
 MAX_CHARS = 1_045_000
+CODE_REVIEW_POLICY_VERSION = 2
+MAX_SHARD_TRANSIENT_RETRIES = 2
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_VISUAL_ATTACHMENTS = 16
 MAX_TOTAL_VISUAL_BYTES = 32 * 1024 * 1024
@@ -903,18 +907,31 @@ def _readline_deadline(sel,fd,deadline_mono):
   if len(a)>65536:raise RuntimeError('oversized header from git cat-file --batch')
 
 
-def _clean_blob_cache_state()->Tuple[str,str,Set[str]]:
- import hashlib as _hl
- a=_hl.sha256(b'png-v2:'+repr(SECRET_PATTERNS).encode('utf-8')).hexdigest()[:16]
- p=os.path.join(wbconf.state_dir('cross-review'),'clean-blobs-v2.json')
- try:
-  doc=json.loads(open(p,encoding='utf-8').read())
-  if isinstance(doc,dict)and doc.get('ver')==a and isinstance(doc.get('oids'),list):
-   return p,a,{str(x)for x in doc['oids']if isinstance(x,str)}
- except(OSError,ValueError):pass
- return p,a,set()
+def _clean_blob_cache_state(create_dir: bool = True) -> Tuple[str, str, Set[str]]:
+    ver = hashlib.sha256(b"png-v2:" + repr(SECRET_PATTERNS).encode("utf-8")).hexdigest()[:16]
+    base_dir = (
+        wbconf.state_dir("cross-review")
+        if create_dir
+        else os.path.join(wbconf.state_root(), "cross-review")
+    )
+    path = os.path.join(base_dir, "clean-blobs-v2.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        if isinstance(doc, dict) and doc.get("ver") == ver and isinstance(doc.get("oids"), list):
+            return path, ver, {str(x) for x in doc["oids"] if isinstance(x, str)}
+    except (OSError, ValueError):
+        pass
+    return path, ver, set()
 
-def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeout_s:float=45.0) ->Optional[str]:
+
+def scan_commit_range_secrets(
+    repo: str,
+    base_oid: str,
+    target_commit_oid: str,
+    timeout_s: float = 45.0,
+    persist_cache: bool = True,
+) -> Optional[str]:
  if not target_commit_oid or base_oid==target_commit_oid:return None
  eff_to=float(os.environ.get('WB_HISTORY_SCAN_TIMEOUT_S')or timeout_s)
  clean_t=target_commit_oid.strip();clean_b= (base_oid or '').strip()
@@ -1024,7 +1041,7 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
   except OSError:pass
  for rd_cand in raw_changed_doids:
   if(rd_cand in png_doids or rd_cand not in hunk_scanned_doids)and rd_cand not in seen_bin_doids:seen_bin_doids.add(rd_cand);binary_doids.append(rd_cand)
- cache_p,cache_ver,clean_cached=_clean_blob_cache_state()
+ cache_p,cache_ver,clean_cached=_clean_blob_cache_state(create_dir=persist_cache)
  binary_doids=[oid for oid in binary_doids if oid not in clean_cached]
  if not binary_doids:return None
  newly_clean:List[str]=[]
@@ -1078,7 +1095,7 @@ def scan_commit_range_secrets(repo:str,base_oid:str,target_commit_oid:str,timeou
    newly_clean.append(expected_oid)
   sel_w.close();sel_w=None;proc.stdin.close();proc.stdin=None;rem_wait=max(0.5,deadline_mono-time.monotonic());rc_cf=proc.wait(timeout=rem_wait)
   if rc_cf!=0:cf_err_tf.seek(0);err_cf=cf_err_tf.read(4096).decode('utf-8',errors='replace').strip();raise RuntimeError(f'git cat-file --batch exited {rc_cf}: {err_cf}')
-  if newly_clean:
+  if persist_cache and newly_clean:
    merged_oids=list(dict.fromkeys([*clean_cached,*newly_clean]))[-4096:]
    try:wbconf.atomic_write_json(cache_p,{'ver':cache_ver,'oids':merged_oids},fsync_parent=False)
    except OSError:pass
@@ -1897,92 +1914,168 @@ def _hold_round_series_lock(kind:str,common_dir:str,files:List[str],repo:str='',
 _DISPOSITION_RX = re.compile(r'\b(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\b', re.IGNORECASE)
 _LEAD_DISP_RX = re.compile(r'^\s*\*{0,2}\[?(?:accept(?:ed)?|reject(?:ed)?|fix(?:ed)?|resolv(?:ed)?|address(?:ed)?|adjudicat(?:ed)?)\]?\*{0,2}(?:\b|[:\-—.,;])', re.IGNORECASE)
 _REV_SEC_RX = re.compile(r'^\s*##\s+Reviewer:\s*([A-Za-z0-9_-]+)\b', re.IGNORECASE)
-_ALREADY_FID_RX = re.compile(r'\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]')
+_FID_TOKEN_PAT = r'(?:[A-Za-z0-9_-]+:(?:[A-Za-z0-9_.-]+#[1-9]\d*\.)?)?F[1-9]\d*'
+_ALREADY_FID_RX = re.compile(rf'\[{_FID_TOKEN_PAT}\]')
 _R1_SEV_HEAD_RX = re.compile(
- r'^\s*(?:#{1,6}\s*(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
- r'(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?[*_]{2}(?:blockers?|majors?)[*_]{2}\s*:?\s*(.*)|'
+ rf'^\s*(?:#{{1,6}}\s*(?:\[{_FID_TOKEN_PAT}\]\s*)?[*_`\s]*(?:blockers?|majors?)\b(?:\s*[:\-—]\s*(.*))?|'
+ rf'(?:\[{_FID_TOKEN_PAT}\]\s*)?[*_]{{2}}(?:blockers?|majors?)[*_]{{2}}\s*:?\s*(.*)|'
  r'(?:blockers?|majors?)\s*:?\s*)$',
  re.IGNORECASE,
 )
 _R1_INLINE_SEV_RX = re.compile(
- r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\[(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]\s*)?(?:\*\*|__|`)*\[?(?:blockers?|majors?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$',
+ rf'^\s*(?:[-*+]|\d+[.)])?\s*(?:\[{_FID_TOKEN_PAT}\]\s*)?(?:\*\*|__|`)*\[?(?:blockers?|majors?)\]?(?:\*\*|__|`)*\s*[:\-—]\s*(.+)$',
  re.IGNORECASE,
 )
 _R1_BULLET_RX = re.compile(r'^(\s*)(?:[-*+]|\d+[.)])\s+(.+)$')
-_NOTES_FID_RX = re.compile(r'(?im)(?:^|[\n;])\s*(?:[-*+]|\d+[.)])?\s*\*{0,2}\[?((?:[A-Za-z0-9_-]+:)?F[1-9]\d*)\]?\*{0,2}(?:\s*[:\-—.)]|\s+)')
+_NOTES_FID_RX = re.compile(
+ rf'(?im)(?:^|[\n;])\s*(?:[-*+]|\d+[.)])?\s*\**\[?({_FID_TOKEN_PAT})\]?\**(?:\s*[:\-—.)]|\s+)'
+)
 
-def _annotate_r1_findings(review_text: str, default_reviewer: str = 'reviewer') -> Tuple[str, List[str]]:
- base_rev = re.sub(r'[^A-Za-z0-9_-]', '', (default_reviewer or 'reviewer').split('+')[0]) or 'reviewer'
- cur_rev = base_rev; counts: Dict[str, int] = {}; fids: List[str] = []
- lines = (review_text or '').splitlines(); out_lines = list(lines)
- in_sev = False; after_blank = True; has_bullet = False; prose_start: Optional[int] = None; prose_buf: List[str] = []
- def _mint(line_idx: int) -> None:
-  n_i = counts.get(cur_rev, 0) + 1; counts[cur_rev] = n_i; fid = f'{cur_rev}:F{n_i}'; fids.append(fid)
-  ln0 = out_lines[line_idx]
-  if not _ALREADY_FID_RX.search(ln0):
-   mb0 = _R1_BULLET_RX.match(ln0)
-   mh0 = re.match(r'^(\s*#{1,6}\s+)(.+)$', ln0)
-   if mb0:
-    lead_len = len(ln0) - len(mb0.group(2))
-    out_lines[line_idx] = f'{ln0[:lead_len]}[{fid}] {mb0.group(2)}'
-   elif mh0:
-    out_lines[line_idx] = f'{mh0.group(1)}[{fid}] {mh0.group(2)}'
-   else: out_lines[line_idx] = f'[{fid}] {ln0}'
- def _flush_prose() -> None:
-  nonlocal prose_start
-  if prose_buf and prose_start is not None:
-   joined = ' '.join(prose_buf).strip()
-   if joined and not _NONE_TEXT_RX.match(joined): _mint(prose_start)
-  prose_buf.clear(); prose_start = None
- for idx, raw_ln in enumerate(lines):
-  s = raw_ln.strip(); mr = _REV_SEC_RX.match(raw_ln)
-  if mr:
-   _flush_prose(); in_sev = False; after_blank = True; has_bullet = False; cur_rev = mr.group(1).lower(); continue
-  mh = _R1_SEV_HEAD_RX.match(raw_ln)
-  if mh:
-   _flush_prose(); in_sev = True; after_blank = True; has_bullet = False
-   inl = (mh.group(1) or mh.group(2) or '').strip()
-   if inl and not _NONE_TEXT_RX.match(inl): _mint(idx); after_blank = False
-   continue
-  if not in_sev:
-   mi = _R1_INLINE_SEV_RX.match(raw_ln)
-   if mi and not _NONE_TEXT_RX.match(mi.group(1)): _mint(idx)
-   continue
-  if not s:
-   _flush_prose(); after_blank = True; continue
-  if _OTHER_HEADING_RX.match(raw_ln) or _NON_BLOCKER_HEADING_RX.match(raw_ln) or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln) or VERDICT_OK_RX.match(s) or s.lower().startswith('verdict:'):
-   _flush_prose(); in_sev = False; after_blank = True; has_bullet = False
-   mi2 = _R1_INLINE_SEV_RX.match(raw_ln)
-   if mi2 and not _NONE_TEXT_RX.match(mi2.group(1)): _mint(idx)
-   continue
-  mb = _R1_BULLET_RX.match(raw_ln)
-  if mb:
-   _flush_prose()
-   indent = len(mb.group(1).expandtabs(2)); btxt = mb.group(2).strip()
-   if indent >= 2 and has_bullet: after_blank = False; continue
-   if btxt and not _NONE_TEXT_RX.match(btxt): _mint(idx); has_bullet = True; after_blank = False
-   continue
-  if after_blank:
-   if prose_start is None: prose_start = idx
-   prose_buf.append(s)
- _flush_prose()
- return NL.join(out_lines), fids
 
-def _extract_r1_finding_ids(review_text: str, default_reviewer: str = 'reviewer') -> List[str]:
- _, fids = _annotate_r1_findings(review_text, default_reviewer=default_reviewer); return fids
+def _annotate_r1_findings(
+    review_text: str,
+    default_reviewer: str = "reviewer",
+    shard_slug: str = "",
+) -> Tuple[str, List[str]]:
+    base_rev = (
+        re.sub(r"[^A-Za-z0-9_-]", "", (default_reviewer or "reviewer").split("+")[0])
+        or "reviewer"
+    )
+    cur_rev = base_rev
+    counts: Dict[str, int] = {}
+    fids: List[str] = []
+    lines = (review_text or "").splitlines()
+    out_lines = list(lines)
+    in_sev = False
+    after_blank = True
+    has_bullet = False
+    prose_start: Optional[int] = None
+    prose_buf: List[str] = []
+
+    def _mint(line_idx: int) -> None:
+        n_i = counts.get(cur_rev, 0) + 1
+        counts[cur_rev] = n_i
+        if shard_slug:
+            fid = f"{cur_rev}:{shard_slug}.F{n_i}"
+        else:
+            fid = f"{cur_rev}:F{n_i}"
+        fids.append(fid)
+        ln0 = out_lines[line_idx]
+        if not _ALREADY_FID_RX.search(ln0):
+            mb0 = _R1_BULLET_RX.match(ln0)
+            mh0 = re.match(r"^(\s*#{1,6}\s+)(.+)$", ln0)
+            if mb0:
+                lead_len = len(ln0) - len(mb0.group(2))
+                out_lines[line_idx] = f"{ln0[:lead_len]}[{fid}] {mb0.group(2)}"
+            elif mh0:
+                out_lines[line_idx] = f"{mh0.group(1)}[{fid}] {mh0.group(2)}"
+            else:
+                out_lines[line_idx] = f"[{fid}] {ln0}"
+
+    def _flush_prose() -> None:
+        nonlocal prose_start
+        if prose_buf and prose_start is not None:
+            joined = " ".join(prose_buf).strip()
+            if joined and not _NONE_TEXT_RX.match(joined):
+                _mint(prose_start)
+        prose_buf.clear()
+        prose_start = None
+
+    for idx, raw_ln in enumerate(lines):
+        s = raw_ln.strip()
+        mr = _REV_SEC_RX.match(raw_ln)
+        if mr:
+            _flush_prose()
+            in_sev = False
+            after_blank = True
+            has_bullet = False
+            cur_rev = mr.group(1).lower()
+            continue
+        mh = _R1_SEV_HEAD_RX.match(raw_ln)
+        if mh:
+            _flush_prose()
+            in_sev = True
+            after_blank = True
+            has_bullet = False
+            inl = (mh.group(1) or mh.group(2) or "").strip()
+            if inl and not _NONE_TEXT_RX.match(inl):
+                _mint(idx)
+                after_blank = False
+            continue
+        if not in_sev:
+            mi = _R1_INLINE_SEV_RX.match(raw_ln)
+            if mi and not _NONE_TEXT_RX.match(mi.group(1)):
+                _mint(idx)
+            continue
+        if not s:
+            _flush_prose()
+            after_blank = True
+            continue
+        if (
+            _OTHER_HEADING_RX.match(raw_ln)
+            or _NON_BLOCKER_HEADING_RX.match(raw_ln)
+            or _BARE_NON_BLOCKER_HEADER_RX.match(raw_ln)
+            or VERDICT_OK_RX.match(s)
+            or s.lower().startswith("verdict:")
+        ):
+            _flush_prose()
+            in_sev = False
+            after_blank = True
+            has_bullet = False
+            mi2 = _R1_INLINE_SEV_RX.match(raw_ln)
+            if mi2 and not _NONE_TEXT_RX.match(mi2.group(1)):
+                _mint(idx)
+            continue
+        mb = _R1_BULLET_RX.match(raw_ln)
+        if mb:
+            _flush_prose()
+            indent = len(mb.group(1).expandtabs(2))
+            btxt = mb.group(2).strip()
+            if indent >= 2 and has_bullet:
+                after_blank = False
+                continue
+            if btxt and not _NONE_TEXT_RX.match(btxt):
+                _mint(idx)
+                has_bullet = True
+                after_blank = False
+            continue
+        if after_blank:
+            if prose_start is None:
+                prose_start = idx
+            prose_buf.append(s)
+    _flush_prose()
+    return NL.join(out_lines), fids
+
+
+def _extract_r1_finding_ids(
+    review_text: str,
+    default_reviewer: str = "reviewer",
+    shard_slug: str = "",
+) -> List[str]:
+    _, fids = _annotate_r1_findings(
+        review_text, default_reviewer=default_reviewer, shard_slug=shard_slug
+    )
+    return fids
+
 
 def _notes_adjudicate_findings(notes_txt: str, finding_ids: List[str]) -> bool:
- if not finding_ids:
-  return any(
-   _LEAD_DISP_RX.match(re.sub(r'^\s*(?:[-*+]|\d+[.)])?\s*(?:\*{0,2}\[?(?:[A-Za-z0-9_-]+:)?F[1-9]\d*\]?\*{0,2}\s*[:\-—.)]\s*)?', '', ln))
-   for ln in notes_txt.splitlines() if ln.strip()
-  )
- matches = list(_NOTES_FID_RX.finditer(notes_txt)); per_id: Dict[str, bool] = {}
- for ix, m_f in enumerate(matches):
-  fid = m_f.group(1).lower(); end_p = matches[ix + 1].start() if ix + 1 < len(matches) else len(notes_txt)
-  body = notes_txt[m_f.end():end_p]
-  per_id[fid] = bool(_LEAD_DISP_RX.match(body))
- return all(per_id.get(req_f.lower(), False) for req_f in finding_ids)
+    if not finding_ids:
+        strip_rx = re.compile(
+            rf"^\s*(?:[-*+]|\d+[.)])?\s*(?:\**\[?{_FID_TOKEN_PAT}\]?\**\s*[:\-—.)]\s*)?"
+        )
+        return any(
+            _LEAD_DISP_RX.match(strip_rx.sub("", ln))
+            for ln in notes_txt.splitlines()
+            if ln.strip()
+        )
+    matches = list(_NOTES_FID_RX.finditer(notes_txt))
+    per_id: Dict[str, bool] = {}
+    for ix, m_f in enumerate(matches):
+        fid = m_f.group(1).lower()
+        end_p = matches[ix + 1].start() if ix + 1 < len(matches) else len(notes_txt)
+        body = notes_txt[m_f.end() : end_p]
+        per_id[fid] = bool(_LEAD_DISP_RX.match(body))
+    return all(per_id.get(req_f.lower(), False) for req_f in finding_ids)
 
 def _has_prior_round1_evidence(kind,common_dir,base_oid,files,notes_path,ttl_minutes=45.0,now=None,repo='',target_commit_oid='',target_tree_oid='',was_truncated=False,visual_items=None,goal='',series_id='',notes_text=None):
  if was_truncated or(not notes_path and notes_text is None):return False
@@ -2104,6 +2197,10 @@ def write_marker(
     series_id: str = "",
     r1_finding_ids: Optional[List[str]] = None,
     consume_round1_receipt: bool = True,
+    range_inventory_sha256: str = "",
+    policy_version: int = 1,
+    r1_finding_records: Optional[List[Dict[str, Any]]] = None,
+    shard_digests: Optional[Dict[str, str]] = None,
 ) -> Optional[str]:
     names = {"latest"}
     for key in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "GEMINI_SESSION_ID"):
@@ -2132,7 +2229,7 @@ def write_marker(
             r1_fids = list(r1_finding_ids)
         else:
             review_text, r1_fids = _annotate_r1_findings(review_text, default_reviewer=reviewer)
-    payload = {
+    payload: Dict[str, Any] = {
         "ts": now_ts,
         "reviewer": reviewer,
         "kind": kind,
@@ -2150,12 +2247,18 @@ def write_marker(
         "base_oid": base_oid,
         "target_commit_oid": target_commit_oid,
         "target_tree_oid": target_tree_oid if kind == "code" else "",
+        "range_inventory_sha256": range_inventory_sha256 if kind == "code" else "",
+        "policy_version": int(policy_version),
         "files": [os.path.abspath(os.path.expanduser(f)) for f in files],
         "visual_attachments": _norm_visual_items(visual_items),
         "goal": str(goal or "").strip(),
         "series_id": str(series_id or "").strip(),
         "finding_ids": r1_fids,
     }
+    if r1_finding_records is not None:
+        payload["finding_records"] = list(r1_finding_records)
+    if shard_digests is not None:
+        payload["shard_digests"] = dict(shard_digests)
     payload["finding_count"] = len(payload["finding_ids"])
     try:
         state = wbconf.state_dir("cross-review")
@@ -2202,6 +2305,8 @@ def write_marker(
                 reviewer=reviewer,
                 round_num=round_num,
                 now=now_ts,
+                range_inventory_sha256=range_inventory_sha256,
+                policy_version=int(policy_version),
             )
         if int(round_num) >= 2 and verdict == "ok" and valid_review and opposite_family_ok and not has_blockers and not was_truncated:
             rec_key_ok = _prior_round_receipt_key(
@@ -2224,6 +2329,1062 @@ def write_marker(
             file=sys.stderr,
         )
         return None
+
+
+class _ShardExecutionSummary:
+    def __init__(
+        self,
+        shard: wbreview_shard.ReviewShard,
+        outcomes: List[ReviewerOutcome],
+        ok_outcomes: List[ReviewerOutcome],
+        quota_outcomes: List[ReviewerOutcome],
+        combined_text: str,
+        valid_review: bool,
+        from_cache: bool,
+        elapsed: float,
+        finding_ids: List[str],
+        finding_records: List[Dict[str, Any]],
+    ) -> None:
+        self.shard = shard
+        self.outcomes = outcomes
+        self.ok_outcomes = ok_outcomes
+        self.quota_outcomes = quota_outcomes
+        self.combined_text = combined_text
+        self.valid_review = valid_review
+        self.from_cache = from_cache
+        self.elapsed = elapsed
+        self.finding_ids = finding_ids
+        self.finding_records = finding_records
+
+
+def _resolve_code_commit_range(
+    repo: str,
+    diff_range: str,
+) -> Tuple[str, str, str, str, bool]:
+    """Resolve ``(resolved_spec, common_dir, base_oid, target_commit_oid, is_commit_range)``."""
+    nr_env = _git_no_replace_env()
+    resolved = resolve_diff_range(repo, diff_range)
+    common_dir = wbconf.git_common_dir(repo) or ""
+    if "..." in resolved:
+        left_raw, right_raw = resolved.split("...", 1)
+        left = left_raw.strip() or "HEAD"
+        right = right_raw.strip() or "HEAD"
+        left_oid = _resolve_commit_oid(repo, left)
+        target_oid = _resolve_commit_oid(repo, right)
+        mb = subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, "merge-base", left_oid, target_oid],
+            capture_output=True,
+            text=True,
+            env=nr_env,
+            timeout=10,
+        )
+        if mb.returncode != 0 or not mb.stdout.strip():
+            raise RuntimeError(f"git merge-base {left} {right} failed: {mb.stderr.strip()}")
+        return resolved, common_dir, mb.stdout.strip(), target_oid, True
+    if ".." in resolved:
+        left_raw, right_raw = resolved.split("..", 1)
+        left = left_raw.strip() or "HEAD"
+        right = right_raw.strip() or "HEAD"
+        target_oid = _resolve_commit_oid(repo, right)
+        is_empty_left = (
+            left.upper() in ("EMPTY", "EMPTY_TREE", "ROOT")
+            or left in (GIT_EMPTY_TREE_SHA1, GIT_EMPTY_TREE_SHA256)
+            or bool(re.fullmatch(r"0{40}|0{64}", left))
+        )
+        if is_empty_left:
+            _empty_tree, zero_oid = _repo_empty_tree_and_zero_oid(repo, sample_oid=target_oid)
+            return resolved, common_dir, zero_oid, target_oid, True
+        base_oid = _resolve_commit_oid(repo, left)
+        return resolved, common_dir, base_oid, target_oid, True
+    _resolve_commit_oid(repo, resolved)
+    return resolved, common_dir, "", "", False
+
+
+def _resolve_clean_target_tree_oid(
+    repo: str,
+    common_dir: str,
+    base_oid: str,
+    target_commit_oid: str,
+    ledger: Optional[wbreview_shard.TransformationLedger],
+) -> str:
+    if (
+        not common_dir
+        or not base_oid
+        or not target_commit_oid
+        or base_oid == target_commit_oid
+        or ledger is None
+        or not ledger.entries
+    ):
+        return ""
+    nr_env = _git_no_replace_env()
+    suspicious_source_oids: List[str] = []
+    for entry in ledger.entries:
+        if "\x00" in ledger.raw_patches_by_path.get(entry.path, ""):
+            return ""
+        if entry.disposition == "binary_notice" and _is_reviewable_source_path(entry.path):
+            for oid in (entry.oid_old, entry.oid_new):
+                if oid and not re.fullmatch(r"0+", oid):
+                    suspicious_source_oids.append(oid)
+    if suspicious_source_oids:
+        cls_status: Dict[str, Any] = {}
+        cls_map = _classify_textual_blobs_batch(
+            repo, suspicious_source_oids, nr_env, _status_out=cls_status
+        )
+        if not cls_status.get("complete", True):
+            return ""
+        for oid in suspicious_source_oids:
+            if oid not in cls_map or cls_map[oid] is False:
+                return ""
+    head_proc = subprocess.run(
+        ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        capture_output=True,
+        text=True,
+        env=nr_env,
+        timeout=10,
+    )
+    head_oid = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    if head_oid and target_commit_oid == head_oid:
+        st_proc = subprocess.run(
+            [
+                "git",
+                "--no-replace-objects",
+                "-C",
+                repo,
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ],
+            capture_output=True,
+            text=True,
+            env=nr_env,
+            timeout=15,
+        )
+        if st_proc.returncode != 0 or bool(st_proc.stdout.strip()):
+            return ""
+    tree_proc = subprocess.run(
+        [
+            "git",
+            "--no-replace-objects",
+            "-C",
+            repo,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{target_commit_oid}^{{tree}}",
+        ],
+        capture_output=True,
+        text=True,
+        env=nr_env,
+        timeout=10,
+    )
+    if tree_proc.returncode == 0 and tree_proc.stdout.strip():
+        return tree_proc.stdout.strip()
+    return ""
+
+
+def _peek_prior_round1_doc(
+    kind: str,
+    common_dir: str,
+    files: List[str],
+    repo: str,
+) -> Optional[Dict[str, Any]]:
+    co_root, br_name = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
+    rkey = _prior_round_receipt_key(
+        kind, common_dir, files, checkout_root=co_root, branch_name=br_name
+    )
+    rec_path = os.path.join(wbconf.state_root(), "cross-review", "rounds-r1", f"{rkey}.json")
+    if not os.path.isfile(rec_path) or os.path.islink(rec_path):
+        return None
+    try:
+        with open(rec_path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _build_range_context_header(
+    shard: wbreview_shard.ReviewShard,
+    all_shards: List[wbreview_shard.ReviewShard],
+) -> str:
+    role = (
+        "cross-shard public-contract & transformation-ledger synthesis"
+        if shard.is_synthesis
+        else "range diff content shard"
+    )
+    preview_paths = ", ".join(f"`{p}`" for p in shard.paths[:10])
+    if len(shard.paths) > 10:
+        preview_paths += f", ... (+{len(shard.paths) - 10} more)"
+    lines = [
+        f"- Active shard: `shard {shard.index}/{shard.total} ({shard.slug})`",
+        f"- Role: {role}",
+        f"- Covered paths (`{len(shard.paths)}`): {preview_paths}",
+    ]
+    siblings = [sib for sib in all_shards if sib.slug != shard.slug]
+    if siblings:
+        lines.append(f"- Sibling shards (`{len(siblings)}`):")
+        for sib in siblings:
+            if sib.is_synthesis:
+                lines.append(
+                    f"  - `{sib.slug}` (`shard {sib.index}/{sib.total}`): "
+                    "cross-shard public contracts & transformation ledger"
+                )
+            else:
+                sib_preview = ", ".join(f"`{p}`" for p in sib.paths[:4])
+                if len(sib.paths) > 4:
+                    sib_preview += f", +{len(sib.paths) - 4} more"
+                lines.append(
+                    f"  - `{sib.slug}` (`shard {sib.index}/{sib.total}`, "
+                    f"`{len(sib.paths)}` path(s)): {sib_preview}"
+                )
+    return NL.join(lines)
+
+
+def _shard_needs_round2_notes(
+    shard: wbreview_shard.ReviewShard,
+    r1_doc: Optional[Dict[str, Any]],
+    notes_val: str,
+) -> bool:
+    if shard.is_synthesis:
+        return True
+    if not isinstance(r1_doc, dict):
+        return True
+    r1_digests = r1_doc.get("shard_digests")
+    if not isinstance(r1_digests, dict) or not r1_digests:
+        return True
+    if r1_digests.get(shard.slug) != shard.shard_sha256:
+        return True
+    slug_low = shard.slug.lower()
+    for rec in r1_doc.get("finding_records") or ():
+        if isinstance(rec, dict) and str(rec.get("shard_slug") or "").lower() == slug_low:
+            return True
+    for fid in r1_doc.get("finding_ids") or ():
+        if isinstance(fid, str) and f":{slug_low}.f" in fid.lower():
+            return True
+    notes_low = (notes_val or "").lower()
+    if f":{slug_low}.f" in notes_low or f"[{slug_low}.f" in notes_low:
+        return True
+    return False
+
+
+def _assemble_shard_prompt(
+    args: argparse.Namespace,
+    resolved_range: str,
+    shard: wbreview_shard.ReviewShard,
+    all_shards: List[wbreview_shard.ReviewShard],
+    notes_val: str,
+    notes_truncated: bool,
+    include_notes: bool,
+) -> Tuple[str, bool, int]:
+    if len(all_shards) == 1:
+        prompt, was_trunc, _ = build_prompt_checked_with_notes(
+            args, [(f"Git diff ({resolved_range})", shard.body)]
+        )
+        est_tok = wbreview_shard.estimate_tokens(prompt)
+        is_trunc = bool(
+            was_trunc
+            or len(prompt) >= MAX_CHARS
+            or est_tok > wbreview_shard.MAX_SHARD_EST_TOKENS
+        )
+        return prompt, is_trunc, est_tok
+
+    goal_err = check_secrets("--goal", str(args.goal or ""))
+    if goal_err:
+        raise ValueError(goal_err)
+    range_hdr = _build_range_context_header(shard, all_shards)
+    blocks = [
+        SYSTEM_PROMPT,
+        NL + "---" + NL + "Review kind: code",
+        f"Goal: {args.goal}",
+        NL + f"## Range Context (shard {shard.index}/{shard.total} ({shard.slug}))" + NL + range_hdr,
+    ]
+    if include_notes and notes_val:
+        blocks.append(NL + "## Round-2 Adjudication Notes" + NL + notes_val)
+    section_title = f"Git diff ({resolved_range}) - shard {shard.index}/{shard.total} ({shard.slug})"
+    sec_err = check_secrets("prompt section header", section_title)
+    if sec_err:
+        raise ValueError(sec_err)
+    blocks.append(NL + f"## {section_title}" + NL + shard.body)
+    prompt = NL.join(blocks)
+    full_err = check_secrets("assembled review prompt", prompt)
+    if full_err:
+        raise ValueError(full_err)
+    est_tok = wbreview_shard.estimate_tokens(prompt)
+    is_trunc = bool(
+        notes_truncated
+        or len(prompt) >= MAX_CHARS
+        or est_tok > wbreview_shard.MAX_SHARD_EST_TOKENS
+    )
+    if len(prompt) > MAX_CHARS:
+        prompt = prompt[:MAX_CHARS] + NL + NL + f"... [truncated at {MAX_CHARS // 1000}k chars]"
+    return prompt, is_trunc, est_tok
+
+
+def _compute_shard_cache_key(
+    targets: List[ReviewerTarget],
+    policy_version: int,
+    shard_prompt: str,
+) -> str:
+    target_descriptors = [
+        f"{label}:{harness}:{model or ''}" for label, harness, model in targets
+    ]
+    meta = json.dumps(
+        {"policy_version": int(policy_version), "targets": target_descriptors},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256()
+    digest.update(meta)
+    digest.update(b"\x00")
+    digest.update(shard_prompt.encode("utf-8", errors="surrogateescape"))
+    return digest.hexdigest()
+
+
+def _shard_cache_file_path(cache_key: str) -> str:
+    cache_dir = os.path.join(wbconf.state_dir("cross-review"), "shard-cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"{cache_key}.json")
+
+
+def _load_cached_shard_outcomes(
+    cache_key: str,
+    targets: List[ReviewerTarget],
+    author_fam: str,
+) -> Optional[List[ReviewerOutcome]]:
+    cache_path = os.path.join(
+        wbconf.state_root(), "cross-review", "shard-cache", f"{cache_key}.json"
+    )
+    if not os.path.isfile(cache_path) or os.path.islink(cache_path):
+        return None
+    try:
+        with open(cache_path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("policy_version") != CODE_REVIEW_POLICY_VERSION:
+        return None
+    raw_outcomes = doc.get("outcomes")
+    if not isinstance(raw_outcomes, list) or len(raw_outcomes) != len(targets):
+        return None
+    active_cooldowns = wbconf.load_active_quota_cooldowns()
+    rebuilt: List[ReviewerOutcome] = []
+    for (exp_label, exp_harness, exp_model), item in zip(targets, raw_outcomes):
+        if not isinstance(item, dict):
+            return None
+        if item.get("label") != exp_label or item.get("harness") != exp_harness:
+            return None
+        if (item.get("model") or None) != (exp_model or None):
+            return None
+        kind = str(item.get("kind") or "")
+        text = str(item.get("text") or "")
+        detail = str(item.get("detail") or "")
+        if kind == "ok":
+            if not text.strip() or check_secrets(f"cached {exp_label} output", text):
+                return None
+            if not _is_substantive_valid_outcome(text):
+                return None
+        elif kind == "quota":
+            _prov, _pool, pool_key = reviewer_pool_key(exp_label, exp_harness, exp_model)
+            if pool_key not in active_cooldowns:
+                return None
+        else:
+            return None
+        rebuilt.append(
+            ReviewerOutcome(
+                label=exp_label,
+                harness=exp_harness,
+                model=exp_model,
+                kind=kind,
+                text=text,
+                detail=detail,
+                elapsed=0.0,
+                from_cache=True,
+            )
+        )
+    ok_list = [o for o in rebuilt if o.kind == "ok"]
+    if not ok_list:
+        return None
+    if not any(target_reviewer_family(o.label, o.harness, o.model) != author_fam for o in ok_list):
+        return None
+    return rebuilt
+
+
+def _save_cached_shard_outcomes(
+    cache_key: str,
+    shard_slug: str,
+    targets: List[ReviewerTarget],
+    outcomes: List[ReviewerOutcome],
+) -> None:
+    payload = {
+        "ts": time.time(),
+        "policy_version": CODE_REVIEW_POLICY_VERSION,
+        "shard_slug": shard_slug,
+        "targets": [[label, harness, model] for label, harness, model in targets],
+        "outcomes": [
+            {
+                "label": o.label,
+                "harness": o.harness,
+                "model": o.model,
+                "kind": o.kind,
+                "text": o.text,
+                "detail": o.detail,
+                "elapsed": round(o.elapsed, 3),
+            }
+            for o in outcomes
+        ],
+    }
+    try:
+        wbconf.atomic_write_json(_shard_cache_file_path(cache_key), payload, fsync_parent=False)
+    except OSError:
+        pass
+
+
+def _run_shard_with_cache_and_retry(
+    shard: wbreview_shard.ReviewShard,
+    shard_prompt: str,
+    targets: List[ReviewerTarget],
+    author_fam: str,
+    probe_quota: bool,
+) -> Tuple[int, List[ReviewerOutcome], float, bool]:
+    cache_key = _compute_shard_cache_key(targets, CODE_REVIEW_POLICY_VERSION, shard_prompt)
+    if not probe_quota:
+        cached = _load_cached_shard_outcomes(cache_key, targets, author_fam)
+        if cached is not None:
+            return 0, cached, 0.0, True
+
+    retry_delay_s = max(0.0, float(os.environ.get("WB_SHARD_RETRY_DELAY_S") or "0.05"))
+    total_elapsed = 0.0
+    last_outcomes: List[ReviewerOutcome] = []
+
+    for attempt in range(1, MAX_SHARD_TRANSIENT_RETRIES + 2):
+        try:
+            outcomes, wall_s = run_reviewers_parallel(
+                targets, shard_prompt, attachments=None, probe_quota=probe_quota
+            )
+        except (OSError, ValueError) as exc:
+            err_outcome = ReviewerOutcome(
+                targets[0][0],
+                targets[0][1],
+                targets[0][2],
+                "error",
+                "",
+                f"cross-review unavailable: {exc}",
+                0.0,
+            )
+            last_outcomes = [err_outcome]
+            if attempt <= MAX_SHARD_TRANSIENT_RETRIES:
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+                continue
+            return 4, last_outcomes, total_elapsed, False
+
+        total_elapsed += wall_s
+        last_outcomes = outcomes
+
+        for out in outcomes:
+            if out.kind == "secret":
+                return 3, outcomes, total_elapsed, False
+
+        for out in outcomes:
+            if out.kind in ("bad_flags", "auth"):
+                return 4, outcomes, total_elapsed, False
+
+        has_transient_err = any(out.kind == "error" for out in outcomes)
+        if has_transient_err:
+            if attempt <= MAX_SHARD_TRANSIENT_RETRIES:
+                if retry_delay_s > 0:
+                    time.sleep(retry_delay_s)
+                continue
+            return 4, outcomes, total_elapsed, False
+
+        ok_outcomes = [out for out in outcomes if out.kind == "ok"]
+        if not ok_outcomes:
+            return 4, outcomes, total_elapsed, False
+
+        all_valid = all(_is_substantive_valid_outcome(out.text) for out in ok_outcomes)
+        opp_ok = any(
+            target_reviewer_family(out.label, out.harness, out.model) != author_fam
+            for out in ok_outcomes
+        )
+        if all_valid and opp_ok:
+            _save_cached_shard_outcomes(cache_key, shard.slug, targets, outcomes)
+        return 0, outcomes, total_elapsed, False
+
+    return 4, last_outcomes, total_elapsed, False
+
+
+def _execute_code_range_sharded(
+    args: argparse.Namespace,
+    cfg: Dict[str, Any],
+    author_fam: str,
+    targets: List[ReviewerTarget],
+    repo_arg: str,
+    resolved_range: str,
+    common_dir: str,
+    base_oid: str,
+    target_commit_oid: str,
+) -> int:
+    reviewer_label = "+".join(label for label, _, _ in targets)
+
+    notes_val = ""
+    notes_truncated = False
+    if args.notes:
+        notes_path_err = check_secrets("--notes path", str(args.notes))
+        if notes_path_err:
+            print(f"cross-review: {notes_path_err}", file=sys.stderr)
+            return 3
+        try:
+            notes_val, notes_truncated = _read_bounded_regular_file_checked(
+                args.notes, "--notes", max_chars=MAX_CHARS // 4
+            )
+        except _InputFileError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 3
+
+    range_entries: List[wbreview_shard.RangeEntry] = []
+    range_inventory_sha256 = ""
+    ledger: Optional[wbreview_shard.TransformationLedger] = None
+    shards: List[wbreview_shard.ReviewShard] = []
+
+    if base_oid and target_commit_oid and base_oid != target_commit_oid:
+        try:
+            range_entries, range_inventory_sha256 = wbreview_shard.compute_range_inventory(
+                repo_arg, base_oid, target_commit_oid
+            )
+            if range_entries:
+                ledger = wbreview_shard.compact_verified_generated_files(
+                    repo_arg,
+                    base_oid,
+                    target_commit_oid,
+                    entries=range_entries,
+                    range_inventory_sha256=range_inventory_sha256,
+                )
+                overhead_est = wbreview_shard.PROMPT_OVERHEAD_EST_TOKENS
+                if notes_val:
+                    dyn_est = (
+                        wbreview_shard.estimate_tokens(
+                            SYSTEM_PROMPT + NL + str(args.goal or "") + NL + notes_val
+                        )
+                        + 2048
+                    )
+                    if dyn_est > overhead_est:
+                        overhead_est = min(
+                            wbreview_shard.MAX_SHARD_EST_TOKENS - 1024, dyn_est
+                        )
+                shards = wbreview_shard.build_review_shards(
+                    repo_arg,
+                    base_oid,
+                    target_commit_oid,
+                    ledger=ledger,
+                    prompt_overhead_est_tokens=overhead_est,
+                )
+        except (OSError, RuntimeError, ValueError, AssertionError) as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 2
+
+    target_tree_oid = _resolve_clean_target_tree_oid(
+        repo_arg, common_dir, base_oid, target_commit_oid, ledger
+    )
+
+    if not shards:
+        # Empty commit range (e.g. HEAD..HEAD or --allow-empty commit): never authorizes push.
+        try:
+            empty_prompt, empty_trunc, _ = build_prompt_checked_with_notes(
+                args, [(f"Git diff ({resolved_range})", "(empty diff)")]
+            )
+        except _InputFileError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 2
+        except ValueError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 3
+        empty_tok = wbreview_shard.estimate_tokens(empty_prompt)
+        any_trunc = bool(
+            empty_trunc
+            or len(empty_prompt) >= MAX_CHARS
+            or empty_tok > wbreview_shard.MAX_SHARD_EST_TOKENS
+        )
+        if args.dry_run:
+            print(
+                f"DRY-RUN reviewer={reviewer_label} chars={len(empty_prompt)} "
+                f"shards=0 synthesis_shard=False max_est_tokens={empty_tok} "
+                f"ledger_coverage=100% truncated={any_trunc} files=0 diff=True"
+            )
+            return 0
+        try:
+            outcomes, wall_elapsed = run_reviewers_parallel(
+                targets, empty_prompt, attachments=None, probe_quota=args.probe_quota
+            )
+        except (OSError, ValueError) as exc:
+            print(f"cross-review unavailable: {exc}", file=sys.stderr)
+            return 4
+        for out in outcomes:
+            if out.kind == "secret":
+                print(out.detail, file=sys.stderr)
+                return 3
+        for out in outcomes:
+            if out.kind in ("bad_flags", "auth", "error"):
+                print(out.detail, file=sys.stderr)
+                return 4
+        ok_outcomes = [out for out in outcomes if out.kind == "ok"]
+        quota_outcomes = [out for out in outcomes if out.kind == "quota"]
+        if not ok_outcomes:
+            for out in quota_outcomes:
+                print(out.detail, file=sys.stderr)
+            return 4
+        combined_text = format_combined_review(outcomes)
+        comb_sec = check_secrets("combined review output", combined_text)
+        if comb_sec:
+            print(f"cross-review: {comb_sec} (review output withheld)", file=sys.stderr)
+            return 3
+        ok_label = "+".join(out.label for out in ok_outcomes)
+        skipped_clause = (
+            "skipped=" + ",".join(f"{out.label}(quota)" for out in quota_outcomes) + " "
+            if quota_outcomes
+            else ""
+        )
+        r1_fids: Optional[List[str]] = None
+        if args.round == 1:
+            combined_text, r1_fids = _annotate_r1_findings(
+                combined_text, default_reviewer=ok_label
+            )
+        all_valid = all(_is_substantive_valid_outcome(out.text) for out in ok_outcomes)
+        verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
+            ok_outcomes, args.round, author_fam, round2_eligible=False
+        )
+        saved = write_marker(
+            [],
+            ok_label,
+            "code",
+            combined_text,
+            round_num=args.round,
+            verdict=verdict_tag,
+            has_blockers=has_blockers,
+            opposite_family_ok=opposite_ok,
+            common_dir=common_dir,
+            base_oid=base_oid,
+            target_commit_oid=target_commit_oid,
+            target_tree_oid="",
+            repo=repo_arg,
+            was_truncated=any_trunc,
+            valid_review=all_valid,
+            goal=args.goal or "",
+            series_id=args.series or "",
+            r1_finding_ids=r1_fids,
+            consume_round1_receipt=False,
+            range_inventory_sha256=range_inventory_sha256,
+            policy_version=CODE_REVIEW_POLICY_VERSION,
+        )
+        print(combined_text.strip())
+        saved_label = saved if saved else "not-saved"
+        print(
+            NL
+            + "---"
+            + NL
+            + f"cross-review: reviewer={ok_label} {skipped_clause}round={args.round} "
+            + f"elapsed={wall_elapsed:.1f}s saved={saved_label} (personal subscription, $0 API)"
+        )
+        return 0
+
+    r1_doc = (
+        _peek_prior_round1_doc("code", common_dir, [], repo_arg)
+        if args.round >= 2
+        else None
+    )
+
+    shard_prompts: List[str] = []
+    any_truncated = False
+    max_prompt_chars = 0
+    max_prompt_tokens = 0
+    for shard in shards:
+        inc_notes = bool(
+            args.round >= 2
+            and args.notes
+            and (len(shards) == 1 or _shard_needs_round2_notes(shard, r1_doc, notes_val))
+        )
+        try:
+            s_prompt, s_trunc, s_tok = _assemble_shard_prompt(
+                args,
+                resolved_range,
+                shard,
+                shards,
+                notes_val,
+                notes_truncated,
+                inc_notes,
+            )
+        except ValueError as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 3
+        shard_prompts.append(s_prompt)
+        if s_trunc:
+            any_truncated = True
+        if len(s_prompt) > max_prompt_chars:
+            max_prompt_chars = len(s_prompt)
+        if s_tok > max_prompt_tokens:
+            max_prompt_tokens = s_tok
+
+    if any_truncated:
+        target_tree_oid = ""
+
+    has_synth = any(s.is_synthesis for s in shards)
+    ledger_cov = (
+        "100%"
+        if (ledger is not None and len(ledger.entries) == len(range_entries))
+        else "0%"
+    )
+    if args.dry_run:
+        print(
+            f"DRY-RUN reviewer={reviewer_label} chars={max_prompt_chars} "
+            f"shards={len(shards)} synthesis_shard={has_synth} "
+            f"max_est_tokens={max_prompt_tokens} ledger_coverage={ledger_cov} "
+            f"truncated={any_truncated} files=0 diff=True"
+        )
+        return 0
+
+    ttl_cfg = float(cfg.get("review_ttl_minutes") or 45.0)
+    shard_digests_map = {s.slug: s.shard_sha256 for s in shards}
+
+    # Single-shard fast path (len(shards) == 1)
+    if len(shards) == 1:
+        only_prompt = shard_prompts[0]
+        try:
+            outcomes, wall_elapsed = run_reviewers_parallel(
+                targets, only_prompt, attachments=None, probe_quota=args.probe_quota
+            )
+        except (OSError, ValueError) as exc:
+            print(f"cross-review unavailable: {exc}", file=sys.stderr)
+            return 4
+        for out in outcomes:
+            if out.kind == "secret":
+                print(out.detail, file=sys.stderr)
+                return 3
+        for out in outcomes:
+            if out.kind in ("bad_flags", "auth", "error"):
+                print(out.detail, file=sys.stderr)
+                return 4
+        ok_outcomes = [out for out in outcomes if out.kind == "ok"]
+        quota_outcomes = [out for out in outcomes if out.kind == "quota"]
+        if not ok_outcomes:
+            for out in quota_outcomes:
+                print(out.detail, file=sys.stderr)
+            return 4
+        combined_text = format_combined_review(outcomes)
+        comb_sec = check_secrets("combined review output", combined_text)
+        if comb_sec:
+            print(f"cross-review: {comb_sec} (review output withheld)", file=sys.stderr)
+            return 3
+        ok_label = "+".join(out.label for out in ok_outcomes)
+        skipped_clause = (
+            "skipped=" + ",".join(f"{out.label}(quota)" for out in quota_outcomes) + " "
+            if quota_outcomes
+            else ""
+        )
+        single_r1_fids: Optional[List[str]] = None
+        if args.round == 1:
+            combined_text, single_r1_fids = _annotate_r1_findings(
+                combined_text, default_reviewer=ok_label
+            )
+        all_valid_review = bool(ok_outcomes) and all(
+            _is_substantive_valid_outcome(out.text) for out in ok_outcomes
+        )
+        with _hold_round_series_lock("code", common_dir, [], repo=repo_arg) as locked_rkey:
+            r2_eligible = (
+                args.round >= 2
+                and locked_rkey is not None
+                and _has_prior_round1_evidence(
+                    "code",
+                    common_dir,
+                    base_oid,
+                    [],
+                    args.notes,
+                    ttl_minutes=ttl_cfg,
+                    repo=repo_arg,
+                    target_commit_oid=target_commit_oid,
+                    target_tree_oid=target_tree_oid,
+                    was_truncated=any_truncated,
+                    goal=args.goal or "",
+                    series_id=args.series or "",
+                    notes_text=notes_val if args.notes else None,
+                )
+            )
+            verdict_tag, has_blockers, opposite_ok = evaluate_review_verdict(
+                ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible
+            )
+            keep_tree_auth = bool(
+                args.round >= 2
+                and not r2_eligible
+                and not has_blockers
+                and all_valid_review
+                and opposite_ok
+                and not any_truncated
+                and common_dir
+                and target_tree_oid
+                and wbconf.has_authorizing_code_review(
+                    common_dir,
+                    target_tree_oid,
+                    ttl_minutes=ttl_cfg,
+                    base_oid=base_oid,
+                    target_commit_oid=target_commit_oid,
+                    min_policy_version=CODE_REVIEW_POLICY_VERSION,
+                    range_inventory_sha256=range_inventory_sha256,
+                )
+            )
+            saved = write_marker(
+                [],
+                ok_label,
+                "code",
+                combined_text,
+                round_num=args.round,
+                verdict=verdict_tag,
+                has_blockers=has_blockers,
+                opposite_family_ok=opposite_ok,
+                common_dir=common_dir,
+                base_oid=base_oid,
+                target_commit_oid=target_commit_oid,
+                target_tree_oid=target_tree_oid,
+                repo=repo_arg,
+                was_truncated=any_truncated,
+                valid_review=all_valid_review,
+                preserve_existing_tree_auth=keep_tree_auth,
+                goal=args.goal or "",
+                series_id=args.series or "",
+                r1_finding_ids=single_r1_fids,
+                consume_round1_receipt=bool(args.round >= 2 and r2_eligible),
+                range_inventory_sha256=range_inventory_sha256,
+                policy_version=CODE_REVIEW_POLICY_VERSION,
+                shard_digests=shard_digests_map,
+            )
+        print(combined_text.strip())
+        saved_label = saved if saved else "not-saved"
+        print(
+            NL
+            + "---"
+            + NL
+            + f"cross-review: reviewer={ok_label} {skipped_clause}round={args.round} "
+            + f"elapsed={wall_elapsed:.1f}s saved={saved_label} (personal subscription, $0 API)"
+        )
+        return 0
+
+    # Multi-shard execution (len(shards) > 1, including synth#* synthesis shard(s))
+    summaries: List[_ShardExecutionSummary] = []
+    total_wall_elapsed = 0.0
+    all_r1_fids: List[str] = []
+    all_r1_records: List[Dict[str, Any]] = []
+    seen_ok_labels: List[str] = []
+    seen_quota_labels: List[str] = []
+
+    for shard, s_prompt in zip(shards, shard_prompts):
+        rc_s, s_outcomes, s_elapsed, hit_cache = _run_shard_with_cache_and_retry(
+            shard, s_prompt, targets, author_fam, probe_quota=args.probe_quota
+        )
+        total_wall_elapsed += s_elapsed
+        if rc_s == 3:
+            for out in s_outcomes:
+                if out.kind == "secret":
+                    print(out.detail, file=sys.stderr)
+            return 3
+        if rc_s != 0:
+            for out in s_outcomes:
+                if out.kind in ("bad_flags", "auth", "error", "quota") and out.detail:
+                    print(out.detail, file=sys.stderr)
+                    break
+            return 4
+
+        s_ok = [out for out in s_outcomes if out.kind == "ok"]
+        s_quota = [out for out in s_outcomes if out.kind == "quota"]
+        for out in s_ok:
+            if out.label not in seen_ok_labels:
+                seen_ok_labels.append(out.label)
+        for out in s_quota:
+            if out.label not in seen_quota_labels:
+                seen_quota_labels.append(out.label)
+
+        s_combined = format_combined_review(s_outcomes)
+        s_sec = check_secrets(f"combined review output ({shard.slug})", s_combined)
+        if s_sec:
+            print(f"cross-review: {s_sec} (review output withheld)", file=sys.stderr)
+            return 3
+
+        s_ok_label = "+".join(out.label for out in s_ok)
+        s_fids: List[str] = []
+        s_records: List[Dict[str, Any]] = []
+        if args.round == 1:
+            s_combined, s_fids = _annotate_r1_findings(
+                s_combined, default_reviewer=s_ok_label, shard_slug=shard.slug
+            )
+            for fid in s_fids:
+                rev_part = fid.split(":", 1)[0] if ":" in fid else s_ok_label
+                rec_item = {
+                    "id": fid,
+                    "reviewer": rev_part,
+                    "shard_slug": shard.slug,
+                    "paths": list(shard.paths),
+                    "file_path": shard.paths[0] if shard.paths else "",
+                    "hunk_context_digest": shard.shard_sha256,
+                }
+                s_records.append(rec_item)
+            all_r1_fids.extend(s_fids)
+            all_r1_records.extend(s_records)
+
+        s_valid = bool(s_ok) and all(_is_substantive_valid_outcome(out.text) for out in s_ok)
+        summaries.append(
+            _ShardExecutionSummary(
+                shard=shard,
+                outcomes=s_outcomes,
+                ok_outcomes=s_ok,
+                quota_outcomes=s_quota,
+                combined_text=s_combined,
+                valid_review=s_valid,
+                from_cache=hit_cache,
+                elapsed=s_elapsed,
+                finding_ids=s_fids,
+                finding_records=s_records,
+            )
+        )
+
+    all_valid_review = bool(summaries) and all(sm.valid_review for sm in summaries)
+    cached_count = sum(1 for sm in summaries if sm.from_cache)
+
+    with _hold_round_series_lock("code", common_dir, [], repo=repo_arg) as locked_rkey:
+        r2_eligible = (
+            args.round >= 2
+            and locked_rkey is not None
+            and _has_prior_round1_evidence(
+                "code",
+                common_dir,
+                base_oid,
+                [],
+                args.notes,
+                ttl_minutes=ttl_cfg,
+                repo=repo_arg,
+                target_commit_oid=target_commit_oid,
+                target_tree_oid=target_tree_oid,
+                was_truncated=any_truncated,
+                goal=args.goal or "",
+                series_id=args.series or "",
+                notes_text=notes_val if args.notes else None,
+            )
+        )
+
+        per_shard_evals = [
+            evaluate_review_verdict(
+                sm.ok_outcomes, args.round, author_fam, round2_eligible=r2_eligible
+            )
+            for sm in summaries
+        ]
+        all_opposite_ok = bool(per_shard_evals) and all(ev[2] for ev in per_shard_evals)
+        any_blockers = (not all_valid_review) or any(ev[1] for ev in per_shard_evals)
+
+        if (
+            all_valid_review
+            and all_opposite_ok
+            and not any_truncated
+            and not any_blockers
+        ):
+            if args.round >= 2:
+                if r2_eligible and all(
+                    ev[0] in ("ok", "adjudicated_ok") for ev in per_shard_evals
+                ):
+                    verdict_tag = "adjudicated_ok"
+                else:
+                    verdict_tag = "issues"
+            elif all(ev[0] == "ok" for ev in per_shard_evals):
+                verdict_tag = "ok"
+            else:
+                verdict_tag = "issues"
+        else:
+            verdict_tag = "issues"
+
+        top_verdict_line = (
+            "Verdict: OK"
+            if (verdict_tag == "ok" and all(ev[0] == "ok" for ev in per_shard_evals))
+            else "Verdict: ISSUES"
+        )
+        section_blocks = [top_verdict_line]
+        for sm in summaries:
+            cache_badge = " [cached]" if sm.from_cache else ""
+            role_badge = " (synthesis)" if sm.shard.is_synthesis else ""
+            section_blocks.append(
+                f"### Shard {sm.shard.index}/{sm.shard.total}: "
+                f"{sm.shard.slug}{role_badge}{cache_badge}"
+                + NL
+                + sm.combined_text
+            )
+        aggregate_text = (NL + NL).join(section_blocks)
+        agg_sec = check_secrets("aggregate review output", aggregate_text)
+        if agg_sec:
+            print(f"cross-review: {agg_sec} (review output withheld)", file=sys.stderr)
+            return 3
+
+        ok_label = "+".join(seen_ok_labels) if seen_ok_labels else reviewer_label
+        pure_quota_labels = [lb for lb in seen_quota_labels if lb not in seen_ok_labels]
+        skipped_clause = (
+            "skipped=" + ",".join(f"{lb}(quota)" for lb in pure_quota_labels) + " "
+            if pure_quota_labels
+            else ""
+        )
+
+        keep_tree_auth = bool(
+            args.round >= 2
+            and not r2_eligible
+            and not any_blockers
+            and all_valid_review
+            and all_opposite_ok
+            and not any_truncated
+            and common_dir
+            and target_tree_oid
+            and wbconf.has_authorizing_code_review(
+                common_dir,
+                target_tree_oid,
+                ttl_minutes=ttl_cfg,
+                base_oid=base_oid,
+                target_commit_oid=target_commit_oid,
+                min_policy_version=CODE_REVIEW_POLICY_VERSION,
+                range_inventory_sha256=range_inventory_sha256,
+            )
+        )
+        saved = write_marker(
+            [],
+            ok_label,
+            "code",
+            aggregate_text,
+            round_num=args.round,
+            verdict=verdict_tag,
+            has_blockers=any_blockers,
+            opposite_family_ok=all_opposite_ok,
+            common_dir=common_dir,
+            base_oid=base_oid,
+            target_commit_oid=target_commit_oid,
+            target_tree_oid=target_tree_oid,
+            repo=repo_arg,
+            was_truncated=any_truncated,
+            valid_review=all_valid_review,
+            preserve_existing_tree_auth=keep_tree_auth,
+            goal=args.goal or "",
+            series_id=args.series or "",
+            r1_finding_ids=all_r1_fids if args.round == 1 else None,
+            consume_round1_receipt=bool(args.round >= 2 and r2_eligible),
+            range_inventory_sha256=range_inventory_sha256,
+            policy_version=CODE_REVIEW_POLICY_VERSION,
+            r1_finding_records=all_r1_records if args.round == 1 else None,
+            shard_digests=shard_digests_map,
+        )
+
+    print(aggregate_text.strip())
+    saved_label = saved if saved else "not-saved"
+    print(
+        NL
+        + "---"
+        + NL
+        + f"cross-review: reviewer={ok_label} {skipped_clause}"
+        + f"shards={len(shards)} cached_shards={cached_count} round={args.round} "
+        + f"elapsed={total_wall_elapsed:.1f}s saved={saved_label} (personal subscription, $0 API)"
+    )
+    return 0
 
 
 def main(argv: List[str]) -> int:
@@ -2304,6 +3465,52 @@ def main(argv: List[str]) -> int:
     target_commit_oid = ""
     target_tree_oid = ""
 
+    if args.kind == "code" and args.diff and not args.file:
+        df_arg_err = check_secrets("--diff", str(args.diff)) or check_secrets("--repo", str(args.repo))
+        if df_arg_err:
+            print(f"cross-review: {df_arg_err}", file=sys.stderr)
+            return 3
+        repo_expanded = os.path.expanduser(args.repo)
+        try:
+            resolved_range, common_dir, base_oid, target_commit_oid, is_commit_range = (
+                _resolve_code_commit_range(repo_expanded, args.diff)
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"cross-review: {exc}", file=sys.stderr)
+            return 2
+        if is_commit_range:
+            try:
+                hist_err = scan_commit_range_secrets(
+                    repo_expanded,
+                    base_oid,
+                    target_commit_oid,
+                    persist_cache=not args.dry_run,
+                )
+            except (RuntimeError, ValueError) as exc:
+                print(f"cross-review: {exc}", file=sys.stderr)
+                return 2
+            if hist_err:
+                print(f"cross-review: {hist_err}", file=sys.stderr)
+                return 3
+            cfg = wbconf.load()
+            author_fam = detect_author_family(args.author_family, os.environ, cfg)
+            targets, note = pick_reviewers(
+                args.reviewer, args.model, os.environ, cfg=cfg, author_family=args.author_family
+            )
+            if note:
+                print(note, file=sys.stderr)
+            return _execute_code_range_sharded(
+                args=args,
+                cfg=cfg,
+                author_fam=author_fam,
+                targets=targets,
+                repo_arg=repo_expanded,
+                resolved_range=resolved_range,
+                common_dir=common_dir,
+                base_oid=base_oid,
+                target_commit_oid=target_commit_oid,
+            )
+
     if args.diff:
         df_arg_err = check_secrets("--diff", str(args.diff)) or check_secrets("--repo", str(args.repo))
         if df_arg_err:
@@ -2322,7 +3529,12 @@ def main(argv: List[str]) -> int:
             print(f"cross-review: {err}", file=sys.stderr)
             return 3
         try:
-            hist_err = scan_commit_range_secrets(os.path.expanduser(args.repo), base_oid, target_commit_oid)
+            hist_err = scan_commit_range_secrets(
+                os.path.expanduser(args.repo),
+                base_oid,
+                target_commit_oid,
+                persist_cache=not args.dry_run,
+            )
         except (RuntimeError, ValueError) as e:
             print(f"cross-review: {e}", file=sys.stderr)
             return 2

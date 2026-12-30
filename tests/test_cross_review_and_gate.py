@@ -1651,3 +1651,582 @@ def test_fast_w1_r53_r54_single_annotate_heading_and_png_srgb_whitelist(tmp_path
     )
     att_anc, _ = cr.prepare_visual_attachments([], [str(p_anc)])
     assert b"CUSTOM_UNKNOWN_PAYLOAD" not in att_anc[0][1]
+
+
+def _install_multishard_reviewer_stubs(home_dir: Path) -> None:
+    codex_script = NL.join(
+        [
+            "#!/usr/bin/env python3",
+            "import json, os, re, sys",
+            "prompt = sys.stdin.read()",
+            "m = re.search(r'Active shard: `shard (\\d+)/(\\d+) \\(([^)]+)\\)`', prompt)",
+            "slug = m.group(3) if m else 'single'",
+            "has_notes = '## Round-2 Adjudication Notes' in prompt",
+            "log_path = os.environ.get('MS_CODEX_LOG')",
+            "if log_path:",
+            "    with open(log_path, 'a', encoding='utf-8') as lf:",
+            "        lf.write(json.dumps({'slug': slug, 'has_notes': has_notes, 'chars': len(prompt)}) + '\\n')",
+            "fail_once_slug = os.environ.get('MS_FAIL_ONCE_SLUG', '')",
+            "fail_marker = os.environ.get('MS_FAIL_ONCE_FILE', '')",
+            "if fail_once_slug and slug == fail_once_slug and fail_marker and not os.path.exists(fail_marker):",
+            "    open(fail_marker, 'w', encoding='utf-8').write('1')",
+            "    sys.stderr.write('ERROR: transient TLS transport timeout\\n')",
+            "    sys.exit(1)",
+            "blocker_slug = os.environ.get('MS_BLOCKER_SLUG', '')",
+            "if blocker_slug and slug == blocker_slug:",
+            "    print('Verdict: ISSUES\\n### Blocker\\n- Unhandled race condition in ' + slug + ' at line 12')",
+            "    sys.exit(0)",
+            "major_slug = os.environ.get('MS_MAJOR_SLUG', '')",
+            "if major_slug and slug == major_slug:",
+            "    print('Verdict: ISSUES\\n### Major\\n- Guard zero divisor in ' + slug + ' at src/engine.rs:4')",
+            "    sys.exit(0)",
+            "print('Verdict: OK\\nClean.')",
+            "",
+        ]
+    )
+    agy_script = NL.join(
+        [
+            "#!/usr/bin/env python3",
+            "import json, os, re, sys",
+            "evt = json.loads(sys.stdin.readline())",
+            "prompt = evt['message']['content']",
+            "m = re.search(r'Active shard: `shard (\\d+)/(\\d+) \\(([^)]+)\\)`', prompt)",
+            "slug = m.group(3) if m else 'single'",
+            "log_path = os.environ.get('MS_AGY_LOG')",
+            "if log_path:",
+            "    with open(log_path, 'a', encoding='utf-8') as lf:",
+            "        lf.write(json.dumps({'slug': slug}) + '\\n')",
+            "resp = {'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', 'response': 'Verdict: OK\\nClean.', 'error': ''}}",
+            "print(json.dumps(resp))",
+            "",
+        ]
+    )
+    _stub(home_dir / ".local" / "bin" / "codex", codex_script)
+    _stub(home_dir / ".local" / "bin" / "agy", agy_script)
+
+
+def test_w1_1b_multishard_dry_run_round1_ok_and_blocker_refusal(tmp_path: Path):
+    if str(REPO / "lib") not in sys.path:
+        sys.path.insert(0, str(REPO / "lib"))
+    import wbconf as _wbc
+    import wbreview_shard as _ws
+    import wbverify as _wbv
+
+    cr = _load_script("cr_w1_1b_r1", REPO / "bin" / "cross-review")
+    home_dir = tmp_path / "home_r1"
+    env = _ec(home_dir)
+    _install_multishard_reviewer_stubs(home_dir)
+
+    bare = tmp_path / "origin_r1.git"
+    repo = home_dir / "code" / "skyfoundry"
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    _init_bare(bare, env)
+    _g(REAL_GIT, tmp_path, env, "init", "-q", "-b", "main", str(repo))
+    _setup_repo_cfg(repo, bare, env)
+
+    (repo / "crates" / "render" / "src").mkdir(parents=True)
+    (repo / "crates" / "core" / "src").mkdir(parents=True)
+    (repo / "crates" / "render" / "Cargo.toml").write_text(
+        '[package]\nname = "render"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (repo / "crates" / "render" / "src" / "lib.rs").write_text(
+        "pub fn boot() -> u32 { 1 }\n", encoding="utf-8"
+    )
+    (repo / "crates" / "core" / "src" / "lib.rs").write_text(
+        "pub fn tick() -> u64 { 1 }\n", encoding="utf-8"
+    )
+    _gac(repo, env, "seed base")
+    base_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    _g(REAL_GIT, repo, dict(env, REVIEW_SKIP="seed"), "push", "-q", "-u", "origin", "main")
+
+    # Add > 1.1M-char single-hunk Rust file plus > 300k-char sibling crate diff.
+    monolith_lines = [
+        f"pub fn kernel_pass_{idx:05d}(a: u64, b: u64) -> u64 {{ (a ^ b).wrapping_add({idx}) }}\n"
+        for idx in range(14_600)
+    ]
+    monolith_body = "".join(monolith_lines)
+    assert len(monolith_body) > 1_100_000
+    (repo / "crates" / "render" / "src" / "monolith.rs").write_text(
+        monolith_body, encoding="utf-8"
+    )
+    core_step = "    let v = acc.wrapping_mul(0x9e37_79b9).wrapping_add(1);\n"
+    core_body = "pub struct SimCore { pub step: u64 }\n" + (core_step * 5_600)
+    assert len(core_body) > 300_000
+    (repo / "crates" / "core" / "src" / "lib.rs").write_text(core_body, encoding="utf-8")
+    _gac(repo, env, "add 1.1M single-hunk monolith and 300k core")
+    target_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    tree_oid = _run_t(
+        [REAL_GIT, "-C", str(repo), "rev-parse", "HEAD^{tree}"], env
+    ).stdout.strip()
+
+    state_root = tmp_path / "state_r1"
+    cr_state_dir = state_root / "cross-review"
+
+    # 1. --dry-run must report multi-shard metrics and write 0 files under state/cross-review/.
+    import contextlib
+    import io
+
+    dry_out = io.StringIO()
+    with _inproc_env(env, {"FACTORIO_WB_STATE": str(state_root)}):
+        with contextlib.redirect_stdout(dry_out):
+            rc_dry = cr.main(
+                [
+                    "--kind",
+                    "code",
+                    "--goal",
+                    "Verify multi-shard dry run",
+                    "--repo",
+                    str(repo),
+                    "--diff",
+                    "origin/main...HEAD",
+                    "--dry-run",
+                ]
+            )
+    assert rc_dry == 0
+    dry_line = dry_out.getvalue().strip()
+    assert "DRY-RUN reviewer=codex+opus" in dry_line
+    assert "synthesis_shard=True" in dry_line
+    assert "ledger_coverage=100%" in dry_line
+    assert "truncated=False" in dry_line
+    assert "files=0 diff=True" in dry_line
+    shards_field = [tok for tok in dry_line.split() if tok.startswith("shards=")][0]
+    shard_total = int(shards_field.split("=", 1)[1])
+    assert shard_total >= 8
+    assert not cr_state_dir.exists() or list(cr_state_dir.rglob("*")) == []
+
+    # 2. 1 shard returning a Blocker sets has_blockers=True, authorizes_push=False, and blocks push.
+    codex_log = tmp_path / "codex_r1.jsonl"
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(state_root),
+            "MS_CODEX_LOG": str(codex_log),
+            "MS_BLOCKER_SLUG": "core#1",
+            "WB_SHARD_RETRY_DELAY_S": "0",
+        },
+    ):
+        rc_blk = cr.main(
+            [
+                "--kind",
+                "code",
+                "--goal",
+                "Multi-shard blocker check",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+            ]
+        )
+        assert rc_blk == 0
+        latest_blk = json.loads((cr_state_dir / "latest.json").read_text(encoding="utf-8"))
+        assert latest_blk["has_blockers"] is True
+        assert latest_blk["authorizes_push"] is False
+        assert latest_blk["verdict"] == "issues"
+        assert latest_blk["policy_version"] == 2
+        push_stdin = f"refs/heads/main {target_oid} refs/heads/main {base_oid}\n".encode("ascii")
+        rc_push_blk, msgs_blk = _wbv.evaluate_workbench_pre_push(str(repo), push_stdin, env=os.environ)
+        assert rc_push_blk == 1
+        assert any("BLOCKED push" in msg for msg in msgs_blk)
+
+    # 3. Round-1 Verdict: OK across all shards + synth#1 (with 1 transient retry on synth#1)
+    #    mints policy_version=2 marker with live range_inventory_sha256 and authorizes pre-push!
+    codex_log.unlink(missing_ok=True)
+    fail_once_file = tmp_path / "synth_failed_once.flag"
+    _, expected_inv_sha = _ws.compute_range_inventory(str(repo), base_oid, target_oid)
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(state_root),
+            "MS_CODEX_LOG": str(codex_log),
+            "MS_FAIL_ONCE_SLUG": "synth#1",
+            "MS_FAIL_ONCE_FILE": str(fail_once_file),
+            "WB_SHARD_RETRY_DELAY_S": "0",
+        },
+    ):
+        rc_ok = cr.main(
+            [
+                "--kind",
+                "code",
+                "--goal",
+                "Multi-shard clean pass",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+            ]
+        )
+        assert rc_ok == 0
+        assert fail_once_file.is_file()
+        common_dir = _wbc.git_common_dir(str(repo))
+        assert common_dir is not None
+        marker = _wbc.load_authorizing_code_review(
+            common_dir,
+            tree_oid,
+            base_oid=base_oid,
+            target_commit_oid=target_oid,
+            min_policy_version=2,
+            range_inventory_sha256=expected_inv_sha,
+        )
+        assert marker is not None
+        assert marker["policy_version"] == 2
+        assert marker["range_inventory_sha256"] == expected_inv_sha
+        assert marker["authorizes_push"] is True
+        assert marker["has_blockers"] is False
+        assert marker["verdict"] == "ok"
+
+        push_stdin = f"refs/heads/main {target_oid} refs/heads/main {base_oid}\n".encode("ascii")
+        rc_push_ok, _ = _wbv.evaluate_workbench_pre_push(str(repo), push_stdin, env=os.environ)
+        assert rc_push_ok == 0
+
+    # 4. Context-overflow / truncation fails closed: any_truncated=True clears target_tree_oid
+    #    and refuses push authorization.
+    state_trunc = tmp_path / "state_trunc"
+    orig_max_chars = cr.MAX_CHARS
+    cr.MAX_CHARS = 32_000
+    try:
+        with _inproc_env(env, {"FACTORIO_WB_STATE": str(state_trunc)}):
+            rc_tr = cr.main(
+                [
+                    "--reviewer",
+                    "codex",
+                    "--kind",
+                    "code",
+                    "--goal",
+                    "Overflow check",
+                    "--repo",
+                    str(repo),
+                    "--diff",
+                    "origin/main...HEAD",
+                ]
+            )
+            assert rc_tr == 0
+            latest_tr = json.loads(
+                (state_trunc / "cross-review" / "latest.json").read_text(encoding="utf-8")
+            )
+            assert latest_tr["was_truncated"] is True
+            assert latest_tr["target_tree_oid"] == ""
+            assert latest_tr["authorizes_push"] is False
+            push_stdin = f"refs/heads/main {target_oid} refs/heads/main {base_oid}\n".encode(
+                "ascii"
+            )
+            rc_push_tr, _ = _wbv.evaluate_workbench_pre_push(
+                str(repo), push_stdin, env=os.environ
+            )
+            assert rc_push_tr == 1
+    finally:
+        cr.MAX_CHARS = orig_max_chars
+
+
+def test_w1_1b_multishard_round2_cache_adjudication_and_pre_push_tamper_guards(tmp_path: Path):
+    if str(REPO / "lib") not in sys.path:
+        sys.path.insert(0, str(REPO / "lib"))
+    import wbconf as _wbc
+    import wbreview_shard as _ws
+    import wbverify as _wbv
+
+    cr = _load_script("cr_w1_1b_r2", REPO / "bin" / "cross-review")
+    home_dir = tmp_path / "home_r2"
+    env = _ec(home_dir)
+    _install_multishard_reviewer_stubs(home_dir)
+
+    bare = tmp_path / "origin_r2.git"
+    repo = home_dir / "code" / "engine_repo"
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    _init_bare(bare, env)
+    _g(REAL_GIT, tmp_path, env, "init", "-q", "-b", "main", str(repo))
+    _setup_repo_cfg(repo, bare, env)
+
+    (repo / "crates" / "core" / "src").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    (repo / "crates" / "core" / "src" / "lib.rs").write_text(
+        "pub fn init_core() -> u64 { 0 }\n", encoding="utf-8"
+    )
+    (repo / "src" / "engine.rs").write_text(
+        "pub fn divide(a: u64, b: u64) -> u64 { a / b }\n", encoding="utf-8"
+    )
+    _gac(repo, env, "initial commit")
+    base_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    _g(REAL_GIT, repo, dict(env, REVIEW_SKIP="seed"), "push", "-q", "-u", "origin", "main")
+
+    # Exceed single-shard 240k diff budget across two distinct subsystems: crates-core#1 and src#1.
+    core_payload = "pub fn core_kernel() -> u64 {\n" + (
+        "    let x = 0x1234_5678u64.wrapping_add(9);\n" * 4_500
+    ) + "    0\n}\n"
+    src_payload = "pub fn divide(a: u64, b: u64) -> u64 {\n" + (
+        "    let pad = a.wrapping_add(17);\n" * 3_500
+    ) + "    a / b\n}\n"
+    assert len(core_payload) + len(src_payload) > 290_000
+    (repo / "crates" / "core" / "src" / "lib.rs").write_text(core_payload, encoding="utf-8")
+    (repo / "src" / "engine.rs").write_text(src_payload, encoding="utf-8")
+    _gac(repo, env, "expand core and src")
+
+    state_root = tmp_path / "state_r2"
+    cr_state_dir = state_root / "cross-review"
+    codex_log = tmp_path / "codex_r2.jsonl"
+
+    # Round 1: src#1 emits a Major finding -> annotated as [codex:src#1.F1]
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(state_root),
+            "MS_CODEX_LOG": str(codex_log),
+            "MS_MAJOR_SLUG": "src#1",
+        },
+    ):
+        rc_r1 = cr.main(
+            [
+                "--reviewer",
+                "codex",
+                "--kind",
+                "code",
+                "--goal",
+                "Harden division pipeline",
+                "--series",
+                "w1-1b-r2",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+                "--round",
+                "1",
+            ]
+        )
+        assert rc_r1 == 0
+
+    r1_calls = [
+        json.loads(ln)
+        for ln in codex_log.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [c["slug"] for c in r1_calls] == ["core#1", "core#2", "src#1", "synth#1"]
+    last_md_r1 = (cr_state_dir / "last-review.md").read_text(encoding="utf-8")
+    assert "[codex:src#1.F1]" in last_md_r1
+
+    r1_receipts = list((cr_state_dir / "rounds-r1").glob("*.json"))
+    assert len(r1_receipts) == 1
+    r1_doc = json.loads(r1_receipts[0].read_text(encoding="utf-8"))
+    assert r1_doc["finding_ids"] == ["codex:src#1.F1"]
+    assert r1_doc["finding_records"][0]["id"] == "codex:src#1.F1"
+    assert r1_doc["finding_records"][0]["reviewer"] == "codex"
+    assert r1_doc["finding_records"][0]["shard_slug"] == "src#1"
+    assert r1_doc["finding_records"][0]["paths"] == ["src/engine.rs"]
+    assert len(r1_doc["range_inventory_sha256"]) == 64
+
+    # Fix src/engine.rs in a follow-up commit while leaving crates/core/src/lib.rs untouched!
+    fixed_src_payload = src_payload.replace("    a / b\n", "    if b == 0 { 0 } else { a / b }\n")
+    (repo / "src" / "engine.rs").write_text(fixed_src_payload, encoding="utf-8")
+    _gac(repo, env, "guard zero divisor in src/engine.rs")
+    r2_target_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    r2_tree_oid = _run_t(
+        [REAL_GIT, "-C", str(repo), "rev-parse", "HEAD^{tree}"], env
+    ).stdout.strip()
+
+    bad_notes = tmp_path / "bad_notes.md"
+    bad_notes.write_text("codex:src#1.F1: Still investigating.\n", encoding="utf-8")
+    good_notes = tmp_path / "good_notes.md"
+    good_notes.write_text(
+        "- [codex:src#1.F1]: Fixed zero-divisor check in src/engine.rs.\n", encoding="utf-8"
+    )
+
+    # Negative Round-2 guard: non-affirmative disposition fails closed without authorizing push.
+    with _inproc_env(env, {"FACTORIO_WB_STATE": str(state_root)}):
+        rc_bad_r2 = cr.main(
+            [
+                "--reviewer",
+                "codex",
+                "--kind",
+                "code",
+                "--goal",
+                "Harden division pipeline",
+                "--series",
+                "w1-1b-r2",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+                "--round",
+                "2",
+                "--notes",
+                str(bad_notes),
+            ]
+        )
+        assert rc_bad_r2 == 0
+        latest_bad = json.loads((cr_state_dir / "latest.json").read_text(encoding="utf-8"))
+        assert latest_bad["verdict"] == "issues"
+        assert latest_bad["authorizes_push"] is False
+
+    # Round 2 with affirmative adjudication notes:
+    # - crates-core#1 hits shard-cache (0 live CLI invocations!)
+    # - src#1 and synth#1 re-run live with Round-2 notes
+    # - mints adjudicated_ok policy_version=2 push authorization!
+    codex_log.unlink(missing_ok=True)
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(state_root),
+            "MS_CODEX_LOG": str(codex_log),
+        },
+    ):
+        rc_r2 = cr.main(
+            [
+                "--reviewer",
+                "codex",
+                "--kind",
+                "code",
+                "--goal",
+                "Harden division pipeline",
+                "--series",
+                "w1-1b-r2",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+                "--round",
+                "2",
+                "--notes",
+                str(good_notes),
+            ]
+        )
+        assert rc_r2 == 0
+
+        r2_calls = [
+            json.loads(ln)
+            for ln in codex_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert [c["slug"] for c in r2_calls] == ["src#1", "synth#1"]
+        assert all(c["has_notes"] is True for c in r2_calls)
+
+        common_dir = _wbc.git_common_dir(str(repo))
+        assert common_dir is not None
+        _, live_r2_inv = _ws.compute_range_inventory(str(repo), base_oid, r2_target_oid)
+        marker_r2 = _wbc.load_authorizing_code_review(
+            common_dir,
+            r2_tree_oid,
+            base_oid=base_oid,
+            target_commit_oid=r2_target_oid,
+            min_policy_version=2,
+            range_inventory_sha256=live_r2_inv,
+        )
+        assert marker_r2 is not None
+        assert marker_r2["verdict"] == "adjudicated_ok"
+        assert marker_r2["authorizes_push"] is True
+        assert marker_r2["policy_version"] == 2
+        assert marker_r2["range_inventory_sha256"] == live_r2_inv
+
+        push_stdin = f"refs/heads/main {r2_target_oid} refs/heads/main {base_oid}\n".encode(
+            "ascii"
+        )
+        rc_push_r2, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo), push_stdin, env=os.environ
+        )
+        assert rc_push_r2 == 0
+
+        # Tamper 1: Mismatched remote base_oid with identical target_tree_oid MUST be blocked!
+        fake_remote_base = _run_t(
+            [REAL_GIT, "-C", str(repo), "rev-parse", "HEAD~1"], env
+        ).stdout.strip()
+        assert fake_remote_base != base_oid
+        mismatch_base_stdin = (
+            f"refs/heads/main {r2_target_oid} refs/heads/main {fake_remote_base}\n".encode(
+                "ascii"
+            )
+        )
+        rc_mismatch_base, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo), mismatch_base_stdin, env=os.environ
+        )
+        assert rc_mismatch_base == 1
+
+        # Tamper 2: Tampered range_inventory_sha256 on identical target_tree_oid & base_oid MUST be blocked!
+        marker_path = Path(_wbc.code_review_marker_path(common_dir, r2_tree_oid, kind="code"))
+        orig_marker_doc = json.loads(marker_path.read_text(encoding="utf-8"))
+        tampered_inv_doc = dict(orig_marker_doc, range_inventory_sha256="f" * 64)
+        marker_path.write_text(json.dumps(tampered_inv_doc), encoding="utf-8")
+        rc_tamper_inv, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo), push_stdin, env=os.environ
+        )
+        assert rc_tamper_inv == 1
+
+        # Tamper 3: Downgraded policy_version=1 marker MUST be blocked unless WB_ALLOW_LEGACY_V1_MARKER=1!
+        v1_doc = dict(orig_marker_doc, policy_version=1, range_inventory_sha256="")
+        marker_path.write_text(json.dumps(v1_doc), encoding="utf-8")
+        rc_v1_blocked, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo), push_stdin, env=os.environ
+        )
+        assert rc_v1_blocked == 1
+        rc_v1_opt_in, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo),
+            push_stdin,
+            env=dict(os.environ, WB_ALLOW_LEGACY_V1_MARKER="1"),
+        )
+        assert rc_v1_opt_in == 0
+
+    shard_cache_files = list((cr_state_dir / "shard-cache").glob("*.json"))
+    assert len(shard_cache_files) >= 4
+
+    # Synthesis-only Blocker (all content shards OK, synth#1 Blocker) MUST also refuse push.
+    state_synth_blk = tmp_path / "state_synth_blk"
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(state_synth_blk),
+            "MS_BLOCKER_SLUG": "synth#1",
+        },
+    ):
+        rc_sb = cr.main(
+            [
+                "--reviewer",
+                "codex",
+                "--kind",
+                "code",
+                "--goal",
+                "Synthesis blocker check",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+            ]
+        )
+        assert rc_sb == 0
+        sb_doc = json.loads(
+            (state_synth_blk / "cross-review" / "latest.json").read_text(encoding="utf-8")
+        )
+        assert sb_doc["has_blockers"] is True
+        assert sb_doc["authorizes_push"] is False
+        rc_sb_push, _ = _wbv.evaluate_workbench_pre_push(
+            str(repo), push_stdin, env=os.environ
+        )
+        assert rc_sb_push == 1
+
+    # Full-range secret scan BEFORE compaction/sharding catches intermediate secret deleted later.
+    sec_tok = "ghp_" + ("W" * 34)
+    (repo / "src" / "temp_secret.rs").write_text(
+        f'pub const LEAK: &str = "{sec_tok}";\n', encoding="utf-8"
+    )
+    _gac(repo, env, "intermediate secret")
+    _g(REAL_GIT, repo, env, "rm", "-q", "src/temp_secret.rs")
+    _g(REAL_GIT, repo, env, "commit", "-q", "-m", "remove secret file")
+    codex_log.unlink(missing_ok=True)
+    with _inproc_env(
+        env,
+        {
+            "FACTORIO_WB_STATE": str(tmp_path / "state_sec"),
+            "MS_CODEX_LOG": str(codex_log),
+        },
+    ):
+        rc_sec = cr.main(
+            [
+                "--reviewer",
+                "codex",
+                "--kind",
+                "code",
+                "--goal",
+                "Secret history check",
+                "--repo",
+                str(repo),
+                "--diff",
+                "origin/main...HEAD",
+            ]
+        )
+        assert rc_sec == 3
+    assert not codex_log.exists()

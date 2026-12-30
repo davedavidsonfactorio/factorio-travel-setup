@@ -1113,7 +1113,12 @@ def test_r49_round1_codex_findings(tmp_path):
   assert l.handle({'tool':_P3,_S13:'s49','cwd':str(fk),_S36:_S24})is None
  D=tp/'ns.git';_init_bare(D,a);b=c/'code/company/product/game';b.parent.mkdir(parents=True,exist_ok=True);_g(rg,tp,a,'init','-q','-b','main',str(b));_setup_repo_cfg(b,D,a);(b/'x.rs').write_text('1\n');_gac(b,a,'c0','x.rs');_push_seed(b,a,'main');(b/'x.rs').write_text('2\n');_gac(b,a,'c1','x.rs');x=tp/'pyhook.ok';_stub(b/_S40,f'#!/usr/bin/env -S python3 -B\nimport os, pathlib, sys\nassert pathlib.Path(__file__).name == "pre-push" and os.path.basename(sys.argv[0]) == "pre-push" and sys.dont_write_bytecode\npathlib.Path({str(x)!r}).write_text("ok")\n');assert _rc0([_lbin(c,_S7),_S38,_S30,str(b)],a);g=_run_t([_lbin(c,_S27)],a).stdout
  with _inproc_env(a):
-  v='\n'.join(e.section_triage_and_worktrees({_R0:str(c/'code'),'git_hooks_mode':'repo',_H8:45},None,{},[False],e._Deadline(e.time.perf_counter(),5000.0,deep=True)));_wbcf.write_code_review_marker(_wbcf.git_common_dir(str(b)),_run_t([rg,'-C',str(b),_S41,_J2],a).stdout.strip(),target_commit_oid=_run_t([rg,'-C',str(b),_S41,'HEAD'],a).stdout.strip(),base_oid=_run_t([rg,'-C',str(b),_S41,_S48],a).stdout.strip(),kind='code',verdict='ok',authorizes_push=True,has_blockers=False,reviewer=_A0,round_num=1)
+  import wbreview_shard as _wbrs
+  v='\n'.join(e.section_triage_and_worktrees({_R0:str(c/'code'),'git_hooks_mode':'repo',_H8:45},None,{},[False],e._Deadline(e.time.perf_counter(),5000.0,deep=True)))
+  _b_head=_run_t([rg,'-C',str(b),_S41,'HEAD'],a).stdout.strip()
+  _b_base=_run_t([rg,'-C',str(b),_S41,_S48],a).stdout.strip()
+  _b_inv=_wbrs.compute_range_inventory(str(b),_b_base,_b_head)[1]
+  _wbcf.write_code_review_marker(_wbcf.git_common_dir(str(b)),_run_t([rg,'-C',str(b),_S41,_J2],a).stdout.strip(),target_commit_oid=_b_head,base_oid=_b_base,kind='code',verdict='ok',authorizes_push=True,has_blockers=False,reviewer=_A0,round_num=1,range_inventory_sha256=_b_inv,policy_version=2)
  assert 'company/product/game' in g and _M1 in g and 'UNGATED GLOBAL HOOKS' not in g;assert 'company/product/game' in v and _M1 in v;assert _rc0([rg,'-C',str(b),'push',_S34,'main'],a)and x.is_file()
 def test_r50_round2_codex_findings(tmp_path):
  tp=tmp_path;import struct,sys as _sys
