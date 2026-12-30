@@ -63,6 +63,9 @@ def _abs_search_path(root, raw_path):
 def normalized_repo_env(root):
     base = os.path.abspath(str(root))
     env = wbconf.scrub_git_context_env()
+    for internal_key in list(env):
+        if internal_key.startswith("WBTEST_"):
+            env.pop(internal_key, None)
     if "PATH" in env:
         env["PATH"] = _abs_search_path(base, env["PATH"])
     if env.get("PYTHONPATH"):

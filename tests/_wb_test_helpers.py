@@ -199,7 +199,7 @@ def _host_override(key: str) -> bool:
 
     return (
         key in _HOST_KEYS
-        or key.startswith(("GIT_", "WB_", "FACTORIO_WB_", "STUB_", "FAKE_", "ORCA_"))
+        or key.startswith(("GIT_", "WB_", "WBTEST_", "FACTORIO_WB_", "STUB_", "FAKE_", "ORCA_"))
         or bool(re.match(r"^W[0-9]+_", key))
     )
 
