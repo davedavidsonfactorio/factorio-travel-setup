@@ -2080,11 +2080,12 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     built_execs_pkg = _built_test_execs(tmp_path / "ws-target")
     assert len(built_execs_pkg) == 1 and built_execs_pkg[0].startswith("core_lib-"), built_execs_pkg
 
-    # 1b. --fast workspace default builds core-lib + game-bevy fast_smoke with fast_dev, NOT heavy_extra or game-viewer
+    # 1b. --fast workspace default omits fast_dev by default (matching static Bevy cache),
+    # and enables fast_dev strictly when WB_CARGO_FAST_DEV=1 is opted in!
     r_fast_ws = subprocess.run(
         [str(wbrun_bin), "cargo-test", "--fast"],
         cwd=str(ws),
-        env=dict(cargo_env, EXPECT_FAST_DEV="1"),
+        env=dict(cargo_env, EXPECT_FAST_DEV="0"),
         capture_output=True,
         text=True,
     )
@@ -2093,6 +2094,14 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     assert any(n.startswith("fast_smoke-") for n in built_execs_ws), built_execs_ws
     assert not any(n.startswith("heavy_extra-") for n in built_execs_ws), built_execs_ws
     assert not any(n.startswith("game_viewer-") for n in built_execs_ws), built_execs_ws
+    r_fast_optin = subprocess.run(
+        [str(wbrun_bin), "cargo-test", "--fast"],
+        cwd=str(ws),
+        env=dict(cargo_env, WB_CARGO_FAST_DEV="1", EXPECT_FAST_DEV="1"),
+        capture_output=True,
+        text=True,
+    )
+    assert r_fast_optin.returncode == 0, r_fast_optin.stdout + r_fast_optin.stderr
 
     # 1c. clippy --fast on binary-only package (-p game-viewer) and mixed (-p core-lib -p game-viewer) (F10)
     r_clip_bin = subprocess.run(
@@ -3002,3 +3011,371 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             [str(viewer_bin), "stop", "--repo", str(prepo)], env=venv, capture_output=True
         )
         subprocess.run([str(viewer_bin), "stop", "--repo", str(wt2)], env=venv, capture_output=True)
+
+
+def test_w1_2_sccache_basedirs_bevy_gpu_lock_cargo_debug_and_wbconf_markers(
+    tmp_path: Path, monkeypatch
+):
+    import fcntl as _fcntl
+    import sys as _sys
+    import threading as _th
+    import time as _tm
+
+    if str(REPO / "lib") not in _sys.path:
+        _sys.path.insert(0, str(REPO / "lib"))
+    import wbconf as _wbc
+
+    wbrun_path = REPO / "bin" / "wb-run"
+    wbrun = _load_script("wbrun_w1_2", wbrun_path)
+    wrapper = REPO / "bin" / "wb-rustc-wrapper"
+
+    # 1. prepare_cargo_sccache_env sets SCCACHE_BASEDIRS_GIT_ROOT=1 + SCCACHE_CACHE_SIZE=20G
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    scc_env_dump = tmp_path / "sccache-start-env.json"
+    fake_sccache = bin_dir / "sccache"
+    _stub(
+        fake_sccache,
+        NL.join(
+            [
+                "#!/usr/bin/env python3",
+                "import json, os, socket, sys",
+                "uds = os.environ.get('SCCACHE_SERVER_UDS', '')",
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+                "if cmd == '--show-stats':",
+                "    sys.exit(0 if (uds and os.path.exists(uds + '.live')) else 1)",
+                "if cmd == '--start-server':",
+                f"    open({str(scc_env_dump)!r}, 'w').write(json.dumps({{'basedirs': os.environ.get('SCCACHE_BASEDIRS_GIT_ROOT'), 'size': os.environ.get('SCCACHE_CACHE_SIZE')}}))",
+                "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+                "    s.bind(uds); s.close()",
+                "    open(uds + '.live', 'w').close()",
+                "    sys.exit(0)",
+                "os.execvp(sys.argv[1], sys.argv[1:])",
+                "",
+            ]
+        ),
+    )
+    rt_dir = tmp_path / "scc-rt"
+    rt_dir.mkdir(mode=0o700)
+    base_env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": str(rt_dir),
+        "SCCACHE_DIR": str(tmp_path / "scc-cache"),
+        "WB_RUSTC_WRAPPER": str(wrapper),
+        "HOME": str(tmp_path / "home"),
+    }
+    (tmp_path / "home").mkdir()
+    out_env = wbrun.prepare_cargo_sccache_env(dict(base_env))
+    assert out_env.get("RUSTC_WRAPPER") == str(wrapper)
+    assert out_env.get("SCCACHE_BASEDIRS_GIT_ROOT") == "1"
+    assert out_env.get("SCCACHE_CACHE_SIZE") == "20G"
+    started_doc = json.loads(scc_env_dump.read_text(encoding="utf-8"))
+    assert started_doc == {"basedirs": "1", "size": "20G"}
+    out_override = wbrun.prepare_cargo_sccache_env(dict(base_env, SCCACHE_BASEDIRS_GIT_ROOT="0"))
+    assert out_override.get("SCCACHE_BASEDIRS_GIT_ROOT") == "0"
+
+    # 2. _scope_cargo_debug checks default ~/.cargo/config.toml and drops CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG
+    empty_ws = tmp_path / "empty-cargo-ws"
+    empty_ws.mkdir()
+    monkeypatch.chdir(empty_ws)
+    scoped_default: dict = {"HOME": str(tmp_path / "home")}
+    wbrun._scope_cargo_debug(scoped_default)
+    assert scoped_default.get("CARGO_PROFILE_DEV_DEBUG") == "line-tables-only"
+    assert "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG" not in scoped_default
+
+    home_cargo_cfg = tmp_path / "home" / ".cargo" / "config.toml"
+    home_cargo_cfg.parent.mkdir(parents=True, exist_ok=True)
+    home_cargo_cfg.write_text("[profile.dev]\ndebug = 2\n", encoding="utf-8")
+    scoped_home_override: dict = {"HOME": str(tmp_path / "home")}
+    wbrun._scope_cargo_debug(scoped_home_override)
+    assert "CARGO_PROFILE_DEV_DEBUG" not in scoped_home_override
+    assert "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG" not in scoped_home_override
+    home_cargo_cfg.unlink()
+
+    # 3. cmd_bevy with cargo invokes BOTH prepare_cargo_sccache_env AND _scope_cargo_debug,
+    # and bevy-vulkan serializes concurrent hardware runs via 0700 vulkan.lock flock!
+    cargo_capture = tmp_path / "bevy-cargo-env.json"
+    gpu_trace = tmp_path / "gpu-trace.jsonl"
+    fake_cargo = bin_dir / "cargo"
+    _stub(
+        fake_cargo,
+        NL.join(
+            [
+                "#!/usr/bin/env python3",
+                "import json, os, sys, time",
+                "t_enter = time.monotonic()",
+                "sleep_s = float(os.environ.get('FAKE_GPU_SLEEP', '0'))",
+                "if sleep_s > 0: time.sleep(sleep_s)",
+                "t_exit = time.monotonic()",
+                f"open({str(cargo_capture)!r}, 'w').write(json.dumps({{",
+                "    'RUSTC_WRAPPER': os.environ.get('RUSTC_WRAPPER'),",
+                "    'SCCACHE_BASEDIRS_GIT_ROOT': os.environ.get('SCCACHE_BASEDIRS_GIT_ROOT'),",
+                "    'CARGO_PROFILE_DEV_DEBUG': os.environ.get('CARGO_PROFILE_DEV_DEBUG'),",
+                "    'HAS_WILDCARD_KEY': ('CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG' in os.environ),",
+                "}))",
+                f"with open({str(gpu_trace)!r}, 'a', encoding='utf-8') as tf:",
+                "    tf.write(json.dumps({'pid': os.getpid(), 'enter': t_enter, 'exit': t_exit}) + '\\n')",
+                "if os.environ.get('FAKE_BEVY_MODE') == 'vulkan':",
+                '    print(\'INFO bevy_render::renderer: AdapterInfo { name: "NVIDIA RTX 2000 Ada", vendor: 4318, device: 1, device_type: DiscreteGpu, driver: "NVIDIA", driver_info: "595", backend: Vulkan }\')',
+                "else:",
+                '    print(\'INFO bevy_render::renderer: AdapterInfo { name: "llvmpipe (LLVM 19)", vendor: 0, device: 0, device_type: Cpu, driver: "llvmpipe", driver_info: "Mesa", backend: Vulkan }\')',
+                "sys.exit(0)",
+                "",
+            ]
+        ),
+    )
+    gpu_lock_dir = tmp_path / "gpu-lock-rt"
+    log_d = tmp_path / "wb-logs"
+    log_d.mkdir(mode=0o700)
+    bevy_env = dict(
+        base_env,
+        WB_LOG_DIR=str(log_d),
+        WB_GPU_LOCK_DIR=str(gpu_lock_dir),
+        FAKE_BEVY_MODE="lavapipe",
+    )
+    r_lp = subprocess.run(
+        [str(wbrun_path), "bevy-lavapipe", "--", str(fake_cargo), "run"],
+        cwd=str(empty_ws),
+        env=bevy_env,
+        capture_output=True,
+        text=True,
+    )
+    assert r_lp.returncode == 0, r_lp.stdout + r_lp.stderr
+    cap_doc = json.loads(cargo_capture.read_text(encoding="utf-8"))
+    assert cap_doc == {
+        "RUSTC_WRAPPER": str(wrapper),
+        "SCCACHE_BASEDIRS_GIT_ROOT": "1",
+        "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+        "HAS_WILDCARD_KEY": False,
+    }
+
+    # Concurrent bevy-vulkan runs serialize strictly without overlap and enforce 0700 lock dir
+    gpu_trace.write_text("", encoding="utf-8")
+    vk_env = dict(bevy_env, FAKE_BEVY_MODE="vulkan", FAKE_GPU_SLEEP="0.22")
+    rc_pair: list[int] = []
+
+    def _run_vk():
+        p = subprocess.run(
+            [str(wbrun_path), "bevy-vulkan", "--", str(fake_cargo), "run"],
+            cwd=str(empty_ws),
+            env=vk_env,
+            capture_output=True,
+            text=True,
+        )
+        rc_pair.append(p.returncode)
+
+    th1, th2 = _th.Thread(target=_run_vk), _th.Thread(target=_run_vk)
+    th1.start()
+    th2.start()
+    th1.join()
+    th2.join()
+    assert rc_pair == [0, 0]
+    assert (gpu_lock_dir.stat().st_mode & 0o077) == 0
+    assert (gpu_lock_dir / "vulkan.lock").is_file()
+    spans = [json.loads(ln) for ln in gpu_trace.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(spans) == 2
+    spans.sort(key=lambda d: d["enter"])
+    assert spans[1]["enter"] >= spans[0]["exit"] - 0.005, spans
+
+    # Holding vulkan.lock externally honors --timeout (exit 124), while WB_NO_GPU_LOCK=1 bypasses lock
+    with open(gpu_lock_dir / "vulkan.lock", "r+b") as lfh:
+        _fcntl.flock(lfh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        try:
+            r_to = subprocess.run(
+                [str(wbrun_path), "bevy-vulkan", "--timeout", "0.18", "--", str(fake_cargo), "run"],
+                cwd=str(empty_ws),
+                env=dict(bevy_env, FAKE_BEVY_MODE="vulkan"),
+                capture_output=True,
+                text=True,
+            )
+            assert r_to.returncode == 124 and "TIMEOUT" in r_to.stdout, r_to.stdout + r_to.stderr
+            r_nolock = subprocess.run(
+                [str(wbrun_path), "bevy-vulkan", "--timeout", "2", "--", str(fake_cargo), "run"],
+                cwd=str(empty_ws),
+                env=dict(bevy_env, FAKE_BEVY_MODE="vulkan", WB_NO_GPU_LOCK="1"),
+                capture_output=True,
+                text=True,
+            )
+            assert r_nolock.returncode == 0, r_nolock.stdout + r_nolock.stderr
+        finally:
+            _fcntl.flock(lfh.fileno(), _fcntl.LOCK_UN)
+
+    # 4. wbconf: v2 range-bound review marker, Orca linked-worktree trust, and declarative .wb.toml validation
+    rg = REAL_GIT
+    t_home = tmp_path / "wbconf-home"
+    code_root = t_home / "code"
+    code_root.mkdir(parents=True)
+    cfg_p = t_home / "config.json"
+    cfg_p.write_text(json.dumps({"code_dir": str(code_root)}), encoding="utf-8")
+    state_p = t_home / "state"
+    monkeypatch.setenv("WB_CONFIG", str(cfg_p))
+    monkeypatch.setenv("WB_STATE", str(state_p))
+
+    prim_repo = code_root / "skyrepo"
+    prim_repo.mkdir()
+    g_env = _ec(t_home)
+    _g(rg, prim_repo, g_env, "init", "-q", "-b", "main")
+    _g(rg, prim_repo, g_env, "config", "user.email", "t@example.invalid")
+    _g(rg, prim_repo, g_env, "config", "user.name", "T")
+    (prim_repo / ".wb.toml").write_text('integration_branch = "main"\n', encoding="utf-8")
+    _gac(prim_repo, g_env, "init primary", ".")
+
+    orca_wt = tmp_path / "orca" / "workspaces" / "skyrepo" / "wt-feat"
+    orca_wt.parent.mkdir(parents=True)
+    _g(rg, prim_repo, g_env, "worktree", "add", "-q", "-b", "wt-feat", str(orca_wt), "main")
+
+    ext_untrusted = tmp_path / "external" / "untrusted"
+    ext_untrusted.mkdir(parents=True)
+    _g(rg, ext_untrusted, g_env, "init", "-q", "-b", "main")
+    (ext_untrusted / ".wb.toml").write_text('integration_branch = "main"\n', encoding="utf-8")
+
+    spoof_repo = tmp_path / "external" / "spoofed"
+    spoof_repo.mkdir(parents=True)
+    (spoof_repo / ".git").write_text(f"gitdir: {prim_repo / '.git'}\n", encoding="utf-8")
+    (spoof_repo / ".wb.toml").write_text('integration_branch = "main"\n', encoding="utf-8")
+
+    spoof_wt_repo = tmp_path / "external" / "spoofed-wt"
+    spoof_wt_repo.mkdir(parents=True)
+    (spoof_wt_repo / ".git").write_text(
+        f"gitdir: {prim_repo / '.git' / 'worktrees' / 'wt-feat'}\n", encoding="utf-8"
+    )
+
+    assert _wbc.is_trusted_repo(prim_repo) is True
+    assert _wbc.is_trusted_repo(orca_wt) is True
+    assert _wbc.trusted_integration_branch(orca_wt) == "main"
+    assert _wbc.is_trusted_repo(ext_untrusted) is False
+    assert _wbc.trusted_integration_branch(ext_untrusted) is None
+    assert _wbc.is_trusted_repo(spoof_repo) is False
+    assert _wbc.is_trusted_repo(spoof_wt_repo) is False
+
+    cdir = _wbc.git_common_dir(orca_wt)
+    assert cdir is not None
+    now_ts = _tm.time()
+    t_oid = "a" * 40
+    c_oid = "b" * 40
+    b_oid = "c" * 40
+    inv_sha = "d" * 64
+    _wbc.write_code_review_marker(
+        cdir, t_oid, c_oid, b_oid, "code", "ok", True, False, "codex+opus", 1, now=now_ts
+    )
+    assert _wbc.has_authorizing_code_review(orca_wt, t_oid, now=now_ts, min_policy_version=1) is True
+    assert _wbc.has_authorizing_code_review(orca_wt, t_oid, now=now_ts, min_policy_version=2) is False
+    assert (
+        _wbc.has_authorizing_code_review(orca_wt, t_oid, now=now_ts, range_inventory_sha256=inv_sha)
+        is False
+    )
+
+    _wbc.write_code_review_marker(
+        cdir,
+        t_oid,
+        c_oid,
+        b_oid,
+        "code",
+        "ok",
+        True,
+        False,
+        "codex+opus",
+        2,
+        now=now_ts,
+        range_inventory_sha256=inv_sha,
+        policy_version=2,
+    )
+    loaded_v2 = _wbc.load_authorizing_code_review(
+        prim_repo,
+        t_oid,
+        now=now_ts,
+        base_oid=b_oid,
+        target_commit_oid=c_oid,
+        min_policy_version=2,
+        range_inventory_sha256=inv_sha,
+    )
+    assert loaded_v2 is not None and loaded_v2["policy_version"] == 2
+    assert loaded_v2["range_inventory_sha256"] == inv_sha
+    assert (
+        _wbc.has_authorizing_code_review(
+            prim_repo, t_oid, now=now_ts, min_policy_version=2, range_inventory_sha256="e" * 64
+        )
+        is False
+    )
+
+    # Declarative .wb.toml full table acceptance + strict rejection of shell metacharacters / traversal / unknown keys
+    decl_repo = tmp_path / "decl-toml"
+    decl_repo.mkdir()
+    (decl_repo / ".wb.toml").write_text(
+        NL.join(
+            [
+                'packs = ["rust-bevy", "blender-3d"]',
+                'viewer_bin = "skyfoundry-viewer"',
+                'integration_branch = "main"',
+                "",
+                "[invariants]",
+                'core_crates_no_engine_deps = ["skyblock-core"]',
+                'disallowed_dep_prefixes = ["bevy", "wgpu"]',
+                'wesl_dir = "shaders/bevy"',
+                "max_wesl_files = 8",
+                'save_schema_check = { file = "crates/skyblock-core/src/save.rs", const = "SAVE_FORMAT_VERSION", value = 11 }',
+                'brand_check_script = "scripts/check_legacy_branding.py"',
+                "",
+                "[wesl]",
+                'shader_dir = "shaders/bevy"',
+                'package_name = "cinderloom"',
+                '[wesl.entry_points]',
+                '"shaders/bevy/mat1.wesl" = ["vertex", "fragment"]',
+                '[wesl.specializations]',
+                '"shaders/bevy/mat1.wesl" = [{ HAS_COLOR = true, QUALITY = 2, MODE = "high" }]',
+                "",
+                "[slicing]",
+                'wesl_package = "skyblock-bevy"',
+                'wesl_slice_targets = ["fast_smoke"]',
+                'asset_prefixes = ["assets/"]',
+                'asset_slice_targets = ["fast_smoke"]',
+                'python_unittest_globs = ["scripts/**/test_*.py"]',
+                'python_pytest_globs = ["tests/test_*.py"]',
+                'full_release_gates = ["lavapipe_luma", "wesl_check", "manifest_sync"]',
+                "[slicing.slice_test_targets]",
+                'skyblock-bevy = ["lib", "fast_smoke", "active_suite"]',
+                "[slicing.full_test_targets]",
+                'skyblock-bevy = ["lib", "fast_smoke", "active_suite", "regression_archive"]',
+                "",
+                "[manifests]",
+                'precedence = ["assets/r34_monumental_glb_manifest.json", "assets/r33_phase1_glb_manifest.json"]',
+                "default_max_triangles = 30000",
+                "[manifests.pin_only_budgets]",
+                '"assets/models/citadel.glb" = { max_triangles = 20000, require_trim_streams = true }',
+                "",
+                "[shots]",
+                'canonical_stems = ["r34_01_crossing_hero", "r34_02_cliff_section"]',
+                "[[shots.rules]]",
+                'globs = ["shaders/bevy/*.wesl"]',
+                'shots = [{ stem = "r34_01_crossing_hero", res = "both", view = "z0" }]',
+                'requires_export_globs = ["scripts/blender/*.py"]',
+                "uncovered = false",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parsed_decl = _wbc.load_repo_config(decl_repo)
+    assert parsed_decl["invariants"]["max_wesl_files"] == 8
+    assert parsed_decl["slicing"]["wesl_package"] == "skyblock-bevy"
+    assert parsed_decl["manifests"]["default_max_triangles"] == 30000
+    assert parsed_decl["shots"]["rules"][0]["shots"][0]["view"] == "z0"
+
+    for bad_toml in (
+        '[invariants]\nbrand_check_script = "../escape.py"\n',
+        '[invariants]\nbrand_check_script = "/etc/passwd.py"\n',
+        '[invariants]\nbrand_check_script = "scripts/bad;rm.py"\n',
+        "[invariants]\nmax_wesl_files = true\n",
+        "[invariants]\nmax_wesl_files = 65\n",
+        '[invariants]\nunknown_key = "x"\n',
+        '[slicing]\nfull_release_gates = ["arbitrary_shell_cmd"]\n',
+        '[manifests.pin_only_budgets]\n"assets/bad.txt" = { max_triangles = 10 }\n',
+        '[shots]\n[[shots.rules]]\nglobs = ["shaders/*.wesl"]\nshots = [{ stem = "s1", res = "4k", view = "z0" }]\n',
+        '[shots]\n[[shots.rules]]\nglobs = ["shaders/*.wesl"]\nshots = [{ stem = "s1", res = "800p", view = "badview" }]\n',
+    ):
+        (decl_repo / ".wb.toml").write_text(bad_toml, encoding="utf-8")
+        try:
+            _wbc.load_repo_config(decl_repo)
+            raise AssertionError(f"expected ValueError for invalid .wb.toml:\n{bad_toml}")
+        except ValueError:
+            pass

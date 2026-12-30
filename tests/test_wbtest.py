@@ -5236,3 +5236,517 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     run(fac_repo, VERIFY, "--min-tier", "full")
     write(fac_repo / "target/debug/generated.lua", "return { v = 2 }\n")
     run(fac_repo, VERIFY, "--min-tier", "full", code=1)
+
+
+def _make_test_glb(json_obj: dict, bin_payload: bytes = b"\x00\x00\x00\x00") -> bytes:
+    import struct as _st
+
+    jb = json.dumps(json_obj, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4 != 0:
+        jb += b" "
+    while len(bin_payload) % 4 != 0:
+        bin_payload += b"\x00"
+    total = 12 + 8 + len(jb) + 8 + len(bin_payload)
+    return (
+        b"glTF"
+        + _st.pack("<II", 2, total)
+        + _st.pack("<I", len(jb))
+        + b"JSON"
+        + jb
+        + _st.pack("<I", len(bin_payload))
+        + b"BIN\x00"
+        + bin_payload
+    )
+
+
+def test_w1_2_cargo_layout_v2_directives_and_cross_worktree_receipt_portability(
+    repo, tmp_path, monkeypatch
+):
+    import importlib
+    import time as _tm
+
+    if str(ROOT / "lib") not in sys.path:
+        sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+    mk_repo = _mk_git_repo
+
+    # 1. Direct unit check of Cargo 1.100+ Layout v2:
+    # build-dir/debug/build/<pkg>/<unit-hash>/run/stdout (parents[3] == "build", parents[2] == pkg)
+    v2_repo = mk_repo(
+        tmp_path / "w1_2_v2_unit_repo",
+        {
+            "Cargo.toml": '[package]\nname = "layout-v2-pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn ok() -> i32 { 1 }\n",
+            "local_in.dat": "tracked\n",
+        },
+    )
+    cert_dir = tmp_path / "w1_2_cert_tgt"
+    v2_stdout = (
+        cert_dir / "build-dir" / "debug" / "build" / "layout-v2-pkg" / "0123456789abcdef" / "run" / "stdout"
+    )
+    assert v2_stdout.parents[0].name == "run"
+    assert v2_stdout.parents[2].name == "layout-v2-pkg"
+    assert v2_stdout.parents[3].name == "build"
+    assert wbtest._extract_build_script_pkg(v2_stdout) == "layout-v2-pkg"
+
+    write(
+        v2_stdout,
+        "cargo:rerun-if-env-changed=FOO\ncargo::rerun-if-changed=local_in.dat\n",
+    )
+    monkeypatch.setenv("FOO", "bar_val")
+    env_deps = wbtest._check_cert_cargo_depinfo_and_env(v2_repo, cert_dir)
+    assert "FOO" in env_deps and env_deps["FOO"].startswith("set:")
+
+    unhashed_ext = tmp_path / "w1_2_outside_secret.txt"
+    write(unhashed_ext, "unhashed\n")
+    write(
+        v2_stdout,
+        f"cargo:rerun-if-env-changed=FOO\ncargo::rerun-if-changed={unhashed_ext}\n",
+    )
+    with pytest.raises(ValueError, match="outside fingerprinted workspace"):
+        wbtest._check_cert_cargo_depinfo_and_env(v2_repo, cert_dir)
+
+    # 2. Live Cargo end-to-end build.rs Layout v1/v2 directive check + CARGO_INCREMENTAL=0 fingerprint parity
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "w1_2_cargo_home"))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("WB_NO_SCCACHE", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    live_v2_repo = mk_repo(
+        tmp_path / "w1_2_live_buildrs",
+        {
+            ".gitignore": "target/\n",
+            "Cargo.toml": '[package]\nname = "live-v2"\nversion = "0.1.0"\nedition = "2021"\n',
+            "build_input.txt": "hello\n",
+            "build.rs": (
+                "fn main() {\n"
+                '    println!("cargo:rerun-if-env-changed=FOO");\n'
+                f'    println!("cargo::rerun-if-changed={unhashed_ext.as_posix()}");\n'
+                "}\n"
+            ),
+            "src/lib.rs": "#[test]\nfn t_ok() { assert_eq!(2 + 2, 4); }\n",
+        },
+    )
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=live_v2_repo, check=True, capture_output=True)
+    commit(live_v2_repo, "lockfile for live build.rs external directive test")
+    fail_ext = run(live_v2_repo, "--full", code=1)
+    assert fail_ext["receipt"] is None and "outside fingerprinted workspace" in fail_ext["error"]
+
+    write(
+        live_v2_repo / "build.rs",
+        (
+            "fn main() {\n"
+            '    println!("cargo:rerun-if-env-changed=FOO");\n'
+            '    println!("cargo::rerun-if-changed=build_input.txt");\n'
+            '    assert_eq!(std::env::var("CARGO_INCREMENTAL").as_deref(), Ok("0"));\n'
+            "}\n"
+        ),
+    )
+    commit(live_v2_repo, "in-workspace build.rs directive + CARGO_INCREMENTAL=0 check")
+    monkeypatch.delenv("CARGO_INCREMENTAL", raising=False)
+    monkeypatch.setenv("FOO", "alpha_v2")
+    ok_v2 = run(live_v2_repo, "--full")
+    assert ok_v2["receipt"] and "FOO" in ok_v2.get("rust_env_deps", {})
+    run(live_v2_repo, VERIFY, "--min-tier", "full")
+    monkeypatch.setenv("CARGO_INCREMENTAL", "0")
+    run(live_v2_repo, VERIFY, "--min-tier", "full")
+    monkeypatch.setenv("CARGO_INCREMENTAL", "1")
+    run(live_v2_repo, VERIFY, "--min-tier", "full", code=1)
+    monkeypatch.delenv("CARGO_INCREMENTAL", raising=False)
+    monkeypatch.setenv("FOO", "mutated_v2")
+    run(live_v2_repo, VERIFY, "--min-tier", "full", code=1)
+    monkeypatch.setenv("FOO", "alpha_v2")
+    run(live_v2_repo, VERIFY, "--min-tier", "full")
+
+    # 3. Cross-worktree receipt portability: mint full receipt in linked worktree outside code_dir
+    # (<tmp>/orca/workspaces/repo/wt sharing <tmp>/code/repo/.git), ff-only merge onto <tmp>/code/repo,
+    # and verify wb-test --verify-receipt --min-tier full passes with identical env_fingerprint in <= 50 ms!
+    code_dir = tmp_path / "code"
+    primary_repo = mk_repo(
+        code_dir / "repo",
+        {
+            ".gitignore": "target/\n__pycache__/\n.pytest_cache/\n",
+            ".wb.toml": 'packs = ["rust-bevy"]\nintegration_branch = "main"\n',
+            "Cargo.toml": '[package]\nname = "port-pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn val() -> i32 { 1 }\n#[test]\nfn check_val() { assert_eq!(val(), 1); }\n",
+        },
+    )
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=primary_repo, check=True, capture_output=True)
+    base_sha = commit(primary_repo, "initial primary repo with .wb.toml")
+
+    orca_wt = tmp_path / "orca" / "workspaces" / "repo" / "wt"
+    orca_wt.parent.mkdir(parents=True, exist_ok=True)
+    git(primary_repo, "worktree", "add", "-q", "-b", "feat-orca-wt", str(orca_wt), "main")
+
+    write(
+        orca_wt / "src/lib.rs",
+        "pub fn val() -> i32 { 2 }\n#[test]\nfn check_val() { assert_eq!(val(), 2); }\n",
+    )
+    commit(orca_wt, "feature change in Orca linked worktree")
+
+    wt_full = run(orca_wt, "--full", "--base", base_sha)
+    assert wt_full["receipt"]
+
+    git(primary_repo, "merge", "--ff-only", "-q", "feat-orca-wt")
+    state_dir = Path(wbtest.wbconf.state_root()) / "test-receipts"
+    fp_wt = wbtest.fingerprint(orca_wt, ["rust"], state_dir)
+    fp_prim = wbtest.fingerprint(primary_repo, ["rust"], state_dir)
+    assert fp_wt == fp_prim == wt_full["env_fingerprint"]
+
+    # Warm verify in-process timing check (<= 50 ms budget; allow relaxed slack only when WB_CI_RELAXED_PERF=1)
+    rep_template = {
+        "schema_version": wbtest.SCHEMA,
+        "git_common_dir": os.path.realpath(git(primary_repo, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+        "head_oid": git(primary_repo, "rev-parse", "HEAD"),
+        "tree_oid": git(primary_repo, "rev-parse", "HEAD^{tree}"),
+        "base_oid": base_sha,
+        "stacks": ["rust"],
+        "receipt": None,
+    }
+    t0 = _tm.perf_counter()
+    v_inproc = wbtest.verify(primary_repo, state_dir, rep_template, "full", 1)
+    verify_ms = (_tm.perf_counter() - t0) * 1000.0
+    assert v_inproc["receipt"] == wt_full["receipt"]
+    assert verify_ms <= (250.0 if RELAXED_PERF else 50.0), f"cross-worktree verify took {verify_ms:.2f} ms"
+
+    # Subprocess CLI verification on primary checkout exits 0!
+    v_cli = run(primary_repo, VERIFY, "--min-tier", "full", "--base", base_sha)
+    assert v_cli["receipt"] == wt_full["receipt"]
+    assert v_cli["env_fingerprint"] == wt_full["env_fingerprint"]
+
+    # Mutating .wb.toml changes fingerprint()
+    write(primary_repo / ".wb.toml", 'packs = ["rust"]\nintegration_branch = "main"\n')
+    commit(primary_repo, "change .wb.toml")
+    assert wbtest.fingerprint(primary_repo, ["rust"], state_dir) != fp_prim
+
+
+def test_w1_2_declarative_invariants_trust_and_wesl_asset_script_slicing(
+    repo, tmp_path, monkeypatch
+):
+    mk_repo = _mk_git_repo
+    code_dir = tmp_path / "trusted_code"
+    code_dir.mkdir(parents=True)
+    cfg_file = tmp_path / "wb_cfg.json"
+    write(cfg_file, json.dumps({"code_dir": str(code_dir)}))
+    monkeypatch.setenv("WB_CONFIG", str(cfg_file))
+
+    # Synthetic fast runners for wb-run, cargo, rustc, wb-wesl-check, wb-manifest-sync, pytest
+    tools_dir = tmp_path / "tools"
+    write(
+        tools_dir / "wb-wesl-check",
+        '#!/bin/sh\n# wb-test-synthetic-runner\necho "wesl:$*" >> "$HOME/gate-calls.log"\nexit "${FAKE_WESL_RC:-0}"\n',
+    )
+    (tools_dir / "wb-wesl-check").chmod(0o755)
+    write(
+        tools_dir / "wb-manifest-sync",
+        '#!/bin/sh\n# wb-test-synthetic-runner\necho "manifest:$*" >> "$HOME/gate-calls.log"\n'
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "--check-working-tree" ] && [ "${FAKE_DIRTY_ASSET_FAIL:-0}" = "1" ]; then exit 2; fi\n'
+        'done\n'
+        'exit 0\n',
+    )
+    (tools_dir / "wb-manifest-sync").chmod(0o755)
+    write(
+        tools_dir / "wb-run",
+        '#!/bin/sh\n# wb-test-synthetic-runner\necho "wbrun:$*" >> "$HOME/gate-calls.log"\necho "test totals: 1 passed"\n',
+    )
+    (tools_dir / "wb-run").chmod(0o755)
+    write(tools_dir / "rustc", "#!/bin/sh\n# wb-test-synthetic-runner\necho 'rustc 1.100.1'\n")
+    (tools_dir / "rustc").chmod(0o755)
+
+    # 1. Untrusted repo configuring brand_check_script fails closed on ALL tiers without executing script!
+    pwn_marker = tmp_path / "untrusted-ran.txt"
+    untrusted_repo = mk_repo(
+        tmp_path / "outside" / "evil-repo",
+        {
+            ".wb.toml": '[invariants]\nbrand_check_script = "scripts/brand.py"\n',
+            "scripts/brand.py": f"import pathlib\npathlib.Path({str(pwn_marker)!r}).write_text('PWN')\n",
+            "tests/test_ok.py": "def test_fast_ok(): pass\n",
+        },
+    )
+    bad_untrusted = run(untrusted_repo, "--static", code=1)
+    assert "untrusted repository" in bad_untrusted["error"]
+    assert not pwn_marker.exists()
+
+    # 2. Mixed Rust + Python repo at root: tests/*.rs maps to root Cargo package in owning_cargo_package!
+    mix_root = mk_repo(
+        code_dir / "mix-root",
+        {
+            "Cargo.toml": '[package]\nname = "mix-pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn f() -> i32 { 1 }\n",
+            "tests/rust_int.rs": "#[test]\nfn r_int() { assert_eq!(1, 1); }\n",
+            "tests/test_py.py": "def test_fast_py(): pass\n",
+        },
+    )
+    mix_meta = json.dumps(
+        {
+            "workspace_members": ["mix-pkg"],
+            "packages": [
+                {
+                    "id": "mix-pkg",
+                    "name": "mix-pkg",
+                    "manifest_path": str((mix_root / "Cargo.toml").resolve()),
+                    "dependencies": [],
+                    "targets": [
+                        {"name": "mix_pkg", "kind": ["lib"], "test": True},
+                        {"name": "rust_int", "kind": ["test"], "test": True},
+                    ],
+                }
+            ],
+        }
+    )
+    write(
+        tools_dir / "cargo",
+        "#!/bin/sh\n# wb-test-synthetic-runner\n"
+        f'if [ "${{1:-}}" = "metadata" ]; then printf \'%s\\n\' \'{mix_meta}\'; exit 0; fi\n'
+        'if [ "${1:-}" = "check" ]; then exit 0; fi\n'
+        "echo 'cargo 1.100.1'\n",
+    )
+    (tools_dir / "cargo").chmod(0o755)
+    mix_base = git(mix_root, "rev-parse", "HEAD")
+    git(mix_root, "switch", "-qc", "feat-rust-test")
+    write(mix_root / "tests/rust_int.rs", "#[test]\nfn r_int() { assert_eq!(2, 2); }\n")
+    commit(mix_root, "edit root tests/rust_int.rs in mixed Rust+Python repo")
+    mix_slice = plan(mix_root, "--slice", "--base", mix_base)
+    assert mix_slice["tier"] == "slice" and not mix_slice["escalated_to_full"]
+    assert mix_slice["commands_run"] == [["wb-run", "cargo-test", "-p", "mix-pkg"]]
+
+    # 3. Trusted primary repo + Orca linked worktree with declarative [invariants], [wesl], [slicing], [manifests]
+    clean_glb = _make_test_glb({"asset": {"version": "2.0"}}, b"GLB0")
+    clean_glb_sha = __import__("hashlib").sha256(clean_glb).hexdigest()
+    brand_ran = tmp_path / "brand-ran.txt"
+
+    game_repo = mk_repo(
+        code_dir / "skyfoundry",
+        {
+            ".gitignore": "__pycache__/\n.pytest_cache/\ntarget/\n",
+            ".wb.toml": (
+                "[invariants]\n"
+                'core_crates_no_engine_deps = ["sky-core"]\n'
+                'disallowed_dep_prefixes = ["bevy", "wgpu"]\n'
+                'wesl_dir = "shaders/bevy"\n'
+                "max_wesl_files = 2\n"
+                'save_schema_check = { file = "crates/sky-core/src/save.rs", const = "SAVE_FORMAT_VERSION", value = 11 }\n'
+                'brand_check_script = "scripts/check_brand.py"\n'
+                "\n"
+                "[slicing]\n"
+                'wesl_package = "sky-bevy"\n'
+                'wesl_slice_targets = ["fast_smoke"]\n'
+                'asset_prefixes = ["assets/"]\n'
+                'asset_slice_targets = ["fast_smoke"]\n'
+                'python_unittest_globs = ["scripts/**/test_*.py"]\n'
+                'python_pytest_globs = ["tests/test_*.py"]\n'
+                "[slicing.slice_test_targets]\n"
+                'sky-bevy = ["lib", "fast_smoke", "active_suite"]\n'
+                "[slicing.full_test_targets]\n"
+                'sky-bevy = ["lib", "fast_smoke", "active_suite", "regression_archive"]\n'
+            ),
+            "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/sky-core", "crates/sky-bevy"]\n',
+            "Cargo.lock": (
+                "version = 3\n\n"
+                "[[package]]\nname = \"sky-core\"\nversion = \"0.1.0\"\ndependencies = [\"serde\"]\n\n"
+                "[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n\n"
+                "[[package]]\nname = \"sky-bevy\"\nversion = \"0.1.0\"\ndependencies = [\"sky-core\", \"bevy_ecs\"]\n\n"
+                "[[package]]\nname = \"bevy_ecs\"\nversion = \"0.20.1\"\n"
+            ),
+            "crates/sky-core/Cargo.toml": '[package]\nname = "sky-core"\nversion = "0.1.0"\nedition = "2021"\n',
+            "crates/sky-core/src/lib.rs": "pub mod save;\n",
+            "crates/sky-core/src/save.rs": (
+                "pub const SAVE_SCHEMA_VERSION_V11: u32 = 11;\n"
+                "pub const SAVE_FORMAT_VERSION: u32 = SAVE_SCHEMA_VERSION_V11;\n"
+            ),
+            "crates/sky-bevy/Cargo.toml": '[package]\nname = "sky-bevy"\nversion = "0.1.0"\nedition = "2021"\n',
+            "crates/sky-bevy/src/lib.rs": "pub fn render() {}\n",
+            "shaders/bevy/mat1.wesl": "@fragment fn fragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n",
+            "assets/SHA256SUMS.pinned": f"{clean_glb_sha}  models/drum.glb\n",
+            "scripts/check_brand.py": f"import pathlib\npathlib.Path({str(brand_ran)!r}).write_text('OK')\n",
+            "scripts/blender/_fast_export.py": " SCALE = 1.0\n".lstrip(),
+            "scripts/blender/export_mesh.py": "from scripts.blender._fast_export import SCALE\n",
+            "scripts/test_export.py": (
+                "import unittest\n"
+                "import scripts.blender.export_mesh as em\n"
+                "class TestExport(unittest.TestCase):\n"
+                "    def test_scale(self):\n"
+                "        self.assertEqual(em.SCALE, 1.0)\n"
+            ),
+            "tests/test_bridge.py": (
+                "import scripts.blender._fast_export as fe\n"
+                "def test_fast_bridge():\n"
+                "    assert fe.SCALE == 1.0\n"
+            ),
+        },
+    )
+    (game_repo / "assets/models").mkdir(parents=True, exist_ok=True)
+    (game_repo / "assets/models/drum.glb").write_bytes(clean_glb)
+    commit(game_repo, "add clean drum.glb")
+
+    # Create an Orca linked worktree outside code_dir to prove linked-worktree trust for brand_check_script!
+    orca_game_wt = tmp_path / "orca" / "workspaces" / "skyfoundry" / "wt-main"
+    orca_game_wt.parent.mkdir(parents=True, exist_ok=True)
+    git(game_repo, "worktree", "add", "-q", "-b", "wt-slice", str(orca_game_wt), "main")
+
+    write(
+        tools_dir / "cargo",
+        "#!/bin/sh\n# wb-test-synthetic-runner\n"
+        'if [ "${1:-}" = "metadata" ]; then\n'
+        '  top=$(pwd)\n'
+        '  printf \'{"workspace_members":["sky-core","sky-bevy"],"packages":['
+        '{"id":"sky-core","name":"sky-core","manifest_path":"%s/crates/sky-core/Cargo.toml","dependencies":[],"targets":[{"name":"sky_core","kind":["lib"],"test":true}]},'
+        '{"id":"sky-bevy","name":"sky-bevy","manifest_path":"%s/crates/sky-bevy/Cargo.toml","dependencies":[{"name":"sky-core"}],"targets":['
+        '{"name":"sky_bevy","kind":["lib"],"test":true},'
+        '{"name":"fast_smoke","kind":["test"],"test":true},'
+        '{"name":"active_suite","kind":["test"],"test":true},'
+        '{"name":"regression_archive","kind":["test"],"test":true}]}]}\\n\' "$top" "$top"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "${1:-}" = "check" ]; then exit 0; fi\n'
+        "echo 'cargo 1.100.1'\n",
+    )
+    (tools_dir / "cargo").chmod(0o755)
+
+    # Without [wesl] in .wb.toml, report records skipped_no_wesl_config note, and --static runs invariants + brand_check_script!
+    st_rep = run(orca_game_wt, "--static")
+    assert "skipped_no_wesl_config" in (st_rep.get("notes") or [])
+    assert st_rep.get("wesl_check") == "skipped_no_wesl_config"
+    assert brand_ran.read_text() == "OK"
+
+    # Invariant failure checks: (a) transitive engine dep in Cargo.lock, (b) save_schema_check mismatch, (c) max_wesl_files, (d) preview GLB
+    orig_lock = (orca_game_wt / "Cargo.lock").read_text()
+    write(
+        orca_game_wt / "Cargo.lock",
+        orig_lock.replace('dependencies = ["serde"]', 'dependencies = ["serde", "bevy_ecs"]'),
+    )
+    run(orca_game_wt, "--static", code=1)
+    write(orca_game_wt / "Cargo.lock", orig_lock)
+
+    orig_save = (orca_game_wt / "crates/sky-core/src/save.rs").read_text()
+    write(orca_game_wt / "crates/sky-core/src/save.rs", "pub const SAVE_FORMAT_VERSION: u32 = 12;\n")
+    run(orca_game_wt, "--static", code=1)
+    write(orca_game_wt / "crates/sky-core/src/save.rs", orig_save)
+
+    write(orca_game_wt / "shaders/bevy/mat2.wesl", "// 2\n")
+    write(orca_game_wt / "shaders/bevy/mat3.wesl", "// 3 > max 2\n")
+    run(orca_game_wt, "--static", code=1)
+    (orca_game_wt / "shaders/bevy/mat2.wesl").unlink()
+    (orca_game_wt / "shaders/bevy/mat3.wesl").unlink()
+
+    preview_glb = _make_test_glb(
+        {"asset": {"version": "2.0", "extras": {"wb_fast_dev_preview": True}}}, b"PREV"
+    )
+    (orca_game_wt / "assets/models/drum.glb").write_bytes(preview_glb)
+    run(orca_game_wt, "--static", code=1)
+    (orca_game_wt / "assets/models/drum.glb").write_bytes(clean_glb)
+
+    # Enable [wesl] in .wb.toml and commit clean baseline
+    write(
+        orca_game_wt / ".wb.toml",
+        (orca_game_wt / ".wb.toml").read_text()
+        + '\n[wesl]\nshader_dir = "shaders/bevy"\npackage_name = "cinderloom"\n',
+    )
+    slicing_base = commit(orca_game_wt, "enable [wesl] config")
+
+    # (A) WESL-only edit: --fast runs invariants + wb-wesl-check WITHOUT compiling Bevy;
+    # --slice runs wb-wesl-check + wesl_slice_targets without escalating to --full!
+    write(
+        orca_game_wt / "shaders/bevy/mat1.wesl",
+        "@fragment fn fragment() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }\n",
+    )
+    fast_wesl = plan(orca_game_wt, "--fast", "--base", slicing_base)
+    assert ["wb-wesl-check", "--repo", str(orca_game_wt)] in fast_wesl["commands_run"]
+    assert not any(cmd[:2] == ["wb-run", "cargo-test"] for cmd in fast_wesl["commands_run"])
+
+    commit(orca_game_wt, "commit wesl shader tweak")
+    slice_wesl = run(orca_game_wt, "--slice", "--base", slicing_base)
+    assert slice_wesl["tier"] == "slice" and not slice_wesl["escalated_to_full"]
+    assert ["wb-wesl-check", "--repo", str(orca_game_wt)] in slice_wesl["commands_run"]
+    assert ["wb-run", "cargo-test", "-p", "sky-bevy", "--test", "fast_smoke"] in slice_wesl["commands_run"]
+    assert slice_wesl["receipt"]
+
+    # (B) Dirty unstaged asset edit routes --static, --fast, AND --slice to --check-working-tree (failing closed on corruption!),
+    # while clean committed asset edit routes --slice to --check + asset_slice_targets!
+    git(orca_game_wt, "reset", "-q", "--hard", slicing_base)
+    dirty_glb = _make_test_glb({"asset": {"version": "2.0"}}, b"DIRTY_UNSTAGED")
+    (orca_game_wt / "assets/models/drum.glb").write_bytes(dirty_glb)
+    for dirty_tier in ("--static", "--fast", "--slice"):
+        dirty_plan = plan(orca_game_wt, dirty_tier, "--base", slicing_base)
+        assert [
+            "wb-manifest-sync",
+            "--repo",
+            str(orca_game_wt),
+            "--check-working-tree",
+        ] in dirty_plan["commands_run"], (dirty_tier, dirty_plan["commands_run"])
+    monkeypatch.setenv("FAKE_DIRTY_ASSET_FAIL", "1")
+    run(orca_game_wt, "--slice", "--base", slicing_base, code=2)
+    monkeypatch.delenv("FAKE_DIRTY_ASSET_FAIL", raising=False)
+
+    dirty_sha = __import__("hashlib").sha256(dirty_glb).hexdigest()
+    write(orca_game_wt / "assets/SHA256SUMS.pinned", f"{dirty_sha}  models/drum.glb\n")
+    commit(orca_game_wt, "commit synced drum.glb")
+    clean_asset_slice = run(orca_game_wt, "--slice", "--base", slicing_base)
+    assert clean_asset_slice["tier"] == "slice" and not clean_asset_slice["escalated_to_full"]
+    assert [
+        "wb-manifest-sync",
+        "--repo",
+        str(orca_game_wt),
+        "--check",
+    ] in clean_asset_slice["commands_run"]
+    assert [
+        "wb-run",
+        "cargo-test",
+        "-p",
+        "sky-bevy",
+        "--test",
+        "fast_smoke",
+    ] in clean_asset_slice["commands_run"]
+    assert clean_asset_slice["receipt"]
+
+    # (C) Python AST import closure on scripts/blender/_fast_export.py maps to BOTH python3 -m unittest scripts/test_export.py
+    # AND pytest -q tests/test_bridge.py on --slice without escalating to --full!
+    git(orca_game_wt, "reset", "-q", "--hard", slicing_base)
+    write(orca_game_wt / "scripts/blender/_fast_export.py", "SCALE = 1.0\nEXTRA_FLAG = True\n")
+    commit(orca_game_wt, "edit shared blender _fast_export.py")
+    py_ast_slice = run(orca_game_wt, "--slice", "--base", slicing_base)
+    assert py_ast_slice["tier"] == "slice" and not py_ast_slice["escalated_to_full"]
+    assert ["python3", "-m", "unittest", "scripts/test_export.py"] in py_ast_slice["commands_run"]
+    assert ["pytest", "-q", "tests/test_bridge.py"] in py_ast_slice["commands_run"]
+    assert not any(cmd[:2] == ["wb-run", "cargo-test"] for cmd in py_ast_slice["commands_run"])
+    assert py_ast_slice["receipt"]
+
+    # (D) slice_test_targets and full_test_targets per Cargo package
+    git(orca_game_wt, "reset", "-q", "--hard", slicing_base)
+    write(orca_game_wt / "crates/sky-core/src/lib.rs", "pub mod save;\npub fn helper() -> i32 { 7 }\n")
+    commit(orca_game_wt, "edit sky-core affecting sky-bevy")
+    rust_cfg_slice = plan(orca_game_wt, "--slice", "--base", slicing_base)
+    assert rust_cfg_slice["tier"] == "slice"
+    assert ["wb-run", "cargo-test", "-p", "sky-core"] in rust_cfg_slice["commands_run"]
+    assert [
+        "wb-run",
+        "cargo-test",
+        "-p",
+        "sky-bevy",
+        "--lib",
+        "--test",
+        "fast_smoke",
+        "--test",
+        "active_suite",
+    ] in rust_cfg_slice["commands_run"]
+
+    rust_cfg_full = plan(orca_game_wt, "--full", "--base", slicing_base)
+    assert ["wb-run", "cargo-test", "-p", "sky-core"] in rust_cfg_full["commands_run"]
+    assert [
+        "wb-run",
+        "cargo-test",
+        "-p",
+        "sky-bevy",
+        "--lib",
+        "--test",
+        "fast_smoke",
+        "--test",
+        "active_suite",
+        "--test",
+        "regression_archive",
+    ] in rust_cfg_full["commands_run"]

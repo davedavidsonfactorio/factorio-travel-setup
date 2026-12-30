@@ -55,8 +55,261 @@ _PATH_KEYS = ("code_dir", "vault_dir", "codex_home", "gemini_home", "factorio_bi
 
 PACKS = ("core", "rust", "rust-bevy", "blender-3d", "factorio")
 VIEWER_BIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_CRATE_OR_TARGET_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_IDENT_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_PKG_IDENT_RX = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,127}$")
+_TARGET_SPEC_RX = re.compile(
+    r"^(?:(?:lib|bins|tests|doc)|(?:test|bin|bench|example):[A-Za-z0-9][A-Za-z0-9_-]{0,127}|[A-Za-z0-9][A-Za-z0-9_-]{0,127})$"
+)
+_SPEC_STR_VAL_RX = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SHELL_META_RX = re.compile(r"[;&|`$<>\\\n\r\x00'\"()]")
+FULL_RELEASE_GATES = frozenset({"lavapipe_luma", "skyblock_bench_zero_alloc", "wesl_check", "manifest_sync"})
+SHOT_RESOLUTIONS = frozenset({"800p", "1080p", "both"})
+SHOT_VIEWS = frozenset({"z0", "z-1", "z+1", "xray"})
 _CONFIG_LIMIT = 64 * 1024
 _warned_paths = set()
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _valid_safe_rel_path(
+    val: Any, *, suffix: Optional[str] = None, allow_trailing_slash: bool = False, allow_glob: bool = False
+) -> bool:
+    if not isinstance(val, str) or not (1 <= len(val) <= 512):
+        return False
+    if val.startswith(("/", "~", "-")) or _SHELL_META_RX.search(val):
+        return False
+    check = val[:-1] if (allow_trailing_slash and val.endswith("/") and len(val) > 1) else val
+    if not check or check.endswith("/") or "//" in check:
+        return False
+    parts = check.split("/")
+    for seg in parts:
+        if not seg or seg in (".", "..") or ":" in seg:
+            return False
+        if not allow_glob and any(ch in seg for ch in ("*", "?", "[", "]", "{", "}")):
+            return False
+    if suffix is not None:
+        if not check.endswith(suffix) or len(parts[-1]) <= len(suffix):
+            return False
+    return True
+
+
+def _valid_safe_rel_dir(val: Any) -> bool:
+    return _valid_safe_rel_path(val, allow_trailing_slash=True, allow_glob=False)
+
+
+def _valid_safe_rel_glob(val: Any) -> bool:
+    return _valid_safe_rel_path(val, allow_trailing_slash=False, allow_glob=True)
+
+
+def _valid_str_list(val: Any, item_pred: Any) -> bool:
+    return isinstance(val, list) and all(isinstance(x, str) and bool(item_pred(x)) for x in val)
+
+
+def _valid_invariants_table(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    allowed = {
+        "core_crates_no_engine_deps",
+        "disallowed_dep_prefixes",
+        "wesl_dir",
+        "max_wesl_files",
+        "save_schema_check",
+        "brand_check_script",
+    }
+    if not set(val.keys()).issubset(allowed):
+        return False
+    if "core_crates_no_engine_deps" in val and not _valid_str_list(
+        val["core_crates_no_engine_deps"], _CRATE_OR_TARGET_RX.fullmatch
+    ):
+        return False
+    if "disallowed_dep_prefixes" in val and not _valid_str_list(
+        val["disallowed_dep_prefixes"], _CRATE_OR_TARGET_RX.fullmatch
+    ):
+        return False
+    if "wesl_dir" in val and not _valid_safe_rel_dir(val["wesl_dir"]):
+        return False
+    if "max_wesl_files" in val and not (_is_strict_int(val["max_wesl_files"]) and 1 <= val["max_wesl_files"] <= 64):
+        return False
+    if "save_schema_check" in val:
+        ssc = val["save_schema_check"]
+        if not isinstance(ssc, dict) or set(ssc.keys()) != {"file", "const", "value"}:
+            return False
+        if not _valid_safe_rel_path(ssc["file"]):
+            return False
+        if not (isinstance(ssc["const"], str) and _IDENT_RX.fullmatch(ssc["const"])):
+            return False
+        if not (_is_strict_int(ssc["value"]) and 0 <= ssc["value"] <= 1_000_000):
+            return False
+    if "brand_check_script" in val and not _valid_safe_rel_path(val["brand_check_script"], suffix=".py"):
+        return False
+    return True
+
+
+def _valid_wesl_table(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    allowed = {"shader_dir", "package_name", "entry_points", "specializations"}
+    if not set(val.keys()).issubset(allowed):
+        return False
+    if "shader_dir" in val and not _valid_safe_rel_dir(val["shader_dir"]):
+        return False
+    if "package_name" in val and not (
+        isinstance(val["package_name"], str) and _PKG_IDENT_RX.fullmatch(val["package_name"])
+    ):
+        return False
+    if "entry_points" in val:
+        eps = val["entry_points"]
+        if not isinstance(eps, dict):
+            return False
+        for wf, fns in eps.items():
+            if not _valid_safe_rel_path(wf, suffix=".wesl"):
+                return False
+            if not (isinstance(fns, list) and fns and _valid_str_list(fns, _IDENT_RX.fullmatch)):
+                return False
+    if "specializations" in val:
+        specs = val["specializations"]
+        if not isinstance(specs, dict):
+            return False
+        for wf, matrices in specs.items():
+            if not _valid_safe_rel_path(wf, suffix=".wesl") or not isinstance(matrices, list):
+                return False
+            for row in matrices:
+                if not isinstance(row, dict):
+                    return False
+                for dk, dv in row.items():
+                    if not (isinstance(dk, str) and _IDENT_RX.fullmatch(dk)):
+                        return False
+                    if isinstance(dv, bool) or _is_strict_int(dv):
+                        continue
+                    if isinstance(dv, str) and _SPEC_STR_VAL_RX.fullmatch(dv):
+                        continue
+                    return False
+    return True
+
+
+def _valid_slicing_table(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    allowed = {
+        "wesl_package",
+        "wesl_slice_targets",
+        "asset_prefixes",
+        "asset_slice_targets",
+        "python_unittest_globs",
+        "python_pytest_globs",
+        "slice_test_targets",
+        "full_test_targets",
+        "full_release_gates",
+    }
+    if not set(val.keys()).issubset(allowed):
+        return False
+    if "wesl_package" in val and not (
+        isinstance(val["wesl_package"], str) and _CRATE_OR_TARGET_RX.fullmatch(val["wesl_package"])
+    ):
+        return False
+    if "wesl_slice_targets" in val and not _valid_str_list(val["wesl_slice_targets"], _TARGET_SPEC_RX.fullmatch):
+        return False
+    if "asset_prefixes" in val and not _valid_str_list(val["asset_prefixes"], _valid_safe_rel_dir):
+        return False
+    if "asset_slice_targets" in val and not _valid_str_list(val["asset_slice_targets"], _TARGET_SPEC_RX.fullmatch):
+        return False
+    if "python_unittest_globs" in val and not _valid_str_list(val["python_unittest_globs"], _valid_safe_rel_glob):
+        return False
+    if "python_pytest_globs" in val and not _valid_str_list(val["python_pytest_globs"], _valid_safe_rel_glob):
+        return False
+    for map_key in ("slice_test_targets", "full_test_targets"):
+        if map_key in val:
+            tbl = val[map_key]
+            if not isinstance(tbl, dict):
+                return False
+            for pkg_name, tlist in tbl.items():
+                if not (isinstance(pkg_name, str) and _CRATE_OR_TARGET_RX.fullmatch(pkg_name)):
+                    return False
+                if not _valid_str_list(tlist, _TARGET_SPEC_RX.fullmatch):
+                    return False
+    if "full_release_gates" in val and not _valid_str_list(
+        val["full_release_gates"], lambda g: g in FULL_RELEASE_GATES
+    ):
+        return False
+    return True
+
+
+def _valid_manifests_table(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    allowed = {"precedence", "pin_only_budgets", "default_max_triangles"}
+    if not set(val.keys()).issubset(allowed):
+        return False
+    if "precedence" in val and not _valid_str_list(val["precedence"], _valid_safe_rel_path):
+        return False
+    if "default_max_triangles" in val and not (
+        _is_strict_int(val["default_max_triangles"]) and val["default_max_triangles"] >= 1
+    ):
+        return False
+    if "pin_only_budgets" in val:
+        pob = val["pin_only_budgets"]
+        if not isinstance(pob, dict):
+            return False
+        for glb_rel, spec in pob.items():
+            if not _valid_safe_rel_path(glb_rel, suffix=".glb"):
+                return False
+            if not isinstance(spec, dict) or not set(spec.keys()).issubset(
+                {"max_triangles", "require_trim_streams"}
+            ):
+                return False
+            if "max_triangles" not in spec or not (_is_strict_int(spec["max_triangles"]) and spec["max_triangles"] >= 1):
+                return False
+            if "require_trim_streams" in spec and not isinstance(spec["require_trim_streams"], bool):
+                return False
+    return True
+
+
+def _valid_shots_table(val: Any) -> bool:
+    if not isinstance(val, dict):
+        return False
+    allowed = {"canonical_stems", "rules"}
+    if not set(val.keys()).issubset(allowed):
+        return False
+    if "canonical_stems" in val and not _valid_str_list(val["canonical_stems"], _CRATE_OR_TARGET_RX.fullmatch):
+        return False
+    if "rules" in val:
+        rules = val["rules"]
+        if not isinstance(rules, list):
+            return False
+        for rule in rules:
+            if not isinstance(rule, dict):
+                return False
+            if not set(rule.keys()).issubset({"globs", "shots", "requires_export_globs", "uncovered"}):
+                return False
+            if "globs" not in rule or not (
+                isinstance(rule["globs"], list)
+                and rule["globs"]
+                and _valid_str_list(rule["globs"], _valid_safe_rel_glob)
+            ):
+                return False
+            if "shots" not in rule or not isinstance(rule["shots"], list):
+                return False
+            for s_entry in rule["shots"]:
+                if not isinstance(s_entry, dict) or not set(s_entry.keys()).issubset({"stem", "res", "view"}):
+                    return False
+                if "stem" not in s_entry or not (
+                    isinstance(s_entry["stem"], str) and _CRATE_OR_TARGET_RX.fullmatch(s_entry["stem"])
+                ):
+                    return False
+                if "res" in s_entry and s_entry["res"] not in SHOT_RESOLUTIONS:
+                    return False
+                if "view" in s_entry and s_entry["view"] not in SHOT_VIEWS:
+                    return False
+            if "requires_export_globs" in rule and not _valid_str_list(
+                rule["requires_export_globs"], _valid_safe_rel_glob
+            ):
+                return False
+            if "uncovered" in rule and not isinstance(rule["uncovered"], bool):
+                return False
+    return True
 
 
 def _env_path(key: str, default: str = "") -> str:
@@ -122,6 +375,11 @@ def load_repo_config(repo_root: str | Path) -> dict:
         "pytest_jobs": lambda v: type(v) is int and 1 <= v <= 16,
         "viewer_bin": lambda v: isinstance(v, str) and VIEWER_BIN.fullmatch(v),
         "integration_branch": _valid_branch,
+        "invariants": _valid_invariants_table,
+        "wesl": _valid_wesl_table,
+        "slicing": _valid_slicing_table,
+        "manifests": _valid_manifests_table,
+        "shots": _valid_shots_table,
     }
     for key, value in hints.items():
         if key not in validators or not validators[key](value):
@@ -129,20 +387,100 @@ def load_repo_config(repo_root: str | Path) -> dict:
     return hints
 
 
-def trusted_integration_branch(repo_root: str | Path) -> Optional[str]:
-    """Only an explicitly configured local code directory can authorize cleanup."""
-    root = Path(repo_root).resolve()
+def _verified_linked_worktree_common_dir(repo_root: Path) -> Optional[Path]:
+    """Return resolved common .git dir only when repo_root is a genuine linked git worktree."""
+    probe = repo_root if repo_root.is_dir() else repo_root.parent
+    wt_top: Optional[Path] = None
+    cur = probe
+    while True:
+        dot_git = cur / ".git"
+        if dot_git.is_symlink():
+            return None
+        if dot_git.is_file() or dot_git.is_dir():
+            wt_top = cur
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if wt_top is None:
+        return None
+    clean_env = scrub_git_context_env()
+    raw_cdir = ""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(wt_top), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=5.0,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            cand_raw = r.stdout.strip()
+            raw_cdir = cand_raw if os.path.isabs(cand_raw) else os.path.normpath(os.path.join(str(wt_top), cand_raw))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not raw_cdir or os.path.islink(raw_cdir) or not os.path.isdir(raw_cdir):
+        return None
+    cdir_str = git_common_dir(wt_top)
+    if not cdir_str or not os.path.isdir(cdir_str) or os.path.islink(cdir_str):
+        return None
+    cdir_res = Path(cdir_str).resolve()
+    dot_git = wt_top / ".git"
+    if dot_git.is_dir() and not dot_git.is_symlink():
+        return cdir_res if dot_git.resolve() == cdir_res else None
+    gdir_str, fast_cdir_str = fast_git_dirs(wt_top, allow_subprocess=True)
+    if not gdir_str or not fast_cdir_str:
+        return None
+    gdir_res = Path(gdir_str).resolve()
+    if Path(fast_cdir_str).resolve() != cdir_res:
+        return None
+    if gdir_res == cdir_res or gdir_res.parent != (cdir_res / "worktrees"):
+        return None
+    back_ptr = gdir_res / "gitdir"
+    if back_ptr.is_symlink() or not back_ptr.is_file():
+        return None
+    try:
+        raw_back = back_ptr.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw_back:
+        return None
+    back_p = Path(raw_back) if os.path.isabs(raw_back) else (gdir_res / raw_back)
+    if back_p.resolve() != dot_git.resolve():
+        return None
+    return cdir_res
+
+
+def is_trusted_repo(repo_root: str | Path) -> bool:
+    """Return True if repo_root (or its genuine linked-worktree common .git parent) sits under code_dir."""
+    expanded = Path(os.path.expanduser(str(repo_root)))
+    if not expanded.exists():
+        return False
+    root = expanded.resolve()
     try:
         user = json.loads(Path(config_path()).expanduser().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return None
+        return False
     code_dir = user.get("code_dir") if isinstance(user, dict) else None
     if not isinstance(code_dir, str) or not code_dir:
-        return None
+        return False
     trusted = Path(code_dir).expanduser()
-    if trusted.is_absolute() and trusted.resolve() in root.parents:
-        return load_repo_config(root).get("integration_branch")
-    return None
+    if not trusted.is_absolute():
+        return False
+    trusted_res = trusted.resolve()
+    if trusted_res in root.parents:
+        return True
+    cdir_res = _verified_linked_worktree_common_dir(root)
+    if cdir_res is not None and trusted_res in cdir_res.parent.parents:
+        return True
+    return False
+
+
+def trusted_integration_branch(repo_root: str | Path) -> Optional[str]:
+    """Only an explicitly configured local code directory can authorize cleanup."""
+    if not is_trusted_repo(repo_root):
+        return None
+    return load_repo_config(Path(os.path.expanduser(str(repo_root))).resolve()).get("integration_branch")
 
 
 def config_path() -> str:
@@ -773,9 +1111,46 @@ def code_review_marker_path(common_dir:str,tree_oid:str,kind:str='code')->str:
  real_common=os.path.realpath(common_dir);digest=hashlib.sha256(f'{real_common}\x00{tree_oid}\x00{kind}'.encode('utf-8')).hexdigest();_a=os.path.join(state_dir('cross-review'),'trees');os.makedirs(_a,exist_ok=True);return os.path.join(_a, f'{digest}.json')
 
 
-def write_code_review_marker(common_dir:str,tree_oid:str,target_commit_oid:str,base_oid:str,kind:str,verdict:str,authorizes_push:bool,has_blockers:bool,reviewer:str,round_num:int,now:Optional[float]=None)->Optional[str]:
- if not common_dir or not tree_oid or kind!='code':return None
- _a=os.path.realpath(common_dir);_b=code_review_marker_path(_a,tree_oid,kind='code');_c={'ts':now if now is not None else time.time(),'git_common_dir':_a,'target_tree_oid':tree_oid,'target_commit_oid':target_commit_oid,'base_oid':base_oid,'kind':kind,'verdict':verdict,'authorizes_push':bool(authorizes_push),'has_blockers':bool(has_blockers),'reviewer':reviewer,'round':int(round_num)};atomic_write_json(_b,_c);return _b
+def write_code_review_marker(
+    common_dir: str,
+    tree_oid: str,
+    target_commit_oid: str,
+    base_oid: str,
+    kind: str,
+    verdict: str,
+    authorizes_push: bool,
+    has_blockers: bool,
+    reviewer: str,
+    round_num: int,
+    now: Optional[float] = None,
+    range_inventory_sha256: str = "",
+    policy_version: int = 1,
+) -> Optional[str]:
+    if not common_dir or not tree_oid or kind != "code":
+        return None
+    if not _is_strict_int(policy_version) or policy_version < 1:
+        raise ValueError(f"invalid policy_version {policy_version!r}")
+    if not isinstance(range_inventory_sha256, str):
+        raise ValueError("range_inventory_sha256 must be a string")
+    _a = os.path.realpath(common_dir)
+    _b = code_review_marker_path(_a, tree_oid, kind="code")
+    _c = {
+        "ts": now if now is not None else time.time(),
+        "git_common_dir": _a,
+        "target_tree_oid": tree_oid,
+        "target_commit_oid": target_commit_oid,
+        "base_oid": base_oid,
+        "kind": kind,
+        "verdict": verdict,
+        "authorizes_push": bool(authorizes_push),
+        "has_blockers": bool(has_blockers),
+        "reviewer": reviewer,
+        "round": int(round_num),
+        "range_inventory_sha256": range_inventory_sha256,
+        "policy_version": int(policy_version),
+    }
+    atomic_write_json(_b, _c)
+    return _b
 
 
 def load_authorizing_code_review(
@@ -785,8 +1160,11 @@ def load_authorizing_code_review(
  now:Optional[float] =None,
  base_oid:Optional[str] =None,
  target_commit_oid:Optional[str] =None,
+ min_policy_version:int =1,
+ range_inventory_sha256:Optional[str] =None,
 ) ->Optional[Dict[str,Any]]:
  if not repo_or_common_dir or not tree_oid:return None
+ if not _is_strict_int(min_policy_version)or min_policy_version<1:return None
  raw=os.path.expanduser(str(repo_or_common_dir))
  if os.path.isdir(raw)and os.path.isfile(os.path.join(raw,"HEAD"))and os.path.isdir(os.path.join(raw,"objects")):common=os.path.realpath(raw)
  else:common=git_common_dir(raw)
@@ -809,13 +1187,42 @@ def load_authorizing_code_review(
  if _a.get("has_blockers")is True or _a.get("verdict")not in("ok","adjudicated_ok"):return None
  if target_commit_oid and str(_a.get("target_commit_oid")or "") !=target_commit_oid:return None
  if base_oid and str(_a.get("base_oid")or "") !=base_oid:return None
+ raw_pv=_a.get("policy_version")
+ if raw_pv is None:pv=1
+ elif isinstance(raw_pv,bool):return None
+ else:
+  try:pv=int(raw_pv)
+  except(TypeError,ValueError):return None
+ if pv<1 or pv<min_policy_version:return None
+ if range_inventory_sha256 is not None:
+  raw_ri=_a.get("range_inventory_sha256")
+  if raw_ri is not None and not isinstance(raw_ri,str):return None
+  if str(raw_ri or "") !=range_inventory_sha256:return None
  ts=float(_a.get("ts")or 0.0)
  if not(0.0<= (_b-ts) <=ttl*60.0):return None
  return _a
 
 
-def has_authorizing_code_review(repo_or_common_dir:str|Path,tree_oid:str,ttl_minutes:Optional[float]=None,now:Optional[float]=None,base_oid:Optional[str]=None,target_commit_oid:Optional[str]=None)->bool:
- return load_authorizing_code_review(repo_or_common_dir,tree_oid,ttl_minutes=ttl_minutes,now=now,base_oid=base_oid,target_commit_oid=target_commit_oid)is not None
+def has_authorizing_code_review(
+ repo_or_common_dir:str|Path,
+ tree_oid:str,
+ ttl_minutes:Optional[float]=None,
+ now:Optional[float]=None,
+ base_oid:Optional[str]=None,
+ target_commit_oid:Optional[str]=None,
+ min_policy_version:int=1,
+ range_inventory_sha256:Optional[str]=None,
+)->bool:
+ return load_authorizing_code_review(
+  repo_or_common_dir,
+  tree_oid,
+  ttl_minutes=ttl_minutes,
+  now=now,
+  base_oid=base_oid,
+  target_commit_oid=target_commit_oid,
+  min_policy_version=min_policy_version,
+  range_inventory_sha256=range_inventory_sha256,
+ )is not None
 
 
 DEFAULT_QUOTA_COOLDOWN_S = 900.0
