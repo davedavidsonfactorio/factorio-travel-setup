@@ -6,24 +6,31 @@ Vulkan (`wb-run bevy-vulkan` runtime selected-adapter verification), serializing
 lifecycle operations and auto-restarting when the daemon binary is recompiled.
 
 Usage:
-  wb-viewer shot <shot_id> [--res 800p|1080p] [--view z0|z-1|z+1|xray] [--no-reload] [--no-overlay] [--out <file.png>] [--board] [--repo <path>]
-  wb-viewer start [--repo <path>]
-  wb-viewer reload [--repo <path>]
+  wb-viewer shot <shot_id> [--res 800p|1080p] [--view z0|z-1|z+1|xray] [--no-reload] [--no-overlay] [--out <file.png>] [--board] [--timeout SEC] [--repo <path>]
+  wb-viewer changed-shots [--base REF] [--explain] [--json] [--capture] [--allow-partial] [--out-dir DIR] [--board] [--no-overlay] [--timeout SEC] [--repo <path>]
+  wb-viewer --changed-shots ...  (alias for changed-shots)
+  wb-viewer start [--timeout SEC] [--repo <path>]
+  wb-viewer reload [--timeout SEC] [--repo <path>]
   wb-viewer status [--json] [--repo <path>]
   wb-viewer stop [--repo <path>]
+  wb-viewer archive [--repo <path>]
   wb-viewer overlay-dir [--repo <path>]
   wb-viewer clear-overlay [--repo <path>]
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+import argparse
+from contextlib import chdir, contextmanager
 import errno
+from fnmatch import fnmatchcase
 import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -55,6 +62,7 @@ import wbconf
 import wbverify
 
 BOARD_OWNERSHIP_MARKER = ".wb-viewer-board-owned"
+DIMENSIONS = {"800p": (1280, 800), "1080p": (1920, 1080)}
 
 
 def _load_wbrun():
@@ -77,9 +85,10 @@ def _ensure_owner_0700_dir(path: str) -> str:
         raise ValueError(f"path is not a regular directory: {path}")
     if st.st_uid != uid:
         raise ValueError(f"directory {path} is not owned by current user")
-    if (st.st_mode & 0o077) != 0:
-        os.chmod(path, 0o700)
-        if (os.lstat(path).st_mode & 0o077) != 0:
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(path, 0o700, follow_symlinks=False)
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o700:
             raise ValueError(f"failed enforcing 0700 permissions on {path}")
     return path
 
@@ -391,6 +400,46 @@ def _shutdown_confirmed(
         _close_fd_quiet(pidfd)
 
 
+def _git(top, *args, optional=False):
+    env = wbconf.scrub_git_context_env()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    result = subprocess.run(["git", "--no-replace-objects", *args], cwd=top,
+                            env=env, capture_output=True, timeout=15)
+    if result.returncode:
+        if optional:
+            return None
+        raise ValueError(f"git {args[0]} failed: {os.fsdecode(result.stderr).strip()}")
+    return result.stdout
+
+
+def compiled_inputs_sha256(toplevel, bin_path):
+    """Hash Cargo's actual input set, including files embedded by Rust macros."""
+    root = Path(toplevel)
+    paths = {root / name for name in ("Cargo.toml", "Cargo.lock", ".cargo/config",
+                                      ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml")}
+    digest = hashlib.sha256()
+    dep = Path(f"{bin_path}.d")
+    if dep.is_file():
+        # Cargo escapes spaces, and make rules may continue across lines.
+        for line in dep.read_bytes().replace(b"\\\n", b" ").splitlines():
+            _, _, inputs = line.partition(b": ")
+            for name in re.findall(rb"(?:\\ |\S)+", inputs):
+                paths.add(root / os.fsdecode(name.replace(b"\\ ", b" ")))
+    elif wbverify.resolve_worktree_toplevel(str(root)):
+        head = _git(root, "rev-parse", "--verify", "HEAD", optional=True)
+        status = _git(root, "status", "--porcelain", "-z", "--no-renames", "-uall")
+        digest.update((head or b"unborn") + b"\0" + status)
+        for entry in status.split(b"\0"):
+            if entry.endswith(b".rs"):
+                paths.add(root / os.fsdecode(entry[3:]))
+    for path in sorted(paths):
+        if path.is_file():
+            digest.update(os.fsencode(os.path.relpath(path, root)) + b"\0")
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
 def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
     explicit = (os.environ.get("WB_VIEWER_BIN") or "").strip()
     if explicit:
@@ -436,11 +485,14 @@ def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
         metadata.get("target_directory") or os.getenv("CARGO_TARGET_DIR") or "target"
     )
     candidate = Path(toplevel) / target_dir / "debug" / name
-    env = wbrun.prepare_cargo_sccache_env(dict(os.environ))
+    with chdir(toplevel):
+        env = wbrun.prepare_cargo_sccache_env(dict(os.environ))
+        wbrun._scope_cargo_debug(env)
     result = subprocess.run(
         [cargo, "build", "-p", package, "--bin", name],
         cwd=toplevel,
         env=env,
+        stdout=sys.stderr,
     )
     if (
         result.returncode
@@ -451,42 +503,70 @@ def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
     return str(candidate.resolve())
 
 
+def _current_build(toplevel, sidecar, ping, peer_pid):
+    """Only reuse a snapshot for the same live peer and executable."""
+    try:
+        build = json.loads(sidecar.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return False
+    if not isinstance(build, dict) or build.get("pid") != peer_pid:
+        return False
+    binary = build.get("binary")
+    if not isinstance(binary, str) or not os.path.isfile(binary):
+        return False
+    if build.get("override") != os.getenv("WB_VIEWER_BIN") or build.get("target_dir") != os.getenv("CARGO_TARGET_DIR"):
+        return False
+    if build.get("viewer_bin") != wbconf.load_repo_config(toplevel).get("viewer_bin"):
+        return False
+    mtime = os.stat(binary).st_mtime_ns
+    return (ping.get("bin_mtime_ns", mtime) == build.get("disk_mtime_ns") == mtime
+            and compiled_inputs_sha256(toplevel, binary) == build.get("compiled_inputs_sha256"))
+
+
 def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeout_s: float = 20.0) -> Tuple[str, Dict[str, Any], str]:
     sock_path, log_path, _ = _viewer_paths(slug)
-    bin_path = _resolve_viewer_binary(toplevel, wbrun)
-    disk_mtime_ns = os.stat(bin_path).st_mtime_ns
+    sidecar = Path(sock_path).with_suffix(".build.json")
+    overlay = _worktree_overlay_dir(slug)
 
     state, ping, verified_peer_pid, verified_pfd, verified_pfd_state = _uds_rpc_with_peer_handle(
-        sock_path, {"op": "ping"}, timeout_s=2.0, want_pidfd=True
+        sock_path, {"op": "ping"}, timeout_s=min(2.0, startup_timeout_s), want_pidfd=True
     )
-    if state == "ok":
-        if not ping or ping.get("ok") is not True:
-            if not _shutdown_confirmed(sock_path, known_pid=verified_peer_pid, known_pidfd=verified_pfd, known_pidfd_state=verified_pfd_state):
-                raise ValueError(f"viewer socket {sock_path} returned unhealthy ping and refused shutdown; refusing to orphan endpoint")
-        elif ping.get("bin_mtime_ns") == disk_mtime_ns:
+    try:
+        if state == "busy":
+            raise ValueError(f"viewer socket {sock_path} is busy or unresponsive; run 'wb-viewer stop' or wait before starting another daemon")
+        if (state == "ok" and ping and ping.get("ok") is True
+                and _current_build(toplevel, sidecar, ping, verified_peer_pid)):
             v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
             if not v_ok:
                 _shutdown_confirmed(sock_path, known_pid=verified_peer_pid, known_pidfd=verified_pfd, known_pidfd_state=verified_pfd_state)
+                verified_pfd = None
                 raise ValueError(v_msg)
-            _close_fd_quiet(verified_pfd)
             return sock_path, ping, v_msg
-        else:
-            if not _shutdown_confirmed(sock_path, known_pid=verified_peer_pid, known_pidfd=verified_pfd, known_pidfd_state=verified_pfd_state):
+        # Build before stopping the old process so a compiler error is recoverable.
+        bin_path = _resolve_viewer_binary(toplevel, wbrun)
+        build = dict(binary=bin_path, disk_mtime_ns=os.stat(bin_path).st_mtime_ns,
+                     override=os.getenv("WB_VIEWER_BIN"), target_dir=os.getenv("CARGO_TARGET_DIR"),
+                     viewer_bin=wbconf.load_repo_config(toplevel).get("viewer_bin"),
+                     compiled_inputs_sha256=compiled_inputs_sha256(toplevel, bin_path))
+        if state == "ok":
+            stopped = _shutdown_confirmed(sock_path, known_pid=verified_peer_pid, known_pidfd=verified_pfd,
+                                          known_pidfd_state=verified_pfd_state)
+            verified_pfd = None
+            if not stopped:
                 raise ValueError(f"existing viewer daemon on {sock_path} did not shut down cleanly for binary update; refusing to orphan GPU process")
-    else:
-        _close_fd_quiet(verified_pfd)
-        if state == "busy":
-            raise ValueError(f"viewer socket {sock_path} is busy or unresponsive; run `wb-viewer stop` or wait before starting another daemon")
         if state == "dead" and os.path.lexists(sock_path):
             try:
                 os.unlink(sock_path)
             except OSError as exc:
                 raise ValueError(f"cannot remove stale socket {sock_path}: {exc}") from exc
+    finally:
+        _close_fd_quiet(verified_pfd)
 
     denv = wbrun.prepare_bevy_env("bevy-vulkan", dict(os.environ))
-    denv["SKYFOUNDRY_VIEWER_SOCKET"] = sock_path
-    denv["SKYFOUNDRY_DEV_DISK_ASSETS"] = "1"
-    denv["SKYFOUNDRY_DEV_GLB_OVERLAY_DIR"] = _worktree_overlay_dir(slug)
+    for prefix in ("WB", "SKYFOUNDRY"):
+        denv[f"{prefix}_VIEWER_SOCKET"] = sock_path
+        denv[f"{prefix}_DEV_DISK_ASSETS"] = "1"
+        denv[f"{prefix}_DEV_GLB_OVERLAY_DIR"] = overlay
 
     log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -508,7 +588,7 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
             tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1500:] if os.path.isfile(log_path) else ""
             raise ValueError(f"viewer exited early (code {proc.returncode}):\n{tail}")
         st_p, ping, spawned_peer_pid, spawned_pfd, spawned_pfd_state = _uds_rpc_with_peer_handle(
-            sock_path, {"op": "ping"}, timeout_s=1.0, want_pidfd=True
+            sock_path, {"op": "ping"}, timeout_s=min(1.0, deadline - time.monotonic()), want_pidfd=True
         )
         if st_p == "ok" and ping and ping.get("ok") is True:
             if spawned_peer_pid != proc.pid:
@@ -536,6 +616,7 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
                         pass
                 raise ValueError(v_msg)
             _close_fd_quiet(spawned_pfd)
+            wbconf.atomic_write_json(sidecar, dict(build, pid=proc.pid))
             return sock_path, ping, v_msg
         _close_fd_quiet(spawned_pfd)
         time.sleep(0.05)
@@ -595,7 +676,7 @@ def _png_expected_scanline_layout(w: int, h: int, bit_depth: int, color_type: in
     raise ValueError(f"invalid PNG interlace method {interlace}")
 
 
-def _verify_png_bytes(data: bytes) -> None:
+def _verify_png_bytes(data: bytes, dimensions=None) -> None:
     if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("daemon output is missing PNG signature")
     pos = 8
@@ -620,6 +701,8 @@ def _verify_png_bytes(data: bytes) -> None:
             if ctype != b"IHDR" or clen != 13:
                 raise ValueError("invalid PNG IHDR chunk")
             w, h, bit_depth, color_type, comp_m, filt_m, interlace = struct.unpack(">IIBBBBB", payload)
+            if dimensions and (w, h) != dimensions:
+                raise ValueError(f"PNG dimensions {w}x{h} do not match {dimensions[0]}x{dimensions[1]}")
             if w == 0 or h == 0 or w > MAX_PNG_DIMENSION or h > MAX_PNG_DIMENSION:
                 raise ValueError(f"PNG dimensions {w}x{h} out of valid range")
             if comp_m != 0 or filt_m != 0:
@@ -695,17 +778,13 @@ def _read_regular_png_bounded(staged_png: str) -> bytes:
             pass
 
 
-def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
+def _publish_png(data: bytes, dest_png: str) -> None:
     if os.path.lexists(dest_png):
         dst_st = os.lstat(dest_png)
         if stat.S_ISLNK(dst_st.st_mode):
             raise ValueError(f"refused symlinked --out destination: {dest_png}")
         if stat.S_ISDIR(dst_st.st_mode):
             raise ValueError(f"refused directory --out destination: {dest_png}")
-    if os.path.islink(staged_png):
-        raise ValueError("daemon did not write a regular screenshot file")
-    data = _read_regular_png_bounded(staged_png)
-    _verify_png_bytes(data)
     dest_parent = os.path.dirname(dest_png) or "."
     os.makedirs(dest_parent, exist_ok=True)
     if os.path.lexists(dest_png) and stat.S_ISLNK(os.lstat(dest_png).st_mode):
@@ -738,7 +817,7 @@ def _is_owned_board_dir(path: str) -> bool:
     return os.path.isfile(marker_p) and not os.path.islink(marker_p)
 
 
-def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None:
+def _generate_owned_board(board_bin: str, shot_png: str, board_out: str, *more_pngs: str) -> None:
     if os.path.lexists(board_out) and not _is_owned_board_dir(board_out):
         raise ValueError(
             f"refused overwriting existing unowned board directory {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
@@ -749,7 +828,7 @@ def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None
     preserve_recovery = False
     try:
         stage_out = os.path.join(stage_wrap, "board")
-        r_b = subprocess.run([board_bin, "--out", stage_out, shot_png], capture_output=True, text=True)
+        r_b = subprocess.run([board_bin, "--out", stage_out, shot_png, *more_pngs], capture_output=True, text=True)
         if r_b.returncode != 0 or not os.path.isdir(stage_out):
             raise ValueError(f"wb-art-board failed: {(r_b.stderr or r_b.stdout).strip()}")
         Path(os.path.join(stage_out, BOARD_OWNERSHIP_MARKER)).write_text("wb-viewer\n", encoding="utf-8")
@@ -784,72 +863,182 @@ def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None
             shutil.rmtree(stage_wrap, ignore_errors=True)
 
 
+def _changed_paths(top, slug, base, use_overlay):
+    refs = [base] if base is not None else [wbconf.trusted_integration_branch(top), "origin/main", "main"]
+    for ref in refs:
+        if not ref or ref.startswith("-"):
+            continue
+        ancestor = _git(top, "merge-base", ref, "HEAD", optional=True)
+        if ancestor:
+            break
+    else:
+        raise ValueError(f"cannot find a merge base for {base or 'the integration branch'} and HEAD; specify --base REF")
+    paths = set()
+    for command in [
+        ("diff", "--name-only", "-z", "--no-renames", ancestor.decode().strip(), "HEAD", "--"),
+        ("diff", "--name-only", "-z", "--no-renames", "--cached", "--"),
+        ("diff", "--name-only", "-z", "--no-renames", "--"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
+    ]:
+        paths.update(os.fsdecode(p) for p in _git(top, *command).split(b"\0") if p)
+    overlay = set()
+    if use_overlay:
+        root = Path(_worktree_overlay_dir(slug))
+        for path in root.rglob("*"):
+            if path.suffix.lower() in (".glb", ".png", ".ktx2") and path.is_file() and not path.is_symlink():
+                overlay.add("assets/glb/" + path.relative_to(root).as_posix())
+    return sorted(paths | overlay), overlay
+
+
+def _matches(path, patterns):
+    return any(fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def _shot_plan(top, paths, overlay):
+    shots = wbconf.load_repo_config(top).get("shots", {})
+    ignored = ("README.md", "DECISIONS.md", "AGENTS.md", ".wb.toml", "docs/**",
+               "tests/**", "scripts/test_*.py", "*/*_tests.rs")
+    order = {stem: i for i, stem in enumerate(shots.get("canonical_stems", []))}
+    triggers = {}
+    uncovered = []
+    missing = {}
+    selected = set()
+    for path in paths:
+        if _matches(path, ignored):
+            continue
+        rules = [rule for rule in shots.get("rules", []) if _matches(path, rule["globs"])]
+        if not rules or any(rule.get("uncovered") for rule in rules):
+            uncovered.append(path)
+        for rule in rules:
+            exports = rule.get("requires_export_globs")
+            # Deletions trigger affected shots but cannot satisfy an export.
+            if exports and not any(_matches(p, exports) and (p in overlay or (Path(top) / p).is_file())
+                                   for p in paths):
+                missing.setdefault(path, []).extend(exports)
+            for entry in rule["shots"]:
+                res = entry.get("res", "800p")
+                for size in DIMENSIONS if res == "both" else [res]:
+                    key = (entry["stem"], size, entry.get("view", "z0"))
+                    selected.add(key)
+                    triggers.setdefault(path, set()).add(key)
+
+    def sort_key(key):
+        stem, size, view = key
+        return order.get(stem, len(order)), stem, size == "1080p", view
+
+    records = {key: dict(zip(("stem", "res", "view"), key)) for key in sorted(selected, key=sort_key)}
+    provenance = {path: [records[key] for key in records if key in keys] for path, keys in triggers.items()}
+    status = "incomplete" if missing or uncovered else ("selected" if selected else "no_visual_impact")
+    return dict(status=status,
+                selected_shots=list(records.values()), provenance=provenance,
+                uncovered_paths=uncovered, requires_export=bool(missing), missing_exports=missing)
+
+
+class CaptureError(Exception):
+    """The viewer could not supply a fresh, valid frame."""
+
+
+def _checked_rpc(sock_path, request, timeout):
+    state, resp, _ = _uds_rpc_detailed(sock_path, request, timeout_s=timeout)
+    if (state != "ok" or not resp or resp.get("ok") is not True or resp.get("stale_generation")
+            or resp.get("active_reload_error") or resp.get("error")):
+        detail = json.dumps(resp, ensure_ascii=False) if resp else f"no response ({state})"
+        raise CaptureError(f"{request['op']} failed: {detail}")
+    return resp
+
+
+def _capture(sock_path, shot, dest, options, *, batch=False):
+    with tempfile.TemporaryDirectory(prefix=".capture-", dir=os.path.dirname(sock_path)) as stage:
+        png = os.path.join(stage, "frame.png")
+        request = dict(op="capture", shot=shot["stem"], res=shot["res"], view=shot["view"],
+                       reload=not batch and not options.no_reload, use_overlay=not options.no_overlay, out=png)
+        resp = _checked_rpc(sock_path, request, options.timeout)
+        try:
+            data = _read_regular_png_bounded(png)
+            _verify_png_bytes(data, DIMENSIONS[shot["res"]] if batch else None)
+        except ValueError as exc:
+            raise CaptureError(f"{shot['stem']} capture failed: {exc}") from exc
+        _publish_png(data, dest)
+    resp["path"] = dest
+    return resp
+
+
+def _board(paths, board_out):
+    board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
+    _generate_owned_board(board_bin, paths[0], board_out, *paths[1:])
+
+
+def _changed_shots(top, slug, options, wbrun):
+    sock_path, _, lock = _viewer_paths(slug)
+    with _hold_worktree_lock(lock):
+        paths, overlay = _changed_paths(top, slug, options.base, not options.no_overlay)
+        plan = _shot_plan(top, paths, overlay)
+        issues = [f"Blender export required for {path} -> {', '.join(outputs)}"
+                  for path, outputs in plan["missing_exports"].items()]
+        issues.extend(f"dedicated fixture required for {path}" for path in plan["uncovered_paths"])
+        blocked = options.capture and bool(issues) and not options.allow_partial
+        shots = plan["selected_shots"]
+        if options.capture and shots and not blocked:
+            out = (os.path.abspath(os.path.expanduser(options.out_dir)) if options.out_dir else
+                   _ensure_owner_0700_dir(os.path.join(os.path.dirname(sock_path), f"shots-{slug}")))
+            _ensure_daemon_running_locked(top, slug, wbrun, options.timeout)
+            _checked_rpc(sock_path, {"op": "reload", "use_overlay": not options.no_overlay}, options.timeout)
+            captured = []
+            for shot in shots:
+                name = "{stem}_{res}_{view}.png".format(**shot)
+                dest = os.path.join(out, name)
+                _capture(sock_path, shot, dest, options, batch=True)
+                captured.append(dest)
+            plan["captured"] = captured
+            if options.board:
+                plan["board"] = os.path.join(out, "board")
+                _board(captured, plan["board"])
+    if options.json:
+        print(json.dumps(plan))
+    else:
+        print(plan["status"])
+        for shot in shots:
+            print("  {stem} {res} {view}".format(**shot))
+        if options.explain:
+            for path, entries in plan["provenance"].items():
+                print(path, "->", ", ".join("{stem} {res} {view}".format(**s) for s in entries))
+        for path in plan.get("captured", []):
+            print(path)
+    if options.capture or not options.json:
+        for issue in issues:
+            print(issue, file=sys.stderr if options.capture else sys.stdout)
+    return 2 if blocked else 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = list(argv if argv is not None else sys.argv[1:])
     if not args or args[0] in ("-h", "--help"):
         print(__doc__.strip())
         return 0
-
-    sub = args[0]
-    rest = args[1:]
-    repo_arg: Optional[str] = None
-    shot_id: Optional[str] = None
-    res = "800p"
-    view = "z0"
-    reload_flag = True
-    use_overlay = True
-    out_path: Optional[str] = None
-    run_board = False
-    as_json = False
-
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a in ("-h", "--help"):
-            print(__doc__.strip())
-            return 0
-        if a == "--repo" and i + 1 < len(rest):
-            repo_arg = rest[i + 1]
-            i += 2
-        elif a.startswith("--repo="):
-            repo_arg = a.split("=", 1)[1]
-            i += 1
-        elif a == "--res" and i + 1 < len(rest):
-            res = rest[i + 1]
-            i += 2
-        elif a.startswith("--res="):
-            res = a.split("=", 1)[1]
-            i += 1
-        elif a == "--view" and i + 1 < len(rest):
-            view = rest[i + 1]
-            i += 2
-        elif a.startswith("--view="):
-            view = a.split("=", 1)[1]
-            i += 1
-        elif a == "--out" and i + 1 < len(rest):
-            out_path = rest[i + 1]
-            i += 2
-        elif a.startswith("--out="):
-            out_path = a.split("=", 1)[1]
-            i += 1
-        elif a == "--no-reload":
-            reload_flag = False
-            i += 1
-        elif a == "--no-overlay":
-            use_overlay = False
-            i += 1
-        elif a == "--board":
-            run_board = True
-            i += 1
-        elif a == "--json":
-            as_json = True
-            i += 1
-        elif not a.startswith("-") and sub == "shot" and shot_id is None:
-            shot_id = a
-            i += 1
-        else:
-            print(f"wb-viewer {sub}: unknown argument {a!r}", file=sys.stderr)
-            return 2
+    sub = "changed-shots" if args[0] == "--changed-shots" else args[0]
+    parser = argparse.ArgumentParser(prog=f"wb-viewer {sub}", allow_abbrev=False)
+    parser.add_argument("--repo")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--timeout", type=float, default=20.0)
+    if sub in ("shot", "changed-shots"):
+        parser.add_argument("--no-overlay", action="store_true")
+        parser.add_argument("--board", action="store_true")
+    if sub == "shot":
+        parser.add_argument("shot_id")
+        parser.add_argument("--res", choices=DIMENSIONS, default="800p")
+        parser.add_argument("--view", choices=("z0", "z-1", "z+1", "xray"), default="z0")
+        parser.add_argument("--out")
+        parser.add_argument("--no-reload", action="store_true")
+    if sub == "changed-shots":
+        parser.add_argument("--base")
+        parser.add_argument("--explain", action="store_true")
+        parser.add_argument("--capture", action="store_true")
+        parser.add_argument("--allow-partial", action="store_true")
+        parser.add_argument("--out-dir")
+    options = parser.parse_args(args[1:])
+    if not math.isfinite(options.timeout) or options.timeout <= 0:
+        parser.error("--timeout must be a positive, finite number")
+    repo_arg, as_json = options.repo, options.json
 
     try:
         toplevel, slug = _worktree_identity(repo_arg)
@@ -889,13 +1078,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 1
                 else:
                     print("wb-viewer: stopped")
+                Path(sock_path).with_suffix(".build.json").unlink(missing_ok=True)
                 if sub == "archive":
                     base = _runtime_base_dir("WB_PREVIEW_OVERLAY_ROOT", "wb-preview")
                     overlay = Path(base) / slug
                     if overlay.is_symlink():
                         raise ValueError("refused symlinked preview directory")
                     if overlay.exists():
-                        shutil.rmtree(overlay)
+                        shutil.rmtree(_ensure_owner_0700_dir(str(overlay)))
                 return 0
 
         if sub == "status":
@@ -917,86 +1107,46 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"wb-viewer: running pid={resp.get('pid')} {v_msg} ({toplevel})")
             return 0 if v_ok else 2
 
-        if sub == "start":
-            with _hold_worktree_lock(lock_path):
-                _, ping, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun)
-            print(f"{v_msg} pid={ping.get('pid')}")
-            return 0
+        if sub == "changed-shots":
+            return _changed_shots(toplevel, slug, options, wbrun)
 
-        if sub == "reload":
+        if sub in ("start", "reload"):
             with _hold_worktree_lock(lock_path):
-                sock_path, _, _ = _ensure_daemon_running_locked(toplevel, slug, wbrun)
-                st_r, resp, _ = _uds_rpc_detailed(sock_path, {"op": "reload"}, timeout_s=15.0)
-            if st_r != "ok" or not resp or resp.get("ok") is not True:
-                print(f"wb-viewer reload failed: {(resp or {}).get('error', 'no response')}", file=sys.stderr)
-                return 1
+                sock_path, ping, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun, options.timeout)
+                if sub == "start":
+                    print(f"{v_msg} pid={ping.get('pid')}")
+                    return 0
+                resp = _checked_rpc(sock_path, {"op": "reload"}, options.timeout)
             print(json.dumps(resp) if as_json else f"wb-viewer: reloaded {len(resp.get('reloaded') or [])} asset(s)")
             return 0
 
         if sub == "shot":
-            if not shot_id:
-                print("wb-viewer shot: missing <shot_id>", file=sys.stderr)
-                return 2
-            if res not in ("800p", "1080p"):
-                print(f"wb-viewer shot: --res must be 800p or 1080p (got {res!r})", file=sys.stderr)
-                return 2
-            shots_stage_dir = _ensure_owner_0700_dir(
-                os.path.join(_runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer"), "shots")
-            )
-            if not out_path:
-                safe_shot = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in shot_id)
-                final_out = os.path.join(shots_stage_dir, f"{slug}_{safe_shot}_{res}.png")
+            if not options.shot_id:
+                parser.error("missing shot ID")
+            if options.out:
+                final_out = os.path.abspath(os.path.expanduser(options.out))
+                if os.path.islink(final_out) or os.path.isdir(final_out):
+                    raise ValueError(f"refused symlinked or directory --out destination {final_out}")
             else:
-                final_out = os.path.abspath(os.path.expanduser(out_path))
-                if os.path.lexists(final_out):
-                    ost = os.lstat(final_out)
-                    if stat.S_ISLNK(ost.st_mode):
-                        print(f"wb-viewer shot: refused symlinked --out destination {final_out}", file=sys.stderr)
-                        return 2
-                    if stat.S_ISDIR(ost.st_mode):
-                        print(f"wb-viewer shot: refused directory --out destination {final_out}", file=sys.stderr)
-                        return 2
-            s_fd, staged_png = tempfile.mkstemp(prefix=".capture-", suffix=".png", dir=shots_stage_dir)
-            os.close(s_fd)
-            os.unlink(staged_png)
-            try:
-                with _hold_worktree_lock(lock_path):
-                    sock_path, _, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun)
-                    t0 = time.perf_counter()
-                    st_c, resp, _ = _uds_rpc_detailed(
-                        sock_path,
-                        {
-                            "op": "capture",
-                            "shot": shot_id,
-                            "res": res,
-                            "view": view,
-                            "reload": reload_flag,
-                            "use_overlay": use_overlay,
-                            "out": staged_png,
-                        },
-                        timeout_s=20.0,
-                    )
-                    wall_ms = (time.perf_counter() - t0) * 1000.0
-                if st_c != "ok" or not resp or resp.get("ok") is not True:
-                    err = (resp or {}).get("error") or "daemon returned no response"
-                    print(f"wb-viewer shot failed: {err}", file=sys.stderr)
-                    return 1
-                _validate_and_publish_png(staged_png, final_out)
-                resp["path"] = final_out
-            finally:
-                if os.path.lexists(staged_png):
-                    os.unlink(staged_png)
-
-            if run_board:
-                board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
-                if not os.path.isfile(board_bin) or not os.access(board_bin, os.X_OK):
-                    raise ValueError("wb-art-board requested via --board, but wb-art-board executable was not found")
-                _generate_owned_board(board_bin, final_out, os.path.splitext(final_out)[0] + "_board")
+                shots_dir = _ensure_owner_0700_dir(os.path.join(os.path.dirname(sock_path), "shots"))
+                safe_shot = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in options.shot_id)
+                final_out = os.path.join(shots_dir, f"{slug}_{safe_shot}_{options.res}.png")
+            shot = dict(stem=options.shot_id, res=options.res, view=options.view)
+            with _hold_worktree_lock(lock_path):
+                sock_path, _, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun, options.timeout)
+                t0 = time.perf_counter()
+                resp = _capture(sock_path, shot, final_out, options)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                if options.board:
+                    _board([final_out], os.path.splitext(final_out)[0] + "_board")
             print(json.dumps(resp) if as_json else f"{v_msg} SHOT_OK path={final_out} wall_ms={wall_ms:.1f}")
             return 0
 
         print(f"wb-viewer: unknown subcommand {sub!r}", file=sys.stderr)
         return 2
+    except CaptureError as exc:
+        print(f"wb-viewer: {exc}", file=sys.stderr)
+        return 1
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         msg = str(exc)
         print(f"wb-viewer: {msg}", file=sys.stderr)
@@ -1004,4 +1154,5 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
     sys.exit(main())
