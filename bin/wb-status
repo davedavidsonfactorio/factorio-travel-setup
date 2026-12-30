@@ -718,6 +718,111 @@ def _orca_worktree_items(cli,probes,dirty_flag,dl):
  dirty_flag[0]=True
  return(i,True)
 
+
+def _add_linked_checkouts(common_dirs, cards, known, dl):
+    """Include plain Git worktrees even outside the Orca workspace root."""
+    for common in common_dirs:
+        if dl.expired():
+            break
+        try:
+            with os.scandir(os.path.join(common, "worktrees")) as entries:
+                for entry in entries:
+                    if dl.expired():
+                        return
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    try:
+                        with open(os.path.join(entry.path, "gitdir"), "rb") as stream:
+                            pointer = os.fsdecode(stream.readline().rstrip(b"\n"))
+                        path = os.path.dirname(os.path.abspath(os.path.join(entry.path, pointer)))
+                        if path in known or _resolve_gitdir(path) != entry.path:
+                            continue
+                        cards[path] = {"path": path, "git_only": True}
+                        known[path] = path
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def _receipt_badge(common, tree, dl):
+    """Show the last recorded tier, without implying current environment validity."""
+    if not tree or dl.expired():
+        return ""
+    digest = hashlib.sha256(os.fsencode(common)).hexdigest()
+    directory = os.path.join(wbconf.state_root(), "test-receipts", digest, tree)
+    latest = None
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if dl.expired():
+                    return ""
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                receipt = _load_json_dict(entry.path)
+                tier = receipt.get("tier")
+                if receipt.get("tree_oid") != tree or tier not in ("full", "slice"):
+                    continue
+                if receipt.get("git_common_dir", common) != common:
+                    continue
+                timestamp = receipt.get("timestamp")
+                if not isinstance(timestamp, (int, float)):
+                    timestamp = entry.stat().st_mtime
+                if latest is None or timestamp > latest[0]:
+                    latest = (timestamp, tier)
+    except OSError:
+        return ""
+    return f"[wb-test:{latest[1]}]" if latest else ""
+
+
+def _is_integration(branch):
+    return (
+        branch.endswith("-integration") or branch.startswith("integration/")
+        or "/integration/" in branch
+    )
+
+
+def _integration_targets(heads, wt_common, refs_by_common, dl, cap, ahead_cache, dirty):
+    targets = {}
+    for path, (branch, head, _) in heads.items():
+        if dl.expired():
+            break
+        if not head or not _is_integration(branch):
+            continue
+        common = wt_common[path]
+        refs = refs_by_common[common]
+        main = refs.get("refs/heads/main") or refs.get("refs/remotes/origin/main")
+        if main and _count_ahead(common, main[0], head, dl.remaining(cap), ahead_cache, dirty):
+            targets.setdefault(common, {})[branch] = head
+    return targets
+
+
+def _integrated_into(common, head, targets, dl, cap, cache, dirty):
+    for branch, tip in targets.get(common, {}).items():
+        if dl.expired():
+            break
+        if head == tip:
+            continue
+        # The merge base equals HEAD exactly when HEAD is an ancestor.
+        if _resolve_merge_base(common, head, tip, dl.remaining(cap), cache, dirty) == head:
+            return branch
+    return None
+
+
+def _integration_summary(branch, slices, deep):
+    label = "Orca" if all(item[0] for item in slices) else "Git"
+    command = f"wb-rm-worktree --merged-into {shlex.quote(branch)} --all-integrated --dry-run"
+    line = (f"  - {label} {len(slices)} integrated slices [merged -> {branch}] "
+            f"clean ancestors ready for: {command}")
+    if deep:
+        line += "".join(f"\n    - {name} {badge}".rstrip() for _, name, badge in slices)
+    else:
+        tiers = sorted({badge for _, _, badge in slices if badge})
+        if tiers:
+            line += " " + " ".join(tiers)
+    return line
+
+
 def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict[str,Any],dirty_flag:List[bool],dl:_Deadline,prefetched_orca_items:Optional[List[Dict[str,Any]]]=None,orca_deferred:bool=False) ->List[str]:
  now_s=time.time()
  ttl_min=float(cfg.get('review_ttl_minutes')or 45.0)
@@ -794,6 +899,11 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if dl.expired():discovery_deferred=True;break
   cd=_fast_git_common_dir(rp)
   if cd:common_dirs.add(cd);repo_common[str(rp)] =cd
+ _add_linked_checkouts(common_dirs, cards, card_key_by_real, dl)
+ primary_repos = [
+     rp for rp in primary_repos
+     if str(rp) not in card_key_by_real or (rp / ".git").is_dir()
+ ]
  wt_common:Dict[str,str] = {};wt_is_orca:Dict[str,bool] = {}
  for _name,c in cards.items():
   if dl.expired():discovery_deferred=True;break
@@ -854,6 +964,16 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   tree_cache[tree_oid] =entry
   tree_cache_dirty_flag[0] =True
   return entry
+ heads = {
+     path: _read_checkout_head(path, common, refs_by_common[common])
+     for path, common in wt_common.items()
+     if refs_by_common.get(common) is not None and not dl.expired()
+ }
+ targets = _integration_targets(
+     heads, wt_common, refs_by_common, dl, repo_timeout_cap, ahead_cache, tree_cache_dirty_flag
+ )
+ groups = {}
+ primary_lines = []
  repo_alerts:List[str] = [];global_hook_issue='' if dl.expired()else wbverify.inspect_global_pre_push_hook(timeout=dl.remaining(0.04))
  if global_hook_issue:repo_alerts.append(f"  - {'[global-hooks]':20} {global_hook_issue}")
  for idx_rp,rp in enumerate(primary_repos):
@@ -899,10 +1019,17 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
   if h_diag.get('ungated_hooks_dir'):flags.append(f"UNGATED HOOKS: local core.hooksPath ({h_diag['ungated_hooks_dir']}) lacks workbench pre-push (run `wb-git-pre-push install --repo {rp_s}`)")
   shadowed_hooks=h_diag.get('shadowed_special_hooks')or[]
   if shadowed_hooks:flags.append(f"SHADOWED HOOK: local {', '.join(shadowed_hooks)} shadowed by global core.hooksPath (run `wb-git-pre-push install --repo {rp_s} --preserve-local-hooks`)")
-  if flags:repo_alerts.append(f'  - {rp_lbl:20} '+' | '.join(flags))
+  badge = _receipt_badge(cd, tree_oid or commit_trees.get(head_oid), dl)
+  if flags:
+      if badge:
+          flags.append(badge)
+      repo_alerts.append(f"  - {rp_lbl:20} " + " | ".join(flags))
+  elif badge or cd in targets:
+      primary_lines.append(f"  - {rp_lbl:20} [primary] {branch:24} {badge}".rstrip())
  disc_def_note=' [discovery deferred: use --deep]' if discovery_deferred else ''
  orca_def_note= (' [Orca query deferred: use --deep]' if orca_deferred else '') +disc_def_note
  wt_lines= [f'## Worktrees ({len(cards)}){orca_def_note}']
+ wt_lines.extend(primary_lines)
  if not cards:wt_lines.append('  none tracked (use `wt create <repo> <task>` or `orca worktree create`)')
  else:
   merged_orca=0
@@ -912,15 +1039,29 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    if dl.expired():rem_wt=len(sorted_cards) -idx_c;wt_lines.append(f"  - {'...':20} [{'DEFERRED':8}] {rem_wt} worktree(s) deferred: use --deep");break
    path=str(c.get('path')or '')
    is_orca=bool(c.get('orca'))
-   disp_name='Orca '+os.path.basename(path)if is_orca else str(raw_name)
+   disp_name = "Orca " + os.path.basename(path) if is_orca else str(raw_name)
+   if c.get("git_only"):
+       disp_name = "Git " + os.path.basename(path)
    if not path or not os.path.isdir(path):wt_lines.append(f"  - {disp_name:20} [{'MISSING':8}] {str(c.get('branch')or ''):24} {c.get('comment','')}");continue
    cd=wt_common.get(path)or _fast_git_common_dir(path)
    refs=refs_by_common.get(cd)if cd else None
    st_tuple=status_by_path.get(path)
    if refs is None or st_tuple is None:wt_lines.append(f"  - {disp_name:20} [{'DEFERRED':8}] [deferred: use --deep]");continue
    dirty_n,has_nondisp_ignored=st_tuple
-   branch,head_oid,is_det=_read_checkout_head(path,cd,refs)
+   branch, head_oid, is_det = heads.get(path, ("", "", False))
    tree_oid= (refs.get(f'refs/heads/{branch}', ('',''))[1]if branch else '')or commit_trees.get(head_oid,'')
+   mres = _check_manifest_for(path, head_oid, tree_oid) if head_oid else None
+   badge = _receipt_badge(cd, tree_oid or commit_trees.get(head_oid), dl)
+   if (
+       not dirty_n and not has_nondisp_ignored and not is_det and mres and mres.get("ok")
+       and not _is_integration(branch) and os.path.isfile(os.path.join(path, ".git"))
+   ):
+       target = _integrated_into(
+           cd, head_oid, targets, dl, repo_timeout_cap, mb_cache, tree_cache_dirty_flag
+       )
+       if target:
+           groups.setdefault((cd, target), []).append((is_orca, disp_name, badge))
+           continue
    base_oid=''
    for bref in('refs/remotes/origin/main','refs/remotes/origin/master','refs/heads/main','refs/heads/master'):
     if bref in refs:base_oid=refs[bref][0];break
@@ -955,17 +1096,19 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
     else:merged_wt+=1
    wt_mode,_wt_msrc=wbconf.resolve_wb_mode(path,env={},strict=False,allow_subprocess=False)
    if wt_mode=='release':extra_badges.append('[mode:release]')
-   if head_oid:
-    cached_hit=not dl.deep and bool(tree_oid)and isinstance(tree_cache.get(tree_oid),dict)
-    if cached_hit or not dl.expired():
-     mres=_check_manifest_for(path,head_oid,tree_oid)
-     if mres is None:extra_badges.append('[deferred: use --deep]')
-     elif not mres.get('ok'):first_err= (mres.get('errors')or['manifest gap'])[0];extra_badges.append(f'[MANIFEST GAP: {first_err}]')
-    else:extra_badges.append('[deferred: use --deep]')
+   if badge:
+       extra_badges.append(badge)
+   if head_oid and mres is None:
+       extra_badges.append("[deferred: use --deep]")
+   elif mres and not mres.get("ok"):
+       first_err = (mres.get("errors") or ["manifest gap"])[0]
+       extra_badges.append(f"[MANIFEST GAP: {first_err}]")
    shown_branch=branch or str(c.get('branch')or '')or(head_oid[:8]if is_det else '')
    pr=f"  PR:{c['pr']}" if c.get('pr')else ''
    tail_badges=' '+' '.join(extra_badges)if extra_badges else ''
    wt_lines.append(f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment','')}{pr}{tail_badges}".rstrip())
+  for (_, target), slices in groups.items():
+      wt_lines.append(_integration_summary(target, slices, dl.deep))
   merged_n=merged_orca+merged_wt
   if merged_n:
    cmds= []

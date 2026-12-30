@@ -901,6 +901,104 @@ def _is_disposable_ignored(wt_path: Path, rel_path: str) -> bool:
     return any(norm.startswith(pref) or f"/{pref}" in norm for pref in _DISPOSABLE_IGNORED_PREFIXES)
 
 
+@contextmanager
+def integrated_cleanup_lock():
+    """Serialize the whole sweep with wb-clean, including dry-run validation."""
+    directory = Path(wbconf.state_dir("wb-clean"))
+    if fcntl is None or directory.is_symlink():
+        raise ValueError("cannot safely acquire clean.lock")
+    fd = os.open(directory / "clean.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("another cleanup holds clean.lock") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+_CACHE_DIRS = {"target", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+_PROTECTED_SUFFIXES = tuple(
+    ".blend .blend1 .zip .tar .gz .tgz .xz .zst .7z .clms .png .jpg .jpeg .webp "
+    ".gif .mp4 .webm .wav .ogg .flac .mp3 .glb .gltf .ktx2 .hdr .exr .psd .svg "
+    ".md .sqlite .db .scratch".split()
+)
+
+
+def _cache_root(relative: Path) -> Optional[Path]:
+    for index, name in enumerate(relative.parts):
+        pair = relative.parts[index:index + 2]
+        if pair in (("node_modules", ".cache"), (".wb", "cache")):
+            return Path(*relative.parts[:index + 2])
+        if name in _CACHE_DIRS:
+            return Path(*relative.parts[:index + 1])
+    return None
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+def _check_cache_entry(entry: Path, cache: Path) -> None:
+    name = entry.name.lower()
+    if (
+        name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name
+        or name.startswith(".env") or name in {".git", "private", "captures"}
+    ):
+        raise ValueError(f"protected cache artifact: {entry}")
+    mode = entry.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        if not entry.resolve(strict=True).is_relative_to(cache):
+            raise ValueError(f"escaping cache symlink: {entry}")
+    elif not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+        raise ValueError(f"special cache entry: {entry}")
+    if name.endswith((".json", ".txt")):
+        parents = entry.relative_to(cache).parts[:-1]
+        cargo = cache.name == "target" and (
+            ".fingerprint" in parents or "build" in parents or name == ".rustc_info.json"
+        )
+        if not cargo:
+            raise ValueError(f"unrecognized cache metadata: {entry}")
+
+
+def check_sweep_status(path: Path, porcelain: bytes) -> None:
+    """Inspect NUL-delimited status, including collapsed ignored directories."""
+    checked = set()
+    for record in porcelain.split(b"\0"):
+        if not record:
+            continue
+        if not record.startswith(b"!! "):
+            raise ValueError(f"dirty or untracked: {os.fsdecode(record)!r}")
+        relative = Path(os.fsdecode(record[3:]))
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+            raise ValueError(f"invalid ignored path: {relative}")
+        if relative.parts[0] in ("dist", "release"):
+            # Root artifacts are inspected separately with SHA-256 verification.
+            continue
+        entry = path / relative
+        root = _cache_root(relative)
+        if root is None:
+            disposable = relative.name == ".DS_Store" or relative.suffix in (".pyc", ".pyo")
+            if disposable and stat.S_ISREG(entry.lstat().st_mode):
+                continue
+            raise ValueError(f"ignored path: {relative}")
+
+        # Git may report the root, a collapsed child, or many individual files.
+        # Inspect the entire containing cache once in all three cases.
+        cache = path / root
+        if cache in checked:
+            continue
+        if cache.resolve(strict=True) != cache or not cache.is_dir():
+            raise ValueError(f"invalid cache directory: {cache}")
+        checked.add(cache)
+        for directory, dirs, files in os.walk(
+            cache, followlinks=False, onerror=_raise_walk_error
+        ):
+            for name in dirs + files:
+                _check_cache_entry(Path(directory) / name, cache)
+
+
 def git_worktree_merge_state(
     path: str | Path,
     require_remote: bool = False,
@@ -966,6 +1064,54 @@ def _ps_worktree_active(ps_entry: Optional[dict], w_entry: dict) -> Tuple[bool, 
     if live or has_pty or is_active or is_pinned or running_agents:
         return True, "active/pinned"
     return False, ""
+
+
+def sweep_orca_worktrees(cli: Optional[str]) -> Dict[str, dict]:
+    """Join Orca inventory and activity by canonical local checkout path."""
+    if not cli:
+        return {}
+
+    def query(command):
+        doc = _orca_json(cli, ["worktree", command])
+        result = (doc or {}).get("result")
+        items = result.get("worktrees") if isinstance(result, dict) else None
+        if not isinstance(items, list):
+            raise ValueError(f"Orca worktree {command} failed, activity unknown")
+        index = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("invalid Orca worktree entry")
+            if item.get("hostId") not in (None, "local"):
+                continue
+            path = item.get("path")
+            if not isinstance(path, str) or not path or os.path.realpath(path) in index:
+                raise ValueError("ambiguous Orca worktree path")
+            index[os.path.realpath(path)] = item
+        return index
+
+    inventory = query("list")
+    activity = query("ps")
+    for path in activity.keys() | inventory.keys():
+        entry = inventory.setdefault(path, {})
+        ps = activity.get(path)
+        busy, reason = _ps_worktree_active(ps, entry)
+        if not entry:
+            busy, reason = True, "activity-unknown"
+        for source in (entry, ps or {}):
+            if any(source.get(field) for field in (
+                "liveTerminalCount", "hasAttachedPty", "unverifiableTerminalCount",
+                "activeWorkerCount", "runningAgentCount",
+            )):
+                busy, reason = True, "active or unverifiable terminal/worker"
+            for key in ("workers", "agents"):
+                for worker in source.get(key) or []:
+                    if not isinstance(worker, dict) or worker.get("state") not in (
+                        "done", "stopped", "idle", "completed",
+                    ):
+                        busy, reason = True, "active worker"
+        if busy or entry.get("isMainWorktree") or entry.get("isBare"):
+            entry["blocked"] = reason or "primary or bare Orca checkout"
+    return inventory
 
 
 def clean_orca_worktrees(

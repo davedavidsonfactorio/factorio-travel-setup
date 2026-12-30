@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -103,17 +104,268 @@ def _resolve_target(selector):
   if(p/'.git').is_file():
    return(p,'git',str(p),None)
  return(None,'','',f'worktree not found for selector {selector!r}')
-def main(argv:List[str])->int:
- ap=argparse.ArgumentParser(description='Safely remove an Orca or wt worktree after verifying dist/ & release/ artifacts.')
- ap.add_argument('target',nargs='?',default=None,help='Worktree selector (id:..., path:..., task name, or path)')
- ap.add_argument('--worktree',dest='worktree_opt',default=None,help='Orca-compatible --worktree selector')
- ap.add_argument('--preserve-dist',default=None,help='Destination directory to copy unique dist/ & release/ files before removal')
- ap.add_argument('-d','--delete-branch',action='store_true',help="Also delete the worktree's branch")
- ap.add_argument('--force',action='store_true',help='Pass --force to underlying worktree rm (never bypasses dist/ guard)')
- ap.add_argument('--dry-run',action='store_true',help='Inspect dist/ & preview removal without deleting anything')
- args=ap.parse_args(argv)
+
+
+def _git(repo, *args):
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args], env=_clean_git_env(),
+        capture_output=True, timeout=60,
+    )
+    if result.returncode:
+        reason = os.fsdecode(result.stderr).strip() or f"git {args[0]} failed"
+        raise ValueError(reason)
+    return result.stdout
+
+
+def _worktrees(repo):
+    raw = _git(repo, "worktree", "list", "--porcelain", "-z")
+    entries = {}
+    for block in raw.rstrip(b"\0").split(b"\0\0"):
+        fields = {}
+        for record in block.split(b"\0"):
+            key, _, value = os.fsdecode(record).partition(" ")
+            fields[key] = value
+        path = Path(fields.get("worktree", ""))
+        if not path.is_absolute() or path in entries:
+            raise ValueError("invalid worktree inventory")
+        entries[path] = fields
+    return entries
+
+
+def _target(repo, ref):
+    oid = _git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    symbolic = _git(
+        repo, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", ref
+    )
+    return oid.decode().strip(), os.fsdecode(symbolic).strip()
+
+
+class SweepInventory:
+    """One view of Git ownership, Orca activity and wt card bindings."""
+
+    def __init__(self, repo, cli):
+        self.orca = wbclean.sweep_orca_worktrees(cli)
+        self.entries = _worktrees(repo)
+        self.primary = next(iter(self.entries))
+        self.cards = {}
+        for key, card in _load_wt_cards().items():
+            if isinstance(card, dict) and card.get("path"):
+                path = Path(card["path"]).resolve()
+                self.cards.setdefault(path, []).append(key)
+
+    def select(self, candidates):
+        if candidates is None:
+            return list(self.entries)
+        selected = []
+        for raw in candidates.split(","):
+            name = raw.strip()
+            if not name:
+                raise ValueError("empty candidate selector")
+            requested = Path(name.removeprefix("path:")).expanduser().resolve()
+            matches = []
+            for path, entry in self.entries.items():
+                orca = self.orca.get(str(path), {})
+                oid = orca.get("id")
+                names = {
+                    path.name, entry.get("branch", "").removeprefix("refs/heads/"),
+                    orca.get("displayName"), oid, *self.cards.get(path, []),
+                }
+                if name.startswith("path:"):
+                    match = path == requested
+                elif name.startswith("id:"):
+                    match = oid and name == f"id:{oid}"
+                else:
+                    match = path == requested or name in names
+                if match:
+                    matches.append(path)
+            if len(matches) != 1:
+                raise ValueError(f"unknown or ambiguous candidate: {name!r}")
+            if matches[0] not in selected:
+                selected.append(matches[0])
+        return selected
+
+    def backend(self, path, cli):
+        item = self.orca.get(str(path))
+        if item is not None:
+            if item.get("blocked"):
+                raise ValueError(f"Orca {item['blocked']}")
+            return [cli, "--json", "worktree", "rm", "--worktree", f"path:{path}"]
+        keys = self.cards.get(path, [])
+        if keys:
+            if len(keys) != 1 or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", keys[0]):
+                raise ValueError("ambiguous or invalid wt card")
+            return [sys.executable, str(Path(__file__).resolve().with_name("wt")), "rm", keys[0]]
+        return ["git", "-C", str(self.primary), "worktree", "remove", str(path)]
+
+
+def _validate(args, inventory, path, target, cli, *, recheck=False):
+    target_oid, target_branch = target
+    entry = inventory.entries.get(path)
+    if entry is None or path.resolve(strict=True) != path:
+        raise ValueError("worktree disappeared or changed path")
+    if path == inventory.primary or (path / ".git").is_dir():
+        raise ValueError("primary checkout")
+    branch = entry.get("branch", "")
+    if branch and not branch.startswith("refs/heads/"):
+        raise ValueError("invalid checkout branch")
+    if branch and branch in (target_branch, f"refs/heads/{args.merged_into}"):
+        raise ValueError("target branch checkout")
+    if any(path in other.parents for other in inventory.entries):
+        raise ValueError("contains a nested worktree")
+    if Path.cwd().resolve().is_relative_to(path):
+        raise ValueError("caller's current working directory")
+    if "locked" in entry:
+        raise ValueError("locked checkout")
+    head = entry.get("HEAD")
+    if not head or "prunable" in entry:
+        raise ValueError("missing worktree HEAD")
+    if head == target_oid and args.all_integrated:
+        raise ValueError("equal target tip, requires --candidates")
+    command = inventory.backend(path, cli)
+    identity = _checkout_identity_snapshot(path)
+    if not identity or identity[-1] != head:
+        raise ValueError("invalid linked checkout or changed HEAD")
+    if identity[-2] != (f"ref: {branch}" if branch else head):
+        raise ValueError("checkout branch changed")
+    common = wbconf.git_common_dir(inventory.primary)
+    if not common or wbconf.git_common_dir(path) != common:
+        raise ValueError("checkout belongs to another repository")
+    try:
+        _git(path, "merge-base", "--is-ancestor", head, target_oid)
+    except ValueError as exc:
+        raise ValueError("HEAD is not a verified ancestor of target") from exc
+
+    status = _git(
+        path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
+    )
+    wbclean.check_sweep_status(path, status)
+    inspection = wbclean.inspect_unique_dist_artifacts(path)
+    if inspection["unsafe"]:
+        raise ValueError(inspection["unsafe"][0])
+    if inspection["unique"]:
+        if not args.preserve_dist:
+            raise ValueError("unique dist/release artifacts, use --preserve-dist")
+        if recheck:
+            errors = wbclean.verify_preserved_dist_destination(path, inspection, args.preserve_dist)
+        else:
+            saved, _, errors = wbclean.preserve_dist_artifacts(
+                path, inspection, args.preserve_dist, dry_run=args.dry_run
+            )
+            if not saved and not errors:
+                raise ValueError("artifact preservation failed")
+        if errors:
+            raise ValueError(errors[0])
+    return identity, command
+
+
+def _remove_integrated(args, initial, path, target, cli):
+    expected = _validate(args, initial, path, target, cli)
+    if args.dry_run:
+        return "would remove"
+    current = SweepInventory(args.repo, cli)
+    identity, command = _validate(args, current, path, target, cli, recheck=True)
+    if (identity, command) != expected or _target(args.repo, args.merged_into) != target:
+        raise ValueError("worktree identity, backend or target changed")
+    # A cache walk or artifact hash can take time. Re-read Git's lock and
+    # registration after the walk, even for backends that might force removal.
+    final_entries = _worktrees(args.repo)
+    if final_entries.get(path) != current.entries[path] or any(
+        path in other.parents for other in final_entries
+    ):
+        raise ValueError("checkout registration or lock changed before removal")
+    if _checkout_identity_snapshot(path) != identity:
+        raise ValueError("checkout changed before removal")
+    result = subprocess.run(command, env=_clean_git_env(), capture_output=True, timeout=120)
+    if result.returncode or path.exists():
+        raise RuntimeError(os.fsdecode(result.stderr or result.stdout).strip() or "removal failed")
+
+    branch = current.entries[path].get("branch")
+    if args.delete_branch and branch:
+        # git branch -d checks the upstream/HEAD, which may lag the integration
+        # branch. Compare-and-delete only the exact tip validated above.
+        try:
+            if any(row.get("branch") == branch for row in _worktrees(current.primary).values()):
+                raise ValueError("branch checked out elsewhere")
+            _git(current.primary, "update-ref", "--no-deref", "-d", branch, identity[-1])
+        except ValueError as exc:
+            raise RuntimeError(f"worktree removed, kept {branch}: {exc}") from exc
+    return "removed"
+
+
+def _sweep(args):
+    with wbclean.integrated_cleanup_lock():
+        args.repo = Path(args.repo or ".").expanduser().resolve(strict=True)
+        target = _target(args.repo, args.merged_into)
+        cli = wbconf.find_orca_cli()[0]
+        inventory = SweepInventory(args.repo, cli)
+        paths = inventory.select(args.candidates)
+        if args.preserve_dist:
+            dest = Path(args.preserve_dist).expanduser().resolve()
+            if any(dest.is_relative_to(p) for p in paths if p != inventory.primary):
+                raise ValueError("--preserve-dist must be outside removal candidates")
+        results = []
+        failed = False
+        for path in paths:
+            try:
+                action = _remove_integrated(args, inventory, path, target, cli)
+                reason = ""
+            except ValueError as exc:
+                action, reason = "skipped", str(exc)
+                failed |= not args.all_integrated
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                action, reason = "error", str(exc)
+                failed = True
+            results.append({"path": str(path), "action": action, "reason": reason})
+        if args.json:
+            print(json.dumps({
+                "target_oid": target[0], "dry_run": args.dry_run, "results": results,
+            }))
+        else:
+            for row in results:
+                print(f"{row['action']} {row['path']} {row['reason']}".rstrip())
+        return 2 if failed else 0
+
+
+def main(argv: List[str]) -> int:
+    ap = argparse.ArgumentParser(
+        description="Safely remove worktrees after verifying dist/ and release/ artifacts."
+    )
+    ap.add_argument("target", nargs="?", help="Worktree selector (id, path or task name)")
+    ap.add_argument("--worktree", dest="worktree_opt", help="Orca-compatible selector")
+    ap.add_argument("--preserve-dist", help="Directory to copy unique dist/ and release/ files")
+    ap.add_argument("-d", "--delete-branch", action="store_true", help="Also delete the branch")
+    ap.add_argument("--force", action="store_true", help="Force single removal after dist guard")
+    ap.add_argument("--dry-run", action="store_true", help="Preview without deleting anything")
+    ap.add_argument("--merged-into", metavar="REF", help="Sweep checkouts integrated into REF")
+    ap.add_argument("--repo", metavar="DIR", help="Repository for an integration sweep")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--candidates", help="Comma-separated selectors, allowing equal tips")
+    group.add_argument("--all-integrated", action="store_true", help="Strict ancestors only")
+    ap.add_argument("--json", action="store_true", help="Print sweep results as JSON")
+    args = ap.parse_args(argv)
+    if args.merged_into is not None:
+        if args.target or args.worktree_opt or args.force:
+            ap.error("--merged-into cannot be combined with a single selector or --force")
+        if not args.all_integrated and not args.candidates:
+            ap.error("--merged-into requires --candidates or --all-integrated")
+        try:
+            return _sweep(args)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc)}))
+            else:
+                print(f"wb-rm-worktree: {exc}", file=sys.stderr)
+            return 2
+    if args.repo or args.candidates is not None or args.all_integrated or args.json:
+        ap.error("sweep options require --merged-into")
+    if not (args.worktree_opt or args.target):
+        ap.error("provide a worktree selector (positional or --worktree)")
+    return _remove_single(args)
+
+
+def _remove_single(args):
  k=args.worktree_opt or args.target
- if not k:ap.error('provide a worktree selector (positional or --worktree)')
  t,v,c,G=_resolve_target(k)
  if G or t is None:print(f'wb-rm-worktree: {G}',file=sys.stderr);return 2
  if not t.exists():print(f'wb-rm-worktree: worktree path does not exist on disk: {t}',file=sys.stderr);return 2
