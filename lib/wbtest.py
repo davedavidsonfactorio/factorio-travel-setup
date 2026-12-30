@@ -160,7 +160,10 @@ def integration_base(root, head, explicit):
                   f"{explicit}^{{commit}}", optional=True)
         if not oid:
             raise InvalidBase(f"invalid --base {explicit!r}")
-        return git(root, "merge-base", oid, head, optional=True) if head else ""
+        mb = git(root, "merge-base", oid, head, optional=True) if head else ""
+        if head and not mb:
+            raise InvalidBase(f"--base {explicit!r} has no merge-base with HEAD")
+        return mb
     if not head:
         return ""
     raw_refs = git(

@@ -1012,7 +1012,11 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
     cache_kind = cache.name
     mode = entry.lstat().st_mode
     if stat.S_ISLNK(mode):
-        if not entry.resolve(strict=True).is_relative_to(cache):
+        try:
+            resolved_link = entry.resolve(strict=True)
+        except OSError as exc:
+            raise ValueError(f"broken cache symlink: {entry}") from exc
+        if not resolved_link.is_relative_to(cache):
             raise ValueError(f"escaping cache symlink: {entry}")
         return
     if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
@@ -1021,6 +1025,9 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
     if cache_kind == "target":
         if name.startswith(".env") or name in {".git", "private", "captures"}:
             raise ValueError(f"protected cache artifact: {entry}")
+        if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
+            if not (("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1]) and name.endswith((".png", ".svg"))):
+                raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
         if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
         return

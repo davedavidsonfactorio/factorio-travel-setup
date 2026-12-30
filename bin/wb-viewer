@@ -484,10 +484,33 @@ def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
     target_dir = (
         metadata.get("target_directory") or os.getenv("CARGO_TARGET_DIR") or "target"
     )
-    candidate = Path(toplevel) / target_dir / "debug" / name
     with chdir(toplevel):
         env = wbrun.prepare_cargo_sccache_env(dict(os.environ))
         wbrun._scope_cargo_debug(env)
+    build_target = (env.get("CARGO_BUILD_TARGET") or "").strip()
+    if not build_target:
+        for cfg_dir in (
+            Path(toplevel) / ".cargo",
+            Path(env.get("CARGO_HOME") or (Path.home() / ".cargo")).expanduser(),
+        ):
+            for cname in ("config.toml", "config"):
+                cfile = cfg_dir / cname
+                if cfile.is_file():
+                    try:
+                        import tomllib
+                        bt = (tomllib.loads(cfile.read_text(encoding="utf-8")).get("build") or {}).get("target")
+                        if isinstance(bt, str) and bt.strip():
+                            build_target = bt.strip()
+                            break
+                    except (OSError, ValueError, ImportError):
+                        pass
+            if build_target:
+                break
+    candidate = (
+        Path(toplevel) / target_dir / build_target / "debug" / name
+        if build_target
+        else Path(toplevel) / target_dir / "debug" / name
+    )
     result = subprocess.run(
         [cargo, "build", "-p", package, "--bin", name],
         cwd=toplevel,

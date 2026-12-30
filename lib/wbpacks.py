@@ -262,8 +262,8 @@ def _sync_links(root, gitdir, sources):
 
 def _apply(root, gitdir, common, action, names, disable_all):
     # Setup must not parse a large Cargo.lock or scan untrusted art sources.
-    # Only explicit packs or a saved local selection materialize at startup.
-    packs = active_packs(root, common, detect=action == "sync")
+    # Explicit enable/disable preserves detected packs when no selection was saved yet.
+    packs = active_packs(root, common, detect=action in ("sync", "enable", "disable"))
     if action == "enable":
         packs.update(names)
     elif action == "disable":
@@ -287,6 +287,15 @@ def _apply(root, gitdir, common, action, names, disable_all):
             for parent in (top / ".agents", top / ".agents/skills"):
                 if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
                     raise ValueError(f"refused unsafe skills directory {parent}")
+    pre_owned = set(sources) & DOMAIN_SKILLS
+    link_records_pre = [common / "wb-pack-links.json"]
+    wt_admin_pre = common / "worktrees"
+    if wt_admin_pre.is_dir():
+        link_records_pre.extend(wt_admin_pre.glob("*/wb-pack-links.json"))
+    for rec_path in link_records_pre:
+        if rec_path.is_file() and not rec_path.is_symlink():
+            pre_owned.update(k for k in _read_record(rec_path) if k in DOMAIN_SKILLS)
+    _update_exclude(common, [f"/.agents/skills/{name}" for name in sorted(pre_owned)])
     for top, local in trees:
         _sync_links(top, local, sources)
     all_owned = set()

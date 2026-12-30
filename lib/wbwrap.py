@@ -152,12 +152,16 @@ def bullets(items):
     return "\n".join("- " + one_line(item) for item in items) or "- None recorded"
 
 
+def _path_id(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8", errors="surrogateescape")).hexdigest()[:16]
+
+
 def packet(repo, args, created):
     tiers, fingerprint = verified_receipt(repo)
     rev_state = review_status(repo)
     meta = {
-        "repo_realpath": repo.realpath,
-        "git_common_dir": repo.common,
+        "repo_id": _path_id(repo.realpath),
+        "common_id": _path_id(repo.common),
         "branch": repo.branch,
         "head_oid": repo.head,
         "tree_oid": repo.tree,
@@ -329,16 +333,22 @@ def wrap(args, repo, vault):
         log_milestone(vault, args, repo, path)
     command = shlex.join(["wb-resume", "--repo", repo.root, "--branch", repo.branch])
     if args.json:
-        print(json.dumps(dict(meta, path=str(path), resume=command)))
+        print(json.dumps(dict(meta, repo_realpath=repo.realpath, git_common_dir=repo.common, path=str(path), resume=command)))
     else:
         print(f"Saved {path}\n{command}")
 
 
 def drift(repo, meta):
     warnings = []
-    if meta.get("git_common_dir", repo.common) != repo.common:
+    if "common_id" in meta:
+        if meta["common_id"] != _path_id(repo.common):
+            warnings.append("Git common directory changed")
+    elif meta.get("git_common_dir", repo.common) != repo.common:
         warnings.append("Git common directory changed")
-    if meta["repo_realpath"] != repo.realpath:
+    if "repo_id" in meta:
+        if meta["repo_id"] != _path_id(repo.realpath):
+            warnings.append("checkout path changed")
+    elif meta.get("repo_realpath") != repo.realpath:
         warnings.append("checkout path changed")
     if meta["branch"] != repo.branch:
         warnings.append(f"branch changed from {meta['branch']} to {repo.branch}")

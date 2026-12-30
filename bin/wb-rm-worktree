@@ -218,7 +218,7 @@ class SweepInventory:
         if item is not None:
             if item.get("blocked"):
                 raise ValueError(f"Orca {item['blocked']}")
-            return [cli, "--json", "worktree", "rm", "--worktree", f"path:{path}"]
+            return [cli, "worktree", "rm", "--worktree", f"path:{path}", "--json"]
         keys = self.cards.get(path, [])
         if keys:
             if len(keys) != 1 or not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", keys[0]):
@@ -268,6 +268,22 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
         _git(path, "merge-base", "--is-ancestor", head, target_oid)
     except ValueError as exc:
         raise ValueError("HEAD is not a verified ancestor of target") from exc
+    if args.all_integrated:
+        for base_ref in ("refs/remotes/origin/main", "refs/heads/main", "refs/remotes/origin/master", "refs/heads/master"):
+            probe = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(inventory.primary), "rev-parse", "--verify", "--quiet", base_ref + "^{commit}"],
+                env=_clean_git_env(), capture_output=True, text=True, timeout=10,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                base_oid = probe.stdout.strip()
+                if base_oid != target_oid:
+                    anc = subprocess.run(
+                        ["git", "--no-replace-objects", "-C", str(inventory.primary), "merge-base", "--is-ancestor", head, base_oid],
+                        env=_clean_git_env(), capture_output=True, timeout=10,
+                    )
+                    if anc.returncode == 0:
+                        raise ValueError("checkout has zero commits beyond default integration base")
+                break
 
     status = _git(
         path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
@@ -336,7 +352,13 @@ def _remove_integrated(args, initial, path, target, cli):
             try:
                 if any(row.get("branch") == branch for row in _worktrees(current.primary).values()):
                     raise ValueError("branch checked out elsewhere")
-                _git(current.primary, "update-ref", "--no-deref", "-d", branch, identity[-1])
+                tx = f"verify {target[1]} {target[0]}\ndelete {branch} {identity[-1]}\n".encode("utf-8")
+                tx_res = subprocess.run(
+                    ["git", "--no-replace-objects", "-C", str(current.primary), "update-ref", "--no-deref", "--stdin"],
+                    input=tx, env=_clean_git_env(), capture_output=True, timeout=15,
+                )
+                if tx_res.returncode != 0:
+                    raise ValueError(os.fsdecode(tx_res.stderr or tx_res.stdout).strip() or "update-ref transaction aborted")
             except ValueError as exc:
                 raise RuntimeError(f"worktree removed, kept {branch}: {exc}") from exc
     return "removed"
@@ -461,9 +483,10 @@ def _remove_single(args):
   if C or E is None or h!='orca' or(os.path.realpath(E)!=os.path.realpath(t)):print(f'wb-rm-worktree: ABORTED: Orca selector {c!r} changed target path or could not be re-verified before removal (expected {os.path.realpath(t)}, got {(os.path.realpath(E)if E else C)})',file=sys.stderr);return 2
   if _checkout_identity_snapshot(t)!=m:print(f'wb-rm-worktree: ABORTED: worktree identity/HEAD commit changed concurrently before Orca removal: {t}',file=sys.stderr);return 2
   a=f'path:{os.path.realpath(t)}'
-  F=[o,'--json','worktree','rm','--worktree',a]
+  F=[o,'worktree','rm','--worktree',a]
   if args.delete_branch:F.append('--delete-branch')
   if args.force:F.append('--force')
+  F.append('--json')
   r=subprocess.run(F,capture_output=True,text=True)
   if r.returncode!=0:sys.stderr.write(r.stderr or r.stdout or f'orca worktree rm exited {r.returncode}\n');return r.returncode
   print(f'wb-rm-worktree: removed Orca worktree {a} ({t})')
