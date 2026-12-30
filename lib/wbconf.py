@@ -511,9 +511,17 @@ WB_MODE_LOCAL_FILENAME = "wb-mode-local"
 WB_MODE_DEFAULT_FILENAME = "wb-mode-default"
 
 
-def fast_git_dirs(repo_path: str | Path, allow_subprocess: bool = True, timeout: float = 3.0) -> Tuple[Optional[str], Optional[str]]:
+def fast_git_dirs(
+    repo_path: str | Path,
+    allow_subprocess: bool = True,
+    timeout: float = 3.0,
+    must_exist: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
     """Return (realpath(git_dir), realpath(git_common_dir)) for a checkout or subdirectory."""
-    cur = os.path.abspath(os.path.expanduser(str(repo_path)))
+    expanded = os.path.expanduser(str(repo_path))
+    if must_exist and not os.path.exists(expanded):
+        return None, None
+    cur = os.path.abspath(expanded)
     if os.path.isfile(cur):
         cur = os.path.dirname(cur)
     probe = cur
@@ -607,7 +615,7 @@ def resolve_wb_mode(
     src_env = os.environ if env is None else env
     raw_env = (src_env.get("WB_MODE") or "").strip().lower()
     target = repo_path if repo_path is not None else os.getcwd()
-    gdir, cdir = fast_git_dirs(target, allow_subprocess=allow_subprocess)
+    gdir, cdir = fast_git_dirs(target, allow_subprocess=allow_subprocess, must_exist=require_git)
     if require_git and (not gdir or not cdir):
         raise ValueError(f"not a git repository: {target}")
     if raw_env:
@@ -631,7 +639,10 @@ def write_wb_mode(repo_path: str | Path, mode_or_clear: str, repo_default: bool 
     """Atomically write or clear wb-mode-local (default) or wb-mode-default (--repo-default)."""
     import tempfile as _tf
 
-    gdir, cdir = fast_git_dirs(repo_path, allow_subprocess=True)
+    expanded = os.path.expanduser(str(repo_path))
+    if not os.path.isdir(expanded):
+        raise ValueError(f"not an existing git checkout directory: {repo_path}")
+    gdir, cdir = fast_git_dirs(expanded, allow_subprocess=True, must_exist=True)
     if not gdir or not cdir:
         raise ValueError(f"not a git repository: {repo_path}")
     target_dir = cdir if repo_default else gdir

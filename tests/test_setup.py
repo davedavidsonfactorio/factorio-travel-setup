@@ -4604,6 +4604,9 @@ def test_t1_wb_mode_agents_md_and_status(tmp_path: Path):
     r_prim_loc = subprocess.run([str(wb_mode), "prototype", "--repo", str(primary)], env=env, capture_output=True, text=True)
     assert r_prim_loc.returncode == 0, r_prim_loc.stdout + r_prim_loc.stderr
     assert _mode_get(primary).stdout.strip() == "prototype"
+    # Nonexistent child path under primary MUST fail closed without mutating primary's mode (Minor 11)
+    r_typo = subprocess.run([str(wb_mode), "release", "--repo", str(primary / "nonexistent-typo")], env=env, capture_output=True, text=True)
+    assert r_typo.returncode == 2 and _mode_get(primary).stdout.strip() == "prototype"
     assert _mode_get(wt_a).stdout.strip() == "release"
     assert _mode_get(wt_b).stdout.strip() == "release"
 
@@ -5026,8 +5029,29 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             cwd=str(ws), env=cargo_env, capture_output=True, text=True,
         )
         assert r_excl_test.returncode == 0, r_excl_test.stdout + r_excl_test.stderr
+        # Wildcard --exclude "game-*" and version-qualified -p core-lib@0.1.0 in --fast (F3), custom --profile (F2), and 0-unit-test pm-lib under nextest --no-tests=pass (F4)!
+        r_glob_clip = subprocess.run(
+            [str(wbrun_bin), "clippy", "--fast", "--workspace", "--exclude", "game-*"],
+            cwd=str(ws), env=cargo_env, capture_output=True, text=True,
+        )
+        assert r_glob_clip.returncode == 0, r_glob_clip.stdout + r_glob_clip.stderr
+        r_glob_test = subprocess.run(
+            [str(wbrun_bin), "cargo-test", "--fast", "--workspace", "--exclude", "game-*"],
+            cwd=str(ws), env=cargo_env, capture_output=True, text=True,
+        )
+        assert r_glob_test.returncode == 0, r_glob_test.stdout + r_glob_test.stderr
     finally:
         (ws / "crates" / "game-bevy" / "src" / "lib.rs").write_text(orig_bevy_lib, encoding="utf-8")
+    r_ver_fast = subprocess.run([str(wbrun_bin), "cargo-test", "--fast", "-p", "core-lib@0.1.0"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_ver_fast.returncode == 0, r_ver_fast.stdout + r_ver_fast.stderr
+    r_zero_nx = subprocess.run([str(wbrun_bin), "cargo-test", "--fast", "-p", "pm-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_zero_nx.returncode == 0, r_zero_nx.stdout + r_zero_nx.stderr
+    (ws / "Cargo.toml").write_text(
+        (ws / "Cargo.toml").read_text(encoding="utf-8") + '\n[profile.quicktest]\ninherits = "test"\n',
+        encoding="utf-8",
+    )
+    r_prof = subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib", "--profile", "quicktest"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_prof.returncode == 0, r_prof.stdout + r_prof.stderr
 
     # 2. wb-pin-sync & wbverify preview-GLB rejection
     prepo = h / "code" / "pinrepo"
@@ -5110,6 +5134,14 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     r_del_unstaged_m = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True, text=True)
     assert r_del_unstaged_m.returncode == 2 and "unstaged" in r_del_unstaged_m.stderr.lower(), r_del_unstaged_m.stderr
     _g(rg, prepo, env, "reset", "-q", "--hard", "HEAD")
+
+    # Unrelated partially-staged file outside pinned set MUST NOT block --staged (Minor 9)
+    (prepo / "README.md").write_text("v1\n", encoding="utf-8")
+    _g(rg, prepo, env, "add", "README.md")
+    (prepo / "README.md").write_text("v2-unstaged\n", encoding="utf-8")
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True).returncode == 0
+    _g(rg, prepo, env, "reset", "-q", "HEAD", "README.md")
+    (prepo / "README.md").unlink()
 
     # Wildcard filename `[a].glb` with --staged --add-new does NOT expand to `a.glb` (F8)
     glb_wild = _make_glb_bytes({"asset": {"version": "2.0"}}, b"WILD")
@@ -5319,6 +5351,12 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
                 wbv_cli_mod.os.pidfd_open = _fail_emfile
             if orig_peer_pidfd is not None:
                 wbv_cli_mod._try_so_peerpidfd = lambda _sock: (None, "unavailable")
+            pidfd_called = [False]
+            def _spy_pidfd_open(*_a, **_kw):
+                pidfd_called[0] = True
+                raise OSError(_errno.EMFILE, "simulated EMFILE")
+            if orig_pidfd_open is not None:
+                wbv_cli_mod.os.pidfd_open = _spy_pidfd_open
             try:
                 confirmed_ok = wbv_cli_mod._shutdown_confirmed(str(linger_sock), grace_s=0.35)
             finally:
@@ -5326,7 +5364,7 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
                     wbv_cli_mod.os.pidfd_open = orig_pidfd_open
                 if orig_peer_pidfd is not None:
                     wbv_cli_mod._try_so_peerpidfd = orig_peer_pidfd
-            assert not confirmed_ok and lsrv.poll() is None, "must fail closed when socket unlinked, process alive, and pidfd fails with EMFILE"
+            assert not confirmed_ok and not pidfd_called[0] and lsrv.poll() is None, "must never fall back to PID-based pidfd_open and must fail closed"
         finally:
             lsrv.kill(); lsrv.wait()
 
@@ -5358,12 +5396,35 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_bad.returncode != 0 and "rolled back" in r_bad.stderr.lower()
 
-        # Pre-existing unowned shot08_board directory MUST NOT be deleted (F1)!
+        # Pre-existing OR mid-run concurrently created unowned shot08_board directory MUST NOT be deleted (F1 + F7)!
         unowned_board = tmp_path / "shot08_board"
         unowned_board.mkdir()
         (unowned_board / "user_notes.md").write_text("DO_NOT_DELETE\n", encoding="utf-8")
         r_unowned = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--board", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_unowned.returncode != 0 and (unowned_board / "user_notes.md").read_text(encoding="utf-8") == "DO_NOT_DELETE\n"
+        shutil.rmtree(unowned_board)
+
+        race_board_gen = tmp_path / "race-art-board"
+        _stub(
+            race_board_gen,
+            NL.join([
+                "#!/usr/bin/env python3",
+                "import os, sys",
+                "out_idx = sys.argv.index('--out') + 1",
+                "stage_out = sys.argv[out_idx]",
+                "os.makedirs(stage_out, exist_ok=True)",
+                "open(os.path.join(stage_out, 'contact.png'), 'wb').write(b'ok')",
+                f"ub = {str(unowned_board)!r}",
+                "os.makedirs(ub, exist_ok=True)",
+                "open(os.path.join(ub, 'midrun.txt'), 'w').write('KEEP_RACE\\n')",
+            ]),
+        )
+        try:
+            wbv_cli_mod._generate_owned_board(str(race_board_gen), str(out_png), str(unowned_board))
+            raise AssertionError("expected ValueError when unowned board_out appears mid-generation")
+        except ValueError:
+            pass
+        assert (unowned_board / "midrun.txt").read_text(encoding="utf-8") == "KEEP_RACE\n"
         shutil.rmtree(unowned_board)
 
         # Touch binary mtime -> wb-viewer automatically restarts stale daemon, and --board generates owned wb-art-board contact.png (and replaces owned board on second call)!

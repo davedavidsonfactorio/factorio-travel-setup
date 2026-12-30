@@ -142,6 +142,7 @@ def _worktree_overlay_dir(slug: str) -> str:
 
 
 MAX_RPC_RESPONSE_BYTES = 1024 * 1024
+MAX_PNG_FILE_BYTES = 64 * 1024 * 1024
 MAX_PNG_DIMENSION = 16384
 MAX_PNG_RAW_BYTES = 256 * 1024 * 1024
 
@@ -162,19 +163,6 @@ def _try_so_peerpidfd(cli: socket.socket) -> Tuple[Optional[int], str]:
         raw = cli.getsockopt(socket.SOL_SOCKET, opt, struct.calcsize("i"))
         pfd = struct.unpack("i", raw)[0]
         return (int(pfd), "ok") if pfd >= 0 else (None, "unavailable")
-    except OSError as exc:
-        if exc.errno == errno.ESRCH:
-            return None, "exited"
-        return None, "unavailable"
-
-
-def _open_pidfd_checked(pid: Optional[int]) -> Tuple[Optional[int], str]:
-    if not (isinstance(pid, int) and pid > 1):
-        return None, "none"
-    if not hasattr(os, "pidfd_open"):
-        return None, "unavailable"
-    try:
-        return os.pidfd_open(pid, 0), "ok"
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return None, "exited"
@@ -221,9 +209,8 @@ def _uds_rpc_with_peer_handle(
                 return "busy", None, None, None, "none"
             peer_pid = int(p_pid)
             if want_pidfd:
+                # Never fall back to PID-based os.pidfd_open(peer_pid) (avoids PID-reuse race)!
                 peer_pfd, peer_pfd_state = _try_so_peerpidfd(cli)
-                if peer_pfd is None and peer_pfd_state == "unavailable":
-                    peer_pfd, peer_pfd_state = _open_pidfd_checked(peer_pid)
         rem = deadline - time.monotonic()
         if rem <= 0:
             keep_pfd = want_pidfd
@@ -344,8 +331,6 @@ def _shutdown_confirmed(
     eff_pid = known_pid if isinstance(known_pid, int) and known_pid > 1 else None
     pidfd = known_pidfd
     pfd_state = known_pidfd_state if pidfd is not None or known_pidfd_state != "none" else ("none" if eff_pid is None else "unavailable")
-    if pidfd is None and eff_pid is not None and known_pidfd_state == "none":
-        pidfd, pfd_state = _open_pidfd_checked(eff_pid)
     try:
         state, _, rpc_pid, rpc_pfd, rpc_pfd_state = _uds_rpc_with_peer_handle(
             sock_path,
@@ -492,14 +477,29 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
             sock_path, {"op": "ping"}, timeout_s=1.0, want_pidfd=True
         )
         if st_p == "ok" and ping and ping.get("ok") is True:
+            if spawned_peer_pid != proc.pid:
+                _close_fd_quiet(spawned_pfd)
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                raise ValueError(
+                    f"viewer socket {sock_path} answered from unexpected peer PID {spawned_peer_pid} (expected spawned child {proc.pid})"
+                )
             v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
             if not v_ok:
-                _shutdown_confirmed(
+                if not _shutdown_confirmed(
                     sock_path,
-                    known_pid=spawned_peer_pid or proc.pid,
+                    known_pid=proc.pid,
                     known_pidfd=spawned_pfd,
                     known_pidfd_state=spawned_pfd_state,
-                )
+                ):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
                 raise ValueError(v_msg)
             _close_fd_quiet(spawned_pfd)
             return sock_path, ping, v_msg
@@ -632,6 +632,35 @@ def _verify_png_bytes(data: bytes) -> None:
             raise ValueError(f"invalid PNG scanline filter type {raw_out[off]} at byte {off}")
 
 
+def _read_regular_png_bounded(staged_png: str) -> bytes:
+    try:
+        fd = os.open(staged_png, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise ValueError("daemon did not write a regular screenshot file") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("daemon screenshot path is not a regular file")
+        if st.st_size <= 0 or st.st_size > MAX_PNG_FILE_BYTES:
+            raise ValueError(f"daemon PNG file size ({st.st_size} bytes) out of allowed bounds")
+        chunks: List[bytes] = []
+        tot = 0
+        while True:
+            chk = os.read(fd, min(1024 * 1024, MAX_PNG_FILE_BYTES - tot + 1))
+            if not chk:
+                break
+            tot += len(chk)
+            if tot > MAX_PNG_FILE_BYTES:
+                raise ValueError(f"daemon PNG file exceeds {MAX_PNG_FILE_BYTES}-byte size cap")
+            chunks.append(chk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
     if os.path.lexists(dest_png):
         dst_st = os.lstat(dest_png)
@@ -639,9 +668,9 @@ def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
             raise ValueError(f"refused symlinked --out destination: {dest_png}")
         if stat.S_ISDIR(dst_st.st_mode):
             raise ValueError(f"refused directory --out destination: {dest_png}")
-    if not os.path.isfile(staged_png) or os.path.islink(staged_png):
+    if os.path.islink(staged_png):
         raise ValueError("daemon did not write a regular screenshot file")
-    data = Path(staged_png).read_bytes()
+    data = _read_regular_png_bounded(staged_png)
     _verify_png_bytes(data)
     dest_parent = os.path.dirname(dest_png) or "."
     os.makedirs(dest_parent, exist_ok=True)
@@ -664,19 +693,22 @@ def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
             os.unlink(tmp_dst)
 
 
+def _is_owned_board_dir(path: str) -> bool:
+    try:
+        bst = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
+        return False
+    marker_p = os.path.join(path, BOARD_OWNERSHIP_MARKER)
+    return os.path.isfile(marker_p) and not os.path.islink(marker_p)
+
+
 def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None:
-    if os.path.lexists(board_out):
-        bst = os.lstat(board_out)
-        marker_p = os.path.join(board_out, BOARD_OWNERSHIP_MARKER)
-        if (
-            stat.S_ISLNK(bst.st_mode)
-            or not stat.S_ISDIR(bst.st_mode)
-            or not os.path.isfile(marker_p)
-            or os.path.islink(marker_p)
-        ):
-            raise ValueError(
-                f"refused overwriting existing unowned board directory {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
-            )
+    if os.path.lexists(board_out) and not _is_owned_board_dir(board_out):
+        raise ValueError(
+            f"refused overwriting existing unowned board directory {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
+        )
     parent = os.path.dirname(board_out) or "."
     os.makedirs(parent, exist_ok=True)
     stage_wrap = tempfile.mkdtemp(prefix=".wb-board-stage-", dir=parent)
@@ -689,8 +721,20 @@ def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None
         Path(os.path.join(stage_out, BOARD_OWNERSHIP_MARKER)).write_text("wb-viewer\n", encoding="utf-8")
         displaced: Optional[str] = None
         if os.path.lexists(board_out):
+            if not _is_owned_board_dir(board_out):
+                raise ValueError(
+                    f"refused overwriting concurrently created unowned board directory {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
+                )
             displaced = os.path.join(stage_wrap, "old")
             os.replace(board_out, displaced)
+            if not _is_owned_board_dir(displaced):
+                try:
+                    os.replace(displaced, board_out)
+                except OSError:
+                    preserve_recovery = True
+                raise ValueError(
+                    f"refused deleting unowned board directory displaced at {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
+                )
         try:
             os.replace(stage_out, board_out)
         except OSError:
