@@ -2755,11 +2755,26 @@ def test_r15_reg(tmp_path:Path):
   if I is not None:os.environ["HOME"]=I
   if A is None:os.environ.pop(_S0,None)
   else:os.environ[_S0]=A
- assert M==2;t=list((tp/"st15").rglob(_M7))+list((tp/_A1).rglob(_M7));assert any(p.read_text()=="DO_NOT_LOSE\n" for p in t);d=tp/"dangling-hooks";d.mkdir();(d/_S3).symlink_to("/nonexistent/user/hook-target");_wbv.install_pre_push_hook_at(d,x);assert os.path.islink(d/_S8);(d/_S3).unlink();(d/_S3).symlink_to(_F7);_wbv.install_pre_push_hook_at(d,x);assert os.readlink(d/_S8)=="/nonexistent/user/hook-target";assert os.readlink(d/_C2)==_F7;_wbv.uninstall_pre_push_hook_at(d);assert os.path.islink(d/_S3)and os.readlink(d/_S3)==_F7;G=tp/"rgsub";m=G/"code";j=tp/"rgsub-code";m.mkdir(parents=True);j.mkdir(parents=True);n=_re.sub(_S77,"-",str(m.resolve()));assert n==_re.sub(_S77,"-",str(j.resolve()));u=tp/"claude-rg"/n/_S99;u.mkdir(parents=True);(u/"leak_global.md").write_text("---\nname: G\ntype: user\n---\nCOLLIDING_ROOT_GLOBAL_SECRET\n");r=_run_t([E,_C4,_E9,_H7,_S90,str(tp/"claude-rg"),_Q1,str(m)],e);assert r.returncode==0 and "ambiguous" in r.stderr.lower();o=tp/_S26;H="\n".join(p.read_text()for p in o.glob("*.md"))if o.is_dir()else "";assert "COLLIDING_ROOT_GLOBAL_SECRET" not in H;h=k.extract_selected_adapter_records_from_lines(['{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"NVIDIA"}','{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"llvmpipe"}',]);assert len(h)==2;N,_=k.verify_adapter_records(_S51,h);assert not N;i=tp/"exp-vault";(i/"Log").mkdir(parents=True);(i/"Projects").mkdir(parents=True);_run_ok([b,"init","-q","-b","main",str(i)],e);_setup_repo_cfg(i,y,e);_g(b,i,e,_S49,_Q2,"-q","-m","v");orig_ccr=g._collect_common_refs;exp_dl=g._Deadline(g.time.perf_counter(),5000.0,deep=False)
- def _expire_after_refs(*a,**kw):b=orig_ccr(*a,**kw);exp_dl.deadline=0.0;return b
- g._collect_common_refs=_expire_after_refs
- try:J=g.section_vault({_R8:str(i),"voice_profile":str(i/"vp.md"),"recall_skip_pages":[]},{"vault-backup.timer":"inactive"},exp_dl)
- finally:g._collect_common_refs=orig_ccr
+ assert M==2;t=list((tp/"st15").rglob(_M7))+list((tp/_A1).rglob(_M7));assert any(p.read_text()=="DO_NOT_LOSE\n" for p in t);d=tp/"dangling-hooks";d.mkdir();(d/_S3).symlink_to("/nonexistent/user/hook-target");_wbv.install_pre_push_hook_at(d,x);assert os.path.islink(d/_S8);(d/_S3).unlink();(d/_S3).symlink_to(_F7);_wbv.install_pre_push_hook_at(d,x);assert os.readlink(d/_S8)=="/nonexistent/user/hook-target";assert os.readlink(d/_C2)==_F7;_wbv.uninstall_pre_push_hook_at(d);assert os.path.islink(d/_S3)and os.readlink(d/_S3)==_F7;G=tp/"rgsub";m=G/"code";j=tp/"rgsub-code";m.mkdir(parents=True);j.mkdir(parents=True);n=_re.sub(_S77,"-",str(m.resolve()));assert n==_re.sub(_S77,"-",str(j.resolve()));u=tp/"claude-rg"/n/_S99;u.mkdir(parents=True);(u/"leak_global.md").write_text("---\nname: G\ntype: user\n---\nCOLLIDING_ROOT_GLOBAL_SECRET\n");r=_run_t([E,_C4,_E9,_H7,_S90,str(tp/"claude-rg"),_Q1,str(m)],e);assert r.returncode==0 and "ambiguous" in r.stderr.lower();o=tp/_S26;H="\n".join(p.read_text()for p in o.glob("*.md"))if o.is_dir()else "";assert "COLLIDING_ROOT_GLOBAL_SECRET" not in H;h=k.extract_selected_adapter_records_from_lines(['{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"NVIDIA"}','{"event":"selected_adapter","name":"AdapterX","device_type":"DiscreteGpu","backend":"Vulkan","driver":"llvmpipe"}',]);assert len(h)==2;N,_=k.verify_adapter_records(_S51,h);assert not N;i=tp/"exp-vault";(i/"Log").mkdir(parents=True);(i/"Projects").mkdir(parents=True);_run_ok([b,"init","-q","-b","main",str(i)],e);_setup_repo_cfg(i,y,e);_g(b,i,e,_S49,_Q2,"-q","-m","v")
+ # Fast vault status can resolve refs without calling the Git fallback.
+ exp_dl = g._Deadline(g.time.perf_counter(), 5000.0, deep=False)
+ read_refs = g._read_refs_pure_python
+
+ def _expire_after_refs(*args, **kwargs):
+  refs = read_refs(*args, **kwargs)
+  exp_dl.deadline = 0.0
+  return refs
+
+ g._read_refs_pure_python = _expire_after_refs
+ try:
+  J = g.section_vault(
+   {_R8: str(i), "voice_profile": str(i / "vp.md"), "recall_skip_pages": []},
+   {"vault-backup.timer": "inactive"},
+   exp_dl,
+  )
+ finally:
+  g._read_refs_pure_python = read_refs
+ assert exp_dl.deadline == 0.0, "deadline hook did not run"
  s=next((ln for ln in J if "git" in ln),"");assert "[deferred: use --deep]" in s and "no upstream" not in s
 def test_r16_reg(tmp_path:Path):
  c=tmp_path;import sys as _sys
