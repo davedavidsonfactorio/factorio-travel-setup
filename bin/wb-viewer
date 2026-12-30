@@ -413,8 +413,10 @@ def _git(top, *args, optional=False):
 
 
 def compiled_inputs_sha256(toplevel, bin_path):
-    """Hash workspace Cargo inputs (excluding immutable ~/.cargo/registry sources) and effective build env."""
+    """Hash Cargo inputs (excluding immutable $CARGO_HOME/{registry,git} sources) and effective build env."""
     root = Path(toplevel).resolve()
+    cargo_home = Path(os.path.expanduser(os.environ.get("CARGO_HOME") or str(Path.home() / ".cargo"))).resolve()
+    immutable_roots = (cargo_home / "registry", cargo_home / "git")
     paths = {root / name for name in ("Cargo.toml", "Cargo.lock", ".cargo/config",
                                       ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml")}
     for sub in ("crates", "tools", "packages"):
@@ -442,7 +444,7 @@ def compiled_inputs_sha256(toplevel, bin_path):
             _, _, inputs = line.partition(b": ")
             for name in re.findall(rb"(?:\\ |\S)+", inputs):
                 cand = (root / os.fsdecode(name.replace(b"\\ ", b" "))).resolve()
-                if cand == root or root in cand.parents:
+                if not any(cand == im or im in cand.parents for im in immutable_roots):
                     paths.add(cand)
     elif wbverify.resolve_worktree_toplevel(str(root)):
         head = _git(root, "rev-parse", "--verify", "HEAD", optional=True)
@@ -451,10 +453,10 @@ def compiled_inputs_sha256(toplevel, bin_path):
         for entry in status.split(b"\0"):
             if entry.endswith(b".rs"):
                 cand = (root / os.fsdecode(entry[3:])).resolve()
-                if cand == root or root in cand.parents:
+                if not any(cand == im or im in cand.parents for im in immutable_roots):
                     paths.add(cand)
     for path in sorted(paths):
-        if path.is_file() and (path == root or root in path.parents):
+        if path.is_file():
             digest.update(os.fsencode(os.path.relpath(path, root)) + b"\0")
             with path.open("rb") as stream:
                 digest.update(hashlib.file_digest(stream, "sha256").digest())

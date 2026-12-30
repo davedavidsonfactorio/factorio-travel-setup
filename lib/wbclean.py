@@ -1029,9 +1029,12 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
             in_doc_or_crit = ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1]) and name.endswith((".png", ".svg"))
             in_build_out = (
                 len(rel_parts) >= 4
-                and "build" in rel_parts[:-2]
-                and "out" in rel_parts[:-1]
-                and not name.endswith((".blend", ".blend1", ".clms", ".sav", ".key", ".pem", ".p12"))
+                and any(
+                    rel_parts[idx] == "build" and idx + 2 < len(rel_parts) - 1 and rel_parts[idx + 2] == "out"
+                    for idx in range(len(rel_parts) - 3)
+                )
+                and ".tar." not in name
+                and not name.endswith((".blend", ".blend1", ".clms", ".sav", ".zip", ".key", ".pem", ".p12"))
             )
             if not (in_doc_or_crit or in_build_out):
                 raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")

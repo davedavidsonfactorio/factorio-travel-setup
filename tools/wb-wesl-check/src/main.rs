@@ -1355,31 +1355,15 @@ fn run_validation(req: &JsonVal) -> Result<(bool, JsonVal), String> {
     let mut validated_shaders = 0i64;
     let mut library_shaders = 0i64;
     let mut validated_variants = 0i64;
-    let mut covered_locals: BTreeSet<usize> = BTreeSet::new();
 
-    // Order non-library root shaders first so `covered_locals` records which library modules
-    // were genuinely compiled and validated by Naga; any uncovered library (including cyclic
-    // library-only clusters or conditionally bypassed libraries) is then compiled directly.
-    let mut ordered_indices: Vec<usize> = Vec::with_capacity(target_indices.len());
-    for &idx in &target_indices {
-        if !is_library[idx] {
-            ordered_indices.push(idx);
-        }
-    }
-    for &idx in &target_indices {
-        if is_library[idx] {
-            ordered_indices.push(idx);
-        }
-    }
-
-    for idx in ordered_indices {
+    // Compile every target shader — including every library shader with `keep_main = true` —
+    // so unused functions in partially consumed libraries and cyclic library clusters are always
+    // fully validated by Naga regardless of lexical ordering.
+    for idx in target_indices {
         let shader = &locals[idx];
         let lib_only = is_library[idx];
         if lib_only {
             library_shaders += 1;
-            if covered_locals.contains(&idx) {
-                continue;
-            }
         } else {
             validated_shaders += 1;
         }
@@ -1390,7 +1374,9 @@ fn run_validation(req: &JsonVal) -> Result<(bool, JsonVal), String> {
         );
 
         for spec_map in &shader.specializations {
-            validated_variants += 1;
+            if !lib_only {
+                validated_variants += 1;
+            }
             let mut options = wesl::CompileOptions {
                 imports: true,
                 condcomp: true,
@@ -1604,14 +1590,6 @@ fn run_validation(req: &JsonVal) -> Result<(bool, JsonVal), String> {
                 ));
                 continue;
             }
-
-            for used_mod in &compiled.modules {
-                let used_canon = BevyWeslResolver::canonicalize_pkg_origin(&used_mod.path);
-                if let Some(&dep_idx) = local_by_path.get(&used_canon) {
-                    covered_locals.insert(dep_idx);
-                }
-            }
-            covered_locals.insert(idx);
 
             if let Some(expected_eps) = &shader.explicit_entry_points {
                 for exp_ep in expected_eps {

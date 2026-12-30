@@ -1913,6 +1913,9 @@ def _has_offline_wesl_crates(paths: Optional[Dict[str, Path]] = None) -> bool:
     cargo_bin = shutil.which("cargo")
     if not cargo_bin:
         return False
+    cargo_home = Path(os.path.expanduser(os.environ.get("CARGO_HOME") or str(home() / ".cargo")))
+    if not (cargo_home / "registry" / "cache").is_dir():
+        return False
     p = paths or install_paths()
     manifest = p["tools"] / "wb-wesl-check" / "Cargo.toml"
     lockfile = p["tools"] / "wb-wesl-check" / "Cargo.lock"
@@ -1934,7 +1937,7 @@ def _has_offline_wesl_crates(paths: Optional[Dict[str, Path]] = None) -> bool:
 
 
 def _maybe_prewarm_wesl_validator(paths: Dict[str, Path], dry: bool = False) -> None:
-    if os.environ.get("WB_SKIP_WESL_PREWARM") == "1":
+    if os.environ.get("WB_SKIP_WESL_PREWARM") == "1" or dry:
         return
     wchk = paths["bin"] / "wb-wesl-check"
     if not dry and not wchk.is_file():

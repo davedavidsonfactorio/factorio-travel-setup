@@ -7,6 +7,7 @@ import argparse
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -2213,7 +2214,11 @@ def write_marker(
     if cur_scope:
         names.add(cur_scope)
     wall_now = time.time()
-    now_ts = min(wall_now, float(marker_ts)) if marker_ts is not None else wall_now
+    now_ts = (
+        min(wall_now, float(marker_ts))
+        if (marker_ts is not None and math.isfinite(float(marker_ts)))
+        else wall_now
+    )
     checkout_root, branch_name = _resolve_checkout_series(repo) if (kind == "code" and repo) else ("", "")
     authorizes_push = bool(
         kind == "code"
@@ -2672,6 +2677,8 @@ def _load_cached_shard_outcomes(
         cached_ts = float(doc.get("ts") or 0.0)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(cached_ts):
+        return None
     max_age_s = max(60.0, float(ttl_minutes) * 60.0)
     age_s = time.time() - cached_ts
     if cached_ts <= 0.0 or age_s < -5.0 or age_s > max_age_s:
@@ -2810,18 +2817,23 @@ def _resolve_finding_provenance_in_shard(
                 break
     snippet = " ".join(snippet_lines)
 
-    matched_paths = [p for p in shard.paths if p in snippet]
-    if len(matched_paths) != 1:
-        base_matches = [
+    if len(shard.paths) == 1:
+        chosen_path = shard.paths[0]
+    else:
+        matched_paths = [
             p for p in shard.paths
-            if os.path.basename(p) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(os.path.basename(p))}(?![A-Za-z0-9_.-])", snippet)
+            if re.search(rf"(?<![A-Za-z0-9_./-]){re.escape(p)}(?![A-Za-z0-9_.-])", snippet)
         ]
-        if len(base_matches) == 1:
-            matched_paths = base_matches
-    if len(matched_paths) != 1:
-        return "", ""
-
-    chosen_path = matched_paths[0]
+        if len(matched_paths) != 1:
+            base_matches = [
+                p for p in shard.paths
+                if os.path.basename(p) and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(os.path.basename(p))}(?![A-Za-z0-9_.-])", snippet)
+            ]
+            if len(base_matches) == 1:
+                matched_paths = base_matches
+        if len(matched_paths) != 1:
+            return "", ""
+        chosen_path = matched_paths[0]
     path_anchors = [a for a in shard.hunk_anchors if a.get("path") == chosen_path]
     if len(path_anchors) == 1:
         return chosen_path, str(path_anchors[0].get("hunk_context_digest") or "")
@@ -2955,7 +2967,7 @@ def _execute_code_range_sharded(
             return 3
         try:
             notes_val, notes_truncated = _read_bounded_regular_file_checked(
-                args.notes, "--notes", max_chars=MAX_CHARS // 4
+                args.notes, "--notes", max_chars=min(MAX_CHARS // 4, 24000)
             )
         except _InputFileError as exc:
             print(f"cross-review: {exc}", file=sys.stderr)
@@ -3418,10 +3430,8 @@ def _execute_code_range_sharded(
         else:
             verdict_tag = "issues"
 
-        if verdict_tag == "ok" and all(ev[0] == "ok" for ev in per_shard_evals):
+        if (verdict_tag == "ok" and all(ev[0] == "ok" for ev in per_shard_evals)) or verdict_tag == "adjudicated_ok":
             top_verdict_line = "Verdict: OK"
-        elif verdict_tag == "adjudicated_ok":
-            top_verdict_line = "Verdict: OK (adjudicated)"
         else:
             top_verdict_line = "Verdict: ISSUES"
         section_blocks = [top_verdict_line]

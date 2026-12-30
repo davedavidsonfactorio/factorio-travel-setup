@@ -289,6 +289,7 @@ class _ParsedFilePatch:
     hunks: tuple[_DiffHunk, ...]
     is_binary: bool
     extra_sections: tuple[_ParsedFilePatch, ...] = ()
+    first_section_raw: str = ""
 
 
 @dataclass(frozen=True)
@@ -455,6 +456,7 @@ def _parse_unified_diff_stream(raw_diff: str, known_paths: set[str]) -> dict[str
         if prev is None:
             patches[cur_path] = sec_patch
         else:
+            first_raw = prev.first_section_raw or prev.raw_text
             patches[cur_path] = _ParsedFilePatch(
                 path=cur_path,
                 raw_text=prev.raw_text + sec_patch.raw_text,
@@ -462,6 +464,7 @@ def _parse_unified_diff_stream(raw_diff: str, known_paths: set[str]) -> dict[str
                 hunks=prev.hunks,
                 is_binary=prev.is_binary or sec_patch.is_binary,
                 extra_sections=(*prev.extra_sections, sec_patch),
+                first_section_raw=first_raw,
             )
         cur_path = None
         cur_raw_lines.clear()
@@ -718,6 +721,8 @@ def _read_git_blobs_batch(
     )
     if not unique_oids:
         return {}
+    import threading
+
     proc = subprocess.Popen(
         ["git", "--no-replace-objects", "-C", repo, "cat-file", "--batch"],
         stdin=subprocess.PIPE,
@@ -725,14 +730,29 @@ def _read_git_blobs_batch(
         stderr=subprocess.DEVNULL,
         env=env,
     )
+    timed_out = [False]
+
+    def _kill_watchdog() -> None:
+        timed_out[0] = True
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    watchdog = threading.Timer(60.0, _kill_watchdog)
+    watchdog.daemon = True
+    watchdog.start()
     blobs: dict[str, bytes] = {}
     try:
         assert proc.stdin is not None and proc.stdout is not None
         for expected_oid in unique_oids:
+            if timed_out[0]:
+                return None
             proc.stdin.write((expected_oid + "\n").encode("ascii"))
             proc.stdin.flush()
             hdr_line = proc.stdout.readline()
-            if not hdr_line:
+            if not hdr_line or timed_out[0]:
                 proc.kill()
                 return None
             hdr = hdr_line.decode("ascii", errors="replace").strip().split()
@@ -746,6 +766,8 @@ def _read_git_blobs_batch(
             rem = size
             parts: list[bytes] = []
             while rem > 0:
+                if timed_out[0]:
+                    return None
                 chunk = proc.stdout.read(min(1024 * 1024, rem))
                 if not chunk:
                     proc.kill()
@@ -760,11 +782,12 @@ def _read_git_blobs_batch(
             blobs[hdr[0]] = blob_bytes
         proc.stdin.close()
         proc.stdin = None
-        proc.wait(timeout=30)
-        return blobs if proc.returncode == 0 else None
+        proc.wait(timeout=10)
+        return blobs if (not timed_out[0] and proc.returncode == 0) else None
     except (OSError, subprocess.SubprocessError):
         return None
     finally:
+        watchdog.cancel()
         if proc.poll() is None:
             try:
                 proc.kill()
@@ -2118,10 +2141,7 @@ def _build_verbatim_chunks_for_file(
     if parsed_patch.extra_sections:
         first_only = _ParsedFilePatch(
             path=parsed_patch.path,
-            raw_text="".join(parsed_patch.preamble_lines)
-            + "".join(
-                h.header_line + "".join(h.body_lines) for h in parsed_patch.hunks
-            ),
+            raw_text=parsed_patch.first_section_raw or parsed_patch.raw_text,
             preamble_lines=parsed_patch.preamble_lines,
             hunks=parsed_patch.hunks,
             is_binary=parsed_patch.is_binary,
