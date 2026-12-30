@@ -131,29 +131,67 @@ def _atomic_write_manifest(manifest_abs: str, records: List[dict]) -> None:
             os.unlink(tmp)
 
 
-def _git_staged_blobs(toplevel: str) -> Tuple[Dict[str, str], Set[str]]:
-    """Return ({repo_rel: staged_blob_oid_for_modified_or_added}, {repo_rel_with_unstaged_worktree_diff})."""
+def _git_staged_blobs(toplevel: str, pinned_paths: Set[str]) -> Tuple[Dict[str, str], Set[str]]:
+    """Return ({repo_rel: staged_blob_oid_for_modified_or_added}, {repo_rel_with_unstaged_worktree_diff}).
+
+    Inspects full staged name-status (including D/R/T/U) so deletions, renames, or typechanges on pinned
+    assets fail closed instead of silently reporting 0 updates, and passes --literal-pathspecs to ls-files.
+    """
     env = wbverify._no_replace_env()
     r_unstaged = subprocess.run(
-        ["git", "--no-replace-objects", "-C", toplevel, "diff", "--name-only", "-z"],
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "diff", "--name-only", "-z"],
         capture_output=True, env=env, timeout=10.0,
     )
     if r_unstaged.returncode != 0:
         raise ValueError("git diff --name-only failed")
     unstaged = {p.decode("utf-8", errors="surrogateescape") for p in r_unstaged.stdout.split(b"\x00") if p}
 
-    r_cached = subprocess.run(
-        ["git", "--no-replace-objects", "-C", toplevel, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+    r_ns = subprocess.run(
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "diff", "--cached", "--name-status", "-z"],
         capture_output=True, env=env, timeout=10.0,
     )
-    if r_cached.returncode != 0:
-        raise ValueError("git diff --cached failed")
-    staged_paths = [p.decode("utf-8", errors="surrogateescape") for p in r_cached.stdout.split(b"\x00") if p]
-    if not staged_paths:
+    if r_ns.returncode != 0:
+        raise ValueError("git diff --cached --name-status failed")
+    tokens = r_ns.stdout.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    staged_set: Set[str] = set()
+    blocked_ops: List[str] = []
+    idx = 0
+    while idx < len(tokens):
+        st_tok = tokens[idx].decode("ascii", errors="replace")
+        idx += 1
+        if not st_tok or idx >= len(tokens):
+            break
+        code = st_tok[0]
+        if code in ("R", "C"):
+            if idx + 1 >= len(tokens):
+                break
+            old_p = tokens[idx].decode("utf-8", errors="surrogateescape")
+            new_p = tokens[idx + 1].decode("utf-8", errors="surrogateescape")
+            idx += 2
+            if code == "R" and old_p in pinned_paths:
+                blocked_ops.append(f"renamed ({old_p} -> {new_p})")
+            staged_set.add(new_p)
+        else:
+            p_s = tokens[idx].decode("utf-8", errors="surrogateescape")
+            idx += 1
+            if code in ("D", "T", "U"):
+                if p_s in pinned_paths or code in ("T", "U"):
+                    blocked_ops.append(f"{code} ({p_s})")
+            elif code in ("A", "M"):
+                staged_set.add(p_s)
+    if blocked_ops:
+        raise ValueError(
+            "refused --staged sync with staged deletion, rename, typechange, or unmerged state affecting pinned asset(s): "
+            + ", ".join(sorted(blocked_ops))
+        )
+    if not staged_set:
         return {}, unstaged
 
+    staged_list = sorted(staged_set)
     r_idx = subprocess.run(
-        ["git", "--no-replace-objects", "-C", toplevel, "ls-files", "-s", "-z", "--", *staged_paths],
+        ["git", "--no-replace-objects", "--literal-pathspecs", "-C", toplevel, "ls-files", "-s", "-z", "--", *staged_list],
         capture_output=True, env=env, timeout=10.0,
     )
     if r_idx.returncode != 0:
@@ -167,6 +205,8 @@ def _git_staged_blobs(toplevel: str) -> Tuple[Dict[str, str], Set[str]]:
             continue
         meta = rec[:tab].decode("ascii", errors="replace").split()
         path_s = rec[tab + 1:].decode("utf-8", errors="surrogateescape")
+        if path_s not in staged_set:
+            continue
         if len(meta) >= 2:
             mode_s, oid_s = meta[0], meta[1]
             if mode_s not in ("100644", "100755"):
@@ -254,9 +294,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             if not fp:
                 errors.append(f"{repo_rel}: missing or symlinked on disk")
                 continue
-            if repo_rel.lower().endswith(".glb") and wbverify.glb_file_has_preview_marker(fp):
-                errors.append(f"{repo_rel}: contains wb_fast_dev_preview=true preview marker")
-                continue
+            if repo_rel.lower().endswith(".glb"):
+                g_st, g_msg = wbverify.inspect_glb_preview_file(fp, strict_glb=True)
+                if g_st != "clean":
+                    errors.append(f"{repo_rel}: {g_msg}")
+                    continue
             got_sha = _sha256_regular(fp)
             if got_sha != exp_sha:
                 errors.append(f"{repo_rel}: SHA-256 mismatch (expected {exp_sha[:12]}..., got {got_sha[:12]}...)")
@@ -269,7 +311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if do_staged:
         try:
-            staged_oids, unstaged = _git_staged_blobs(toplevel)
+            staged_oids, unstaged = _git_staged_blobs(toplevel, set(entries.keys()))
         except ValueError as exc:
             print(f"wb-pin-sync: {exc}", file=sys.stderr)
             return 2
@@ -285,14 +327,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("wb-pin-sync: 0 staged pinned assets to update")
             return 0
         prev_oids: Set[str] = set()
-        blob_hashes = wbverify._hash_blobs_streaming(toplevel, list(relevant.values()), preview_glb_oids_out=prev_oids)
+        glb_errs: Dict[str, str] = {}
+        blob_hashes = wbverify._hash_blobs_streaming(toplevel, list(relevant.values()), preview_glb_oids_out=prev_oids, glb_errors_out=glb_errs)
         if blob_hashes is None:
             print("wb-pin-sync: failed hashing staged git blobs", file=sys.stderr)
             return 1
+        # Also verify any staged .glb strictly begins with glTF 2.0 binary header
+        glb_oids_to_check = [oid for rp, oid in relevant.items() if rp.lower().endswith(".glb") and oid not in prev_oids and oid not in glb_errs]
+        if glb_oids_to_check:
+            hdr_blobs = wbverify._read_blobs_batched(toplevel, glb_oids_to_check, max_blob_bytes=wbverify.MAX_GLB_JSON_CHUNK_BYTES + 1024 * 1024, max_total_bytes=4 * wbverify.MAX_GLB_JSON_CHUNK_BYTES)
+            for rp, oid in sorted(relevant.items()):
+                if rp.lower().endswith(".glb") and oid not in prev_oids and oid not in glb_errs:
+                    if not hdr_blobs or oid not in hdr_blobs:
+                        glb_errs[oid] = "unable to inspect staged GLB blob header"
+                    else:
+                        gst, gmsg = wbverify.inspect_glb_preview_bytes(hdr_blobs[oid], strict_glb=True)
+                        if gst == "preview":
+                            prev_oids.add(oid)
+                        elif gst == "error":
+                            glb_errs[oid] = gmsg
         updated_n = 0
         for repo_rel, oid in sorted(relevant.items()):
             if oid in prev_oids:
                 print(f"wb-pin-sync: refused preview-marked GLB ({repo_rel} has wb_fast_dev_preview=true)", file=sys.stderr)
+                return 2
+            if oid in glb_errs and repo_rel.lower().endswith(".glb"):
+                print(f"wb-pin-sync: refused uninspectable or corrupt GLB ({repo_rel}: {glb_errs[oid]})", file=sys.stderr)
                 return 2
             new_sha = blob_hashes[oid]
             if repo_rel in entries:
@@ -341,9 +401,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not fp:
             print(f"wb-pin-sync: approved asset missing or traverses a symlink: {repo_rel}", file=sys.stderr)
             return 2
-        if repo_rel.lower().endswith(".glb") and wbverify.glb_file_has_preview_marker(fp):
-            print(f"wb-pin-sync: refused preview-marked GLB ({repo_rel} has wb_fast_dev_preview=true)", file=sys.stderr)
-            return 2
+        if repo_rel.lower().endswith(".glb"):
+            g_st, g_msg = wbverify.inspect_glb_preview_file(fp, strict_glb=True)
+            if g_st == "preview":
+                print(f"wb-pin-sync: refused preview-marked GLB ({repo_rel} has wb_fast_dev_preview=true)", file=sys.stderr)
+                return 2
+            if g_st != "clean":
+                print(f"wb-pin-sync: refused uninspectable or corrupt GLB ({repo_rel}: {g_msg})", file=sys.stderr)
+                return 2
         new_sha = _sha256_regular(fp)
         if repo_rel in entries:
             idx, old_sha, _erel = entries[repo_rel]

@@ -2,7 +2,8 @@
 """wb-viewer: UDS JSON-RPC client & per-worktree preview-overlay manager for `skyblock-viewer`.
 
 Manages an owner-only `0700` Unix domain socket daemon (`skyblock-viewer`) on verified hardware
-Vulkan (`wb-run bevy-vulkan` environment), auto-restarting when the daemon binary is recompiled.
+Vulkan (`wb-run bevy-vulkan` runtime selected-adapter verification), serializing per-worktree
+lifecycle operations and auto-restarting when the daemon binary is recompiled.
 
 Usage:
   wb-viewer shot <shot_id> [--res 800p|1080p] [--view z0|z-1|z+1|xray] [--no-reload] [--no-overlay] [--out <file.png>] [--board] [--repo <path>]
@@ -15,6 +16,8 @@ Usage:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -22,13 +25,19 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 for _p in (
     os.path.expanduser("~/.local/share/factorio-workbench/lib"),
@@ -39,7 +48,10 @@ for _p in (
             sys.path.remove(_p)
         sys.path.insert(0, _p)
 
+import wbconf
 import wbverify
+
+BOARD_OWNERSHIP_MARKER = ".wb-viewer-board-owned"
 
 
 def _load_wbrun():
@@ -93,9 +105,32 @@ def _runtime_base_dir(env_key: str, default_prefix: str) -> str:
     return _ensure_owner_0700_dir(os.path.join(base, f"{default_prefix}-{uid}"))
 
 
-def _viewer_socket_and_log(slug: str) -> Tuple[str, str]:
+def _viewer_paths(slug: str) -> Tuple[str, str, str]:
     rt = _runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer")
-    return os.path.join(rt, f"{slug}.sock"), os.path.join(rt, f"{slug}.log")
+    return (
+        os.path.join(rt, f"{slug}.sock"),
+        os.path.join(rt, f"{slug}.log"),
+        os.path.join(rt, f"{slug}.lock"),
+    )
+
+
+@contextmanager
+def _hold_worktree_lock(lock_path: str) -> Iterator[None]:
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _worktree_overlay_dir(slug: str) -> str:
@@ -103,19 +138,22 @@ def _worktree_overlay_dir(slug: str) -> str:
     return _ensure_owner_0700_dir(os.path.join(ov_root, slug))
 
 
-def _uds_rpc(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -> Optional[Dict[str, Any]]:
+def _uds_rpc_detailed(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Send UDS RPC and return (state, doc) where state is 'ok', 'dead', or 'busy'."""
     if not os.path.lexists(sock_path):
-        return None
+        return "dead", None
     try:
         st = os.lstat(sock_path)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
-            return None
+            return "busy", None
     except OSError:
-        return None
+        return "dead", None
     cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     cli.settimeout(timeout_s)
+    connected = False
     try:
         cli.connect(sock_path)
+        connected = True
         cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
         buf = bytearray()
         while not buf.endswith(b"\n"):
@@ -124,11 +162,15 @@ def _uds_rpc(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -
                 break
             buf.extend(chk)
         if not buf:
-            return None
+            return "busy", None
         doc = json.loads(buf.decode("utf-8"))
-        return doc if isinstance(doc, dict) else None
-    except (OSError, ValueError):
-        return None
+        return ("ok", doc) if isinstance(doc, dict) else ("busy", None)
+    except OSError as exc:
+        if not connected and exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+            return "dead", None
+        return "busy", None
+    except ValueError:
+        return "busy", None
     finally:
         try:
             cli.close()
@@ -136,7 +178,68 @@ def _uds_rpc(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -
             pass
 
 
-def _resolve_viewer_binary(toplevel: str) -> str:
+def _verify_daemon_vulkan_adapter(wbrun, ping: Dict[str, Any], log_path: str) -> Tuple[bool, str]:
+    """Verify actual runtime selected-adapter evidence via wb-run's strict hardware Vulkan verifier."""
+    records: List[Dict[str, str]] = []
+    if os.path.isfile(log_path) and not os.path.islink(log_path):
+        records.extend(wbrun.extract_selected_adapter_records_from_lines(wbrun._iter_log_lines_for_adapter(log_path)))
+    sa = ping.get("selected_adapter")
+    if isinstance(sa, dict) and not records:
+        records.append({
+            "name": str(sa.get("name") or "").strip(),
+            "device_type": str(sa.get("device_type") or "").strip(),
+            "backend": str(sa.get("backend") or "").strip(),
+            "driver": str(sa.get("driver") or "").strip(),
+            "driver_info": str(sa.get("driver_info") or "").strip(),
+        })
+    return wbrun.verify_adapter_records("bevy-vulkan", records)
+
+
+def _shutdown_confirmed(sock_path: str, known_pid: Optional[int] = None, grace_s: float = 3.0) -> bool:
+    """Shutdown daemon and return True ONLY when endpoint is confirmed dead (never orphans a live busy GPU process)."""
+    state, _ = _uds_rpc_detailed(sock_path, {"op": "shutdown"}, timeout_s=min(2.0, grace_s))
+    if state == "dead":
+        if os.path.lexists(sock_path):
+            try:
+                os.unlink(sock_path)
+            except OSError:
+                return False
+        return True
+
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        st_probe, _ = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.3)
+        if st_probe == "dead":
+            if os.path.lexists(sock_path):
+                try:
+                    os.unlink(sock_path)
+                except OSError:
+                    return False
+            return True
+        time.sleep(0.05)
+
+    if isinstance(known_pid, int) and known_pid > 1:
+        try:
+            os.kill(known_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+        kill_dl = time.monotonic() + 1.5
+        while time.monotonic() < kill_dl:
+            st_probe, _ = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.25)
+            if st_probe == "dead":
+                if os.path.lexists(sock_path):
+                    try:
+                        os.unlink(sock_path)
+                    except OSError:
+                        return False
+                return True
+            time.sleep(0.05)
+    return False
+
+
+def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
     explicit = (os.environ.get("WB_VIEWER_BIN") or "").strip()
     if explicit:
         ep = os.path.realpath(os.path.expanduser(explicit))
@@ -150,7 +253,6 @@ def _resolve_viewer_binary(toplevel: str) -> str:
         cargo_bin = shutil.which("cargo")
         if not cargo_bin:
             raise ValueError("cargo not found on PATH to build skyblock-viewer")
-        wbrun = _load_wbrun()
         benv = wbrun.prepare_cargo_sccache_env(dict(os.environ))
         r = subprocess.run([cargo_bin, "build", "-p", "skyblock-viewer"], cwd=toplevel, env=benv)
         if r.returncode != 0 or not os.path.isfile(cand):
@@ -163,27 +265,29 @@ def _resolve_viewer_binary(toplevel: str) -> str:
     )
 
 
-def _ensure_daemon_running(toplevel: str, slug: str, startup_timeout_s: float = 20.0) -> Tuple[str, Dict[str, Any]]:
-    sock_path, log_path = _viewer_socket_and_log(slug)
-    bin_path = _resolve_viewer_binary(toplevel)
+def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeout_s: float = 20.0) -> Tuple[str, Dict[str, Any], str]:
+    sock_path, log_path, _ = _viewer_paths(slug)
+    bin_path = _resolve_viewer_binary(toplevel, wbrun)
     disk_mtime_ns = os.stat(bin_path).st_mtime_ns
 
-    ping = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=2.0)
-    if ping and ping.get("ok"):
+    state, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
+    if state == "ok" and ping and ping.get("ok"):
         if ping.get("bin_mtime_ns") == disk_mtime_ns:
-            return sock_path, ping
-        _uds_rpc(sock_path, {"op": "shutdown"}, timeout_s=3.0)
-        deadline_stop = time.monotonic() + 3.0
-        while os.path.lexists(sock_path) and time.monotonic() < deadline_stop:
-            time.sleep(0.05)
-
-    if os.path.lexists(sock_path):
+            v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
+            if not v_ok:
+                _shutdown_confirmed(sock_path, known_pid=ping.get("pid") if isinstance(ping.get("pid"), int) else None)
+                raise ValueError(v_msg)
+            return sock_path, ping, v_msg
+        if not _shutdown_confirmed(sock_path, known_pid=ping.get("pid") if isinstance(ping.get("pid"), int) else None):
+            raise ValueError(f"existing viewer daemon on {sock_path} did not shut down cleanly for binary update; refusing to orphan GPU process")
+    elif state == "busy":
+        raise ValueError(f"viewer socket {sock_path} is busy or unresponsive; run `wb-viewer stop` or wait before starting another daemon")
+    elif state == "dead" and os.path.lexists(sock_path):
         try:
             os.unlink(sock_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise ValueError(f"cannot remove stale socket {sock_path}: {exc}") from exc
 
-    wbrun = _load_wbrun()
     denv = wbrun.prepare_bevy_env("bevy-vulkan", dict(os.environ))
     denv["SKYFOUNDRY_VIEWER_SOCKET"] = sock_path
     denv["SKYFOUNDRY_DEV_DISK_ASSETS"] = "1"
@@ -208,15 +312,89 @@ def _ensure_daemon_running(toplevel: str, slug: str, startup_timeout_s: float = 
         if proc.poll() is not None:
             tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1500:] if os.path.isfile(log_path) else ""
             raise ValueError(f"skyblock-viewer exited early (code {proc.returncode}):\n{tail}")
-        ping = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=1.0)
-        if ping and ping.get("ok"):
-            return sock_path, ping
+        st_p, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
+        if st_p == "ok" and ping and ping.get("ok"):
+            v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, ping, log_path)
+            if not v_ok:
+                _shutdown_confirmed(sock_path, known_pid=proc.pid)
+                raise ValueError(v_msg)
+            return sock_path, ping, v_msg
         time.sleep(0.05)
     try:
         proc.kill()
-    except OSError:
+        proc.wait(timeout=1.0)
+    except (OSError, subprocess.SubprocessError):
         pass
+    if _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=0.2)[0] == "dead" and os.path.lexists(sock_path):
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
     raise ValueError(f"timed out waiting {startup_timeout_s}s for skyblock-viewer UDS socket {sock_path}")
+
+
+def _validate_and_publish_png(staged_png: str, dest_png: str) -> None:
+    if os.path.lexists(dest_png):
+        dst_st = os.lstat(dest_png)
+        if stat.S_ISLNK(dst_st.st_mode):
+            raise ValueError(f"refused symlinked --out destination: {dest_png}")
+        if stat.S_ISDIR(dst_st.st_mode):
+            raise ValueError(f"refused directory --out destination: {dest_png}")
+    if not os.path.isfile(staged_png) or os.path.islink(staged_png):
+        raise ValueError("daemon did not write a regular screenshot file")
+    data = Path(staged_png).read_bytes()
+    if len(data) < 33 or not data.startswith(b"\x89PNG\r\n\x1a\n") or b"IEND" not in data[-24:]:
+        raise ValueError("daemon output is not a valid complete PNG image")
+    dest_parent = os.path.dirname(dest_png) or "."
+    os.makedirs(dest_parent, exist_ok=True)
+    if os.path.lexists(dest_png) and stat.S_ISLNK(os.lstat(dest_png).st_mode):
+        raise ValueError(f"refused symlinked --out destination: {dest_png}")
+    fd, tmp_dst = tempfile.mkstemp(prefix=f".{os.path.basename(dest_png)}.", suffix=".tmp", dir=dest_parent)
+    try:
+        try:
+            os.fchmod(fd, 0o644)
+            wbconf.write_all_bytes(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.path.lexists(dest_png) and stat.S_ISLNK(os.lstat(dest_png).st_mode):
+            raise ValueError(f"refused symlinked --out destination: {dest_png}")
+        os.replace(tmp_dst, dest_png)
+        wbconf.fsync_dir(dest_parent)
+    finally:
+        if os.path.lexists(tmp_dst):
+            os.unlink(tmp_dst)
+
+
+def _generate_owned_board(board_bin: str, shot_png: str, board_out: str) -> None:
+    if os.path.lexists(board_out):
+        bst = os.lstat(board_out)
+        marker_p = os.path.join(board_out, BOARD_OWNERSHIP_MARKER)
+        if (
+            stat.S_ISLNK(bst.st_mode)
+            or not stat.S_ISDIR(bst.st_mode)
+            or not os.path.isfile(marker_p)
+            or os.path.islink(marker_p)
+        ):
+            raise ValueError(
+                f"refused overwriting existing unowned board directory {board_out} (missing {BOARD_OWNERSHIP_MARKER})"
+            )
+    parent = os.path.dirname(board_out) or "."
+    os.makedirs(parent, exist_ok=True)
+    stage_wrap = tempfile.mkdtemp(prefix=".wb-board-stage-", dir=parent)
+    try:
+        stage_out = os.path.join(stage_wrap, "board")
+        r_b = subprocess.run([board_bin, "--out", stage_out, shot_png], capture_output=True, text=True)
+        if r_b.returncode != 0 or not os.path.isdir(stage_out):
+            raise ValueError(f"wb-art-board failed: {(r_b.stderr or r_b.stdout).strip()}")
+        Path(os.path.join(stage_out, BOARD_OWNERSHIP_MARKER)).write_text("wb-viewer\n", encoding="utf-8")
+        if os.path.lexists(board_out):
+            displaced = os.path.join(stage_wrap, "old")
+            os.replace(board_out, displaced)
+        os.replace(stage_out, board_out)
+        wbconf.fsync_dir(parent)
+    finally:
+        shutil.rmtree(stage_wrap, ignore_errors=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -304,44 +482,58 @@ def main(argv: Optional[List[str]] = None) -> int:
                     removed += 1
             print(f"wb-viewer: cleared {removed} preview item(s) in {ov}")
             return 0
+
+        sock_path, log_path, lock_path = _viewer_paths(slug)
+        wbrun = _load_wbrun()
+
         if sub == "stop":
-            sock_path, _ = _viewer_socket_and_log(slug)
-            resp = _uds_rpc(sock_path, {"op": "shutdown"}, timeout_s=3.0)
-            if os.path.lexists(sock_path):
-                try:
-                    os.unlink(sock_path)
-                except OSError:
-                    pass
-            print("wb-viewer: stopped" if resp else "wb-viewer: not running")
-            return 0
+            with _hold_worktree_lock(lock_path):
+                st_p, ping = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=1.0)
+                if st_p == "dead" and not os.path.lexists(sock_path):
+                    print("wb-viewer: not running")
+                    return 0
+                kpid = ping.get("pid") if isinstance(ping, dict) and isinstance(ping.get("pid"), int) else None
+                if not _shutdown_confirmed(sock_path, known_pid=kpid):
+                    print(f"wb-viewer: daemon on {sock_path} did not confirm shutdown; leaving socket intact", file=sys.stderr)
+                    return 1
+                print("wb-viewer: stopped")
+                return 0
+
         if sub == "status":
-            sock_path, _ = _viewer_socket_and_log(slug)
-            resp = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=2.0)
-            if not resp or not resp.get("ok"):
+            st_p, resp = _uds_rpc_detailed(sock_path, {"op": "ping"}, timeout_s=2.0)
+            if st_p != "ok" or not resp or not resp.get("ok"):
                 if as_json:
-                    print(json.dumps({"running": False, "worktree": toplevel}))
+                    print(json.dumps({"running": False, "state": st_p, "worktree": toplevel}))
                 else:
-                    print(f"wb-viewer: stopped ({toplevel})")
+                    print(f"wb-viewer: {st_p} ({toplevel})")
                 return 1
+            v_ok, v_msg = _verify_daemon_vulkan_adapter(wbrun, resp, log_path)
             resp["running"] = True
+            resp["adapter_verified"] = v_ok
+            resp["adapter_verdict"] = v_msg
             resp["worktree"] = toplevel
             if as_json:
                 print(json.dumps(resp))
             else:
-                print(f"wb-viewer: running pid={resp.get('pid')} adapter={resp.get('adapter', '?')} ({toplevel})")
-            return 0
+                print(f"wb-viewer: running pid={resp.get('pid')} {v_msg} ({toplevel})")
+            return 0 if v_ok else 2
+
         if sub == "start":
-            _, ping = _ensure_daemon_running(toplevel, slug)
-            print(f"[HW-VULKAN: VERIFIED {ping.get('adapter', 'DiscreteGpu')}] pid={ping.get('pid')}")
+            with _hold_worktree_lock(lock_path):
+                _, ping, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun)
+            print(f"{v_msg} pid={ping.get('pid')}")
             return 0
+
         if sub == "reload":
-            sock_path, _ = _ensure_daemon_running(toplevel, slug)
-            resp = _uds_rpc(sock_path, {"op": "reload"}, timeout_s=15.0)
-            if not resp or not resp.get("ok"):
+            with _hold_worktree_lock(lock_path):
+                sock_path, _, _ = _ensure_daemon_running_locked(toplevel, slug, wbrun)
+                st_r, resp = _uds_rpc_detailed(sock_path, {"op": "reload"}, timeout_s=15.0)
+            if st_r != "ok" or not resp or not resp.get("ok"):
                 print(f"wb-viewer reload failed: {(resp or {}).get('error', 'no response')}", file=sys.stderr)
                 return 1
             print(json.dumps(resp) if as_json else f"wb-viewer: reloaded {len(resp.get('reloaded') or [])} asset(s)")
             return 0
+
         if sub == "shot":
             if not shot_id:
                 print("wb-viewer shot: missing <shot_id>", file=sys.stderr)
@@ -349,52 +541,64 @@ def main(argv: Optional[List[str]] = None) -> int:
             if res not in ("800p", "1080p"):
                 print(f"wb-viewer shot: --res must be 800p or 1080p (got {res!r})", file=sys.stderr)
                 return 2
-            sock_path, _ = _ensure_daemon_running(toplevel, slug)
+            shots_stage_dir = _ensure_owner_0700_dir(
+                os.path.join(_runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer"), "shots")
+            )
             if not out_path:
                 safe_shot = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in shot_id)
-                out_dir = _ensure_owner_0700_dir(os.path.join(_runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer"), "shots"))
-                out_path = os.path.join(out_dir, f"{slug}_{safe_shot}_{res}.png")
+                final_out = os.path.join(shots_stage_dir, f"{slug}_{safe_shot}_{res}.png")
             else:
-                out_path = os.path.abspath(os.path.expanduser(out_path))
-                os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            t0 = time.perf_counter()
-            resp = _uds_rpc(
-                sock_path,
-                {
-                    "op": "capture",
-                    "shot": shot_id,
-                    "res": res,
-                    "view": view,
-                    "reload": reload_flag,
-                    "use_overlay": use_overlay,
-                    "out": out_path,
-                },
-                timeout_s=20.0,
-            )
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            if not resp or not resp.get("ok"):
-                err = (resp or {}).get("error") or "daemon returned no response"
-                print(f"wb-viewer shot failed: {err}", file=sys.stderr)
-                return 1
-            if not os.path.isfile(out_path) or os.path.islink(out_path) or os.path.getsize(out_path) == 0:
-                print(f"wb-viewer shot failed: missing or empty output PNG {out_path}", file=sys.stderr)
-                return 1
+                final_out = os.path.abspath(os.path.expanduser(out_path))
+                if os.path.lexists(final_out):
+                    ost = os.lstat(final_out)
+                    if stat.S_ISLNK(ost.st_mode):
+                        print(f"wb-viewer shot: refused symlinked --out destination {final_out}", file=sys.stderr)
+                        return 2
+                    if stat.S_ISDIR(ost.st_mode):
+                        print(f"wb-viewer shot: refused directory --out destination {final_out}", file=sys.stderr)
+                        return 2
+            s_fd, staged_png = tempfile.mkstemp(prefix=".capture-", suffix=".png", dir=shots_stage_dir)
+            os.close(s_fd)
+            os.unlink(staged_png)
+            try:
+                with _hold_worktree_lock(lock_path):
+                    sock_path, _, v_msg = _ensure_daemon_running_locked(toplevel, slug, wbrun)
+                    t0 = time.perf_counter()
+                    st_c, resp = _uds_rpc_detailed(
+                        sock_path,
+                        {
+                            "op": "capture",
+                            "shot": shot_id,
+                            "res": res,
+                            "view": view,
+                            "reload": reload_flag,
+                            "use_overlay": use_overlay,
+                            "out": staged_png,
+                        },
+                        timeout_s=20.0,
+                    )
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                if st_c != "ok" or not resp or not resp.get("ok"):
+                    err = (resp or {}).get("error") or "daemon returned no response"
+                    print(f"wb-viewer shot failed: {err}", file=sys.stderr)
+                    return 1
+                _validate_and_publish_png(staged_png, final_out)
+            finally:
+                if os.path.lexists(staged_png):
+                    os.unlink(staged_png)
+
             if run_board:
                 board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
                 if os.path.isfile(board_bin) and os.access(board_bin, os.X_OK):
-                    board_out = os.path.splitext(out_path)[0] + "_board"
-                    if os.path.isdir(board_out) and not os.path.islink(board_out):
-                        shutil.rmtree(board_out)
-                    r_b = subprocess.run([board_bin, "--out", board_out, out_path], capture_output=True, text=True)
-                    if r_b.returncode != 0:
-                        print(f"wb-viewer: wb-art-board failed: {(r_b.stderr or r_b.stdout).strip()}", file=sys.stderr)
-                        return 1
-            print(json.dumps(resp) if as_json else f"SHOT_OK path={out_path} wall_ms={wall_ms:.1f}")
+                    _generate_owned_board(board_bin, final_out, os.path.splitext(final_out)[0] + "_board")
+            print(json.dumps(resp) if as_json else f"{v_msg} SHOT_OK path={final_out} wall_ms={wall_ms:.1f}")
             return 0
+
         print(f"wb-viewer: unknown subcommand {sub!r}", file=sys.stderr)
         return 2
     except ValueError as exc:
-        print(f"wb-viewer: {exc}", file=sys.stderr)
+        msg = str(exc)
+        print(f"wb-viewer: {msg}", file=sys.stderr)
         return 2
 
 

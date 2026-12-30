@@ -26,32 +26,67 @@ SHA256_LINE_RX=re.compile(r"^([0-9a-fA-F]{64})(?: [ *]|\s+)(.+)$")
 PROTECTED_REFS=("refs/heads/main","refs/heads/master","main","master")
 PASSTHROUGH_CLIENT_HOOKS=("applypatch-msg","pre-applypatch","post-applypatch","pre-commit","pre-merge-commit","prepare-commit-msg","commit-msg","post-commit","pre-rebase","post-checkout","post-merge","pre-receive","update","post-receive","post-update","reference-transaction","pre-auto-gc","post-rewrite","sendemail-validate","post-index-change",)
 SIGNATURE_SIDECAR_SUFFIXES=(".asc",".sig",".gpg",".pgp",".minisig",".ots",".pem",".crt",".cer",".der",".p7s",".cms",".pub",".dsse",".bundle",)
+MAX_GLB_JSON_CHUNK_BYTES=64*1024*1024
 
-def glb_bytes_has_preview_marker(data:bytes)->bool:
+def inspect_glb_preview_bytes(data:bytes,strict_glb:bool=False,total_blob_bytes:Optional[int]=None)->Tuple[str,str]:
+ """Inspect binary GLB bytes for wb_fast_dev_preview marker.
+
+ Returns (state, detail) where state is 'clean', 'preview', or 'error'.
+ Fails closed ('error') on truncated, malformed-JSON, or oversized-JSON glTF 2.0 binaries.
+ """
  import struct as _st
- if len(data)<20 or data[:4]!=b'glTF':return False
- ver,_tot,jlen=_st.unpack('<III',data[4:16])
- if ver!=2 or data[16:20]!=b'JSON' or jlen<=0 or jlen>8*1024*1024 or 20+jlen>len(data):return False
+ actual_total=len(data)if total_blob_bytes is None else int(total_blob_bytes)
+ if len(data)<8 or data[:8]!=b'glTF\x02\x00\x00\x00':
+  if strict_glb or(len(data)>=4 and data[:4]==b'glTF' and len(data)>=8 and _st.unpack('<I',data[4:8])[0]==2):
+   return('error','not a valid glTF 2.0 binary (.glb header missing or unsupported version)')
+  return('clean','')
+ if len(data)<20:return('error','truncated glTF 2.0 header (< 20 bytes)')
+ ver,declared_tot,jlen=_st.unpack('<III',data[4:16])
+ if ver!=2 or data[16:20]!=b'JSON':return('error','glTF 2.0 first chunk must be JSON')
+ if jlen<=0 or 20+jlen>actual_total or declared_tot<20+jlen:return('error',f'invalid or truncated glTF JSON chunk length ({jlen})')
+ if jlen>MAX_GLB_JSON_CHUNK_BYTES:return('error',f'glTF JSON chunk ({jlen} bytes) exceeds {MAX_GLB_JSON_CHUNK_BYTES}-byte inspection limit')
+ if 20+jlen>len(data):return('error',f'incomplete glTF JSON chunk buffer ({len(data)-20}/{jlen} bytes read)')
  try:doc=json.loads(data[20:20+jlen].decode('utf-8'))
- except(UnicodeDecodeError,ValueError):return False
- if not isinstance(doc,dict):return False
- if isinstance(doc.get('extras'),dict)and doc['extras'].get('wb_fast_dev_preview')is True:return True
+ except(UnicodeDecodeError,ValueError)as exc:return('error',f'malformed glTF JSON chunk: {exc}')
+ if not isinstance(doc,dict):return('error','glTF JSON chunk root must be an object')
+ extras=doc.get('extras')
+ if extras is not None and not isinstance(extras,dict):return('error','glTF root extras must be an object')
+ if isinstance(extras,dict)and extras.get('wb_fast_dev_preview')is True:return('preview','contains wb_fast_dev_preview=true preview marker')
  asset=doc.get('asset')
- if isinstance(asset,dict)and isinstance(asset.get('extras'),dict)and asset['extras'].get('wb_fast_dev_preview')is True:return True
- return False
+ if asset is not None and not isinstance(asset,dict):return('error','glTF asset header must be an object')
+ if isinstance(asset,dict):
+  a_ext=asset.get('extras')
+  if a_ext is not None and not isinstance(a_ext,dict):return('error','glTF asset.extras must be an object')
+  if isinstance(a_ext,dict)and a_ext.get('wb_fast_dev_preview')is True:return('preview','contains wb_fast_dev_preview=true preview marker')
+ return('clean','')
 
-def glb_file_has_preview_marker(path:str)->bool:
+def inspect_glb_preview_file(path:str,strict_glb:bool=True)->Tuple[str,str]:
  import struct as _st
  try:
+  st=os.lstat(path)
+  if stat.S_ISLNK(st.st_mode)or not stat.S_ISREG(st.st_mode):return('error','not a regular non-symlink file')
+  fsize=st.st_size
   with open(path,'rb')as f:
    hdr=f.read(20)
-   if len(hdr)<20 or hdr[:4]!=b'glTF':return False
-   ver,_tot,jlen=_st.unpack('<III',hdr[4:16])
-   if ver!=2 or hdr[16:20]!=b'JSON' or jlen<=0 or jlen>8*1024*1024:return False
+   if len(hdr)<8 or hdr[:8]!=b'glTF\x02\x00\x00\x00':
+    return('error','not a valid glTF 2.0 binary (.glb)')if strict_glb else('clean','')
+   if len(hdr)<20:return('error','truncated glTF 2.0 header (< 20 bytes)')
+   ver,declared_tot,jlen=_st.unpack('<III',hdr[4:16])
+   if ver!=2 or hdr[16:20]!=b'JSON':return('error','glTF 2.0 first chunk must be JSON')
+   if jlen<=0 or 20+jlen>fsize or declared_tot<20+jlen:return('error',f'invalid or truncated glTF JSON chunk length ({jlen})')
+   if jlen>MAX_GLB_JSON_CHUNK_BYTES:return('error',f'glTF JSON chunk ({jlen} bytes) exceeds {MAX_GLB_JSON_CHUNK_BYTES}-byte inspection limit')
    jbytes=f.read(jlen)
-   if len(jbytes)!=jlen:return False
-   return glb_bytes_has_preview_marker(hdr+jbytes)
- except OSError:return False
+   if len(jbytes)!=jlen:return('error','short read on glTF JSON chunk')
+   return inspect_glb_preview_bytes(hdr+jbytes,strict_glb=strict_glb,total_blob_bytes=fsize)
+ except OSError as exc:return('error',f'cannot read GLB file: {exc}')
+
+def glb_bytes_has_preview_marker(data:bytes)->bool:
+ state,_=inspect_glb_preview_bytes(data,strict_glb=False)
+ return state=='preview'
+
+def glb_file_has_preview_marker(path:str)->bool:
+ state,_=inspect_glb_preview_file(path,strict_glb=True)
+ return state=='preview'
 def is_manifest_filename(basename:str)->Optional[str]:
  a=basename.lower()
  if a.endswith(SIGNATURE_SIDECAR_SUFFIXES):return None
@@ -152,7 +187,7 @@ def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0,deadline_mono:Optional[
   if proc is not None and proc.poll()is None:
    try:proc.kill();proc.wait(timeout=1.0)
    except(OSError,subprocess.SubprocessError):pass
-def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None,preview_glb_oids_out:Optional[Set[str]]=None)->Optional[Dict[str,str]]:
+def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None,preview_glb_oids_out:Optional[Set[str]]=None,glb_errors_out:Optional[Dict[str,str]]=None)->Optional[Dict[str,str]]:
  b=list(dict.fromkeys(m for m in blob_oids if m))
  if not b:return{}
  a=time.perf_counter()+max(0.01,timeout)
@@ -174,6 +209,7 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
   d.daemon=True
   d.start()
   g={}
+  inspect_glbs=(preview_glb_oids_out is not None)or(glb_errors_out is not None)
   for i in b:
    if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
    proc.stdin.write((i+NL).encode("ascii"))
@@ -186,8 +222,9 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    n=int(j[2])
    l=n
    h=hashlib.sha256()
-   head_buf=bytearray()if preview_glb_oids_out is not None else None
+   head_buf=bytearray()if inspect_glbs else None
    head_cap=20
+   oversized_err=''
    while n>0:
     if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
     k=proc.stdout.read(min(1024*1024,n))
@@ -196,18 +233,28 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
     if head_buf is not None and len(head_buf)<head_cap:
      need=head_cap-len(head_buf)
      head_buf.extend(k[:need])
-     if head_cap==20 and len(head_buf)>=20:
-      if head_buf[:4]==b'glTF' and head_buf[16:20]==b'JSON':
+     if head_cap==20 and len(head_buf)>=8:
+      if head_buf[:8]!=b'glTF\x02\x00\x00\x00':head_buf=None
+      elif len(head_buf)>=20:
        import struct as _st
        _ver,_tot,_jl=_st.unpack('<III',bytes(head_buf[4:16]))
-       if _ver==2 and 0<_jl<=8*1024*1024:
+       if head_buf[16:20]!=b'JSON' or _jl<=0 or 20+_jl>l or _tot<20+_jl:
+        oversized_err=f'invalid or truncated glTF 2.0 JSON chunk (len={_jl}, blob_bytes={l})'
+        head_buf=None
+       elif _jl>MAX_GLB_JSON_CHUNK_BYTES:
+        oversized_err=f'glTF JSON chunk ({_jl} bytes) exceeds {MAX_GLB_JSON_CHUNK_BYTES}-byte inspection limit'
+        head_buf=None
+       else:
         head_cap=20+_jl
         if len(k)>need:head_buf.extend(k[need:need+(head_cap-20)])
-      else:head_buf=None
     n-=len(k)
    proc.stdout.read(1)
-   if head_buf is not None and preview_glb_oids_out is not None and glb_bytes_has_preview_marker(bytes(head_buf)):
-    preview_glb_oids_out.add(m)
+   if oversized_err:
+    if glb_errors_out is not None:glb_errors_out[m]=oversized_err
+   elif head_buf is not None:
+    g_st,g_msg=inspect_glb_preview_bytes(bytes(head_buf),strict_glb=False,total_blob_bytes=l)
+    if g_st=='preview' and preview_glb_oids_out is not None:preview_glb_oids_out.add(m)
+    elif g_st=='error' and glb_errors_out is not None:glb_errors_out[m]=g_msg
    g[m]=h.hexdigest()
    if sizes_out is not None:sizes_out[m]=l
   proc.stdin.close()
@@ -486,11 +533,12 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
  e={}
  ar={}
  prev_oids:Set[str]=set()
+ glb_errs:Dict[str,str]={}
  _q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
  if _q:
   ah=_rem_timeout(timeout,deadline_mono)
   if ah is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired before verifying committed asset blob hashes']}
-  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=ar,preview_glb_oids_out=prev_oids if verify_hashes else None)
+  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=ar,preview_glb_oids_out=prev_oids if verify_hashes else None,glb_errors_out=glb_errs if verify_hashes else None)
   if _z is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':[f'streaming git cat-file --batch failed hashing referenced asset blobs in {repo}']}
   e=_z
  for at in pending_hash_checks:
@@ -500,6 +548,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
   u=True
   if verify_hashes:
    if h in prev_oids:a.append(f"{a3}: referenced GLB '{r}' contains wb_fast_dev_preview=true preview marker (canonical non-preview export required)");u=False
+   elif h in glb_errs and r.lower().endswith('.glb'):a.append(f"{a3}: referenced GLB '{r}' failed preview-marker inspection ({glb_errs[h]})");u=False
    if a6:
     ae=e.get(h)
     if ae is None:a.append(f"{a3}: failed reading committed blob '{r}'");u=False

@@ -4759,6 +4759,22 @@ def test_t2_sccache_wrapper_and_bootstrap(tmp_path: Path):
     # Case F: Blocked socket operations in sandbox -> falls back cleanly, wrapper passes straight through to rustc
     env_blk = wbrun.prepare_cargo_sccache_env(dict(base_env, FAKE_SCCACHE_MODE="blocked", WB_SCCACHE_RUNTIME_DIR=str(tmp_path / "rt-blk")))
     assert "RUSTC_WRAPPER" not in env_blk
+
+    # Case G (F6): A live listening UDS socket whose --show-stats fails/times out MUST NOT be unlinked!
+    live_rt = tmp_path / "rt-live-busy"
+    live_rt.mkdir(mode=0o700)
+    live_sock_p = live_rt / "sccache.sock"
+    busy_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    busy_srv.bind(str(live_sock_p))
+    busy_srv.listen(2)
+    try:
+        env_busy = wbrun.prepare_cargo_sccache_env(dict(base_env, FAKE_SCCACHE_MODE="blocked", WB_SCCACHE_RUNTIME_DIR=str(live_rt)))
+        assert "RUSTC_WRAPPER" not in env_busy
+        assert live_sock_p.exists(), "live listening socket must NEVER be unlinked on --show-stats failure"
+    finally:
+        busy_srv.close()
+        if live_sock_p.exists():
+            live_sock_p.unlink()
     rustc_log.write_text("", encoding="utf-8")
     r_direct = subprocess.run([str(wrapper), str(fake_rustc), "ok.rs"], env=dict(base_env, SCCACHE_SERVER_UDS=str(tmp_path / "missing.sock")))
     assert r_direct.returncode == 0
@@ -4783,6 +4799,7 @@ def _make_glb_bytes(json_obj: dict, bin_payload: bytes = b"\x00\x00\x00\x00") ->
 
 def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     import hashlib as _hl
+    import shutil
     import sys as _sys
     import time as _tm
 
@@ -4819,7 +4836,7 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         encoding="utf-8",
     )
     (ws / "crates" / "core-lib" / "Cargo.toml").write_text(
-        '[package]\nname = "core-lib"\nversion = "0.1.0"\nedition = "2021"\n',
+        '[package]\nname = "core-lib"\nversion = "0.1.0"\nedition = "2021"\n[features]\nextra_doc_feat = []\n',
         encoding="utf-8",
     )
     (ws / "crates" / "core-lib" / "src" / "lib.rs").write_text(
@@ -4867,7 +4884,14 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         encoding="utf-8",
     )
     (ws / "crates" / "game-viewer" / "src" / "main.rs").write_text(
-        "fn main() {}\n#[test] fn viewer_unit() { assert_eq!(2 + 2, 4); }\n",
+        NL.join([
+            "fn main() {}",
+            "#[test] fn viewer_unit() {",
+            '    if let Ok(p) = std::env::var("VIEWER_RAN_MARKER") { let _ = std::fs::write(p, "ran"); }',
+            "    assert_eq!(2 + 2, 4);",
+            "}",
+            "",
+        ]),
         encoding="utf-8",
     )
 
@@ -4906,24 +4930,39 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     assert not any(n.startswith("heavy_extra-") for n in built_execs_ws), built_execs_ws
     assert not any(n.startswith("game_viewer-") for n in built_execs_ws), built_execs_ws
 
-    # 1c. Full wb-run cargo-test runs workspace (including non-default game-viewer) AND doctests, propagating doctest failures!
-    r_full_ok = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    # 1c. clippy --fast on binary-only package (-p game-viewer) and mixed (-p core-lib -p game-viewer) (F10)
+    r_clip_bin = subprocess.run([str(wbrun_bin), "clippy", "--fast", "-p", "game-viewer"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_clip_bin.returncode == 0, r_clip_bin.stdout + r_clip_bin.stderr
+    r_clip_mix = subprocess.run([str(wbrun_bin), "clippy", "--fast", "-p", "core-lib", "-p", "game-viewer"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_clip_mix.returncode == 0, r_clip_mix.stdout + r_clip_mix.stderr
+
+    # 1d. Full wb-run cargo-test verifies actual nextest selection, non-default game-viewer execution, WB_NO_NEXTEST fallback, AND -p/--features doctests (F3 + Minor 2)!
+    viewer_marker = tmp_path / "viewer-ran.txt"
+    r_full_ok = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=dict(cargo_env, VIEWER_RAN_MARKER=str(viewer_marker)), capture_output=True, text=True)
     assert r_full_ok.returncode == 0, r_full_ok.stdout + r_full_ok.stderr
-    # Break doctest only while unit tests stay valid -> must fail!
+    assert viewer_marker.is_file() and viewer_marker.read_text(encoding="utf-8") == "ran", "non-default game-viewer must execute in full run"
+    full_log_m = [tok.split("=", 1)[1] for tok in r_full_ok.stdout.split() if tok.startswith("full_log=")]
+    assert full_log_m and "Nextest run ID" in Path(full_log_m[0]).read_text(encoding="utf-8"), "nextest must actually be used"
+
+    # Exercise WB_NO_NEXTEST=1 fallback independently
+    viewer_marker.unlink()
+    r_fb_ok = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=dict(cargo_env, WB_NO_NEXTEST="1", VIEWER_RAN_MARKER=str(viewer_marker)), capture_output=True, text=True)
+    assert r_fb_ok.returncode == 0 and viewer_marker.is_file(), r_fb_ok.stdout + r_fb_ok.stderr
+
+    # Feature-gated broken doctest with -p core-lib --features extra_doc_feat MUST fail (F3)!
     (ws / "crates" / "core-lib" / "src" / "lib.rs").write_text(
         NL.join([
-            "/// Broken doctest.",
-            "/// ```",
-            "/// assert_eq!(core_lib::add_one(2), 999);",
-            "/// ```",
+            "/// Feature-gated doctest.",
+            '#[cfg_attr(feature = "extra_doc_feat", doc = "```\\nassert_eq!(core_lib::add_one(2), 999);\\n```")]',
             "pub fn add_one(x: i32) -> i32 { x + 1 }",
             "#[cfg(test)] mod t { #[test] fn unit_ok() { assert_eq!(super::add_one(1), 2); } }",
             "",
         ]),
         encoding="utf-8",
     )
-    r_doc_fail = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
-    assert r_doc_fail.returncode != 0, "doctest failure must propagate from wb-run cargo-test"
+    assert subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True).returncode == 0
+    r_feat_doc_fail = subprocess.run([str(wbrun_bin), "cargo-test", "-p", "core-lib", "--features", "extra_doc_feat"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_feat_doc_fail.returncode != 0, "doctest failure under -p core-lib --features extra_doc_feat must propagate!"
 
     # 2. wb-pin-sync & wbverify preview-GLB rejection
     prepo = h / "code" / "pinrepo"
@@ -4960,21 +4999,35 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     assert r_sync_ok.returncode == 0, r_sync_ok.stderr
     assert _hl.sha256(glb_a_v2).hexdigest() in pin_file.read_text(encoding="utf-8")
 
-    # Preview-marked GLB (wb_fast_dev_preview: true) is hard-rejected by BOTH wb-pin-sync AND wbverify!
-    glb_preview = _make_glb_bytes({"asset": {"version": "2.0", "extras": {"wb_fast_dev_preview": True}}}, b"PREV")
-    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_preview)
+    # Preview-marked GLB (including > 8 MiB oversized JSON chunk! F2) is hard-rejected by BOTH wb-pin-sync AND wbverify!
+    glb_preview_big = _make_glb_bytes(
+        {"asset": {"version": "2.0", "extras": {"wb_fast_dev_preview": True, "pad": "P" * (9 * 1024 * 1024)}}},
+        b"PREV",
+    )
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_preview_big)
     r_prev = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/glb/a.glb"], env=env, capture_output=True, text=True)
     assert r_prev.returncode == 2 and "preview" in r_prev.stderr.lower(), r_prev.stderr
-    # Even if someone manually edits SHA256SUMS.pinned and commits a preview GLB, wbverify blocks it!
     pin_file.write_text(
-        f"{_hl.sha256(glb_preview).hexdigest()}  glb/a.glb\n{_hl.sha256(glb_b).hexdigest()}  glb/b.glb\n",
+        f"{_hl.sha256(glb_preview_big).hexdigest()}  glb/a.glb\n{_hl.sha256(glb_b).hexdigest()}  glb/b.glb\n",
         encoding="utf-8",
     )
-    _gac(prepo, env, "sneak preview glb", ".")
+    _gac(prepo, env, "sneak >8MB preview glb", ".")
     vres = _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)
     assert not vres["ok"] and any("wb_fast_dev_preview" in err for err in vres["errors"]), vres
 
-    # --staged hashes staged index blob cleanly (and rejects unstaged drift)
+    # Corrupt/truncated glTF 2.0 JSON chunk also fails closed at both gates (F2)
+    corrupt_glb = b"glTF\x02\x00\x00\x00\x40\x00\x00\x00\x10\x00\x00\x00JSON{bad_json!!!!!!!"
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(corrupt_glb)
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/glb/a.glb"], env=env, capture_output=True).returncode == 2
+    pin_file.write_text(
+        f"{_hl.sha256(corrupt_glb).hexdigest()}  glb/a.glb\n{_hl.sha256(glb_b).hexdigest()}  glb/b.glb\n",
+        encoding="utf-8",
+    )
+    _gac(prepo, env, "sneak corrupt glb", ".")
+    vres_corrupt = _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)
+    assert not vres_corrupt["ok"] and any("failed preview-marker inspection" in err for err in vres_corrupt["errors"]), vres_corrupt
+
+    # --staged hashes staged index blob cleanly, rejects unstaged drift, rejects staged deletion (F7), and handles wildcard pathspecs literally (F8)
     (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a_v2)
     _g(rg, prepo, env, "add", "assets/glb/a.glb")
     (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a)  # unstaged drift vs index!
@@ -4982,6 +5035,22 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
     (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a_v2)
     assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True).returncode == 0
     _gac(prepo, env, "clean v2", ".")
+    assert _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)["ok"]
+
+    # Staged deletion of pinned b.glb fails closed (F7)
+    _g(rg, prepo, env, "rm", "-q", "assets/glb/b.glb")
+    r_del = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True, text=True)
+    assert r_del.returncode == 2 and "b.glb" in r_del.stderr, r_del.stderr
+    _g(rg, prepo, env, "reset", "-q", "--hard", "HEAD")
+
+    # Wildcard filename `[a].glb` with --staged --add-new does NOT expand to `a.glb` (F8)
+    glb_wild = _make_glb_bytes({"asset": {"version": "2.0"}}, b"WILD")
+    (prepo / "assets" / "glb" / "[a].glb").write_bytes(glb_wild)
+    _g(rg, prepo, env, "add", ":(literal)assets/glb/[a].glb")
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged", "--add-new"], env=env, capture_output=True).returncode == 0
+    _g(rg, prepo, env, "add", "assets/SHA256SUMS.pinned")
+    _g(rg, prepo, env, "commit", "-q", "-m", "add literal [a].glb")
+    assert "[a].glb" in pin_file.read_text(encoding="utf-8")
     assert _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)["ok"]
 
     # 3. wb-viewer UDS client: per-worktree 0700 overlay isolation, auto-start, binary-mtime restart, error propagation, stop
@@ -5002,7 +5071,10 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
             "srv.bind(sock_path)",
             "srv.listen(8)",
-            "sys.stderr.write('bevy_render::renderer: AdapterInfo { name: \"NVIDIA RTX 2000 Ada\", vendor: 4318, device: 1, device_type: DiscreteGpu, driver: \"NVIDIA\", driver_info: \"595\", backend: Vulkan }\\n')",
+            "if os.environ.get('FAKE_VIEWER_ADAPTER') == 'software':",
+            "    sys.stderr.write('bevy_render::renderer: AdapterInfo { name: \"llvmpipe (LLVM 19)\", vendor: 0, device: 0, device_type: Cpu, driver: \"llvmpipe\", driver_info: \"Mesa\", backend: Vulkan }\\n')",
+            "else:",
+            "    sys.stderr.write('bevy_render::renderer: AdapterInfo { name: \"NVIDIA RTX 2000 Ada\", vendor: 4318, device: 1, device_type: DiscreteGpu, driver: \"NVIDIA\", driver_info: \"595\", backend: Vulkan }\\n')",
             "sys.stderr.flush()",
             "while True:",
             "    conn, _ = srv.accept()",
@@ -5018,6 +5090,8 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
             "    elif op == 'capture':",
             "        if req.get('shot') == 'bad_shader':",
             "            resp = {'ok': False, 'error': 'WESL unresolved import rolled back', 'rolled_back': True}",
+            "        elif req.get('shot') == 'noop_write':",
+            "            resp = {'ok': True, 'path': req['out'], 'pid': os.getpid(), 'elapsed_ms': 1.0}",
             "        else:",
             "            import struct, zlib",
             "            def _ck(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)",
@@ -5056,26 +5130,54 @@ def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
         assert subprocess.run([str(viewer_bin), "clear-overlay", "--repo", str(prepo)], env=venv, capture_output=True).returncode == 0
         assert not (ov1_p / "iron_ingot.glb").exists()
 
+        # Software adapter daemon MUST be rejected fail-closed (F4)!
+        r_sw = subprocess.run([str(viewer_bin), "start", "--repo", str(wt2)], env=dict(venv, FAKE_VIEWER_ADAPTER="software"), capture_output=True, text=True)
+        assert r_sw.returncode == 2 and "UNVERIFIED-ADAPTER" in r_sw.stderr, r_sw.stderr
+
         out_png = tmp_path / "shot08.png"
+        # Symlink --out destination MUST be rejected without overwriting symlink target (F9)!
+        precious = tmp_path / "precious.txt"
+        precious.write_text("KEEP_ME\n", encoding="utf-8")
+        sym_out = tmp_path / "sym_shot.png"
+        sym_out.symlink_to(precious)
+        r_sym_out = subprocess.run([str(viewer_bin), "shot", "08", "--out", str(sym_out), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_sym_out.returncode == 2 and precious.read_text(encoding="utf-8") == "KEEP_ME\n"
+
         r_shot1 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "800p", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_shot1.returncode == 0 and out_png.is_file(), r_shot1.stdout + r_shot1.stderr
         st1 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
         pid1 = st1["pid"]
 
+        # Daemon returning ok:True without writing new bytes MUST fail even when old out_png exists (F9)!
+        r_noop = subprocess.run([str(viewer_bin), "shot", "noop_write", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_noop.returncode != 0
+
         # Error propagation from rolled-back WESL error without killing daemon
         r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_bad.returncode != 0 and "rolled back" in r_bad.stderr.lower()
 
-        # Touch binary mtime -> wb-viewer automatically restarts stale daemon, and --board generates wb-art-board contact.png!
+        # Pre-existing unowned shot08_board directory MUST NOT be deleted (F1)!
+        unowned_board = tmp_path / "shot08_board"
+        unowned_board.mkdir()
+        (unowned_board / "user_notes.md").write_text("DO_NOT_DELETE\n", encoding="utf-8")
+        r_unowned = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--board", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_unowned.returncode != 0 and (unowned_board / "user_notes.md").read_text(encoding="utf-8") == "DO_NOT_DELETE\n"
+        shutil.rmtree(unowned_board)
+
+        # Touch binary mtime -> wb-viewer automatically restarts stale daemon, and --board generates owned wb-art-board contact.png (and replaces owned board on second call)!
         now_ns = _tm.time_ns() + 5_000_000_000
         os.utime(fake_daemon, ns=(now_ns, now_ns))
         r_shot2 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--board", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
         assert r_shot2.returncode == 0, r_shot2.stdout + r_shot2.stderr
         assert (tmp_path / "shot08_board" / "contact.png").is_file()
+        assert (tmp_path / "shot08_board" / ".wb-viewer-board-owned").is_file()
+        r_shot3 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--board", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_shot3.returncode == 0
         st2 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
         assert st2["pid"] != pid1, "daemon must restart when binary mtime changes"
     finally:
         subprocess.run([str(viewer_bin), "stop", "--repo", str(prepo)], env=venv, capture_output=True)
+        subprocess.run([str(viewer_bin), "stop", "--repo", str(wt2)], env=venv, capture_output=True)
 
 
 

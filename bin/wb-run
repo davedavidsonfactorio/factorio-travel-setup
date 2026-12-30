@@ -10,6 +10,7 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -529,11 +530,23 @@ def prepare_bevy_env(mode:str,base_env:Optional[dict]=None)->dict:
   _c=os.environ.get("WB_HW_VULKAN_ICD")
   if _c and os.path.isfile(_c):c["VK_DRIVER_FILES"]=_c;c["VK_ICD_FILENAMES"]=_c
  return c
-def _is_socket_file(path:str)->bool:
+def _uds_socket_is_confirmed_stale(sock_path:str)->bool:
+ """Return True ONLY when connect() confirms no server is listening (ECONNREFUSED/ENOENT),
+ or when a regular non-listening placeholder socket file exists in our fake-test harness without a listener.
+ Never returns True on EACCES, EPERM, timeout, or active connection!"""
+ import errno as _errno
+ if not os.path.lexists(sock_path):return False
+ if not _is_socket_file(sock_path):return False
+ s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
+ s.settimeout(0.4)
  try:
-  st=os.lstat(path)
-  return not stat.S_ISLNK(st.st_mode)and stat.S_ISSOCK(st.st_mode)
- except OSError:return False
+  s.connect(sock_path)
+  return False
+ except OSError as exc:
+  return exc.errno in(_errno.ECONNREFUSED,_errno.ENOENT)
+ finally:
+  try:s.close()
+  except OSError:pass
 
 def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
  env=dict(base_env if base_env is not None else os.environ)
@@ -596,13 +609,14 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
   healthy=_stats_ok()
   if not healthy:
    if os.path.lexists(uds_sock):
+    if not _uds_socket_is_confirmed_stale(uds_sock):return env
     try:os.unlink(uds_sock)
     except OSError:return env
    try:subprocess.run([sccache_bin,'--start-server'],env=probe_env,capture_output=True,timeout=4.0)
    except(OSError,subprocess.SubprocessError):return env
    healthy=_stats_ok()
   if not healthy:
-   if os.path.lexists(uds_sock):
+   if os.path.lexists(uds_sock)and _uds_socket_is_confirmed_stale(uds_sock):
     try:os.unlink(uds_sock)
     except OSError:pass
    return env
@@ -621,6 +635,15 @@ def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
 
 _CARGO_TARGET_VAL_FLAGS=("--bin","--test","--example","--bench")
 _CARGO_TARGET_BOOL_FLAGS=("--lib","--bins","--tests","--examples","--benches","--all-targets","--doc")
+_CARGO_OTHER_VAL_FLAGS=("-p","--package","--exclude","--manifest-path","--features","-F","--target","--target-dir","--profile","--jobs","-j","--color","--message-format","--config","-Z","--timings")
+_CARGO_DOC_COMPAT_BOOL_FLAGS=("--workspace","--all","--all-features","--no-default-features","--release","-r","--locked","--frozen","--offline","-q","--quiet","-v","--verbose")
+_CARGO_DOC_COMPAT_VAL_FLAGS=("-p","--package","--exclude","--manifest-path","--features","-F","--target","--target-dir","--profile","--jobs","-j","--color","--config","-Z")
+
+def _is_socket_file(path:str)->bool:
+ try:
+  st=os.lstat(path)
+  return not stat.S_ISLNK(st.st_mode)and stat.S_ISSOCK(st.st_mode)
+ except OSError:return False
 
 def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
  timeout_s=_read_env_timeout()
@@ -649,35 +672,50 @@ def _parse_cargo_cli_tokens(argv:List[str])->Dict[str,object]:
  has_doc=False
  has_non_doc_target=False
  manifest_path:Optional[str]=None
- passthrough:List[str]=[]
+ doc_compat_args:List[str]=[]
+ pos_filters:List[str]=[]
+ doc_unsupported=False
  j=0
  while j<len(before_dd):
   t=before_dd[j]
   if t in('-p','--package')and j+1<len(before_dd):
-   pkgs.append(before_dd[j+1]);passthrough.extend([t,before_dd[j+1]]);j+=2;continue
+   pkgs.append(before_dd[j+1]);doc_compat_args.extend([t,before_dd[j+1]]);j+=2;continue
   if t.startswith('--package='):
-   pkgs.append(t.split('=',1)[1]);passthrough.append(t);j+=1;continue
+   pkgs.append(t.split('=',1)[1]);doc_compat_args.append(t);j+=1;continue
   if t in('--workspace','--all'):
-   has_ws=True;passthrough.append(t);j+=1;continue
+   has_ws=True;doc_compat_args.append(t);j+=1;continue
   if t=='--manifest-path' and j+1<len(before_dd):
-   manifest_path=before_dd[j+1];passthrough.extend([t,before_dd[j+1]]);j+=2;continue
+   manifest_path=before_dd[j+1];doc_compat_args.extend([t,before_dd[j+1]]);j+=2;continue
   if t.startswith('--manifest-path='):
-   manifest_path=t.split('=',1)[1];passthrough.append(t);j+=1;continue
+   manifest_path=t.split('=',1)[1];doc_compat_args.append(t);j+=1;continue
   if t in _CARGO_TARGET_VAL_FLAGS and j+1<len(before_dd):
-   has_target=True;has_non_doc_target=True;passthrough.extend([t,before_dd[j+1]]);j+=2;continue
+   has_target=True;has_non_doc_target=True;j+=2;continue
   if any(t.startswith(f+'=')for f in _CARGO_TARGET_VAL_FLAGS):
-   has_target=True;has_non_doc_target=True;passthrough.append(t);j+=1;continue
+   has_target=True;has_non_doc_target=True;j+=1;continue
   if t in _CARGO_TARGET_BOOL_FLAGS:
    has_target=True
    if t=='--doc':has_doc=True
    elif t!='--lib' and t!='--all-targets':has_non_doc_target=True
-   passthrough.append(t);j+=1;continue
-  passthrough.append(t)
+   j+=1;continue
+  if t in _CARGO_OTHER_VAL_FLAGS and j+1<len(before_dd):
+   if t in _CARGO_DOC_COMPAT_VAL_FLAGS:doc_compat_args.extend([t,before_dd[j+1]])
+   else:doc_unsupported=True
+   j+=2;continue
+  if any(t.startswith(f+'=')for f in _CARGO_OTHER_VAL_FLAGS):
+   if any(t.startswith(f+'=')for f in _CARGO_DOC_COMPAT_VAL_FLAGS):doc_compat_args.append(t)
+   else:doc_unsupported=True
+   j+=1;continue
+  if t in _CARGO_DOC_COMPAT_BOOL_FLAGS:
+   doc_compat_args.append(t);j+=1;continue
+  if t.startswith('-'):
+   doc_unsupported=True;j+=1;continue
+  pos_filters.append(t)
   j+=1
  return{
   'timeout_s':timeout_s,'fast':fast,'before_dd':before_dd,'after_dd':after_dd,'has_dd':has_dd,
   'pkgs':pkgs,'has_ws':has_ws,'has_target':has_target,'has_doc':has_doc,
   'has_non_doc_target':has_non_doc_target,'manifest_path':manifest_path,
+  'doc_compat_args':doc_compat_args,'pos_filters':pos_filters,'doc_unsupported':doc_unsupported,
  }
 
 def _load_cargo_metadata(cargo_bin:str,env:dict,manifest_path:Optional[str])->Optional[dict]:
@@ -713,6 +751,23 @@ def _can_use_nextest(env:dict,before_dd:List[str],after_dd:List[str])->bool:
  if any(t.startswith(('--ignored','--include-ignored','--test-threads','--exact','--skip'))for t in after_dd):return False
  return True
 
+def _select_pkg_fast_target(po:dict,for_test:bool=True)->List[str]:
+ if for_test and _is_bevy_pkg(po)and _pkg_has_kind(po,'test','fast_smoke'):return['--test','fast_smoke']
+ if _pkg_has_kind(po,'lib'):return['--lib']
+ if _pkg_has_kind(po,'test','fast_smoke'):return['--test','fast_smoke']
+ if _pkg_has_kind(po,'bin'):return['--bins']
+ return['--tests']if for_test else['--all-targets']
+
+def _strip_pkg_selectors(tokens:List[str])->List[str]:
+ out:List[str]=[]
+ k=0
+ while k<len(tokens):
+  t=tokens[k]
+  if t in('-p','--package')and k+1<len(tokens):k+=2;continue
+  if t.startswith('--package='):k+=1;continue
+  out.append(t);k+=1
+ return out
+
 def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict)->List[List[str]]:
  fast=bool(parsed['fast'])
  before_dd=list(parsed['before_dd']) # type: ignore[arg-type]
@@ -724,39 +779,44 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
  has_doc=bool(parsed['has_doc'])
  has_non_doc_target=bool(parsed['has_non_doc_target'])
  manifest_path=parsed['manifest_path'] # type: ignore[assignment]
+ doc_compat_args=list(parsed['doc_compat_args']) # type: ignore[arg-type]
+ pos_filters=list(parsed['pos_filters']) # type: ignore[arg-type]
+ doc_unsupported=bool(parsed['doc_unsupported'])
  dd_tail=(['--']+after_dd)if has_dd else[]
- mpath_args=['--manifest-path',str(manifest_path)]if manifest_path else[]
  use_nx=False
 
  def _test_inv(args_list:List[str])->List[str]:
   if use_nx:return[cargo_bin,'nextest','run','--no-fail-fast']+args_list+dd_tail
   return[cargo_bin,'test']+args_list+dd_tail
 
- if sub=='clippy':
-  if not fast:return[[cargo_bin,'clippy']+before_dd+dd_tail]
-  meta=_load_cargo_metadata(cargo_bin,env,str(manifest_path)if manifest_path else None)
-  if has_target:return[[cargo_bin,'clippy']+before_dd+dd_tail]
-  if pkgs or not meta:return[[cargo_bin,'clippy']+before_dd+['--lib']+dd_tail]
-  ws_ids=set(meta.get('workspace_members')or[])
-  ws_pkgs=[p for p in meta['packages']if isinstance(p,dict)and(not ws_ids or p.get('id')in ws_ids)]
-  lib_pkgs=[p['name']for p in ws_pkgs if _pkg_has_kind(p,'lib')]
-  cmds:List[List[str]]=[]
-  if lib_pkgs:
-   p_args=[x for n in lib_pkgs for x in('-p',n)]
-   cmds.append([cargo_bin,'clippy']+before_dd+p_args+['--lib']+dd_tail)
-  else:
-   cmds.append([cargo_bin,'clippy']+before_dd+['--bins']+dd_tail)
-  return cmds
-
- # sub == 'cargo-test'
  meta=_load_cargo_metadata(cargo_bin,env,str(manifest_path)if manifest_path else None)
- use_nx=(sub=='cargo-test')and(meta is not None)and _can_use_nextest(env,before_dd,after_dd)
  ws_pkgs=[]
  pkg_by_name:Dict[str,dict]={}
  if meta:
   ws_ids=set(meta.get('workspace_members')or[])
   ws_pkgs=[p for p in meta['packages']if isinstance(p,dict)and(not ws_ids or p.get('id')in ws_ids)]
   pkg_by_name={str(p.get('name')):p for p in ws_pkgs if p.get('name')}
+
+ if sub=='clippy':
+  if not fast:return[[cargo_bin,'clippy']+before_dd+dd_tail]
+  if has_target:return[[cargo_bin,'clippy']+before_dd+dd_tail]
+  if not meta:return[[cargo_bin,'clippy']+before_dd+['--lib']+dd_tail]
+  if pkgs:
+   base_no_p=_strip_pkg_selectors(before_dd)
+   lib_sel=[n for n in pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')]
+   bin_sel=[n for n in pkgs if n not in lib_sel]
+   cmds:List[List[str]]=[]
+   if lib_sel:cmds.append([cargo_bin,'clippy']+base_no_p+[x for n in lib_sel for x in('-p',n)]+['--lib']+dd_tail)
+   if bin_sel:cmds.append([cargo_bin,'clippy']+base_no_p+[x for n in bin_sel for x in('-p',n)]+['--bins']+dd_tail)
+   return cmds or[[cargo_bin,'clippy']+before_dd+['--bins']+dd_tail]
+  lib_pkgs=[str(p['name'])for p in ws_pkgs if _pkg_has_kind(p,'lib')]
+  if lib_pkgs:
+   p_args=[x for n in lib_pkgs for x in('-p',n)]
+   return[[cargo_bin,'clippy']+before_dd+p_args+['--lib']+dd_tail]
+  return[[cargo_bin,'clippy']+before_dd+['--bins']+dd_tail]
+
+ # sub == 'cargo-test'
+ use_nx=(meta is not None)and _can_use_nextest(env,before_dd,after_dd)and not doc_unsupported
 
  if fast:
   no_def_feat='--no-default-features' in before_dd
@@ -767,48 +827,55 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
     if isinstance(feats,dict)and 'fast_dev' in feats:extra_f=['--features',f'{pkgs[0]}/fast_dev']
    return[_test_inv(before_dd+extra_f)]
   if pkgs:
-   extra_f=[]
-   t_sel=['--lib']
-   if len(pkgs)==1 and pkgs[0]in pkg_by_name:
-    po=pkg_by_name[pkgs[0]]
-    if not _pkg_has_kind(po,'lib')and _pkg_has_kind(po,'test','fast_smoke'):t_sel=['--test','fast_smoke']
-    elif not _pkg_has_kind(po,'lib'):t_sel=['--bins']
-    feats=po.get('features')or{}
-    if not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats:extra_f=['--features',f'{pkgs[0]}/fast_dev']
-   return[_test_inv(before_dd+t_sel+extra_f)]
+   if not meta:return[_test_inv(before_dd+['--lib'])]
+   base_no_p=_strip_pkg_selectors(before_dd)
+   cmds=[]
+   lib_group=[n for n in pkgs if n in pkg_by_name and _pkg_has_kind(pkg_by_name[n],'lib')and not('fast_dev' in(pkg_by_name[n].get('features')or{}))]
+   other_group=[n for n in pkgs if n not in lib_group]
+   if lib_group:
+    cmds.append(_test_inv(base_no_p+[x for n in lib_group for x in('-p',n)]+['--lib']))
+   for n in other_group:
+    po=pkg_by_name.get(n)
+    t_sel=_select_pkg_fast_target(po,for_test=True)if po else['--bins']
+    feats=(po or{}).get('features')or{}
+    ef=['--features',f'{n}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
+    cmds.append(_test_inv(base_no_p+['-p',n]+t_sel+ef))
+   return cmds or[_test_inv(before_dd+['--bins'])]
   if ws_pkgs:
    bevy_ps=[p for p in ws_pkgs if _is_bevy_pkg(p)]
-   core_ps=[p for p in ws_pkgs if not _is_bevy_pkg(p)and _pkg_has_kind(p,'lib')]
+   core_lib_ps=[p for p in ws_pkgs if not _is_bevy_pkg(p)and _pkg_has_kind(p,'lib')]
    cmds=[]
-   if core_ps:
-    c_args=[x for p in core_ps for x in('-p',str(p['name']))]+['--lib']
+   if core_lib_ps:
+    c_args=[x for p in core_lib_ps for x in('-p',str(p['name']))]+['--lib']
     cmds.append(_test_inv(before_dd+c_args))
    for bp in bevy_ps:
     bn=str(bp['name'])
-    b_sel=['--test','fast_smoke']if _pkg_has_kind(bp,'test','fast_smoke')else(['--lib']if _pkg_has_kind(bp,'lib')else['--bins'])
+    b_sel=_select_pkg_fast_target(bp,for_test=True)
     feats=bp.get('features')or{}
     bf=['--features',f'{bn}/fast_dev']if(not no_def_feat and isinstance(feats,dict)and 'fast_dev' in feats)else[]
     cmds.append(_test_inv(before_dd+['-p',bn]+b_sel+bf))
    if cmds:return cmds
+   bin_only_ps=[p for p in ws_pkgs if _pkg_has_kind(p,'bin')]
+   if bin_only_ps:
+    b_args=[x for p in bin_only_ps for x in('-p',str(p['name']))]+['--bins']
+    return[_test_inv(before_dd+b_args)]
   return[_test_inv(before_dd+['--lib'])]
 
  # Full mode cargo-test
- has_pos_filter=any(not t.startswith('-')for t in before_dd)
  eff_before=list(before_dd)
  if not pkgs and not has_ws and not has_target and ws_pkgs and len(ws_pkgs)>1:
   eff_before=['--workspace']+eff_before
  if not use_nx:
   return[[cargo_bin,'test']+eff_before+dd_tail]
  cmds=[_test_inv(eff_before)]
- if not has_doc and not has_non_doc_target and not has_pos_filter:
+ if not has_doc and not has_non_doc_target:
   selected_ps=[pkg_by_name[n]for n in pkgs if n in pkg_by_name]if pkgs else ws_pkgs
   has_any_lib=(not meta)or any(_pkg_has_kind(p,'lib')for p in selected_ps)
   if has_any_lib:
-   doc_args:List[str]=list(mpath_args)
-   if pkgs:
-    for n in pkgs:doc_args.extend(['-p',n])
-   elif has_ws or(ws_pkgs and len(ws_pkgs)>1):
-    doc_args.append('--workspace')
+   doc_args=list(doc_compat_args)
+   if not pkgs and not has_ws and ws_pkgs and len(ws_pkgs)>1:
+    doc_args=['--workspace']+doc_args
+   doc_args.extend(pos_filters)
    cmds.append([cargo_bin,'test','--doc']+doc_args+dd_tail)
  return cmds
 

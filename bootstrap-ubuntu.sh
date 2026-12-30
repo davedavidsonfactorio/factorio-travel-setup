@@ -72,9 +72,11 @@ export PATH="$HOME/.local/bin:$PATH"
 # Install SHA-256-verified static Rust build accelerators (sccache + cargo-nextest) on x86_64 Linux.
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
   SCCACHE_VER="v0.23.0"
+  SCCACHE_VER_NUM="0.23.0"
   SCCACHE_TAR="sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz"
   SCCACHE_SHA256="14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb"
-  if ! command -v sccache >/dev/null 2>&1; then
+  CUR_SCCACHE_VER="$(sccache --version 2>/dev/null | awk '{print $2}' || true)"
+  if [ "${WB_KEEP_SYSTEM_RUST_TOOLS:-0}" != "1" ] && [ "$CUR_SCCACHE_VER" != "$SCCACHE_VER_NUM" ]; then
     echo "    Installing pinned sccache (${SCCACHE_VER})..."
     TMP_SCC="$(mktemp -d)"
     if (
@@ -94,7 +96,8 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
   NEXTEST_VER="0.9.155"
   NEXTEST_TAR="cargo-nextest-${NEXTEST_VER}-x86_64-unknown-linux-musl.tar.gz"
   NEXTEST_SHA256="1fa5aff4abf87311a070010485aed1d71758181e6d520b9077558b0b2474ea64"
-  if ! command -v cargo-nextest >/dev/null 2>&1; then
+  CUR_NEXTEST_VER="$(cargo-nextest --version 2>/dev/null | head -n 1 | awk '{print $2}' || true)"
+  if [ "${WB_KEEP_SYSTEM_RUST_TOOLS:-0}" != "1" ] && [ "$CUR_NEXTEST_VER" != "$NEXTEST_VER" ]; then
     echo "    Installing pinned cargo-nextest (${NEXTEST_VER})..."
     TMP_NXT="$(mktemp -d)"
     if (
