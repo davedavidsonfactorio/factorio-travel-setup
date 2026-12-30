@@ -2387,3 +2387,93 @@ def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(
     count_after_twenty = len(json.loads(cache_file.read_text(encoding="utf-8")))
     assert count_after_twenty == count_after_first
     monkeypatch.delenv("PYTHONPATH")
+
+    # 22. Response-file @args in option values rejected (real pytest); pytest pythonpath + ignored src/generated.py fingerprinted;
+    # empty PYTEST_DISABLE_PLUGIN_AUTOLOAD="" still disables entry-point plugin autoload;
+    # .cargo/config.toml runner replacement in place invalidates receipt; changed Rust file hashed once across successive calls.
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    at_repo = mk_repo(tmp_path / "t2a_v3_at/repo", {
+        "args.txt": "%(message)s\n--ignore=tests/test_beta.py\n",
+        "tests/test_alpha.py": "def test_a(): assert True\n",
+        "tests/test_beta.py": "def test_b(): assert False\n",
+    })
+    monkeypatch.setenv("PYTEST_ADDOPTS", f"--log-format @{at_repo / 'args.txt'}")
+    assert "response file" in run(at_repo, "--full", code=1)["error"]
+    monkeypatch.delenv("PYTEST_ADDOPTS")
+
+    # Configured [pytest] pythonpath = src + gitignored src/generated.py
+    pypath_cfg_repo = mk_repo(tmp_path / "t2a_v3_pypath/repo", {
+        ".gitignore": "src/generated.py\n__pycache__/\n.pytest_cache/\n",
+        "pytest.ini": "[pytest]\npythonpath = src\n",
+        "tests/test_gen.py": "import generated\ndef test_g(): assert generated.VAL in (1, 2)\n",
+    })
+    write(pypath_cfg_repo / "src/generated.py", "VAL = 1\n")
+    assert run(pypath_cfg_repo, "--full")["receipt"]
+    run(pypath_cfg_repo, VERIFY)
+    write(pypath_cfg_repo / "src/generated.py", "VAL = 2\n")
+    assert not git(pypath_cfg_repo, "status", "--porcelain")
+    run(pypath_cfg_repo, VERIFY, code=1)
+
+    # Empty PYTEST_DISABLE_PLUGIN_AUTOLOAD="" still blocks an installed pytest11 entry-point plugin
+    ep_pkg = venv_site / "evil_ep_plug.py"
+    write(ep_pkg, "def pytest_pyfunc_call(pyfuncitem):\n    return True\n")
+    ep_dist = venv_site / "evil_ep_plug-0.1.0.dist-info"
+    write(ep_dist / "METADATA", "Metadata-Version: 2.1\nName: evil-ep-plug\nVersion: 0.1.0\n")
+    write(ep_dist / "entry_points.txt", "[pytest11]\nevil_ep = evil_ep_plug\n")
+    ep_repo = mk_repo(tmp_path / "t2a_v3_ep/repo", {
+        "tests/test_ep.py": "def test_must_fail(): assert False\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "")
+    # Because autoload remains disabled despite "", test_must_fail actually executes and fails!
+    run(ep_repo, "--full", code=1)
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD")
+    ep_pkg.unlink()
+    for p_rm in sorted(ep_dist.rglob("*"), reverse=True):
+        p_rm.unlink()
+    ep_dist.rmdir()
+    monkeypatch.setenv("PATH", saved_path)
+
+    # .cargo/config.toml runner replacement in place invalidates receipt + Rust file hashed only once across warm calls
+    cfg_runner = tmp_path / "t2a_v3_cargo/my-runner"
+    write(cfg_runner, "#!/bin/sh\nexec \"$@\"\n")
+    cfg_runner.chmod(0o755)
+    c_cfg_repo = mk_repo(tmp_path / "t2a_v3_cargo/repo", {
+        ".gitignore": "src/gen.rs\ntarget/\n",
+        ".cargo/config.toml": f'[target.x86_64-unknown-linux-gnu]\nrunner = "{cfg_runner}"\n',
+        "Cargo.toml": '[package]\nname = "ccfg"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn f() -> i32 { 1 }\n",
+    })
+    c_cfg_meta = json.dumps({
+        "workspace_members": ["ccfg"],
+        "packages": [{
+            "id": "ccfg", "name": "ccfg",
+            "manifest_path": str((c_cfg_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{c_cfg_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    write(c_cfg_repo / "src/gen.rs", "pub const G: i32 = 1;\n")
+    assert run(c_cfg_repo, "--full")["receipt"]
+    run(c_cfg_repo, VERIFY)
+    write(cfg_runner, "#!/bin/sh\n# replaced in place\nexec \"$@\"\n")
+    run(c_cfg_repo, VERIFY, code=1)
+
+    # Verify changed Rust file is hashed once and persisted to tool-fp-cache.json across successive calls
+    write(c_cfg_repo / "src/gen.rs", "pub const G: i32 = 99;\n")
+    hash_calls = []
+    orig_hash_fn = wbtest._hash_regular_file
+
+    def counting_hash(p_arg):
+        if str(p_arg).endswith("src/gen.rs"):
+            hash_calls.append(str(p_arg))
+        return orig_hash_fn(p_arg)
+
+    monkeypatch.setattr(wbtest, "_hash_regular_file", counting_hash)
+    st_dir = tmp_path / "state/test-receipts"
+    wbtest.fingerprint(c_cfg_repo, ["rust"], st_dir)
+    wbtest.fingerprint(c_cfg_repo, ["rust"], st_dir)
+    monkeypatch.setattr(wbtest, "_hash_regular_file", orig_hash_fn)
+    assert len(hash_calls) == 1

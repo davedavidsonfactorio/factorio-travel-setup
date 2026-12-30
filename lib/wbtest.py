@@ -841,6 +841,9 @@ def check_pytest_selection(root, non_ignored=None):
     if not active_root_overrides_norecursedirs:
         _check_norecursedirs_patterns(root, DEFAULT_PYTEST_NORECURSEDIRS, "default pytest", inventory_all)
     for name, tokens in sources.items():
+        for raw_tok in tokens:
+            if raw_tok.startswith("@") or "=@" in raw_tok or "= @" in raw_tok:
+                raise ValueError(f"{name} addopts response file rejected: {raw_tok}")
         idx = 0
         while idx < len(tokens):
             token = tokens[idx]
@@ -1563,6 +1566,88 @@ def _collect_repo_symlink_targets(root, cache, non_ignored):
     return targets
 
 
+def _collect_cargo_config_tools(root, cfg_files, env, cache):
+    import shlex
+
+    config_tools = {}
+    for label, cfg_file in sorted(cfg_files.items()):
+        try:
+            doc = parse_toml(cfg_file.read_text(encoding="utf-8"), str(cfg_file))
+        except OSError as exc:
+            raise ValueError(f"unreadable Cargo config {cfg_file}") from exc
+        if not isinstance(doc, dict):
+            continue
+        cfg_base = cfg_file.resolve().parent
+        if cfg_base.name == ".cargo":
+            cfg_base = cfg_base.parent
+
+        def record_tool(slot, raw_spec):
+            exe_tok = ""
+            if isinstance(raw_spec, str) and raw_spec.strip():
+                parts = shlex.split(raw_spec)
+                exe_tok = parts[0] if parts else ""
+            elif isinstance(raw_spec, list) and raw_spec and isinstance(raw_spec[0], str):
+                exe_tok = raw_spec[0].strip()
+            if not exe_tok:
+                return
+            expanded = os.path.expanduser(exe_tok)
+            resolved = None
+            if os.path.dirname(expanded):
+                cand = os.path.normpath(expanded) if os.path.isabs(expanded) else _abs_nonresolving(cfg_base, expanded)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    resolved = cand
+            if resolved is None:
+                resolved = resolve_exec_in_repo(root, exe_tok, env=env)
+            if not resolved:
+                raise ValueError(f"missing executable configured in {label} ({slot}): {exe_tok}")
+            config_tools[f"{label}:{slot}"] = executable_identity(resolved, cache)
+
+        build_tbl = doc.get("build")
+        if isinstance(build_tbl, dict):
+            for bkey in ("rustc", "rustc-wrapper", "rustc-workspace-wrapper", "rustdoc"):
+                if bkey in build_tbl:
+                    record_tool(f"build.{bkey}", build_tbl[bkey])
+        target_tbl = doc.get("target")
+        if isinstance(target_tbl, dict):
+            for triple, tcfg in sorted(target_tbl.items()):
+                if isinstance(tcfg, dict):
+                    for tkey in ("runner", "linker"):
+                        if tkey in tcfg:
+                            record_tool(f"target.{triple}.{tkey}", tcfg[tkey])
+    return config_tools
+
+
+def _collect_pytest_configured_pythonpaths(root, cfg_map, cache):
+    import stat as stat_mod
+
+    resolved_root = root.resolve()
+    configured = {}
+    for label, cfg_path in sorted(cfg_map.items()):
+        cfg_dir = cfg_path.resolve().parent
+        for sec in pytest_config_sections(cfg_path):
+            if "pythonpath" not in sec:
+                continue
+            for idx, raw_pp in enumerate(_split_cfg_values(sec["pythonpath"])):
+                cand = (Path(raw_pp) if os.path.isabs(raw_pp) else (cfg_dir / raw_pp))
+                key = f"{label}:pythonpath[{idx}]:{raw_pp}"
+                if not cand.exists() and not cand.is_symlink():
+                    configured[key] = "missing"
+                    continue
+                try:
+                    st = cand.stat()
+                    c_res = cand.resolve()
+                except OSError as exc:
+                    raise ValueError(f"broken or unreadable pytest pythonpath {raw_pp} in {label}") from exc
+                in_repo = c_res == resolved_root or c_res.is_relative_to(resolved_root)
+                if stat_mod.S_ISDIR(st.st_mode):
+                    configured[key] = f"dir:{_walk_package_dir_signature(c_res, cache, in_repo=in_repo)}"
+                elif stat_mod.S_ISREG(st.st_mode):
+                    configured[key] = f"file:{_cached_file_sha256(c_res, st, cache, direct_max=65536)}"
+                else:
+                    raise ValueError(f"unsupported pytest pythonpath target {raw_pp} in {label}")
+    return configured
+
+
 def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, return_pair=False):
     import shlex
 
@@ -1571,6 +1656,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         non_ignored = list_non_ignored(root)
     cache_path = state / "tool-fp-cache.json"
     cache = read_object(cache_path)
+    before = dict(cache)
     tools = {}
     files = set()
     inputs = {
@@ -1587,6 +1673,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
     if "python" in stacks:
         inputs["python"] = sys.version_info[:3]
         inputs["pytest_sharded"] = pytest_sharded
+        inputs["python_workspace_tree"] = _walk_package_dir_signature(root, cache, in_repo=True)
         py_env_keys = (
             "WB_CI_RELAXED_PERF", "WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD",
             "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
@@ -1594,6 +1681,8 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
             "PYTHONNOUSERSITE", "PYTHONUSERBASE", "PYTHONHOME", "VIRTUAL_ENV",
         )
         py_env_map = {k: env[k] for k in py_env_keys if k in env}
+        if env.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") != "1":
+            py_env_map["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
         norm_addopts = shlex.split(env.get("PYTEST_ADDOPTS", ""))
         if norm_addopts:
             py_env_map["PYTEST_ADDOPTS_TOKENS"] = norm_addopts
@@ -1604,10 +1693,14 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         extra_digests = {}
         for label, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
             extra_digests[label] = digest(cf.read_bytes())
-        for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
+        cfg_map = relevant_pytest_configs(root, non_ignored=non_ignored)
+        for label, cfg_path in cfg_map.items():
             extra_digests[label] = digest(cfg_path.read_bytes())
         if extra_digests:
             inputs["pytest_ancestors_and_conftests"] = extra_digests
+        cfg_pypaths = _collect_pytest_configured_pythonpaths(root, cfg_map, cache)
+        if cfg_pypaths:
+            inputs["pytest_configured_pythonpaths"] = cfg_pypaths
     if "rust" in stacks:
         names.extend(["rustc", "cargo"])
         if env.get("WB_NO_NEXTEST") != "1" and resolve_exec_in_repo(root, "cargo-nextest", env=env):
@@ -1649,18 +1742,28 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         if rust_toolchains:
             inputs["rust_toolchains"] = rust_toolchains
         cargo_cfgs = {}
+        cargo_cfg_files = {}
+        for cname in ("config.toml", "config"):
+            local_cf = root / ".cargo" / cname
+            if local_cf.is_file():
+                cargo_cfg_files[f"repo:.cargo/{cname}"] = local_cf
         cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo")).expanduser()
         for cname in ("config.toml", "config"):
             ch_file = cargo_home / cname
             if ch_file.is_file():
                 cargo_cfgs[f"cargo_home:{ch_file}"] = digest(ch_file.read_bytes())
+                cargo_cfg_files[f"cargo_home:{ch_file}"] = ch_file
         for anc in root.resolve().parents:
             for cname in ("config.toml", "config"):
                 anc_file = anc / ".cargo" / cname
                 if anc_file.is_file():
                     cargo_cfgs[f"ancestor:{anc_file}"] = digest(anc_file.read_bytes())
+                    cargo_cfg_files[f"ancestor:{anc_file}"] = anc_file
         if cargo_cfgs:
             inputs["cargo_external_configs"] = cargo_cfgs
+        cargo_cfg_tools = _collect_cargo_config_tools(root, cargo_cfg_files, env, cache)
+        if cargo_cfg_tools:
+            inputs["cargo_config_tools"] = cargo_cfg_tools
         ext_path_deps = _collect_external_cargo_path_deps(root, cache, non_ignored=non_ignored)
         if ext_path_deps:
             inputs["cargo_external_path_deps"] = ext_path_deps
@@ -1675,7 +1778,6 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         for name in files if (root / name).is_file()
     }
 
-    before = dict(cache)
     for name in wrappers + names:
         exe = factorio_binary(root) if name == "factorio" else resolve_exec_in_repo(root, name, env=env)
         if not exe:
@@ -1959,7 +2061,7 @@ def run_command(
     """Stream diagnostics while checking summaries from runners that allow empty suites."""
     env = normalized_repo_env(root)
     if command[0] == "pytest" and env.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") != "1":
-        env.setdefault("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     if command[0] == "lab":
         env["FACTORIO_AGENT_LAB_DIR"] = str(root)
         if binary := factorio_binary(root):

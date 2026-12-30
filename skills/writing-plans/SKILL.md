@@ -19,7 +19,7 @@ Rules:
 
 ## Release gate order
 
-1. Run `wb-test --slice` and `cross-review --kind code` and resolve findings before 24-shot dual-resolution captures, Steam GIF/WebM loops, `--release` benchmarks or `dist/` archives. Immediately before starting captures on a clean tree, record `media_sha = $(git rev-parse HEAD)` and verify `HEAD` and `git status --porcelain` remain unchanged when captures finish so generated media is bound to that exact commit OID.
+1. Run `wb-test --slice` and `cross-review --kind code` and resolve findings before 24-shot dual-resolution captures, Steam GIF/WebM loops, `--release` benchmarks or `dist/` archives. Immediately before starting captures on a clean tree, run `media_sha=$(git rev-parse --verify HEAD)` (requiring command success) and verify `HEAD` and `git status --porcelain` remain unchanged when captures finish so generated media is bound to that exact commit OID.
 2. Any later commit touching compiled crate or engine code, `Cargo.*`, `assets/**`, `shaders/**` or packaging scripts invalidates the archives. Rebuild `dist/` and rerun `--smoke`.
 3. Regenerate captures and media unless **every** path in `git diff --no-renames --name-only -z <media_sha>..HEAD` is under `docs/**`, is `README.md`, or is under `.github/**`.
 4. Always require `wb-test --full` (or `wb-test --verify-receipt --min-tier full`), a fresh committed-range `cross-review --kind code --repo . --diff auto` marker, and a passing `wb-verify` manifest check for the final pushed HEAD.
