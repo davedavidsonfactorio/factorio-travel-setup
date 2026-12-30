@@ -19,8 +19,7 @@ def _env(tmp_path: Path, extra: dict | None = None) -> dict:
     env = dict(os.environ)
     env["HOME"] = str(tmp_path)
     env["XDG_DATA_HOME"] = str(tmp_path / ".local" / "share")
-    clean_path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and "linux-orca-cli-shim" not in p]
-    env["PATH"] = f"{tmp_path / '.local' / 'bin'}:{os.pathsep.join(clean_path_parts)}"
+    env["PATH"] = f"{tmp_path / '.local' / 'bin'}:{env.get('PATH', '')}"
     for k in (
         "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
         "FACTORIO_WB_CONFIG", "FACTORIO_WB_STATE", "FACTORIO_WB_MEMORY_DIR", "WB_ALLOW_UNTAGGED_MEMORIES",
@@ -2387,15 +2386,21 @@ def _stub_cdx_ok(h):
 def _run_ok(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,check=True,**kw)
 def _run_t(cmd,env_d,**kw):return subprocess.run(cmd,env=env_d,capture_output=True,text=True,**kw)
 def _ensure_fast_host_stubs(base: Path) -> Path:
+    import shutil as _sh
+    import tempfile as _tf
     d = base / ".wb-fast-host-stubs"
     if not d.is_dir():
-        d.mkdir(parents=True, exist_ok=True)
-        _stub(
-            d / "orca-ide",
-            "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; elif [ \"$1\" = --version ]; then echo '1.4.312'; elif [ \"$1\" = skills ]; then exit 0; else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",
-        )
-        for tool in ("codex", "blender", "nvidia-smi"):
-            _stub(d / tool, _S12)
+        stage = Path(_tf.mkdtemp(dir=str(base), prefix=".wb-stubs-stage-"))
+        try:
+            _stub(
+                stage / "orca-ide",
+                "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'orca worktree agent-context'; elif [ \"$1\" = --version ]; then echo '1.4.312'; elif [ \"$1\" = skills ]; then exit 0; else echo '{\"ok\":true,\"result\":{\"worktrees\":[]}}'; fi\n",
+            )
+            for tool in ("codex", "blender", "nvidia-smi"):
+                _stub(stage / tool, _S12)
+            os.replace(stage, d)
+        except OSError:
+            _sh.rmtree(stage, ignore_errors=True)
     return d
 
 def _ec(h):
@@ -2403,7 +2408,8 @@ def _ec(h):
     e[_S74] = str(h / _S60)
     stubs = _ensure_fast_host_stubs(h.parent if h.parent.is_dir() else h)
     lbin_prefix = f"{h / '.local' / 'bin'}:"
-    rest = e["PATH"][len(lbin_prefix):] if e["PATH"].startswith(lbin_prefix) else e["PATH"]
+    raw_rest = e["PATH"][len(lbin_prefix):] if e["PATH"].startswith(lbin_prefix) else e["PATH"]
+    rest = os.pathsep.join(p for p in raw_rest.split(os.pathsep) if p and "linux-orca-cli-shim" not in p)
     e["PATH"] = f"{h / '.local' / 'bin'}:{stubs}:{rest}"
     return e
 def _inst_ok(env_d):return subprocess.run([str(REPO/_S5)],env=env_d,check=True,capture_output=True)
@@ -4017,7 +4023,13 @@ def test_r56_audit_fixes(tmp_path: Path):
     r_cfor = subprocess.run([sh_exe, str(REPO / "hooks" / "wait-guard.sh")], input=cfor_payload, env=spy_env, capture_output=True, text=True)
     assert json.loads(r_cfor.stdout)["decision"] == "deny"
 
-    for gh_cmd in ("gh pr create --title x", "g'h' p\"r\" c'r'eate --title x", "gh $sub --title x"):
+    for gh_cmd in (
+        "gh pr create --title x",
+        "g'h' p\"r\" c'r'eate --title x",
+        "g''''''h p\"\"\"\"r cre'ate' --title x",
+        "g\\\nh pr cre\\\nate --title x",
+        "gh $sub --title x",
+    ):
         gh_pl = json.dumps({
             "hookEventName": "PreToolUse",
             "conversationId": "c1",
@@ -4026,36 +4038,90 @@ def test_r56_audit_fixes(tmp_path: Path):
         r_gh = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=gh_pl, env=spy_env, capture_output=True, text=True)
         assert json.loads(r_gh.stdout)["decision"] == "deny", f"failed to block {gh_cmd}"
 
-    # 2. agy 1.6.6 tool-denial hardening in cross-review
-    cr_mod = _load_script("cr_r56", REPO / "bin" / "cross-review")
-    for pat in ("edit_file(*)", "sed_file(*)", "multi_replace_file_content(*)", "run_command(*)", "invoke_subagent(*)", "run_workflow(*)", "schedule(*)"):
-        assert pat in cr_mod.AGY_DENIED_PERMISSIONS
+    # Fail-closed fallback with python3 deliberately unavailable must still block line-continued and repeated-quote gh commands
+    nopy_bin = tmp_path / "nopy-bin"
+    nopy_bin.mkdir()
+    for tool in ("dirname", "printf", "cat"):
+        found = shutil.which(tool)
+        if found:
+            (nopy_bin / tool).symlink_to(found)
+    nopy_env = {"PATH": str(nopy_bin), "WB_HOOK_ADAPTER": "antigravity"}
+    for gh_cmd in ("g''''''h pr create --title x", "g\\\nh pr cre\\\nate --title x"):
+        gh_pl = json.dumps({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": gh_cmd}}})
+        r_np = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=gh_pl, env=nopy_env, capture_output=True, text=True)
+        assert r_np.returncode == 0 and json.loads(r_np.stdout)["decision"] == "deny"
+    r_np_safe = subprocess.run([sh_exe, str(REPO / "hooks" / "review-gate.sh")], input=real_agy_payload, env=nopy_env, capture_output=True, text=True)
+    assert r_np_safe.returncode == 0 and r_np_safe.stdout == ""
 
-    # 3. memory-inject skips sqlite open once all eligible memories are already injected in session
+    # helper-hint.sh reaches Python for all supported command variants (worktree add/rm, blender --background, factorio --, cargo test/clippy)
+    for idx_hh, hh_cmd in enumerate((
+        "git worktree add ../wt feat",
+        "orca worktree rm --worktree id:1",
+        "blender --background scene.blend -P export.py",
+        "factorio --test-scenario mod/test",
+        "cargo test --workspace",
+        "cargo clippy --workspace",
+    )):
+        hh_pl = json.dumps({
+            "hookEventName": "PreToolUse",
+            "conversationId": f"hh-{idx_hh}",
+            "toolCall": {"name": "run_command", "args": {"CommandLine": hh_cmd, "WaitMsBeforeAsync": 5000}},
+        })
+        r_hh = subprocess.run([sh_exe, str(REPO / "hooks" / "helper-hint.sh")], input=hh_pl, env=spy_env, capture_output=True, text=True)
+        assert r_hh.returncode == 0 and "Helper hint" in r_hh.stdout, f"missed hint on {hh_cmd}"
+
+    # 2. agy 1.6.6 tool-denial adapter command generation + denial handling in cross-review
+    cr_mod = _load_script("cr_r56", REPO / "bin" / "cross-review")
+    agy_stub_bin = tmp_path / "agy-bin"
+    agy_stub_bin.mkdir()
+    _stub(agy_stub_bin / "agy", "#!/bin/sh\nexit 0\n")
+    with _inproc_env(env, {"PATH": f"{agy_stub_bin}:{env['PATH']}"}):
+        agy_cmd, _agy_env = cr_mod.reviewer_command("antigravity", model="gemini-4-carbon-high")
+    settings_arg = json.loads(agy_cmd[agy_cmd.index("--settings") + 1])
+    assert settings_arg["toolPermission"] == "strict"
+    assert settings_arg["allowNonWorkspaceAccess"] is False
+    denied_set = set(settings_arg["permissions"]["deny"])
+    for pat in ("edit_file(*)", "sed_file(*)", "multi_replace_file_content(*)", "run_command(*)", "invoke_subagent(*)", "run_workflow(*)", "schedule(*)"):
+        assert pat in denied_set
+    ok_den, msg_den, st_den, _raw_den = cr_mod._parse_agy_result(
+        json.dumps({"event": "result", "result": {"status": "ERROR", "error": "Tool call denied by strict permissions: sed_file", "response": ""}})
+    )
+    assert not ok_den and st_den == "ERROR" and "sed_file" in msg_den
+
+    # 3. memory-inject skips sqlite open per-project even when ANOTHER project has uninjected memories in mem_dir
     mem_mod = _load_script("mi_r56", REPO / "hooks" / "memory-inject.py")
     mem_dir = tmp_path / "mem56"
     mem_dir.mkdir(mode=0o700)
+    st_dir = tmp_path / "mem_state56"
+    st_dir.mkdir(mode=0o700)
+    proj_dir = tmp_path / "code" / "game56"
+    other_proj = tmp_path / "code" / "other56"
+    for pd in (proj_dir, other_proj):
+        pd.mkdir(parents=True)
+        _g(rg, pd, env, "init", "-q", "-b", "main")
+    proj_id_a = mem_mod.wbmemory.canonical_project_id(str(proj_dir))
+    proj_id_b = mem_mod.wbmemory.canonical_project_id(str(other_proj))
     (mem_dir / "feedback_global_rule.md").write_text(
         "---\nname: Global slice rule\ntype: feedback\nscope: global\ntags: slice, subagent\n---\nSplit >5-file tracks.\n",
         encoding="utf-8",
     )
-    st_dir = tmp_path / "mem_state56"
-    st_dir.mkdir(mode=0o700)
-    proj_dir = tmp_path / "code" / "game56"
-    proj_dir.mkdir(parents=True)
-    _g(rg, proj_dir, env, "init", "-q", "-b", "main")
+    (mem_dir / "feedback_other_proj.md").write_text(
+        f"---\nname: Other project rule\ntype: feedback\nscope: project\nproject: '{proj_id_b}'\ntags: slice, subagent\n---\nOther project secret.\n",
+        encoding="utf-8",
+    )
+    assert proj_id_a and proj_id_b and proj_id_a != proj_id_b
     cfg56 = dict(mem_mod.wbconf.DEFAULTS, name="User", memory_trigger_ask=False)
     now56 = mem_mod.datetime.datetime(2026, 12, 30, 11, 0, 0)
     with _inproc_env(env, {"FACTORIO_WB_MEMORY_DIR": str(mem_dir)}):
         hit1 = mem_mod.decide({"event": "prompt", "prompt": "split subagent slice", "session_id": "s56", "cwd": str(proj_dir)}, cfg56, str(st_dir), now56)
-        assert hit1 is not None
+        assert hit1 is not None and "Other project secret" not in hit1["context"]
         orig_open = mem_mod.wbmemory.open_cache
         open_calls = []
         mem_mod.wbmemory.open_cache = lambda *a, **kw: (open_calls.append(1), orig_open(*a, **kw))[1]
         try:
             hit2 = mem_mod.decide({"event": "pre_tool", "tool": "shell", "command": "cargo test", "session_id": "s56", "cwd": str(proj_dir)}, cfg56, str(st_dir), now56)
             assert hit2 is None
-            assert len(open_calls) == 0, "expected session-exhausted fast-path to skip sqlite open_cache"
+            assert len(open_calls) == 0, "expected project-scoped session exhaustion to skip sqlite open_cache despite other project memory"
         finally:
             mem_mod.wbmemory.open_cache = orig_open
 
@@ -4074,7 +4140,7 @@ def test_r56_audit_fixes(tmp_path: Path):
     assert wbv_cli.main(["--repo", str(proj_dir)]) == 1
     assert wbv_cli.main(["--repo", str(proj_dir), "--path-only"]) == 0
 
-    # 5. wbvault.project_bloat_info skips false warning when >25KB comes from static sections and start-here is already compact
+    # 5. wbvault.project_bloat_info skips false warning on already-compact or empty start-here >25KB pages
     import sys as _sys
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
@@ -4091,6 +4157,9 @@ def test_r56_audit_fixes(tmp_path: Path):
     )
     assert compact_big.stat().st_size > 28_000
     assert _wbv56.project_bloat_info(compact_big) is None
+    empty_sh_big = tmp_path / "SkyblockEmptySh.md"
+    empty_sh_big.write_text("# Skyblock\n\n## Next session (start here)\n\n" + static_tail, encoding="utf-8")
+    assert _wbv56.project_bloat_info(empty_sh_big) is None
     uncompact_big = tmp_path / "SkyblockUncompact.md"
     uncompact_big.write_text(
         "# Skyblock\n\n## Next session (start here)\n\n- **2026-12-30, Wave 19.** Active.\n\n- **2026-12-27, Wave 18.** Older.\n\n" + static_tail,
@@ -4098,16 +4167,85 @@ def test_r56_audit_fixes(tmp_path: Path):
     )
     assert _wbv56.project_bloat_info(uncompact_big) is not None
 
-    # 6. wbclean.clean_dev_caches sweeps stale ~/.local/bin/agy.<digits>.old backups while preserving live agy
+    # 6. wbclean.clean_dev_caches requires executable live agy, preserves newest rollback + recent backups, and sweeps aged extras
     fake_home = tmp_path / "clean-home"
     lbin = fake_home / ".local" / "bin"
     lbin.mkdir(parents=True)
     live_agy = lbin / "agy"
-    old_agy = lbin / "agy.1798622639098430601.old"
-    _stub(live_agy, "#!/bin/sh\necho 1.6.6\n")
-    old_agy.write_bytes(b"O" * 4096)
-    cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False)
-    assert live_agy.is_file()
-    assert not old_agy.exists()
+    now_ts = 1_798_700_000.0
+    old_aged_ns = int((now_ts - 72 * 3600) * 1_000_000_000)
+    recent_ns = int((now_ts - 1800) * 1_000_000_000)
+    aged_backup = lbin / f"agy.{old_aged_ns}.old"
+    newest_backup = lbin / f"agy.{recent_ns}.old"
+    for bf in (aged_backup, newest_backup):
+        bf.write_bytes(b"O" * 4096)
+        os.utime(bf, (now_ts - 90 * 3600, now_ts - 90 * 3600))
+    # Non-executable live agy -> nothing deleted
+    live_agy.write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
+    live_agy.chmod(0o644)
+    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+    assert aged_backup.is_file() and newest_backup.is_file()
+    # Executable live agy -> aged extra swept, newest rollback preserved
+    live_agy.chmod(0o755)
+    cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+    assert live_agy.is_file() and newest_backup.is_file()
+    assert not aged_backup.exists()
     assert any(a.get("kind") == "stale-cli-backup" for a in cres["actions"])
+    # Even with keep_newest_cli_backups=0, recent backup (<24h by filename epoch despite old mtime) is preserved
+    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", keep_newest_cli_backups=0, dry_run=False, now=now_ts)
+    assert newest_backup.is_file()
+
+    # 7. wb-status zero-repo bootstrap completion + 14-worktree cold/warm zero-deferral check
+    wbs_mod = _load_script("wbs_r56", REPO / "bin" / "wb-status")
+    zhome = tmp_path / "zero-repo-home"
+    (zhome / "code").mkdir(parents=True)
+    (zhome / "vault").mkdir(parents=True)
+    zenv = _ec(zhome)
+    with _inproc_env(zenv, {"FACTORIO_BIN": "/bin/true"}):
+        assert wbs_mod.main([]) == 0
+        pdoc = json.loads(Path(wbs_mod._probe_cache_path()).read_text(encoding="utf-8"))
+        assert pdoc.get("bootstrapped_ts"), "zero-repo run must mark bootstrapped_ts without tree cache"
+    mhome = tmp_path / "multi-wt-home"
+    menv = dict(_ec(mhome), FACTORIO_BIN="/bin/true")
+    mrepo = mhome / "code" / "hub"
+    mrepo.mkdir(parents=True)
+    _g(rg, mrepo, menv, "init", "-q", "-b", "main")
+    _g(rg, mrepo, menv, "config", "user.email", "t@e.com")
+    _g(rg, mrepo, menv, "config", "user.name", "T")
+    (mrepo / "lib.rs").write_text("pub fn hub() {}\n", encoding="utf-8")
+    _gac(mrepo, menv, "init", ".")
+    ow_dir = mhome / "orca" / "workspaces" / "hub"
+    ow_dir.mkdir(parents=True)
+    for wi in range(14):
+        _g(rg, mrepo, menv, "worktree", "add", "-q", "-b", f"feat-{wi}", str(ow_dir / f"wt-{wi:02d}"), "main")
+    import io as _io
+    import contextlib as _cl
+    for run_idx in range(2):
+        buf = _io.StringIO()
+        with _inproc_env(menv), _cl.redirect_stdout(buf):
+            assert wbs_mod.main([]) == 0
+        out_s = buf.getvalue()
+        assert "[deferred" not in out_s.lower(), f"run {run_idx} deferred in multi-worktree triage: {out_s}"
+        assert "wt-13" in out_s
+
+    # 8. Reproducible AST equivalence check across all formatting-only un-minified files vs origin/main
+    import ast as _ast
+    fmt_only_files = (
+        "bin/wb-git-pre-push",
+        "bin/wb-rm-worktree",
+        "bin/wb-memory",
+        "bin/wb-run",
+        "bin/wb-archive-lab",
+        "hooks/review-gate.py",
+        "lib/wbverify.py",
+    )
+    has_orig = subprocess.run([rg, "-C", str(REPO), "rev-parse", "--verify", "--quiet", "origin/main"], env=env, capture_output=True).returncode == 0
+    for rel_f in fmt_only_files:
+        cur_src = (REPO / rel_f).read_text(encoding="utf-8")
+        cur_dump = _ast.dump(_ast.parse(cur_src, filename=rel_f), include_attributes=False)
+        if has_orig:
+            old_src = subprocess.check_output([rg, "-C", str(REPO), "show", f"origin/main:{rel_f}"], env=env, text=True)
+            old_dump = _ast.dump(_ast.parse(old_src, filename=rel_f), include_attributes=False)
+            assert cur_dump == old_dump, f"AST diverged from origin/main in formatting-only file {rel_f}"
+
 

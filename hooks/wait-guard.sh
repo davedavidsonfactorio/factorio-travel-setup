@@ -5,8 +5,9 @@ while IFS= read -r _ln || [ -n "$_ln" ]; do
   input="$input
 $_ln"
 done
+tab='	'
 case "$input" in
-  *sleep*|*SLEEP*|*while*|*WHILE*|*until*|*UNTIL*|*watch*|*WATCH*|*tail*|*TAIL*|*inotifywait*|*'(('*|*Monitor*|*monitor*|*'cargo '*|*'cargo\t'*|*'CARGO '*|*blender*-b*|*BLENDER*-B*|*'\u'*) ;;
+  *sleep*|*SLEEP*|*while*|*WHILE*|*until*|*UNTIL*|*watch*|*WATCH*|*tail*|*TAIL*|*inotifywait*|*'(('*|*Monitor*|*monitor*|*'cargo '*|*"cargo${tab}"*|*'cargo\t'*|*'CARGO '*|*blender*-b*|*blender*--background*|*BLENDER*-B*|*BLENDER*--BACKGROUND*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 here=$(dirname "$0")

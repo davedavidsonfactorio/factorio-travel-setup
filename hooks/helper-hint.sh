@@ -5,8 +5,9 @@ while IFS= read -r _ln || [ -n "$_ln" ]; do
   input="$input
 $_ln"
 done
+tab='	'
 case "$input" in
-  *worktree*add*|*worktree*rm*|*'wt rm'*|*'wt\trm'*|*'wt '*rm*|*factorio*--*|*blender*-b*|*'cargo '*test*|*'cargo\t'*test*|*'cargo '*clippy*|*'cargo\t'*clippy*|*'\u'*) ;;
+  *worktree*add*|*worktree*create*|*worktree*rm*|*worktree*remove*|*'wt '*rm*|*"wt${tab}"*rm*|*'wt\t'*rm*|*factorio*--*|*blender*-b*|*blender*--background*|*'cargo '*test*|*"cargo${tab}"*test*|*'cargo\t'*test*|*'cargo '*clippy*|*"cargo${tab}"*clippy*|*'cargo\t'*clippy*|*'\u'*) ;;
   *) exit 0 ;;
 esac
 here=$(dirname "$0")

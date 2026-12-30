@@ -1127,6 +1127,8 @@ def clean_dev_caches(
     home_dir: Optional[Path | str] = None,
     tmp_dir: Optional[str | Path] = None,
     tmp_max_age_hours: float = 24.0,
+    cli_backup_min_age_hours: float = 24.0,
+    keep_newest_cli_backups: int = 1,
     dry_run: bool = False,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -1208,18 +1210,48 @@ def clean_dev_caches(
         lbin_root = os.path.realpath(local_bin)
         try:
             uid = os.getuid()
-            for entry in sorted(local_bin.iterdir(), key=lambda p: p.name):
-                if not re.fullmatch(r"agy\.\d+\.old", entry.name):
-                    continue
-                if entry.is_symlink() or not entry.is_file():
-                    continue
-                st = entry.lstat()
-                if st.st_uid != uid:
-                    continue
-                sz = _delete_path(entry, lbin_root, dry_run=dry_run, errors=errors)
-                if sz > 0:
-                    freed_bytes += sz
-                    actions.append({"kind": "stale-cli-backup", "path": str(entry), "bytes": sz})
+            live_st = live_agy.lstat()
+            live_ok = (
+                live_st.st_uid == uid
+                and live_st.st_size > 0
+                and bool(live_st.st_mode & 0o111)
+                and os.access(live_agy, os.X_OK)
+            )
+            if live_ok:
+                candidates: List[Tuple[float, str, Path]] = []
+                for entry in sorted(local_bin.iterdir(), key=lambda p: p.name):
+                    m_old = re.fullmatch(r"agy\.(\d+)\.old", entry.name)
+                    if not m_old or entry.is_symlink() or not entry.is_file():
+                        continue
+                    st = entry.lstat()
+                    if st.st_uid != uid:
+                        continue
+                    digits = m_old.group(1)
+                    name_ts = 0.0
+                    try:
+                        raw_num = int(digits)
+                        if len(digits) >= 18:
+                            name_ts = raw_num / 1_000_000_000.0
+                        elif len(digits) >= 12:
+                            name_ts = raw_num / 1_000.0
+                        elif len(digits) >= 9:
+                            name_ts = float(raw_num)
+                    except ValueError:
+                        name_ts = 0.0
+                    valid_name_ts = name_ts if (0.0 < name_ts <= now + 3600.0) else 0.0
+                    eff_ts = valid_name_ts if valid_name_ts > 0.0 else float(st.st_mtime)
+                    candidates.append((eff_ts, entry.name, entry))
+                candidates.sort(key=lambda item: (item[0], item[1]))
+                keep_n = max(0, int(keep_newest_cli_backups))
+                prunable = candidates[:-keep_n] if (keep_n > 0 and len(candidates) >= keep_n) else (candidates if keep_n == 0 else [])
+                backup_cutoff = now - max(0.0, float(cli_backup_min_age_hours)) * 3600.0
+                for eff_ts, _ename, entry in prunable:
+                    if eff_ts > backup_cutoff:
+                        continue
+                    sz = _delete_path(entry, lbin_root, dry_run=dry_run, errors=errors)
+                    if sz > 0:
+                        freed_bytes += sz
+                        actions.append({"kind": "stale-cli-backup", "path": str(entry), "bytes": sz})
         except OSError as exc:
             errors.append(f"local bin scan failed {local_bin}: {exc}")
 

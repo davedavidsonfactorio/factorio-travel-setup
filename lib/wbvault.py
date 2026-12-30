@@ -110,7 +110,8 @@ def project_bloat_info(path:str|Path,text:Optional[str]=None,max_sync_parse_byte
  if not unclosed and len(sh_matches)==1 and _c<=BLOAT_MAX_START_HERE_LINES:
   _lno,_head,body_lines=sh_matches[0]
   _style,blocks,err=_parse_start_here_blocks(body_lines,_lno)
-  if err is None and blocks:
+  if err is None:
+   if not blocks:return None
    newest_date=blocks[0][0]
    if not any((d_str!=newest_date for d_str,_blk in blocks)):return None
  return{'topic':p.stem,'path':str(p),'bytes':_a,'size_human':wbclean.format_bytes(_a),'start_here_lines':_c,'lines_deferred':False}

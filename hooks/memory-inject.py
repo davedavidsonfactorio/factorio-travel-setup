@@ -39,16 +39,37 @@ def _read_state(path):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return {x for x in data.get("injected") or [] if isinstance(x, str)}
+        injected = {x for x in data.get("injected") or [] if isinstance(x, str)}
+        raw_elig = data.get("eligible_by_scope")
+        elig = raw_elig if isinstance(raw_elig, dict) else {}
+        return injected, elig
     except (OSError, ValueError, TypeError):
-        return set()
+        return set(), {}
 
 
-def _write_state(path, injected):
+def _write_state(path, injected, eligible_by_scope=None):
     tmp = f"{path}.{os.getpid()}.tmp"
+    doc = {"injected": sorted(injected)}
+    if eligible_by_scope:
+        doc["eligible_by_scope"] = eligible_by_scope
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"injected": sorted(injected)}, f)
+        json.dump(doc, f)
     os.replace(tmp, path)
+
+
+def _memory_dir_signature(mem_dir):
+    try:
+        dir_st = os.stat(mem_dir)
+        entries = []
+        for fn in sorted(os.listdir(mem_dir)):
+            if not fn.endswith(".md") or fn == "MEMORY.md":
+                continue
+            fp = os.path.join(mem_dir, fn)
+            st = os.lstat(fp)
+            entries.append(f"{fn}:{st.st_mtime_ns}:{st.st_size}")
+        return f"{dir_st.st_mtime_ns}|" + ",".join(entries), len(entries)
+    except OSError:
+        return None, 0
 
 
 @contextlib.contextmanager
@@ -104,15 +125,20 @@ def decide(event, cfg, state, now):
     with _locked(state, session):
         started = time.monotonic()
         path = os.path.join(state, session + ".json")
-        already = _read_state(path)
-        try:
-            disk_stems = [fn[:-3] for fn in os.listdir(mem_dir) if fn.endswith(".md") and fn != "MEMORY.md"]
-        except OSError:
+        already, eligible_by_scope = _read_state(path)
+        mem_sig, md_count = _memory_dir_signature(mem_dir)
+        if mem_sig is None or md_count == 0:
             return None
-        if not disk_stems:
-            return None
-        if not (kind == "bash" and cfg.get("memory_trigger_ask")) and all(st in already for st in disk_stems):
-            return None
+        scope_key = f"{active_proj}|{int(allow_untagged)}|{int(untagged_fallback_only)}"
+        cached_scope = eligible_by_scope.get(scope_key)
+        if (
+            not (kind == "bash" and cfg.get("memory_trigger_ask"))
+            and isinstance(cached_scope, dict)
+            and cached_scope.get("sig") == mem_sig
+            and isinstance(cached_scope.get("stems"), list)
+        ):
+            if all(isinstance(st, str) and st in already for st in cached_scope["stems"]):
+                return None
         cache_path = os.path.join(state, "fts-cache.sqlite")
         all_memories, cache = wbmemory.open_cache(mem_dir, cache_path, today=now.date())
         if untagged_fallback_only:
@@ -122,8 +148,19 @@ def decide(event, cfg, state, now):
             ]
         else:
             memories = wbmemory.filter_for_project(all_memories, active_proj, allow_untagged_legacy=allow_untagged)
+        eligible_stems = [m.stem for m in memories]
+        scope_updated = (
+            not isinstance(cached_scope, dict)
+            or cached_scope.get("sig") != mem_sig
+            or cached_scope.get("stems") != eligible_stems
+        )
+        if scope_updated:
+            eligible_by_scope = dict(eligible_by_scope)
+            eligible_by_scope[scope_key] = {"sig": mem_sig, "stems": eligible_stems}
         try:
             if not memories:
+                if scope_updated:
+                    _write_state(path, already, eligible_by_scope)
                 return None
             trig_all = wbmemory.triggered(memories, raw, set())
             trig_new = [(m, s) for m, s in trig_all if m.stem not in already]
@@ -156,14 +193,18 @@ def decide(event, cfg, state, now):
                     hits.append((m, s))
             hits = hits[:wbmemory.MAX_HITS]
             if not hits:
+                if scope_updated:
+                    _write_state(path, already, eligible_by_scope)
                 return None
 
             subj = "prompt" if kind == "prompt" else "command"
             text, kept = wbmemory.render(hits, cfg.get("name") or "User", subject=subj)
             if not text or not kept:
+                if scope_updated:
+                    _write_state(path, already, eligible_by_scope)
                 return None
             already.update(m.stem for m, _ in kept)
-            _write_state(path, already)
+            _write_state(path, already, eligible_by_scope)
             ms = (time.monotonic() - started) * 1000.0
             stems = ",".join(f"{m.stem}:{s:.1f}" for m, s in kept)
             row = TAB.join([
