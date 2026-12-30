@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""wb-pin-sync: scoped, preview-guarded SHA256SUMS.pinned updater and verifier.
+
+Never blindly hashes an entire working tree: requires explicit `--paths`, `--staged`, or `--check`,
+fails closed on unapproved working-tree drift or symlinks, and rejects `--fast-dev` preview GLBs.
+
+Usage:
+  wb-pin-sync [--repo <path>] [--manifest <rel_path>] --check
+  wb-pin-sync [--repo <path>] [--manifest <rel_path>] --staged [--add-new]
+  wb-pin-sync [--repo <path>] [--manifest <rel_path>] --paths <path...> [--add-new]
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import posixpath
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional, Set, Tuple
+
+for _p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(_p):
+        if _p in sys.path:
+            sys.path.remove(_p)
+        sys.path.insert(0, _p)
+
+import wbconf
+import wbverify
+
+
+def _regular_non_symlink_path(root: str, rel_repo_path: str) -> Optional[str]:
+    cur = root
+    for part in rel_repo_path.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None
+    try:
+        st = os.lstat(cur)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return cur
+
+
+def _sha256_regular(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chk = f.read(1024 * 1024)
+            if not chk:
+                break
+            h.update(chk)
+    return h.hexdigest()
+
+
+def _parse_pinned_manifest(manifest_abs: str, manifest_dir_rel: str) -> Tuple[List[dict], Dict[str, Tuple[int, str, str]]]:
+    """Return (raw_line_records, {repo_rel_path: (record_idx, expected_sha, manifest_entry_rel)})."""
+    records: List[dict] = []
+    entries: Dict[str, Tuple[int, str, str]] = {}
+    with open(manifest_abs, encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                records.append({"kind": "raw", "text": line})
+                continue
+            m = wbverify.SHA256_LINE_RX.match(line)
+            if not m:
+                raise ValueError(f"{manifest_abs}:{lineno}: malformed SHA256SUMS line: {line!r}")
+            sha = m.group(1).lower()
+            entry_rel = wbverify.normalize_manifest_relpath(m.group(2))
+            if not entry_rel:
+                raise ValueError(f"{manifest_abs}:{lineno}: invalid path {m.group(2)!r}")
+            repo_rel = f"{manifest_dir_rel}/{entry_rel}" if manifest_dir_rel else entry_rel
+            if repo_rel in entries:
+                raise ValueError(f"{manifest_abs}:{lineno}: duplicate entry for {repo_rel!r}")
+            idx = len(records)
+            records.append({"kind": "entry", "sha": sha, "entry_rel": entry_rel, "repo_rel": repo_rel})
+            entries[repo_rel] = (idx, sha, entry_rel)
+    return records, entries
+
+
+def _normalize_arg_to_repo_rel(raw_p: str, toplevel: str, cwd: str, manifest_dir_rel: str) -> str:
+    cand = os.path.expanduser(raw_p)
+    abs_p = os.path.abspath(cand if os.path.isabs(cand) else os.path.join(cwd, cand))
+    top_prefix = toplevel.rstrip(os.sep) + os.sep
+    if abs_p.startswith(top_prefix):
+        rel = abs_p[len(top_prefix):].replace(os.sep, "/")
+    else:
+        norm = wbverify.normalize_manifest_relpath(raw_p)
+        if not norm:
+            raise ValueError(f"path {raw_p!r} escapes repository root {toplevel}")
+        if manifest_dir_rel and not norm.startswith(manifest_dir_rel + "/") and os.path.exists(os.path.join(toplevel, manifest_dir_rel, norm)):
+            rel = f"{manifest_dir_rel}/{norm}"
+        else:
+            rel = norm
+    checked = wbverify.normalize_manifest_relpath(rel)
+    if not checked:
+        raise ValueError(f"invalid repository-relative path {raw_p!r}")
+    return checked
+
+
+def _atomic_write_manifest(manifest_abs: str, records: List[dict]) -> None:
+    lines: List[str] = []
+    for rec in records:
+        if rec["kind"] == "raw":
+            lines.append(rec["text"])
+        else:
+            lines.append(f"{rec['sha']}  {rec['entry_rel']}")
+    payload = ("\n".join(lines) + "\n").encode("utf-8")
+    parent = os.path.dirname(manifest_abs)
+    fd, tmp = tempfile.mkstemp(prefix=".SHA256SUMS.pinned.", suffix=".tmp", dir=parent)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            wbconf.write_all_bytes(fd, payload)
+            os.fsync(fd)
+            os.fchmod(fd, 0o644)
+        finally:
+            os.close(fd)
+        os.replace(tmp, manifest_abs)
+        wbconf.fsync_dir(parent)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _git_staged_blobs(toplevel: str) -> Tuple[Dict[str, str], Set[str]]:
+    """Return ({repo_rel: staged_blob_oid_for_modified_or_added}, {repo_rel_with_unstaged_worktree_diff})."""
+    env = wbverify._no_replace_env()
+    r_unstaged = subprocess.run(
+        ["git", "--no-replace-objects", "-C", toplevel, "diff", "--name-only", "-z"],
+        capture_output=True, env=env, timeout=10.0,
+    )
+    if r_unstaged.returncode != 0:
+        raise ValueError("git diff --name-only failed")
+    unstaged = {p.decode("utf-8", errors="surrogateescape") for p in r_unstaged.stdout.split(b"\x00") if p}
+
+    r_cached = subprocess.run(
+        ["git", "--no-replace-objects", "-C", toplevel, "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        capture_output=True, env=env, timeout=10.0,
+    )
+    if r_cached.returncode != 0:
+        raise ValueError("git diff --cached failed")
+    staged_paths = [p.decode("utf-8", errors="surrogateescape") for p in r_cached.stdout.split(b"\x00") if p]
+    if not staged_paths:
+        return {}, unstaged
+
+    r_idx = subprocess.run(
+        ["git", "--no-replace-objects", "-C", toplevel, "ls-files", "-s", "-z", "--", *staged_paths],
+        capture_output=True, env=env, timeout=10.0,
+    )
+    if r_idx.returncode != 0:
+        raise ValueError("git ls-files -s failed")
+    staged_oids: Dict[str, str] = {}
+    for rec in r_idx.stdout.split(b"\x00"):
+        if not rec:
+            continue
+        tab = rec.find(b"\t")
+        if tab <= 0:
+            continue
+        meta = rec[:tab].decode("ascii", errors="replace").split()
+        path_s = rec[tab + 1:].decode("utf-8", errors="surrogateescape")
+        if len(meta) >= 2:
+            mode_s, oid_s = meta[0], meta[1]
+            if mode_s not in ("100644", "100755"):
+                raise ValueError(f"staged asset {path_s!r} is not a regular file blob (mode {mode_s})")
+            staged_oids[path_s] = oid_s
+    return staged_oids, unstaged
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    repo_arg: Optional[str] = None
+    manifest_rel = "assets/SHA256SUMS.pinned"
+    do_check = False
+    do_staged = False
+    add_new = False
+    raw_paths: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--check":
+            do_check = True
+            i += 1
+        elif a == "--staged":
+            do_staged = True
+            i += 1
+        elif a == "--add-new":
+            add_new = True
+            i += 1
+        elif a == "--repo" and i + 1 < len(args):
+            repo_arg = args[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo_arg = a.split("=", 1)[1]
+            i += 1
+        elif a == "--manifest" and i + 1 < len(args):
+            manifest_rel = args[i + 1]
+            i += 2
+        elif a.startswith("--manifest="):
+            manifest_rel = a.split("=", 1)[1]
+            i += 1
+        elif a == "--paths":
+            i += 1
+            while i < len(args) and not args[i].startswith("-"):
+                raw_paths.append(args[i])
+                i += 1
+        else:
+            print(f"wb-pin-sync: unknown or unscoped argument {a!r} (pass --check, --staged, or --paths ...)", file=sys.stderr)
+            return 2
+
+    modes_chosen = int(do_check) + int(do_staged) + int(bool(raw_paths))
+    if modes_chosen != 1:
+        print("wb-pin-sync: specify exactly one of --check, --staged, or --paths <file...>", file=sys.stderr)
+        return 2
+
+    cwd = os.getcwd()
+    probe_repo = os.path.abspath(os.path.expanduser(repo_arg)) if repo_arg else cwd
+    toplevel = wbverify.resolve_worktree_toplevel(probe_repo)
+    if not toplevel:
+        print(f"wb-pin-sync: not a git repository: {probe_repo}", file=sys.stderr)
+        return 2
+
+    norm_manifest = wbverify.normalize_manifest_relpath(manifest_rel)
+    if not norm_manifest:
+        print(f"wb-pin-sync: invalid --manifest path {manifest_rel!r}", file=sys.stderr)
+        return 2
+    manifest_abs = _regular_non_symlink_path(toplevel, norm_manifest)
+    if not manifest_abs:
+        print(f"wb-pin-sync: manifest missing or symlinked: {norm_manifest}", file=sys.stderr)
+        return 2
+    manifest_dir_rel = posixpath.dirname(norm_manifest)
+
+    try:
+        records, entries = _parse_pinned_manifest(manifest_abs, manifest_dir_rel)
+    except ValueError as exc:
+        print(f"wb-pin-sync: {exc}", file=sys.stderr)
+        return 2
+
+    if do_check:
+        errors: List[str] = []
+        for repo_rel, (_idx, exp_sha, _erel) in entries.items():
+            fp = _regular_non_symlink_path(toplevel, repo_rel)
+            if not fp:
+                errors.append(f"{repo_rel}: missing or symlinked on disk")
+                continue
+            if repo_rel.lower().endswith(".glb") and wbverify.glb_file_has_preview_marker(fp):
+                errors.append(f"{repo_rel}: contains wb_fast_dev_preview=true preview marker")
+                continue
+            got_sha = _sha256_regular(fp)
+            if got_sha != exp_sha:
+                errors.append(f"{repo_rel}: SHA-256 mismatch (expected {exp_sha[:12]}..., got {got_sha[:12]}...)")
+        if errors:
+            for e in errors:
+                print(f"wb-pin-sync: {e}", file=sys.stderr)
+            return 1
+        print(f"wb-pin-sync: OK ({len(entries)}/{len(entries)} pinned assets verified)")
+        return 0
+
+    if do_staged:
+        try:
+            staged_oids, unstaged = _git_staged_blobs(toplevel)
+        except ValueError as exc:
+            print(f"wb-pin-sync: {exc}", file=sys.stderr)
+            return 2
+        unstaged_pinned = sorted(p for p in unstaged if p in entries or p in staged_oids)
+        if unstaged_pinned:
+            print(
+                f"wb-pin-sync: refused --staged sync while pinned/staged assets have unstaged working-tree edits: {', '.join(unstaged_pinned)}",
+                file=sys.stderr,
+            )
+            return 2
+        relevant = {p: oid for p, oid in staged_oids.items() if p in entries or (add_new and (not manifest_dir_rel or p.startswith(manifest_dir_rel + "/"))) and p != norm_manifest}
+        if not relevant:
+            print("wb-pin-sync: 0 staged pinned assets to update")
+            return 0
+        prev_oids: Set[str] = set()
+        blob_hashes = wbverify._hash_blobs_streaming(toplevel, list(relevant.values()), preview_glb_oids_out=prev_oids)
+        if blob_hashes is None:
+            print("wb-pin-sync: failed hashing staged git blobs", file=sys.stderr)
+            return 1
+        updated_n = 0
+        for repo_rel, oid in sorted(relevant.items()):
+            if oid in prev_oids:
+                print(f"wb-pin-sync: refused preview-marked GLB ({repo_rel} has wb_fast_dev_preview=true)", file=sys.stderr)
+                return 2
+            new_sha = blob_hashes[oid]
+            if repo_rel in entries:
+                idx, old_sha, _erel = entries[repo_rel]
+                if old_sha != new_sha:
+                    records[idx]["sha"] = new_sha
+                    updated_n += 1
+            elif add_new:
+                erel = repo_rel[len(manifest_dir_rel) + 1:] if manifest_dir_rel else repo_rel
+                records.append({"kind": "entry", "sha": new_sha, "entry_rel": erel, "repo_rel": repo_rel})
+                updated_n += 1
+        if updated_n:
+            _atomic_write_manifest(manifest_abs, records)
+        print(f"wb-pin-sync: updated {updated_n} staged pin(s) in {norm_manifest}")
+        return 0
+
+    # --paths <file...>
+    try:
+        approved_set = {_normalize_arg_to_repo_rel(p, toplevel, restore_cwd := probe_repo if repo_arg else cwd, manifest_dir_rel) for p in raw_paths}
+    except ValueError as exc:
+        print(f"wb-pin-sync: {exc}", file=sys.stderr)
+        return 2
+
+    # 1. Fail closed on unrelated working-tree drift among non-approved pinned entries
+    unrelated_drift: List[str] = []
+    for repo_rel, (_idx, exp_sha, _erel) in entries.items():
+        if repo_rel in approved_set:
+            continue
+        fp = _regular_non_symlink_path(toplevel, repo_rel)
+        if not fp or _sha256_regular(fp) != exp_sha:
+            unrelated_drift.append(repo_rel)
+    if unrelated_drift:
+        print(
+            f"wb-pin-sync: refused update due to unapproved drift in unrelated pinned asset(s): {', '.join(sorted(unrelated_drift))}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # 2. Validate & hash approved paths
+    updated_n = 0
+    for repo_rel in sorted(approved_set):
+        if repo_rel not in entries and not add_new:
+            print(f"wb-pin-sync: {repo_rel!r} is not in {norm_manifest} (pass --add-new to append new entry)", file=sys.stderr)
+            return 2
+        fp = _regular_non_symlink_path(toplevel, repo_rel)
+        if not fp:
+            print(f"wb-pin-sync: approved asset missing or traverses a symlink: {repo_rel}", file=sys.stderr)
+            return 2
+        if repo_rel.lower().endswith(".glb") and wbverify.glb_file_has_preview_marker(fp):
+            print(f"wb-pin-sync: refused preview-marked GLB ({repo_rel} has wb_fast_dev_preview=true)", file=sys.stderr)
+            return 2
+        new_sha = _sha256_regular(fp)
+        if repo_rel in entries:
+            idx, old_sha, _erel = entries[repo_rel]
+            if old_sha != new_sha:
+                records[idx]["sha"] = new_sha
+                updated_n += 1
+        else:
+            if manifest_dir_rel and not repo_rel.startswith(manifest_dir_rel + "/"):
+                print(f"wb-pin-sync: new asset {repo_rel!r} must reside under {manifest_dir_rel}/", file=sys.stderr)
+                return 2
+            erel = repo_rel[len(manifest_dir_rel) + 1:] if manifest_dir_rel else repo_rel
+            records.append({"kind": "entry", "sha": new_sha, "entry_rel": erel, "repo_rel": repo_rel})
+            updated_n += 1
+
+    if updated_n:
+        _atomic_write_manifest(manifest_abs, records)
+    print(f"wb-pin-sync: updated {updated_n} pin(s) in {norm_manifest}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -26,6 +26,32 @@ SHA256_LINE_RX=re.compile(r"^([0-9a-fA-F]{64})(?: [ *]|\s+)(.+)$")
 PROTECTED_REFS=("refs/heads/main","refs/heads/master","main","master")
 PASSTHROUGH_CLIENT_HOOKS=("applypatch-msg","pre-applypatch","post-applypatch","pre-commit","pre-merge-commit","prepare-commit-msg","commit-msg","post-commit","pre-rebase","post-checkout","post-merge","pre-receive","update","post-receive","post-update","reference-transaction","pre-auto-gc","post-rewrite","sendemail-validate","post-index-change",)
 SIGNATURE_SIDECAR_SUFFIXES=(".asc",".sig",".gpg",".pgp",".minisig",".ots",".pem",".crt",".cer",".der",".p7s",".cms",".pub",".dsse",".bundle",)
+
+def glb_bytes_has_preview_marker(data:bytes)->bool:
+ import struct as _st
+ if len(data)<20 or data[:4]!=b'glTF':return False
+ ver,_tot,jlen=_st.unpack('<III',data[4:16])
+ if ver!=2 or data[16:20]!=b'JSON' or jlen<=0 or jlen>8*1024*1024 or 20+jlen>len(data):return False
+ try:doc=json.loads(data[20:20+jlen].decode('utf-8'))
+ except(UnicodeDecodeError,ValueError):return False
+ if not isinstance(doc,dict):return False
+ if isinstance(doc.get('extras'),dict)and doc['extras'].get('wb_fast_dev_preview')is True:return True
+ asset=doc.get('asset')
+ if isinstance(asset,dict)and isinstance(asset.get('extras'),dict)and asset['extras'].get('wb_fast_dev_preview')is True:return True
+ return False
+
+def glb_file_has_preview_marker(path:str)->bool:
+ import struct as _st
+ try:
+  with open(path,'rb')as f:
+   hdr=f.read(20)
+   if len(hdr)<20 or hdr[:4]!=b'glTF':return False
+   ver,_tot,jlen=_st.unpack('<III',hdr[4:16])
+   if ver!=2 or hdr[16:20]!=b'JSON' or jlen<=0 or jlen>8*1024*1024:return False
+   jbytes=f.read(jlen)
+   if len(jbytes)!=jlen:return False
+   return glb_bytes_has_preview_marker(hdr+jbytes)
+ except OSError:return False
 def is_manifest_filename(basename:str)->Optional[str]:
  a=basename.lower()
  if a.endswith(SIGNATURE_SIDECAR_SUFFIXES):return None
@@ -126,7 +152,7 @@ def parse_ls_tree_rz(repo:str,rev:str,timeout:float=20.0,deadline_mono:Optional[
   if proc is not None and proc.poll()is None:
    try:proc.kill();proc.wait(timeout=1.0)
    except(OSError,subprocess.SubprocessError):pass
-def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None)->Optional[Dict[str,str]]:
+def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadline_mono:Optional[float]=None,sizes_out:Optional[Dict[str,int]]=None,preview_glb_oids_out:Optional[Set[str]]=None)->Optional[Dict[str,str]]:
  b=list(dict.fromkeys(m for m in blob_oids if m))
  if not b:return{}
  a=time.perf_counter()+max(0.01,timeout)
@@ -160,13 +186,28 @@ def _hash_blobs_streaming(repo:str,blob_oids:List[str],timeout:float=20.0,deadli
    n=int(j[2])
    l=n
    h=hashlib.sha256()
+   head_buf=bytearray()if preview_glb_oids_out is not None else None
+   head_cap=20
    while n>0:
     if timed_out_flag[0]or time.perf_counter()>=a:proc.kill();return None
     k=proc.stdout.read(min(1024*1024,n))
     if not k:return None
     h.update(k)
+    if head_buf is not None and len(head_buf)<head_cap:
+     need=head_cap-len(head_buf)
+     head_buf.extend(k[:need])
+     if head_cap==20 and len(head_buf)>=20:
+      if head_buf[:4]==b'glTF' and head_buf[16:20]==b'JSON':
+       import struct as _st
+       _ver,_tot,_jl=_st.unpack('<III',bytes(head_buf[4:16]))
+       if _ver==2 and 0<_jl<=8*1024*1024:
+        head_cap=20+_jl
+        if len(k)>need:head_buf.extend(k[need:need+(head_cap-20)])
+      else:head_buf=None
     n-=len(k)
    proc.stdout.read(1)
+   if head_buf is not None and preview_glb_oids_out is not None and glb_bytes_has_preview_marker(bytes(head_buf)):
+    preview_glb_oids_out.add(m)
    g[m]=h.hexdigest()
    if sizes_out is not None:sizes_out[m]=l
   proc.stdin.close()
@@ -444,11 +485,12 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
      else:k+=1
  e={}
  ar={}
+ prev_oids:Set[str]=set()
  _q=bool(pending_hash_checks and(verify_hashes or any((not it[3]for it in pending_hash_checks))))
  if _q:
   ah=_rem_timeout(timeout,deadline_mono)
   if ah is None:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired before verifying committed asset blob hashes']}
-  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=ar)
+  _z=_hash_blobs_streaming(repo,[it[2]for it in pending_hash_checks if verify_hashes or not it[3]],timeout=ah,deadline_mono=deadline_mono,sizes_out=ar,preview_glb_oids_out=prev_oids if verify_hashes else None)
   if _z is None:return{'ok':False,'timed_out':deadline_mono is not None and time.perf_counter()>=deadline_mono,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':[f'streaming git cat-file --batch failed hashing referenced asset blobs in {repo}']}
   e=_z
  for at in pending_hash_checks:
@@ -457,6 +499,7 @@ def verify_committed_tree_manifests(repo:str,rev:str='HEAD',verify_hashes:bool=F
   if deadline_mono is not None and time.perf_counter()>=deadline_mono:return{'ok':False,'timed_out':True,'transient_error':True,'tree_oid':a2,'manifests_checked':l,'assets_checked':n,'hash_verified_assets':t,'path_only_assets':k,'errors':['deadline expired while hashing asset files']}
   u=True
   if verify_hashes:
+   if h in prev_oids:a.append(f"{a3}: referenced GLB '{r}' contains wb_fast_dev_preview=true preview marker (canonical non-preview export required)");u=False
    if a6:
     ae=e.get(h)
     if ae is None:a.append(f"{a3}: failed reading committed blob '{r}'");u=False

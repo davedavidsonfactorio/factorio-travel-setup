@@ -4765,5 +4765,315 @@ def test_t2_sccache_wrapper_and_bootstrap(tmp_path: Path):
     assert len(rustc_log.read_text(encoding="utf-8").splitlines()) == 1
 
 
+def _make_glb_bytes(json_obj: dict, bin_payload: bytes = b"\x00\x00\x00\x00") -> bytes:
+    import struct as _st
+    jb = json.dumps(json_obj, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4 != 0:
+        jb += b" "
+    while len(bin_payload) % 4 != 0:
+        bin_payload += b"\x00"
+    total = 12 + 8 + len(jb) + 8 + len(bin_payload)
+    return (
+        b"glTF"
+        + _st.pack("<II", 2, total)
+        + _st.pack("<I", len(jb)) + b"JSON" + jb
+        + _st.pack("<I", len(bin_payload)) + b"BIN\x00" + bin_payload
+    )
+
+
+def test_t3_wbrun_fast_nextest_doctest_pinsync_and_viewer(tmp_path: Path):
+    import hashlib as _hl
+    import sys as _sys
+    import time as _tm
+
+    if str(REPO / "lib") not in _sys.path:
+        _sys.path.insert(0, str(REPO / "lib"))
+    import wbverify as _wbv
+
+    rg = REAL_GIT
+    h = tmp_path / "t3-home"
+    (h / "code").mkdir(parents=True)
+    (h / "vault").mkdir(parents=True)
+    env = dict(_ec(h), WB_NO_SCCACHE="1")
+
+    wbrun_bin = REPO / "bin" / "wb-run"
+    pinsync_bin = REPO / "bin" / "wb-pin-sync"
+    viewer_bin = REPO / "bin" / "wb-viewer"
+    assert pinsync_bin.is_file(), "bin/wb-pin-sync missing"
+    assert viewer_bin.is_file(), "bin/wb-viewer missing"
+
+    # 1. Multi-crate Rust workspace testing wb-run cargo-test (nextest + --doc) and --fast target budgets
+    ws = tmp_path / "ws"
+    (ws / "crates" / "core-lib" / "src").mkdir(parents=True)
+    (ws / "crates" / "game-bevy" / "src").mkdir(parents=True)
+    (ws / "crates" / "game-bevy" / "tests").mkdir(parents=True)
+    (ws / "crates" / "game-viewer" / "src").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text(
+        NL.join([
+            "[workspace]",
+            'resolver = "2"',
+            'members = ["crates/core-lib", "crates/game-bevy", "crates/game-viewer"]',
+            'default-members = ["crates/core-lib", "crates/game-bevy"]',
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    (ws / "crates" / "core-lib" / "Cargo.toml").write_text(
+        '[package]\nname = "core-lib"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "core-lib" / "src" / "lib.rs").write_text(
+        NL.join([
+            "/// Adds one.",
+            "/// ```",
+            "/// assert_eq!(core_lib::add_one(2), 3);",
+            "/// ```",
+            "pub fn add_one(x: i32) -> i32 { x + 1 }",
+            "#[cfg(test)] mod t { #[test] fn unit_ok() { assert_eq!(super::add_one(1), 2); } }",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    (ws / "crates" / "game-bevy" / "Cargo.toml").write_text(
+        NL.join([
+            "[package]",
+            'name = "game-bevy"',
+            'version = "0.1.0"',
+            'edition = "2021"',
+            "[dependencies]",
+            'core-lib = { path = "../core-lib" }',
+            "[features]",
+            "fast_dev = []",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    (ws / "crates" / "game-bevy" / "src" / "lib.rs").write_text(
+        'pub const FAST_DEV_ON: bool = cfg!(feature = "fast_dev");\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "game-bevy" / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (ws / "crates" / "game-bevy" / "tests" / "fast_smoke.rs").write_text(
+        '#[test] fn fast_smoke_checks_fast_dev() { let want = std::env::var("EXPECT_FAST_DEV").as_deref() == Ok("1"); assert_eq!(game_bevy::FAST_DEV_ON, want); }\n',
+        encoding="utf-8",
+    )
+    # heavy_extra fails to compile unless gated out -> proves --fast does NOT compile/link heavy_extra!
+    (ws / "crates" / "game-bevy" / "tests" / "heavy_extra.rs").write_text(
+        "#[test] fn slow_suite() { assert_eq!(core_lib::add_one(9), 10); }\n",
+        encoding="utf-8",
+    )
+    (ws / "crates" / "game-viewer" / "Cargo.toml").write_text(
+        '[package]\nname = "game-viewer"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (ws / "crates" / "game-viewer" / "src" / "main.rs").write_text(
+        "fn main() {}\n#[test] fn viewer_unit() { assert_eq!(2 + 2, 4); }\n",
+        encoding="utf-8",
+    )
+
+    real_home = Path(os.path.expanduser("~"))
+    cargo_env = dict(
+        env,
+        PATH=f"{real_home / '.local' / 'bin'}:{real_home / '.cargo' / 'bin'}:{env['PATH']}",
+        RUSTUP_HOME=str(real_home / ".rustup"),
+        CARGO_HOME=str(real_home / ".cargo"),
+        CARGO_TARGET_DIR=str(tmp_path / "ws-target"),
+    )
+
+    def _built_test_execs(troot: Path) -> list[str]:
+        out: list[str] = []
+        for p in troot.rglob("*"):
+            if (
+                p.is_file()
+                and os.access(p, os.X_OK)
+                and not p.name.endswith((".so", ".d"))
+                and not p.name.startswith("build-script-")
+            ):
+                out.append(p.name)
+        return sorted(set(out))
+
+    # 1a. --fast -p core-lib builds strictly 1 test binary
+    r_fast_pkg = subprocess.run([str(wbrun_bin), "cargo-test", "--fast", "-p", "core-lib"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_fast_pkg.returncode == 0, r_fast_pkg.stdout + r_fast_pkg.stderr
+    built_execs_pkg = _built_test_execs(tmp_path / "ws-target")
+    assert len(built_execs_pkg) == 1 and built_execs_pkg[0].startswith("core_lib-"), built_execs_pkg
+
+    # 1b. --fast workspace default builds core-lib + game-bevy fast_smoke with fast_dev, NOT heavy_extra or game-viewer
+    r_fast_ws = subprocess.run([str(wbrun_bin), "cargo-test", "--fast"], cwd=str(ws), env=dict(cargo_env, EXPECT_FAST_DEV="1"), capture_output=True, text=True)
+    assert r_fast_ws.returncode == 0, r_fast_ws.stdout + r_fast_ws.stderr
+    built_execs_ws = _built_test_execs(tmp_path / "ws-target")
+    assert any(n.startswith("fast_smoke-") for n in built_execs_ws), built_execs_ws
+    assert not any(n.startswith("heavy_extra-") for n in built_execs_ws), built_execs_ws
+    assert not any(n.startswith("game_viewer-") for n in built_execs_ws), built_execs_ws
+
+    # 1c. Full wb-run cargo-test runs workspace (including non-default game-viewer) AND doctests, propagating doctest failures!
+    r_full_ok = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_full_ok.returncode == 0, r_full_ok.stdout + r_full_ok.stderr
+    # Break doctest only while unit tests stay valid -> must fail!
+    (ws / "crates" / "core-lib" / "src" / "lib.rs").write_text(
+        NL.join([
+            "/// Broken doctest.",
+            "/// ```",
+            "/// assert_eq!(core_lib::add_one(2), 999);",
+            "/// ```",
+            "pub fn add_one(x: i32) -> i32 { x + 1 }",
+            "#[cfg(test)] mod t { #[test] fn unit_ok() { assert_eq!(super::add_one(1), 2); } }",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    r_doc_fail = subprocess.run([str(wbrun_bin), "cargo-test"], cwd=str(ws), env=cargo_env, capture_output=True, text=True)
+    assert r_doc_fail.returncode != 0, "doctest failure must propagate from wb-run cargo-test"
+
+    # 2. wb-pin-sync & wbverify preview-GLB rejection
+    prepo = h / "code" / "pinrepo"
+    (prepo / "assets" / "glb").mkdir(parents=True)
+    _g(rg, prepo, env, "init", "-q", "-b", "main")
+    _g(rg, prepo, env, "config", "user.email", "t@e.com")
+    _g(rg, prepo, env, "config", "user.name", "T")
+    glb_a = _make_glb_bytes({"asset": {"version": "2.0"}}, b"AAAA")
+    glb_b = _make_glb_bytes({"asset": {"version": "2.0"}}, b"BBBB")
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a)
+    (prepo / "assets" / "glb" / "b.glb").write_bytes(glb_b)
+    pin_file = prepo / "assets" / "SHA256SUMS.pinned"
+    pin_file.write_text(
+        f"{_hl.sha256(glb_a).hexdigest()}  glb/a.glb\n{_hl.sha256(glb_b).hexdigest()}  glb/b.glb\n",
+        encoding="utf-8",
+    )
+    _gac(prepo, env, "seed pins", ".")
+
+    # Unscoped call fails closed
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo)], env=env, capture_output=True).returncode == 2
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--check"], env=env, capture_output=True).returncode == 0
+
+    # Unapproved drift on b.glb blocks --paths glb/a.glb!
+    glb_a_v2 = _make_glb_bytes({"asset": {"version": "2.0"}}, b"AAAA_V2!")
+    glb_b_drift = _make_glb_bytes({"asset": {"version": "2.0"}}, b"UNAPPROVED_DRIFT")
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a_v2)
+    (prepo / "assets" / "glb" / "b.glb").write_bytes(glb_b_drift)
+    r_drift = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/glb/a.glb"], env=env, capture_output=True, text=True)
+    assert r_drift.returncode == 2 and "b.glb" in r_drift.stderr, r_drift.stderr
+
+    # Restore b.glb -> --paths assets/glb/a.glb succeeds cleanly
+    (prepo / "assets" / "glb" / "b.glb").write_bytes(glb_b)
+    r_sync_ok = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/glb/a.glb"], env=env, capture_output=True, text=True)
+    assert r_sync_ok.returncode == 0, r_sync_ok.stderr
+    assert _hl.sha256(glb_a_v2).hexdigest() in pin_file.read_text(encoding="utf-8")
+
+    # Preview-marked GLB (wb_fast_dev_preview: true) is hard-rejected by BOTH wb-pin-sync AND wbverify!
+    glb_preview = _make_glb_bytes({"asset": {"version": "2.0", "extras": {"wb_fast_dev_preview": True}}}, b"PREV")
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_preview)
+    r_prev = subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--paths", "assets/glb/a.glb"], env=env, capture_output=True, text=True)
+    assert r_prev.returncode == 2 and "preview" in r_prev.stderr.lower(), r_prev.stderr
+    # Even if someone manually edits SHA256SUMS.pinned and commits a preview GLB, wbverify blocks it!
+    pin_file.write_text(
+        f"{_hl.sha256(glb_preview).hexdigest()}  glb/a.glb\n{_hl.sha256(glb_b).hexdigest()}  glb/b.glb\n",
+        encoding="utf-8",
+    )
+    _gac(prepo, env, "sneak preview glb", ".")
+    vres = _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)
+    assert not vres["ok"] and any("wb_fast_dev_preview" in err for err in vres["errors"]), vres
+
+    # --staged hashes staged index blob cleanly (and rejects unstaged drift)
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a_v2)
+    _g(rg, prepo, env, "add", "assets/glb/a.glb")
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a)  # unstaged drift vs index!
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True).returncode == 2
+    (prepo / "assets" / "glb" / "a.glb").write_bytes(glb_a_v2)
+    assert subprocess.run([str(pinsync_bin), "--repo", str(prepo), "--staged"], env=env, capture_output=True).returncode == 0
+    _gac(prepo, env, "clean v2", ".")
+    assert _wbv.verify_committed_tree_manifests(str(prepo), rev="HEAD", verify_hashes=True)["ok"]
+
+    # 3. wb-viewer UDS client: per-worktree 0700 overlay isolation, auto-start, binary-mtime restart, error propagation, stop
+    wt2 = tmp_path / "pinrepo-wt2"
+    _g(rg, prepo, env, "worktree", "add", "-q", "-b", "wt2", str(wt2), "main")
+    v_rt = tmp_path / "viewer-rt"
+    v_ov = tmp_path / "viewer-ov"
+    fake_daemon = tmp_path / "fake-skyblock-viewer"
+    _stub(
+        fake_daemon,
+        NL.join([
+            "#!/usr/bin/env python3",
+            "import json, os, socket, sys",
+            "sock_path = os.environ['SKYFOUNDRY_VIEWER_SOCKET']",
+            "bin_p = os.path.realpath(__file__)",
+            "mtime_ns = os.stat(bin_p).st_mtime_ns",
+            "if os.path.lexists(sock_path): os.unlink(sock_path)",
+            "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            "srv.bind(sock_path)",
+            "srv.listen(8)",
+            "sys.stderr.write('bevy_render::renderer: AdapterInfo { name: \"NVIDIA RTX 2000 Ada\", vendor: 4318, device: 1, device_type: DiscreteGpu, driver: \"NVIDIA\", driver_info: \"595\", backend: Vulkan }\\n')",
+            "sys.stderr.flush()",
+            "while True:",
+            "    conn, _ = srv.accept()",
+            "    data = b''",
+            "    while not data.endswith(b'\\n'):",
+            "        chk = conn.recv(4096)",
+            "        if not chk: break",
+            "        data += chk",
+            "    req = json.loads(data.decode('utf-8'))",
+            "    op = req.get('op')",
+            "    if op == 'ping':",
+            "        resp = {'ok': True, 'pid': os.getpid(), 'bin_mtime_ns': mtime_ns, 'adapter': 'NVIDIA RTX 2000 Ada'}",
+            "    elif op == 'capture':",
+            "        if req.get('shot') == 'bad_shader':",
+            "            resp = {'ok': False, 'error': 'WESL unresolved import rolled back', 'rolled_back': True}",
+            "        else:",
+            "            out_p = req['out']",
+            "            with open(out_p, 'wb') as f: f.write(b'\\x89PNG\\r\\n\\x1a\\nFAKE')",
+            "            resp = {'ok': True, 'path': out_p, 'pid': os.getpid(), 'elapsed_ms': 42.0}",
+            "    elif op == 'reload':",
+            "        resp = {'ok': True, 'reloaded': []}",
+            "    elif op == 'shutdown':",
+            "        conn.sendall((json.dumps({'ok': True}) + '\\n').encode('utf-8'))",
+            "        conn.close()",
+            "        srv.close()",
+            "        if os.path.lexists(sock_path): os.unlink(sock_path)",
+            "        sys.exit(0)",
+            "    else:",
+            "        resp = {'ok': False, 'error': f'unknown op {op}'}",
+            "    conn.sendall((json.dumps(resp) + '\\n').encode('utf-8'))",
+            "    conn.close()",
+            "",
+        ]),
+    )
+    venv = dict(
+        env,
+        WB_VIEWER_RUNTIME_DIR=str(v_rt),
+        WB_PREVIEW_OVERLAY_ROOT=str(v_ov),
+        WB_VIEWER_BIN=str(fake_daemon),
+    )
+    try:
+        ov1 = subprocess.run([str(viewer_bin), "overlay-dir", "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        ov2 = subprocess.run([str(viewer_bin), "overlay-dir", "--repo", str(wt2)], env=venv, capture_output=True, text=True)
+        assert ov1.returncode == 0 and ov2.returncode == 0
+        ov1_p, ov2_p = Path(ov1.stdout.strip()), Path(ov2.stdout.strip())
+        assert ov1_p != ov2_p and (ov1_p.stat().st_mode & 0o077) == 0
+        (ov1_p / "iron_ingot.glb").write_bytes(b"preview1")
+        assert subprocess.run([str(viewer_bin), "clear-overlay", "--repo", str(prepo)], env=venv, capture_output=True).returncode == 0
+        assert not (ov1_p / "iron_ingot.glb").exists()
+
+        out_png = tmp_path / "shot08.png"
+        r_shot1 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "800p", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_shot1.returncode == 0 and out_png.is_file(), r_shot1.stdout + r_shot1.stderr
+        st1 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
+        pid1 = st1["pid"]
+
+        # Error propagation from rolled-back WESL error without killing daemon
+        r_bad = subprocess.run([str(viewer_bin), "shot", "bad_shader", "--out", str(tmp_path / "bad.png"), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_bad.returncode != 0 and "rolled back" in r_bad.stderr.lower()
+
+        # Touch binary mtime -> wb-viewer automatically restarts stale daemon!
+        now_ns = _tm.time_ns() + 5_000_000_000
+        os.utime(fake_daemon, ns=(now_ns, now_ns))
+        r_shot2 = subprocess.run([str(viewer_bin), "shot", "08", "--res", "1080p", "--out", str(out_png), "--repo", str(prepo)], env=venv, capture_output=True, text=True)
+        assert r_shot2.returncode == 0, r_shot2.stdout + r_shot2.stderr
+        st2 = json.loads(subprocess.check_output([str(viewer_bin), "status", "--json", "--repo", str(prepo)], env=venv, text=True))
+        assert st2["pid"] != pid1, "daemon must restart when binary mtime changes"
+    finally:
+        subprocess.run([str(viewer_bin), "stop", "--repo", str(prepo)], env=venv, capture_output=True)
+
+
+
 
 

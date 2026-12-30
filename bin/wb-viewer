@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""wb-viewer: UDS JSON-RPC client & per-worktree preview-overlay manager for `skyblock-viewer`.
+
+Manages an owner-only `0700` Unix domain socket daemon (`skyblock-viewer`) on verified hardware
+Vulkan (`wb-run bevy-vulkan` environment), auto-restarting when the daemon binary is recompiled.
+
+Usage:
+  wb-viewer shot <shot_id> [--res 800p|1080p] [--view z0|z-1|z+1|xray] [--no-reload] [--no-overlay] [--out <file.png>] [--board] [--repo <path>]
+  wb-viewer start [--repo <path>]
+  wb-viewer reload [--repo <path>]
+  wb-viewer status [--json] [--repo <path>]
+  wb-viewer stop [--repo <path>]
+  wb-viewer overlay-dir [--repo <path>]
+  wb-viewer clear-overlay [--repo <path>]
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+for _p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(_p):
+        if _p in sys.path:
+            sys.path.remove(_p)
+        sys.path.insert(0, _p)
+
+import wbverify
+
+
+def _load_wbrun():
+    p = Path(__file__).resolve().parent / "wb-run"
+    loader = importlib.machinery.SourceFileLoader("_wbrun_mod", str(p))
+    spec = importlib.util.spec_from_loader("_wbrun_mod", loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ensure_owner_0700_dir(path: str) -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    if os.path.islink(path):
+        raise ValueError(f"refused symlinked directory: {path}")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"path is not a regular directory: {path}")
+    if st.st_uid != uid:
+        raise ValueError(f"directory {path} is not owned by current user")
+    if (st.st_mode & 0o077) != 0:
+        os.chmod(path, 0o700)
+        if (os.lstat(path).st_mode & 0o077) != 0:
+            raise ValueError(f"failed enforcing 0700 permissions on {path}")
+    return path
+
+
+def _worktree_identity(repo_arg: Optional[str]) -> Tuple[str, str]:
+    probe = os.path.abspath(os.path.expanduser(repo_arg)) if repo_arg else os.getcwd()
+    top = wbverify.resolve_worktree_toplevel(probe) or os.path.realpath(probe)
+    slug = hashlib.sha256(top.encode("utf-8")).hexdigest()[:16]
+    return top, slug
+
+
+def _runtime_base_dir(env_key: str, default_prefix: str) -> str:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    explicit = (os.environ.get(env_key) or "").strip()
+    if explicit:
+        return _ensure_owner_0700_dir(os.path.expanduser(explicit))
+    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    base = tempfile.gettempdir()
+    if xdg and not os.path.islink(xdg) and os.path.isdir(xdg):
+        try:
+            xst = os.lstat(xdg)
+            if xst.st_uid == uid and (xst.st_mode & 0o077) == 0:
+                base = xdg
+        except OSError:
+            pass
+    return _ensure_owner_0700_dir(os.path.join(base, f"{default_prefix}-{uid}"))
+
+
+def _viewer_socket_and_log(slug: str) -> Tuple[str, str]:
+    rt = _runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer")
+    return os.path.join(rt, f"{slug}.sock"), os.path.join(rt, f"{slug}.log")
+
+
+def _worktree_overlay_dir(slug: str) -> str:
+    ov_root = _runtime_base_dir("WB_PREVIEW_OVERLAY_ROOT", "wb-preview")
+    return _ensure_owner_0700_dir(os.path.join(ov_root, slug))
+
+
+def _uds_rpc(sock_path: str, payload: Dict[str, Any], timeout_s: float = 15.0) -> Optional[Dict[str, Any]]:
+    if not os.path.lexists(sock_path):
+        return None
+    try:
+        st = os.lstat(sock_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode):
+            return None
+    except OSError:
+        return None
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.settimeout(timeout_s)
+    try:
+        cli.connect(sock_path)
+        cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        buf = bytearray()
+        while not buf.endswith(b"\n"):
+            chk = cli.recv(65536)
+            if not chk:
+                break
+            buf.extend(chk)
+        if not buf:
+            return None
+        doc = json.loads(buf.decode("utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            cli.close()
+        except OSError:
+            pass
+
+
+def _resolve_viewer_binary(toplevel: str) -> str:
+    explicit = (os.environ.get("WB_VIEWER_BIN") or "").strip()
+    if explicit:
+        ep = os.path.realpath(os.path.expanduser(explicit))
+        if not os.path.isfile(ep) or not os.access(ep, os.X_OK):
+            raise ValueError(f"WB_VIEWER_BIN {explicit!r} is missing or not executable")
+        return ep
+    target_root = os.path.expanduser(os.environ.get("CARGO_TARGET_DIR") or os.path.join(toplevel, "target"))
+    cand = os.path.join(target_root, "debug", "skyblock-viewer")
+    viewer_manifest = os.path.join(toplevel, "crates", "skyblock-viewer", "Cargo.toml")
+    if os.path.isfile(viewer_manifest):
+        cargo_bin = shutil.which("cargo")
+        if not cargo_bin:
+            raise ValueError("cargo not found on PATH to build skyblock-viewer")
+        wbrun = _load_wbrun()
+        benv = wbrun.prepare_cargo_sccache_env(dict(os.environ))
+        r = subprocess.run([cargo_bin, "build", "-p", "skyblock-viewer"], cwd=toplevel, env=benv)
+        if r.returncode != 0 or not os.path.isfile(cand):
+            raise ValueError("failed building crates/skyblock-viewer")
+        return os.path.realpath(cand)
+    if os.path.isfile(cand) and os.access(cand, os.X_OK):
+        return os.path.realpath(cand)
+    raise ValueError(
+        f"skyblock-viewer is not built in {toplevel} yet (Track B T7 adds crates/skyblock-viewer, or set WB_VIEWER_BIN)"
+    )
+
+
+def _ensure_daemon_running(toplevel: str, slug: str, startup_timeout_s: float = 20.0) -> Tuple[str, Dict[str, Any]]:
+    sock_path, log_path = _viewer_socket_and_log(slug)
+    bin_path = _resolve_viewer_binary(toplevel)
+    disk_mtime_ns = os.stat(bin_path).st_mtime_ns
+
+    ping = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=2.0)
+    if ping and ping.get("ok"):
+        if ping.get("bin_mtime_ns") == disk_mtime_ns:
+            return sock_path, ping
+        _uds_rpc(sock_path, {"op": "shutdown"}, timeout_s=3.0)
+        deadline_stop = time.monotonic() + 3.0
+        while os.path.lexists(sock_path) and time.monotonic() < deadline_stop:
+            time.sleep(0.05)
+
+    if os.path.lexists(sock_path):
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+
+    wbrun = _load_wbrun()
+    denv = wbrun.prepare_bevy_env("bevy-vulkan", dict(os.environ))
+    denv["SKYFOUNDRY_VIEWER_SOCKET"] = sock_path
+    denv["SKYFOUNDRY_DEV_DISK_ASSETS"] = "1"
+    denv["SKYFOUNDRY_DEV_GLB_OVERLAY_DIR"] = _worktree_overlay_dir(slug)
+
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        proc = subprocess.Popen(
+            [bin_path],
+            cwd=toplevel,
+            env=denv,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=log_fd,
+            start_new_session=True,
+        )
+    finally:
+        os.close(log_fd)
+
+    deadline = time.monotonic() + startup_timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1500:] if os.path.isfile(log_path) else ""
+            raise ValueError(f"skyblock-viewer exited early (code {proc.returncode}):\n{tail}")
+        ping = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=1.0)
+        if ping and ping.get("ok"):
+            return sock_path, ping
+        time.sleep(0.05)
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    raise ValueError(f"timed out waiting {startup_timeout_s}s for skyblock-viewer UDS socket {sock_path}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+
+    sub = args[0]
+    rest = args[1:]
+    repo_arg: Optional[str] = None
+    shot_id: Optional[str] = None
+    res = "800p"
+    view = "z0"
+    reload_flag = True
+    use_overlay = True
+    out_path: Optional[str] = None
+    run_board = False
+    as_json = False
+
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--repo" and i + 1 < len(rest):
+            repo_arg = rest[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo_arg = a.split("=", 1)[1]
+            i += 1
+        elif a == "--res" and i + 1 < len(rest):
+            res = rest[i + 1]
+            i += 2
+        elif a.startswith("--res="):
+            res = a.split("=", 1)[1]
+            i += 1
+        elif a == "--view" and i + 1 < len(rest):
+            view = rest[i + 1]
+            i += 2
+        elif a.startswith("--view="):
+            view = a.split("=", 1)[1]
+            i += 1
+        elif a == "--out" and i + 1 < len(rest):
+            out_path = rest[i + 1]
+            i += 2
+        elif a.startswith("--out="):
+            out_path = a.split("=", 1)[1]
+            i += 1
+        elif a == "--no-reload":
+            reload_flag = False
+            i += 1
+        elif a == "--no-overlay":
+            use_overlay = False
+            i += 1
+        elif a == "--board":
+            run_board = True
+            i += 1
+        elif a == "--json":
+            as_json = True
+            i += 1
+        elif not a.startswith("-") and sub == "shot" and shot_id is None:
+            shot_id = a
+            i += 1
+        else:
+            print(f"wb-viewer {sub}: unknown argument {a!r}", file=sys.stderr)
+            return 2
+
+    try:
+        toplevel, slug = _worktree_identity(repo_arg)
+        if sub == "overlay-dir":
+            print(_worktree_overlay_dir(slug))
+            return 0
+        if sub == "clear-overlay":
+            ov = _worktree_overlay_dir(slug)
+            removed = 0
+            for name in os.listdir(ov):
+                fp = os.path.join(ov, name)
+                if os.path.islink(fp) or os.path.isfile(fp):
+                    os.unlink(fp)
+                    removed += 1
+                elif os.path.isdir(fp):
+                    shutil.rmtree(fp)
+                    removed += 1
+            print(f"wb-viewer: cleared {removed} preview item(s) in {ov}")
+            return 0
+        if sub == "stop":
+            sock_path, _ = _viewer_socket_and_log(slug)
+            resp = _uds_rpc(sock_path, {"op": "shutdown"}, timeout_s=3.0)
+            if os.path.lexists(sock_path):
+                try:
+                    os.unlink(sock_path)
+                except OSError:
+                    pass
+            print("wb-viewer: stopped" if resp else "wb-viewer: not running")
+            return 0
+        if sub == "status":
+            sock_path, _ = _viewer_socket_and_log(slug)
+            resp = _uds_rpc(sock_path, {"op": "ping"}, timeout_s=2.0)
+            if not resp or not resp.get("ok"):
+                if as_json:
+                    print(json.dumps({"running": False, "worktree": toplevel}))
+                else:
+                    print(f"wb-viewer: stopped ({toplevel})")
+                return 1
+            resp["running"] = True
+            resp["worktree"] = toplevel
+            if as_json:
+                print(json.dumps(resp))
+            else:
+                print(f"wb-viewer: running pid={resp.get('pid')} adapter={resp.get('adapter', '?')} ({toplevel})")
+            return 0
+        if sub == "start":
+            _, ping = _ensure_daemon_running(toplevel, slug)
+            print(f"[HW-VULKAN: VERIFIED {ping.get('adapter', 'DiscreteGpu')}] pid={ping.get('pid')}")
+            return 0
+        if sub == "reload":
+            sock_path, _ = _ensure_daemon_running(toplevel, slug)
+            resp = _uds_rpc(sock_path, {"op": "reload"}, timeout_s=15.0)
+            if not resp or not resp.get("ok"):
+                print(f"wb-viewer reload failed: {(resp or {}).get('error', 'no response')}", file=sys.stderr)
+                return 1
+            print(json.dumps(resp) if as_json else f"wb-viewer: reloaded {len(resp.get('reloaded') or [])} asset(s)")
+            return 0
+        if sub == "shot":
+            if not shot_id:
+                print("wb-viewer shot: missing <shot_id>", file=sys.stderr)
+                return 2
+            if res not in ("800p", "1080p"):
+                print(f"wb-viewer shot: --res must be 800p or 1080p (got {res!r})", file=sys.stderr)
+                return 2
+            sock_path, _ = _ensure_daemon_running(toplevel, slug)
+            if not out_path:
+                safe_shot = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in shot_id)
+                out_dir = _ensure_owner_0700_dir(os.path.join(_runtime_base_dir("WB_VIEWER_RUNTIME_DIR", "skyfoundry-viewer"), "shots"))
+                out_path = os.path.join(out_dir, f"{slug}_{safe_shot}_{res}.png")
+            else:
+                out_path = os.path.abspath(os.path.expanduser(out_path))
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            t0 = time.perf_counter()
+            resp = _uds_rpc(
+                sock_path,
+                {
+                    "op": "capture",
+                    "shot": shot_id,
+                    "res": res,
+                    "view": view,
+                    "reload": reload_flag,
+                    "use_overlay": use_overlay,
+                    "out": out_path,
+                },
+                timeout_s=20.0,
+            )
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            if not resp or not resp.get("ok"):
+                err = (resp or {}).get("error") or "daemon returned no response"
+                print(f"wb-viewer shot failed: {err}", file=sys.stderr)
+                return 1
+            if not os.path.isfile(out_path) or os.path.islink(out_path) or os.path.getsize(out_path) == 0:
+                print(f"wb-viewer shot failed: missing or empty output PNG {out_path}", file=sys.stderr)
+                return 1
+            if run_board:
+                board_bin = shutil.which("wb-art-board") or str(Path(__file__).resolve().parent / "wb-art-board")
+                if os.path.isfile(board_bin) and os.access(board_bin, os.X_OK):
+                    board_out = os.path.splitext(out_path)[0] + "_board.png"
+                    subprocess.run([board_bin, out_path, "-o", board_out], check=False)
+            print(json.dumps(resp) if as_json else f"SHOT_OK path={out_path} wall_ms={wall_ms:.1f}")
+            return 0
+        print(f"wb-viewer: unknown subcommand {sub!r}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"wb-viewer: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
