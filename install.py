@@ -634,6 +634,8 @@ CLAUDE_ALLOW = [
     "Bash(wb-clean*)",
     "Bash(wb-verify*)",
     "Bash(wb-wesl-check*)",
+    "Bash(wb-manifest-sync*)",
+    "Bash(wb-viewer*)",
     "Bash(wb-memory list*)",
     "Bash(wb-memory import --preview*)",
     "Bash(vault-recall *)",
@@ -1873,6 +1875,15 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
             wtool_ok,
             "wb-wesl-check",
             str(wchk) if wtool_ok else f"incomplete validator sources under {p['tools'] / 'wb-wesl-check'}",
+        )
+
+    msync = p["bin"] / "wb-manifest-sync"
+    if msync.exists():
+        msync_ok = os.access(msync, os.X_OK) and (p["share"] / "lib" / "wbmanifest.py").is_file()
+        line(
+            msync_ok,
+            "wb-manifest-sync",
+            str(msync) if msync_ok else f"missing wbmanifest.py under {p['share'] / 'lib'}",
         )
 
     if os.environ.get("WB_SIMULATE_CHECK_FAIL") == "1":
