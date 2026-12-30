@@ -1395,7 +1395,7 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
                 ("gh", False),
                 ("lua5.2", False), ("luac5.2", False), ("luacheck", False),
                 ("rg", False), ("jq", False), ("blender", False), ("nvidia-smi", False),
-                ("orca", False), ("tmux", False),
+                ("orca", False), ("tmux", False), ("sccache", False), ("cargo-nextest", False),
             ]
         ):
             found = shutil.which(tool)

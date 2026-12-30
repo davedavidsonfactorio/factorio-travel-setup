@@ -15,7 +15,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import Dict,Iterable,List,Optional,Tuple
+try:import fcntl
+except ImportError:fcntl=None
 NL=chr(10)
 MAX_PRINT_LINES=140
 _OWNED_LOG_NAME_RX=re.compile(r"^(?:cargo-test|clippy|bevy-lavapipe|bevy-vulkan)-\d{8}-\d{6}-.+\.log$")
@@ -503,15 +506,106 @@ def prepare_bevy_env(mode:str,base_env:Optional[dict]=None)->dict:
   _c=os.environ.get("WB_HW_VULKAN_ICD")
   if _c and os.path.isfile(_c):c["VK_DRIVER_FILES"]=_c;c["VK_ICD_FILENAMES"]=_c
  return c
+def _is_socket_file(path:str)->bool:
+ try:
+  st=os.lstat(path)
+  return not stat.S_ISLNK(st.st_mode)and stat.S_ISSOCK(st.st_mode)
+ except OSError:return False
+
+def prepare_cargo_sccache_env(base_env:Optional[dict]=None)->dict:
+ env=dict(base_env if base_env is not None else os.environ)
+ existing_wrap=(env.get('RUSTC_WRAPPER')or '').strip()
+ if existing_wrap and os.path.basename(existing_wrap)=='wb-rustc-wrapper':
+  env.pop('RUSTC_WRAPPER',None)
+  existing_wrap=''
+ if existing_wrap:return env
+ if env.get('WB_NO_SCCACHE')=='1' or env.get('WB_REVIEW_SANDBOX')=='1':return env
+ path_env=env.get('PATH')or os.environ.get('PATH','')
+ sccache_bin=(env.get('WB_SCCACHE_BIN')or '').strip()or shutil.which('sccache',path=path_env)or ''
+ if not sccache_bin or not os.path.isfile(sccache_bin)or not os.access(sccache_bin,os.X_OK):return env
+ wrapper=(env.get('WB_RUSTC_WRAPPER')or '').strip()
+ if not wrapper:
+  local_wrap=str(Path(__file__).resolve().parent/'wb-rustc-wrapper')
+  wrapper=local_wrap if os.path.isfile(local_wrap)and os.access(local_wrap,os.X_OK)else(shutil.which('wb-rustc-wrapper',path=path_env)or '')
+ if not wrapper or not os.path.isfile(wrapper)or not os.access(wrapper,os.X_OK):return env
+ uid=os.getuid()if hasattr(os,'getuid')else 0
+ home_dir=env.get('HOME')or os.path.expanduser('~')
+ cache_dir=os.path.expanduser(env.get('SCCACHE_DIR')or os.path.join(home_dir,'.cache','sccache'))
+ try:
+  if os.path.islink(cache_dir):return env
+  os.makedirs(cache_dir,mode=0o700,exist_ok=True)
+  cst=os.lstat(cache_dir)
+  if stat.S_ISLNK(cst.st_mode)or not stat.S_ISDIR(cst.st_mode)or not os.access(cache_dir,os.W_OK|os.X_OK):return env
+ except OSError:return env
+ explicit_rt=(env.get('WB_SCCACHE_RUNTIME_DIR')or '').strip()
+ if explicit_rt:rt_dir=os.path.expanduser(explicit_rt)
+ else:
+  xdg_rt=(env.get('XDG_RUNTIME_DIR')or '').strip()
+  rt_base=tempfile.gettempdir()
+  if xdg_rt and not os.path.islink(xdg_rt)and os.path.isdir(xdg_rt):
+   try:
+    xst=os.lstat(xdg_rt)
+    if xst.st_uid==uid and(xst.st_mode&0o077)==0 and os.access(xdg_rt,os.W_OK|os.X_OK):rt_base=xdg_rt
+   except OSError:pass
+  rt_dir=os.path.join(rt_base,f'wb-sccache-{uid}')
+ if not _ensure_private_dir(rt_dir,uid,enforce_chmod=True,reject_group_world_write=True):return env
+ try:
+  rst=os.lstat(rt_dir)
+  if(rst.st_mode&0o077)!=0 or not os.access(rt_dir,os.W_OK|os.X_OK):return env
+ except OSError:return env
+ uds_sock=os.path.join(rt_dir,'sccache.sock')
+ cache_size=(env.get('SCCACHE_CACHE_SIZE')or '').strip()or '20G'
+ probe_env=dict(env)
+ probe_env.pop('RUSTC_WRAPPER',None)
+ probe_env.pop('SCCACHE_START_SERVER',None)
+ probe_env['SCCACHE_DIR']=cache_dir
+ probe_env['SCCACHE_CACHE_SIZE']=cache_size
+ probe_env['SCCACHE_SERVER_UDS']=uds_sock
+ lock_path=os.path.join(rt_dir,'probe.lock')
+ lock_fd=-1
+ try:
+  lock_fd=os.open(lock_path,os.O_RDWR|os.O_CREAT|getattr(os,'O_NOFOLLOW',0),0o600)
+  if fcntl is not None:fcntl.flock(lock_fd,fcntl.LOCK_EX)
+  def _stats_ok()->bool:
+   if not _is_socket_file(uds_sock):return False
+   try:r=subprocess.run([sccache_bin,'--show-stats'],env=probe_env,capture_output=True,timeout=2.5);return r.returncode==0
+   except(OSError,subprocess.SubprocessError):return False
+  healthy=_stats_ok()
+  if not healthy:
+   if os.path.lexists(uds_sock):
+    try:os.unlink(uds_sock)
+    except OSError:return env
+   try:subprocess.run([sccache_bin,'--start-server'],env=probe_env,capture_output=True,timeout=4.0)
+   except(OSError,subprocess.SubprocessError):return env
+   healthy=_stats_ok()
+  if not healthy:
+   if os.path.lexists(uds_sock):
+    try:os.unlink(uds_sock)
+    except OSError:pass
+   return env
+ except OSError:return env
+ finally:
+  if lock_fd>=0:
+   if fcntl is not None:
+    try:fcntl.flock(lock_fd,fcntl.LOCK_UN)
+    except OSError:pass
+   try:os.close(lock_fd)
+   except OSError:pass
+ out=dict(probe_env)
+ out['RUSTC_WRAPPER']=wrapper
+ out['WB_SCCACHE_BIN']=sccache_bin
+ return out
+
 def cmd_cargo(sub:str,argv:List[str])->int:
  _d=shutil.which('cargo')
  if not _d:print('wb-run: cargo not found on PATH',file=sys.stderr);return 1
  try:_a,_f=_split_timeout(argv,strip_leading_dashdash=False)
  except ValueError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 2
  _b='test' if sub=='cargo-test' else 'clippy'
+ cargo_env=prepare_cargo_sccache_env(dict(os.environ))
  try:e,d=_open_exclusive_log_fd(sub)
  except OSError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 1
- try:t0=time.monotonic();rc,_c=run_process_group_to_log([_d,_b]+_f,dict(os.environ),_a,d,log_fd=e);g=time.monotonic()-t0;f,a,_e,b=filter_cargo_lines(_iter_log_lines(e))
+ try:t0=time.monotonic();rc,_c=run_process_group_to_log([_d,_b]+_f,cargo_env,_a,d,log_fd=e);g=time.monotonic()-t0;f,a,_e,b=filter_cargo_lines(_iter_log_lines(e))
  finally:os.close(e)
  if rc!=0 and(not f):f=_e;b=len(_e)
  for ln in f:print(ln)

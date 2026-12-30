@@ -1,0 +1,33 @@
+#!/bin/sh
+# wb-rustc-wrapper: sandbox-safe sccache UDS pass-through for Cargo.
+# Falls back directly to rustc (`exec "$@"`) without double-compiling on errors.
+set -eu
+
+if [ "$#" -lt 1 ]; then
+  echo "Usage: wb-rustc-wrapper <rustc> [args...]" >&2
+  exit 2
+fi
+
+if [ "${WB_NO_SCCACHE:-0}" = "1" ] || [ "${WB_REVIEW_SANDBOX:-0}" = "1" ]; then
+  exec "$@"
+fi
+
+UDS="${SCCACHE_SERVER_UDS:-}"
+if [ -z "$UDS" ] || [ -L "$UDS" ] || [ ! -S "$UDS" ]; then
+  exec "$@"
+fi
+
+UDS_DIR="${UDS%/*}"
+if [ -z "$UDS_DIR" ] || [ -L "$UDS_DIR" ] || [ ! -d "$UDS_DIR" ] || [ ! -O "$UDS_DIR" ]; then
+  exec "$@"
+fi
+
+SCCACHE_BIN="${WB_SCCACHE_BIN:-}"
+if [ -z "$SCCACHE_BIN" ]; then
+  SCCACHE_BIN="$(command -v sccache 2>/dev/null || true)"
+fi
+if [ -z "$SCCACHE_BIN" ] || [ ! -x "$SCCACHE_BIN" ]; then
+  exec "$@"
+fi
+
+exec "$SCCACHE_BIN" "$@"

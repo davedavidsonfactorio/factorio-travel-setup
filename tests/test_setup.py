@@ -4636,4 +4636,134 @@ def test_t1_wb_mode_agents_md_and_status(tmp_path: Path):
     assert r_st2.returncode == 0 and el_ms <= 220.0, f"wb-status warm took {el_ms:.1f}ms: {r_st2.stdout}"
 
 
+def test_t2_sccache_wrapper_and_bootstrap(tmp_path: Path):
+    import socket as _socket
+    import threading as _th
+
+    # 1. bootstrap-ubuntu.sh pins SHA-256 digests for sccache & cargo-nextest
+    boot_sh = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
+    assert 'SCCACHE_VER="v0.23.0"' in boot_sh and "x86_64-unknown-linux-musl.tar.gz" in boot_sh
+    assert "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb" in boot_sh
+    assert 'NEXTEST_VER="0.9.155"' in boot_sh
+    assert "1fa5aff4abf87311a070010485aed1d71758181e6d520b9077558b0b2474ea64" in boot_sh
+
+    wrapper = REPO / "bin" / "wb-rustc-wrapper"
+    assert wrapper.is_file(), "bin/wb-rustc-wrapper missing"
+    wbrun = _load_script("wbrun_t2", REPO / "bin" / "wb-run")
+    assert hasattr(wbrun, "prepare_cargo_sccache_env"), "prepare_cargo_sccache_env missing in wb-run"
+
+    # Stub rustc that counts invocations and fails on syntax_err.rs
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    rustc_log = tmp_path / "rustc-calls.log"
+    fake_rustc = bin_dir / "fake-rustc"
+    _stub(
+        fake_rustc,
+        f"#!/bin/sh\necho \"$*\" >> {str(rustc_log)!r}\nfor a in \"$@\"; do [ \"$a\" = \"syntax_err.rs\" ] && exit 1; done\nexit 0\n",
+    )
+
+    # Stub sccache supporting --show-stats, --start-server (creating real UDS socket), and compiler delegation
+    scc_log = tmp_path / "sccache-calls.log"
+    fake_sccache = bin_dir / "sccache"
+    _stub(
+        fake_sccache,
+        NL.join([
+            "#!/usr/bin/env python3",
+            "import os, socket, sys, time",
+            f"log_p = {str(scc_log)!r}",
+            "uds = os.environ.get('SCCACHE_SERVER_UDS', '')",
+            "mode = os.environ.get('FAKE_SCCACHE_MODE', 'ok')",
+            "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+            "with open(log_p, 'a', encoding='utf-8') as lf:",
+            "    lf.write(f'{cmd}|{uds}\\n')",
+            "if mode == 'blocked':",
+            "    sys.exit(1)",
+            "def is_live(p):",
+            "    if not p or not os.path.exists(p): return False",
+            "    return os.path.exists(p + '.live')",
+            "if cmd == '--show-stats':",
+            "    sys.exit(0 if is_live(uds) else 1)",
+            "if cmd == '--start-server':",
+            "    if is_live(uds):",
+            "        sys.stderr.write('server already running\\n')",
+            "        sys.exit(1)",
+            "    if os.path.lexists(uds):",
+            "        sys.stderr.write('Address already in use\\n')",
+            "        sys.exit(1)",
+            "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+            "    s.bind(uds)",
+            "    s.close()",
+            "    open(uds + '.live', 'w').close()",
+            "    sys.exit(0)",
+            "os.execvp(sys.argv[1], sys.argv[1:])",
+            "",
+        ]),
+    )
+
+    rt_root = tmp_path / "rt"
+    rt_root.mkdir(mode=0o700)
+    cache_dir = tmp_path / "cache"
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "XDG_RUNTIME_DIR": str(rt_root),
+        "SCCACHE_DIR": str(cache_dir),
+        "WB_RUSTC_WRAPPER": str(wrapper),
+    }
+
+    # Case A: Cold start + concurrent race -> starts server once, second call reuses already-running server without --start-server
+    results: list[dict] = []
+    def _worker():
+        results.append(wbrun.prepare_cargo_sccache_env(dict(base_env)))
+    t1, t2 = _th.Thread(target=_worker), _th.Thread(target=_worker)
+    t1.start(); t2.start(); t1.join(); t2.join()
+    assert len(results) == 2
+    for env_out in results:
+        assert env_out.get("RUSTC_WRAPPER") == str(wrapper)
+        assert env_out.get("SCCACHE_SERVER_UDS", "").endswith("sccache.sock")
+
+    # Warm probe: already-running server -> must NOT call --start-server again
+    before_lines = scc_log.read_text(encoding="utf-8").splitlines()
+    env_warm = wbrun.prepare_cargo_sccache_env(dict(base_env))
+    after_lines = scc_log.read_text(encoding="utf-8").splitlines()[len(before_lines):]
+    assert env_warm.get("RUSTC_WRAPPER") == str(wrapper)
+    assert not any(ln.startswith("--start-server|") for ln in after_lines), after_lines
+
+    # Case B: Genuine compile error executes fake-rustc ONCE (never double-compiles!)
+    rustc_log.write_text("", encoding="utf-8")
+    r_err = subprocess.run([str(wrapper), str(fake_rustc), "syntax_err.rs"], env=env_warm)
+    assert r_err.returncode == 1
+    assert len(rustc_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Case C: Stale dead socket file (no .live marker) -> cleaned and recovered automatically
+    uds_path = Path(env_warm["SCCACHE_SERVER_UDS"])
+    Path(str(uds_path) + ".live").unlink()
+    env_recovered = wbrun.prepare_cargo_sccache_env(dict(base_env))
+    assert env_recovered.get("RUSTC_WRAPPER") == str(wrapper)
+    assert Path(str(uds_path) + ".live").is_file()
+
+    # Case D: Symlinked runtime dir -> rejected cleanly, falls back to direct rustc (no RUSTC_WRAPPER)
+    sym_rt = tmp_path / "sym-rt"
+    sym_rt.symlink_to(rt_root)
+    env_sym = wbrun.prepare_cargo_sccache_env(dict(base_env, WB_SCCACHE_RUNTIME_DIR=str(sym_rt)))
+    assert "RUSTC_WRAPPER" not in env_sym
+
+    # Case E: Unwritable SCCACHE_DIR -> falls back cleanly
+    ro_parent = tmp_path / "ro-parent"
+    ro_parent.mkdir(mode=0o500)
+    try:
+        env_ro = wbrun.prepare_cargo_sccache_env(dict(base_env, SCCACHE_DIR=str(ro_parent / "sub")))
+        assert "RUSTC_WRAPPER" not in env_ro
+    finally:
+        ro_parent.chmod(0o700)
+
+    # Case F: Blocked socket operations in sandbox -> falls back cleanly, wrapper passes straight through to rustc
+    env_blk = wbrun.prepare_cargo_sccache_env(dict(base_env, FAKE_SCCACHE_MODE="blocked", WB_SCCACHE_RUNTIME_DIR=str(tmp_path / "rt-blk")))
+    assert "RUSTC_WRAPPER" not in env_blk
+    rustc_log.write_text("", encoding="utf-8")
+    r_direct = subprocess.run([str(wrapper), str(fake_rustc), "ok.rs"], env=dict(base_env, SCCACHE_SERVER_UDS=str(tmp_path / "missing.sock")))
+    assert r_direct.returncode == 0
+    assert len(rustc_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+
 

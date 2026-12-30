@@ -69,6 +69,49 @@ for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
 done
 export PATH="$HOME/.local/bin:$PATH"
 
+# Install SHA-256-verified static Rust build accelerators (sccache + cargo-nextest) on x86_64 Linux.
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  SCCACHE_VER="v0.23.0"
+  SCCACHE_TAR="sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz"
+  SCCACHE_SHA256="14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb"
+  if ! command -v sccache >/dev/null 2>&1; then
+    echo "    Installing pinned sccache (${SCCACHE_VER})..."
+    TMP_SCC="$(mktemp -d)"
+    if (
+      curl -fsSL "https://github.com/mozilla/sccache/releases/download/${SCCACHE_VER}/${SCCACHE_TAR}" -o "$TMP_SCC/$SCCACHE_TAR" &&
+      echo "${SCCACHE_SHA256}  $TMP_SCC/$SCCACHE_TAR" | sha256sum -c - >/dev/null &&
+      tar -xzf "$TMP_SCC/$SCCACHE_TAR" -C "$TMP_SCC" &&
+      install -m 0755 "$TMP_SCC/sccache-${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" "$HOME/.local/bin/sccache"
+    ); then
+      rm -rf "$TMP_SCC"
+    else
+      rm -rf "$TMP_SCC"
+      echo "WARN: sccache install failed (offline or checksum mismatch)." >&2
+      FAILED_STEPS+=("sccache")
+    fi
+  fi
+
+  NEXTEST_VER="0.9.155"
+  NEXTEST_TAR="cargo-nextest-${NEXTEST_VER}-x86_64-unknown-linux-musl.tar.gz"
+  NEXTEST_SHA256="1fa5aff4abf87311a070010485aed1d71758181e6d520b9077558b0b2474ea64"
+  if ! command -v cargo-nextest >/dev/null 2>&1; then
+    echo "    Installing pinned cargo-nextest (${NEXTEST_VER})..."
+    TMP_NXT="$(mktemp -d)"
+    if (
+      curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VER}/${NEXTEST_TAR}" -o "$TMP_NXT/$NEXTEST_TAR" &&
+      echo "${NEXTEST_SHA256}  $TMP_NXT/$NEXTEST_TAR" | sha256sum -c - >/dev/null &&
+      tar -xzf "$TMP_NXT/$NEXTEST_TAR" -C "$TMP_NXT" &&
+      install -m 0755 "$TMP_NXT/cargo-nextest" "$HOME/.local/bin/cargo-nextest"
+    ); then
+      rm -rf "$TMP_NXT"
+    else
+      rm -rf "$TMP_NXT"
+      echo "WARN: cargo-nextest install failed (offline or checksum mismatch)." >&2
+      FAILED_STEPS+=("cargo-nextest")
+    fi
+  fi
+fi
+
 echo "==> [2/7] Setting up Antigravity CLI (agy) + Node.js + Codex CLI..."
 # Re-running the bootstrap updates what is already there instead of skipping it.
 if command -v agy >/dev/null 2>&1; then

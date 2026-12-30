@@ -388,7 +388,7 @@ def section_tools(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],orca_st:Di
  tools= ['agy','codex']
  for extra in('claude','gemini'):
   if extra in harnesses or shutil.which(extra):tools.append(extra)
- tools+= ['gh','lua5.2','luac5.2','luacheck','rg','orca','tmux']
+ tools+= ['gh','lua5.2','luac5.2','luacheck','rg','orca','tmux','sccache','cargo-nextest']
  cli_parts= [f'{tool}:{_tool_badge(tool)}' for tool in tools]
  lines.append('  clis     : '+'  '.join(cli_parts))
  cfg_bits:List[str] = [];git_id_pair=pf['git_id']if 'git_id' in pf else _cached_git_identity(probes,dirty_flag,dl)
