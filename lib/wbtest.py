@@ -2944,6 +2944,23 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
                 )
                 if act_tag != exp_tag:
                     return False
+        rust_ext_files = receipt.get("rust_external_file_deps")
+        if rust_ext_files is not None:
+            if not isinstance(rust_ext_files, dict):
+                return False
+            for ext_path, exp_sig in rust_ext_files.items():
+                if not isinstance(ext_path, str) or not isinstance(exp_sig, str):
+                    return False
+                p_ext = Path(ext_path)
+                try:
+                    if not p_ext.is_file() or p_ext.is_symlink():
+                        return False
+                    st_e = p_ext.stat()
+                    act_sig = f"{st_e.st_size}:{digest(p_ext.read_bytes())}"
+                except OSError:
+                    return False
+                if act_sig != exp_sig:
+                    return False
     cmds = receipt.get("commands_run")
     if not (
         isinstance(cmds, list) and cmds
@@ -3525,6 +3542,10 @@ def pytest_sessionfinish(session, exitstatus):
                 "mark_expr": str(getattr(opt, "markexpr", "") or "") if opt is not None else "",
                 "collectonly": bool(getattr(opt, "collectonly", False)) if opt is not None else False,
                 "maxfail": int(getattr(opt, "maxfail", 0) or 0) if opt is not None else 0,
+                "ini_discovery": {
+                    k: [str(x) for x in (cfg.getini(k) or ())]
+                    for k in ("python_files", "python_classes", "python_functions")
+                },
                 "session_basetemp": basetemp_str,
                 "stdlib_dirs": sorted(set(stdlib_dirs)),
                 "interrupted": _INTERRUPTED,
@@ -4022,6 +4043,14 @@ def run_command(
             raise ValueError(
                 f"gated pytest collection restricted (mark={mk_expr!r}, collectonly={is_coll_only!r}, maxfail={maxfail_val!r})"
             )
+        exp_disc = {
+            "python_files": ["test_*.py", "*_test.py"],
+            "python_classes": ["Test"],
+            "python_functions": ["test"],
+        }
+        act_disc = audit_doc.get("ini_discovery")
+        if act_disc != exp_disc:
+            raise ValueError(f"gated pytest runtime altered discovery patterns: {act_disc!r}")
         if is_smoke_filter:
             if kw_expr != "test_fast_":
                 raise ValueError(f"gated pytest smoke keyword mismatch: {kw_expr!r}")
@@ -4186,6 +4215,9 @@ def run_command(
                 if wbrun_full_log else (None, None, None)
             )
             is_synth_wbrun = bool(resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env))
+            if certifying and not is_synth_wbrun and env.get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+                if parsed_counts is None:
+                    raise ValueError("wb-run produced no readable execution log for certifying Cargo run")
             if certifying and not is_synth_wbrun and filter_stats:
                 if filter_stats.get("cargo_filtered_out", 0) > 0:
                     raise ValueError(
@@ -4773,30 +4805,36 @@ def _parse_depinfo_paths_and_env(dep_file):
 
 def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     if not cert_target_dir or not cert_target_dir.is_dir():
-        return {}
+        return {}, {}
+    resolved_root = root.resolve()
+    resolved_cert_tgt = cert_target_dir.resolve()
     ni = list_non_ignored(root)
     cur_env = normalized_repo_env(root)
     cargo_cfg_files = {}
     for rel_cfg in (".cargo/config.toml", ".cargo/config"):
         if (root / rel_cfg).is_file():
             cargo_cfg_files[rel_cfg] = root / rel_cfg
-    ch_dir = Path(cur_env.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    ch_dir = Path(cur_env.get("CARGO_HOME") or (Path.home() / ".cargo")).resolve()
+    rh_dir = Path(cur_env.get("RUSTUP_HOME") or (Path.home() / ".rustup")).resolve()
+    sys_usr = Path("/usr").resolve()
     for cname in ("config.toml", "config"):
         if (ch_dir / cname).is_file():
             cargo_cfg_files[f"cargo_home:{ch_dir / cname}"] = ch_dir / cname
-    for anc in root.resolve().parents:
+    for anc in resolved_root.parents:
         for cname in ("config.toml", "config"):
             if (anc / ".cargo" / cname).is_file():
                 cargo_cfg_files[f"ancestor:{anc / '.cargo' / cname}"] = anc / ".cargo" / cname
     ext_deps = _collect_external_cargo_path_deps(root, {}, non_ignored=ni, cargo_cfg_files=cargo_cfg_files)
-    ext_dirs = [k[4:] for k in ext_deps if k.startswith("dir:")]
+    ext_dirs = [Path(k[4:]).resolve() for k in ext_deps if k.startswith("dir:")]
     target_roots = [
         tr for _, tr in _discover_excluded_target_dirs(root, non_ignored=ni, extra_dep_dirs=ext_dirs)
     ]
     _, hashed_target_files = _collect_target_dir_source_signatures(
         root, {}, non_ignored=ni, extra_dep_dirs=ext_dirs, return_hashed_paths=True,
     )
+    covered_roots = [resolved_root, resolved_cert_tgt, ch_dir, rh_dir, sys_usr, *ext_dirs]
     rust_env_deps = {}
+    rust_ext_files = {}
     for d_file in cert_target_dir.rglob("*.d"):
         dep_paths, env_keys = _parse_depinfo_paths_and_env(d_file)
         for k_env in env_keys:
@@ -4807,20 +4845,25 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
                 if k_env not in cur_env
                 else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
             )
-        if target_roots:
-            for raw_p in dep_paths:
-                cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
-                try:
-                    res_p = cand.resolve()
-                except OSError:
-                    continue
-                if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
-                    if res_p not in hashed_target_files:
-                        raise ValueError(
-                            "certifying Cargo build consumed unhashed input under target directory: "
-                            f"{res_p}"
-                        )
-    return dict(sorted(rust_env_deps.items()))
+        for raw_p in dep_paths:
+            cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
+            try:
+                res_p = cand.resolve()
+            except OSError:
+                continue
+            if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
+                if res_p not in hashed_target_files:
+                    raise ValueError(
+                        "certifying Cargo build consumed unhashed input under target directory: "
+                        f"{res_p}"
+                    )
+                continue
+            if not any(res_p == cr or res_p.is_relative_to(cr) for cr in covered_roots):
+                if cand.is_symlink() or not res_p.is_file():
+                    raise ValueError(f"certifying Cargo build consumed invalid external file input: {cand}")
+                st_e = res_p.stat()
+                rust_ext_files[str(res_p)] = f"{st_e.st_size}:{digest(res_p.read_bytes())}"
+    return dict(sorted(rust_env_deps.items())), dict(sorted(rust_ext_files.items()))
 
 
 def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp):
@@ -4983,8 +5026,9 @@ def execute(root, state, report, args, rust_meta=None):
             if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
                 raise ValueError("wb-run reported no executed tests across affected Rust packages")
             rust_env_deps = {}
+            rust_ext_files = {}
             if started_certifying and cert_target_dir is not None and cert_local_closure:
-                rust_env_deps = _check_cert_cargo_depinfo_and_env(root, cert_target_dir)
+                rust_env_deps, rust_ext_files = _check_cert_cargo_depinfo_and_env(root, cert_target_dir)
             if started_certifying and expected_testable_rust:
                 missing_rust_pkgs = sorted(
                     pkg for pkg in expected_testable_rust
@@ -5013,6 +5057,8 @@ def execute(root, state, report, args, rust_meta=None):
                 report["synthetic_runners"] = True
             if rust_env_deps:
                 report["rust_env_deps"] = rust_env_deps
+            if rust_ext_files:
+                report["rust_external_file_deps"] = rust_ext_files
             if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                 report["python_executed_modules"] = sorted(python_executed_modules)
             integrity_lost = ""
