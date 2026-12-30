@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable installer for factorio-travel-setup (Ubuntu/Linux + macOS).
+"""Portable installer for agent-workbench (Ubuntu/Linux + macOS).
 
 Usage:
   ./install.sh [install] [--harnesses antigravity,codex] [--symlink] [--systemd] [--prune-unselected-harnesses] [--dry-run]
@@ -35,6 +35,8 @@ sys.path.insert(0, str(REPO / "lib"))
 
 import wbclean
 import wbconf
+import wbpacks
+from wbpacks import lab_dir
 import wbverify
 from adapters import antigravity as antigravity_adapter
 from adapters import claude as claude_adapter
@@ -95,14 +97,6 @@ def install_paths() -> Dict[str, Path]:
         "agents_skills": h / ".agents" / "skills",
         "systemd_user": h / ".config" / "systemd" / "user",
     }
-
-
-def lab_dir(cfg: dict) -> Path:
-    """factorio-agent-lab checkout: $FACTORIO_AGENT_LAB_DIR, else <code_dir>/factorio-agent-lab."""
-    explicit = os.environ.get("FACTORIO_AGENT_LAB_DIR")
-    if explicit:
-        return Path(os.path.expanduser(explicit))
-    return Path(os.path.expanduser(str(cfg.get("code_dir") or "~/code"))) / "factorio-agent-lab"
 
 
 def codex_dir(cfg: dict) -> Path:
@@ -556,7 +550,7 @@ def _prune_copied_skill(skill: Path, recorded: dict, template: dict, dry: bool) 
     _record_post_state(skill)
 
 
-def _prune_skills(root: Path, cfg: dict, previous: dict, dry: bool) -> None:
+def _prune_skills(root: Path, cfg: dict, previous: dict, dry: bool, *, domain_only=False) -> None:
     if root.is_symlink() or not root.is_dir():
         return
     sources = (REPO / "skills", lab_dir(cfg) / "skills")
@@ -565,14 +559,20 @@ def _prune_skills(root: Path, cfg: dict, previous: dict, dry: bool) -> None:
     ownership = previous.get("skill_files")
     if not isinstance(ownership, dict):
         ownership = {}
+    links = previous.get("skill_links") or {}
     for skill in root.iterdir():
+        if domain_only and skill.name not in wbpacks.DOMAIN_SKILLS:
+            continue
         templates = [
             source / skill.name
             for source in sources
             if (source / skill.name / "SKILL.md").is_file()
         ]
         if skill.is_symlink():
-            if not any(os.path.realpath(skill) == os.path.realpath(src) for src in templates):
+            recorded = links.get(str(skill)) if isinstance(links, dict) else None
+            if recorded != os.readlink(skill) and not any(
+                os.path.realpath(skill) == os.path.realpath(src) for src in templates
+            ):
                 continue
             if dry:
                 print(f"  [dry] prune managed skill link {skill}")
@@ -932,6 +932,7 @@ def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None
         config.parent,
         paths["share"],
         paths["share"] / "git-hooks",
+        paths["share"] / "skills",
         paths["lib"],
         paths["hooks"],
         paths["bin"],
@@ -954,37 +955,14 @@ def _validate_install_destination_roots(enable_systemd=False, harnesses_arg=None
                 f"refused writing through symlinked install destination root: {destination}"
             )
 
-    bundled_names = set()
-    for source in sorted((REPO / "skills").iterdir()):
-        if not source.is_dir():
-            continue
-        bundled_names.add(source.name)
-        for root in roots:
-            target = root / source.name
+    for name in (*wbpacks.CORE_SKILLS, *wbpacks.BUNDLED.values()):
+        source = REPO / "skills" / name
+        for root in roots if name in wbpacks.CORE_SKILLS else [paths["share"] / "skills"]:
+            target = root / name
             error = _verify_skill_dir_managed_for_install(source, target, previous)
             if error is not None:
                 raise RuntimeError(f"refusing to overwrite skill directory {target} ({error})")
 
-    lab_skills = lab_dir(cfg) / "skills"
-    previous_skills = previous.get("skills") if isinstance(previous.get("skills"), list) else []
-    if lab_skills.is_dir():
-        for source in sorted(lab_skills.iterdir()):
-            if source.name in bundled_names or not (source / "SKILL.md").is_file():
-                continue
-            for root in _skill_roots(paths, harnesses, gemini, include_gemini=False):
-                target = root / source.name
-                if not os.path.lexists(target):
-                    continue
-                error = _verify_skill_dir_managed_for_install(source, target, previous)
-                if target.is_symlink():
-                    if error is not None:
-                        raise RuntimeError(
-                            f"refusing to overwrite external symlinked skill {target} ({error})"
-                        )
-                elif error is not None or str(target) not in previous_skills:
-                    raise RuntimeError(
-                        f"refusing to overwrite pre-existing non-symlink skill {target}"
-                    )
     for source in sorted((REPO / "bin").iterdir()):
         if source.is_file():
             target = paths["bin"] / source.name
@@ -1011,6 +989,12 @@ def _discover_existing_git_repos(home_dir,code_root,vault_dir,extra_roots=(),sca
   ep=Path(os.path.abspath(os.path.expanduser(str(ex_r))))
   if ep not in repos:repos.append(ep)
  return repos
+
+
+def _record_cargo_removal(path: Path, temporary: Optional[Path]) -> None:
+    _assert_shared_config_unchanged(path)
+    intended = _snapshot_single_path(temporary) if temporary else {"kind": "absent"}
+    _record_mutation_intent(path, intended)
 
 
 def cmd_install(args, journal: dict | None = None) -> int:
@@ -1086,14 +1070,17 @@ def cmd_install(args, journal: dict | None = None) -> int:
             _record_installed_file(src, dst)
 
     skill_roots = _skill_roots(p, harnesses, gd)
-    skill_names = sorted(d.name for d in (REPO / "skills").iterdir() if d.is_dir())
+    previous = _load_json(p["manifest"])
+    # Private templates remain available to wb-pack even for a copy install.
+    templates = p["share"] / "skills"
+    skill_names = (*wbpacks.CORE_SKILLS, *wbpacks.BUNDLED.values())
     installed_skills: List[str] = []
     installed_skill_files: Dict[str, Dict[str, str]] = {}
     installed_skill_links: Dict[str, str] = {}
     for name in skill_names:
         src = REPO / "skills" / name
         rel_hashes = _skill_digests(src)
-        for root in skill_roots:
+        for root in skill_roots if name in wbpacks.CORE_SKILLS else [templates]:
             dst = root / name
             _place(src, dst, args.symlink, executable=False, dry=args.dry_run)
             installed_skills.append(str(dst))
@@ -1102,19 +1089,13 @@ def cmd_install(args, journal: dict | None = None) -> int:
             elif not args.dry_run and dst.is_symlink():
                 installed_skill_links[str(dst)] = os.readlink(dst)
 
-    lab_skills = lab_dir(cfg) / "skills"
-    if lab_skills.is_dir():
-        for src in sorted(d for d in lab_skills.iterdir() if (d / "SKILL.md").is_file()):
-            if src.name in skill_names:
-                continue
-            for root in _skill_roots(p, harnesses, gd, include_gemini=False):
-                dst = root / src.name
-                _place(src, dst, symlink=True, executable=False, dry=args.dry_run)
-                installed_skills.append(str(dst))
-                if not args.dry_run and dst.is_symlink():
-                    installed_skill_links[str(dst)] = os.readlink(dst)
-    else:
-        print(f"Note: {lab_dir(cfg)} not found; lab skills skipped (bootstrap-ubuntu.sh clones it).")
+    discovery = {
+        *skill_roots, cd / "skills", gd / "skills",
+        antigravity_dir() / "config/skills", p["claude_skills"],
+    }
+    for root in sorted(discovery):
+        if not root.parent.is_symlink():
+            _prune_skills(root, cfg, previous, args.dry_run, domain_only=True)
 
     prune = getattr(args, "prune_unselected_harnesses", False)
     _prune_hooks(p, cfg, harnesses, prune, args.dry_run)
@@ -1388,8 +1369,17 @@ def cmd_install(args, journal: dict | None = None) -> int:
                     file=sys.stderr,
                 )
 
-    cargo_managed = False
-    if shutil.which("cargo") or (home() / ".cargo").is_dir():
+    cargo_managed = bool(previous.get("cargo_config_managed"))
+    if getattr(args, "remove_global_cargo_slim", False):
+        path = wbclean.cargo_config_path(home())
+        if args.dry_run:
+            print(f"  [dry] remove managed block from {path}")
+        else:
+            _assert_shared_config_unchanged(path)
+            if wbclean.remove_cargo_config_block(home(), _record_cargo_removal):
+                _record_post_state(path)
+            cargo_managed = False
+    elif getattr(args, "global_cargo_slim", False):
         def _on_before_cargo(dst_p: Path, tmp_p: Path) -> None:
             _maybe_simulate_concurrent_edit(dst_p)
             if dst_p.is_symlink():
@@ -1461,7 +1451,7 @@ def cmd_install(args, journal: dict | None = None) -> int:
             dry=False,
         )
 
-    print("Installed factorio-travel-setup.")
+    print("Installed agent-workbench.")
     if "codex" in harnesses:
         print(f"Note: Codex requires one-time hook approval: run /hooks inside codex to review & trust {cd / 'hooks.json'}.")
     for w in _harness_warnings(harnesses):
@@ -1645,7 +1635,7 @@ def cmd_uninstall(_args) -> int:
 
     if p["manifest"].exists():
         p["manifest"].unlink()
-    print("Uninstalled factorio-travel-setup (kept ~/vault and config).")
+    print("Uninstalled agent-workbench (kept ~/vault and config).")
     return 0
 
 
@@ -1688,9 +1678,8 @@ def cmd_check(_args, quiet_fast: bool = False) -> int:
             f"{du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}",
             warn_only=True,
         )
-        if shutil.which("cargo") or (home() / ".cargo").is_dir():
-            c_ok, c_detail = wbclean.cargo_config_status(home())
-            line(c_ok, "cargo-debug", c_detail, warn_only=True)
+        c_ok, c_detail = wbclean.cargo_config_status(home())
+        line(c_ok, "cargo-debug", c_detail, warn_only=True)
 
     harnesses = cfg.get("harnesses") or ["antigravity", "codex"]
     if quiet_fast:
@@ -1865,7 +1854,7 @@ def managed_inventory_paths()->List[Path]:
   if e.is_file():a.append(p['bin']/e.name)
  for i in l.get('files')or[]:
   if isinstance(i,str)and i:a.append(Path(i))
- q = [p["agents_skills"], p["claude_skills"], g / "config/skills", f / "skills", m / "skills"]
+ q = [p["share"] / "skills", p["agents_skills"], p["claude_skills"], g / "config/skills", f / "skills", m / "skills"]
  j=set(wbconf.ORCA_SKILLS);j.update((d.name for d in(REPO/'skills').iterdir()if d.is_dir()));lab_sk=lab_dir(b)/'skills'
  if lab_sk.is_dir():j.update((d.name for d in lab_sk.iterdir()if d.is_dir()))
  for v in sorted(j):
@@ -2360,7 +2349,7 @@ def run_install_with_rollback(args,_before_replace_hook=None)->int:
    if isinstance(exc,KeyboardInterrupt):raise
    return 1
 def _parse_args(argv):
-    ap = argparse.ArgumentParser(description="Install, check, or uninstall factorio-travel-setup.")
+    ap = argparse.ArgumentParser(description="Install, check, or uninstall agent-workbench.")
     ap.add_argument(
         "action", nargs="?", default="install", choices=("install", "check", "uninstall")
     )
@@ -2410,6 +2399,11 @@ def _parse_args(argv):
         action="store_true",
         help="Remove managed rules, hooks and skills from inactive harnesses",
     )
+    cargo = ap.add_mutually_exclusive_group()
+    cargo.add_argument("--global-cargo-slim", action="store_true",
+                       help="Opt into slim Cargo debug profiles globally")
+    cargo.add_argument("--remove-global-cargo-slim", action="store_true",
+                       help="Remove only the workbench-managed Cargo block")
     return ap.parse_args(argv)
 
 

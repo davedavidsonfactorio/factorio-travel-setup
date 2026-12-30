@@ -95,9 +95,11 @@ def main():
     if not sid:
         return
     root = (
-        os.environ.get("FACTORIO_WB_STATE") or Path.home() / ".local/share/factorio-workbench/state"
+        os.environ.get("WB_STATE")
+        or os.environ.get("FACTORIO_WB_STATE")
+        or Path.home() / ".local/share/factorio-workbench/state"
     )
-    directory = Path(root) / "vault-log-nudge"
+    directory = Path(root).expanduser() / "vault-log-nudge"
     marker = directory / f"{sid}.{time.strftime('%Y-%m-%d')}"
     transcript = event.get("transcript_path") or event.get("transcriptPath")
     if marker.exists() or not transcript or not has_writes(Path(transcript).expanduser()):

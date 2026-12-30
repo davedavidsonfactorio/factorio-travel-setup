@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import time
@@ -18,6 +19,7 @@ sys.path.insert(0, str(source if (source / "wbhook.py").is_file() else installed
 
 import wbconf
 import wbhook
+import wbpacks
 
 REPEAT_EVERY = 5
 MAX_CHARS = 4000
@@ -30,7 +32,7 @@ RULES = [
     {
         "id": "raw-worktree",
         "pattern": r"\bgit\b[^\x0a|;&]*\bworktree\s+add\b",
-        "hint": "Use `orca worktree create` (if Orca is installed) or `wt create <repo> <task>` instead of raw `git worktree add`.",
+        "hint": "Use `orca-ide worktree create` (if Orca is installed) or `wt create <repo> <task>` instead of raw `git worktree add`.",
     },
     {
         "id": "raw-worktree-rm",
@@ -133,7 +135,7 @@ def budget_notice(event):
     sid = event.get("session_id") or ""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", sid):
         return None
-    root = os.getenv("WB_STATE") or wbconf.state_root()
+    root = wbconf.state_root()
     meter = Path(root) / "session-meter"
     counter = meter / f"{sid}.cnt"
     if meter.is_symlink() or counter.is_symlink() or not counter.is_file():
@@ -144,7 +146,9 @@ def budget_notice(event):
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         count = int(stream.read(12))
         seen = read_state(path)
-        signals = [(str(step), f"{step} tool calls") for step in (40, 70) if count >= step]
+        signals = [
+            (str(step), f"{step} tool calls") for step in (40, 70) if count >= step
+        ]
         signal = transcript_signal(event.get("transcript"))
         if signal:
             signals.append(signal)
@@ -160,6 +164,41 @@ def budget_notice(event):
     )
 
 
+def _invoked(command):
+    """Match executable positions, excluding quoted examples and arguments."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"
+    start = True
+    for token in lexer:
+        if token and all(char in ";&|()\n" for char in token):
+            start = True
+        elif start and not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
+            yield Path(token).name
+            start = False
+
+
+def _domain_rules(event, command, matched):
+    domains = {
+        "factorio": {"factorio"},
+        "blender": {"blender-3d", "factorio"},
+        "cargo": {"rust", "rust-bevy"},
+    }
+    invoked = set(_invoked(command))
+    packs = None
+    if event.get("cwd"):
+        cwd = Path(event["cwd"]).resolve()
+        root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+        _, common = wbconf.fast_git_dirs(root, allow_subprocess=False)
+        packs = wbpacks.active_packs(root, common)
+    for rule in matched:
+        tool = rule["id"].split("-")[1]
+        if tool not in domains or (
+            tool in invoked and (packs is None or packs & domains[tool])
+        ):
+            yield rule
+
+
 def tool_hint(event):
     command = (event.get("command") or "")[:MAX_CHARS]
     matched = [
@@ -168,10 +207,17 @@ def tool_hint(event):
         if re.search(rule["pattern"], command)
         and not (rule.get("unless") and re.search(rule["unless"], command))
     ]
+    if any(rule["id"].startswith("verbose-") for rule in matched):
+        matched = list(_domain_rules(event, command, matched))
     if not matched:
         return None
     session = re.sub(r"[^A-Za-z0-9_-]", "", event.get("session_id") or "none")[:64]
-    state = Path(wbconf.state_dir("helper-hints"))
+    try:
+        state = Path(wbconf.state_dir("helper-hints"))
+    except OSError:
+        return "Helper hint (command still runs): " + " ".join(
+            rule["hint"] for rule in matched
+        )
     path = state / f"{session}.json"
     counts = read_state(path)
     hints, lines = [], []

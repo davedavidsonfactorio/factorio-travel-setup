@@ -153,7 +153,9 @@ def test_prune_only_unselected_managed_content(tmp_path):
     custom = skills / "cross-review/SKILL.md"
     custom.write_text("custom")
     (skills / "mine").symlink_to(tmp_path / "user-owned")
-    assert (skills / "lab-test").is_symlink()
+    # Simulate the legacy installer linking the lab into a global harness.
+    assert not (skills / "lab-test").is_symlink()
+    (skills / "lab-test").symlink_to(lab)
     args = (INSTALL, "--harnesses", "antigravity,codex", "--prune-unselected-harnesses")
     originals = {
         path: path.read_bytes() for path in (settings, rules, skills / "voice-refresh/SKILL.md")

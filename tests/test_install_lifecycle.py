@@ -169,7 +169,7 @@ def test_install_check_uninstall_preserves_user_config_and_upgrades_hooks(tmp_pa
     assert (tmp_path / ".local" / "bin" / "wb-status").is_file()
     assert (tmp_path / ".local" / "bin" / "orca-install-ubuntu").is_file()
     assert (tmp_path / ".local" / "bin" / "wt").is_file()
-    assert (tmp_path / ".claude" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
+    assert not (tmp_path / ".claude" / "skills" / "factorio-2-1-dev").exists()
     assert (tmp_path / ".claude" / "skills" / "voice-refresh" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "cross-review" / "SKILL.md").is_file()
     assert (tmp_path / ".agents" / "skills" / "voice-refresh" / "SKILL.md").is_file()
@@ -263,10 +263,8 @@ def test_lab_skills_and_shim(tmp_path: Path):
     assert r.returncode == 0, r.stdout + r.stderr
     for root in (".claude", ".agents"):
         linked = tmp_path / root / "skills" / "headless-testing"
-        assert linked.is_symlink() and (linked / "SKILL.md").is_file()
-        assert "lab copy" not in (
-            tmp_path / root / "skills" / "factorio-2-1-dev" / "SKILL.md"
-        ).read_text(encoding="utf-8")
+        assert not linked.exists() and not linked.is_symlink()
+        assert not (tmp_path / root / "skills" / "factorio-2-1-dev").exists()
 
     out = subprocess.run(
         [str(tmp_path / ".local" / "bin" / "lab"), "test", "--all"],
@@ -763,7 +761,8 @@ def test_optional_gemini_harness_still_supported(tmp_path: Path):
         text=True,
     )
     assert r.returncode == 0, r.stdout + r.stderr
-    assert (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev" / "SKILL.md").is_file()
+    assert not (iso_gemini / ".gemini" / "skills" / "factorio-2-1-dev").exists()
+    assert (iso_gemini / ".gemini" / "skills" / "cross-review" / "SKILL.md").is_file()
     assert "<!-- factorio-workbench: begin -->" in (iso_gemini / ".gemini" / "GEMINI.md").read_text(
         encoding="utf-8"
     )
@@ -1272,16 +1271,16 @@ def test_cargo_config_managed_block_install_check_uninstall(tmp_path: Path):
     sys.path.insert(0, str(REPO / "lib"))
     import wbclean
 
-    # Fresh HOME with ~/.cargo dir -> install creates managed config.toml, uninstall removes it cleanly
+    # Explicit global opt-in -> install creates managed config.toml, uninstall removes it cleanly
     env = _env(tmp_path)
     (tmp_path / ".cargo").mkdir()
     r_dry = subprocess.run(
-        [str(REPO / "install.sh"), "--dry-run"], env=env, capture_output=True, text=True
+        [str(REPO / "install.sh"), "--global-cargo-slim", "--dry-run"], env=env, capture_output=True, text=True
     )
     assert r_dry.returncode == 0, r_dry.stdout + r_dry.stderr
     assert not (tmp_path / ".cargo" / "config.toml").exists()
 
-    r_inst = subprocess.run([str(REPO / "install.sh")], env=env, capture_output=True, text=True)
+    r_inst = subprocess.run([str(REPO / "install.sh"), "--global-cargo-slim"], env=env, capture_output=True, text=True)
     assert r_inst.returncode == 0, r_inst.stdout + r_inst.stderr
     cfg_toml = tmp_path / ".cargo" / "config.toml"
     assert cfg_toml.is_file()
@@ -1324,8 +1323,11 @@ def test_cargo_config_managed_block_install_check_uninstall(tmp_path: Path):
         action, _ = wbclean.upsert_cargo_config(tmp_path, dry=False)
         assert action == expect_action, (user_toml, action)
         assert cfg_toml.read_text(encoding="utf-8") == user_toml
-        ok_bad, _ = wbclean.cargo_config_status(tmp_path)
-        assert not ok_bad, f"should reject {user_toml!r}"
+        ok, detail = wbclean.cargo_config_status(tmp_path)
+        if expect_action == "skipped-invalid-toml":
+            assert not ok
+        else:
+            assert ok and detail == "wb-run scoped"
 
 
 def test_hook_fastpath_latency_budgets_and_full_inventory_install_rollback(tmp_path):
@@ -1517,6 +1519,7 @@ def test_fast_r44_systemd_activation_fail_and_cargo_conc(tmp_path: Path):
         c = _inst.run_install_with_rollback(
             _ap.Namespace(
                 action="install",
+                global_cargo_slim=True,
                 symlink=False,
                 systemd=False,
                 harnesses=None,
@@ -1743,7 +1746,7 @@ def test_fast_r48_legacy_frontmatter_edit_and_lab_skill_ownership(tmp_path):
     a.mkdir(parents=True)
     (a / "SKILL.md").write_text("# User custom headless-testing\n")
     assert (
-        _run_t([str(REPO / "install.sh")], e2).returncode != 0
+        _run_t([str(REPO / "install.sh")], e2).returncode == 0
         and not a.is_symlink()
         and (a / "SKILL.md").read_text() == "# User custom headless-testing\n"
     )

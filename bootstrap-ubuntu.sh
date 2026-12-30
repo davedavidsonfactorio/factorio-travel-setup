@@ -49,12 +49,16 @@ echo "==> [1/7] Installing Ubuntu base packages..."
 BASE_PKGS=(
   git curl ca-certificates gnupg xz-utils jq tmux ripgrep fzf
   python3 python3-pip python3-venv python3-pil python3-pytest
-  lua5.2
 )
+if [ "$WITH_FACTORIO" = "1" ]; then
+  BASE_PKGS+=(lua5.2 liblua5.2-dev luarocks)
+fi
 "${APT[@]}" install -y -qq "${BASE_PKGS[@]}"
 
 # Optional packages (not present in every minimal apt mirror)
-"${APT[@]}" install -y -qq luacheck 2>/dev/null || true
+if [ "$WITH_FACTORIO" = "1" ]; then
+  "${APT[@]}" install -y -qq luacheck 2>/dev/null || true
+fi
 "${APT[@]}" install -y -qq bubblewrap 2>/dev/null || true
 if ! command -v gh >/dev/null 2>&1; then
   "${APT[@]}" install -y -qq gh 2>/dev/null || echo "    Note: install GitHub CLI (gh) manually if desired."
@@ -195,20 +199,22 @@ if [ -n "$VAULT_REPO" ] && [ ! -d "$HOME/vault" ]; then
   fi
 fi
 
-LAB_DIR="${FACTORIO_AGENT_LAB_DIR:-$HOME/code/factorio-agent-lab}"
-if [ ! -d "$LAB_DIR/.git" ]; then
-  echo "==> Cloning factorio-agent-lab (workbench + scenario sandbox) into $LAB_DIR..."
-  mkdir -p "$(dirname "$LAB_DIR")"
-  if ! git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git "$LAB_DIR"; then
-    echo "WARN: factorio-agent-lab clone failed; retry later" >&2
-    FAILED_STEPS+=("factorio-agent-lab")
+if [ "$WITH_FACTORIO" = "1" ]; then
+  LAB_DIR="${FACTORIO_AGENT_LAB_DIR:-$HOME/code/factorio-agent-lab}"
+  if [ ! -d "$LAB_DIR/.git" ]; then
+    echo "==> Cloning factorio-agent-lab (workbench + scenario sandbox) into $LAB_DIR..."
+    mkdir -p "$(dirname "$LAB_DIR")"
+    if ! git clone https://github.com/davedavidsonfactorio/factorio-agent-lab.git "$LAB_DIR"; then
+      echo "WARN: factorio-agent-lab clone failed; retry later" >&2
+      FAILED_STEPS+=("factorio-agent-lab")
+    fi
+  else
+    echo "==> Updating factorio-agent-lab..."
+    git -C "$LAB_DIR" pull --ff-only || echo "    pull skipped (local changes?)"
   fi
-else
-  echo "==> Updating factorio-agent-lab..."
-  git -C "$LAB_DIR" pull --ff-only || echo "    pull skipped (local changes?)"
 fi
 
-echo "==> [3/7] Installing factorio-travel-setup workbench..."
+echo "==> [3/7] Installing agent-workbench..."
 if [ "$WITH_SYSTEMD" = "1" ]; then
   "$DIR/install.sh" --systemd
 else

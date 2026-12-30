@@ -7,4 +7,8 @@ for flag in CLAUDE_CODE_DISABLE_AUTO_MEMORY CODEX_DISABLE_AUTO_MEMORY \
   [[ ${!flag:-} == 1 ]] && exit 0
 done
 
+if [ -n "${WB_STATE:-}" ] && [ -n "${FACTORIO_WB_STATE:-}" ] && [ "$WB_STATE" != "$FACTORIO_WB_STATE" ]; then
+  echo 'warning: WB_STATE overrides conflicting FACTORIO_WB_STATE' >&2
+  unset FACTORIO_WB_STATE
+fi
 python3 -I "$(dirname "$0")/daily-log-stop.py" 2>/dev/null || exit 0

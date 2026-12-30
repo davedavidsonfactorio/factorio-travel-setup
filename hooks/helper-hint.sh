@@ -19,9 +19,15 @@ sid=${rest%%\"*}
 case "$sid" in
   *[!A-Za-z0-9_-]*) sid= ;;
 esac
+if [ -n "${WB_STATE:-}" ] && [ -n "${FACTORIO_WB_STATE:-}" ] && [ "$WB_STATE" != "$FACTORIO_WB_STATE" ]; then
+  echo 'warning: WB_STATE overrides conflicting FACTORIO_WB_STATE' >&2
+  unset FACTORIO_WB_STATE
+fi
 sample=no
 if [ -n "$sid" ] && [ "${#sid}" -le 128 ]; then
-  meter=${WB_STATE:-${FACTORIO_WB_STATE:-$HOME/.local/share/factorio-workbench/state}}/session-meter
+  state=${WB_STATE:-${FACTORIO_WB_STATE:-$HOME/.local/share/factorio-workbench/state}}
+  case "$state" in '~/'*) state="$HOME/${state#??}" ;; esac
+  meter=$state/session-meter
   # Only the very first call on a fresh installation needs mkdir.
   [ -d "$meter" ] || mkdir -p -m 700 -- "$meter" 2>/dev/null || :
   file=$meter/$sid.cnt

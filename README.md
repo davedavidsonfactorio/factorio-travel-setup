@@ -1,14 +1,14 @@
-# factorio-travel-setup
+# agent-workbench
 
-Portable, Ubuntu-native personal multi-agent workbench for **Factorio 2.1 mod & scenario development** and **Rust / Bevy / Wesl / Blender 3D game engineering** using personal **Antigravity CLI (`agy`, Google AI Pro/Ultra — Gemini Carbon)** + **Codex CLI (ChatGPT Plus/Pro)** subscriptions (zero API keys, zero third-party pip packages).
+Portable Ubuntu and macOS tooling for Codex and Antigravity CLI. The core workbench handles review, testing, worktrees, memory and handoffs. Repository packs add Rust, Bevy, Blender and Factorio support where needed.
 
 ## One-command full Ubuntu setup
 
 Run this on your Ubuntu laptop and everything — **Orca**, **Antigravity CLI (`agy`)**, **Codex CLI**, **Node 22**, **Factorio 2.1 headless**, **Blender (NVIDIA OptiX/CUDA)**, **Lua 5.2**, **vault sync timer**, hooks, and skills — is installed and verified:
 
 ```bash
-git clone https://github.com/davedavidsonfactorio/factorio-travel-setup.git ~/code/factorio-travel-setup
-cd ~/code/factorio-travel-setup
+git clone https://github.com/davedavidsonfactorio/agent-workbench.git ~/code/agent-workbench
+cd ~/code/agent-workbench
 ./bootstrap-ubuntu.sh
 ```
 
@@ -47,7 +47,7 @@ Or if packages/CLIs are already installed and you only want the hooks, helpers, 
   - `factorio-run factorio|blender`: quiet wrapper with opt-in `--timeout`, escalating SIGINT/SIGTERM/SIGKILL process-group forwarding (no orphaned GPU renders), pruned `/tmp` logs, and full Lua/Python stack traceback preservation.
   - `blender_gpu.py` + `blender-gpu-check`: auto-selects NVIDIA `OPTIX` -> `CUDA` -> `HIP` -> `METAL` -> `CPU`, with `persistent_data=True` and `sprite_bounces=True` (trims diffuse/glossy bounces while preserving glass transmission).
 - **Disk hygiene, ENOSPC guard & slim Cargo builds (`wb-clean` + hourly `wb-clean.timer`):**
-  - `install.sh` configures `~/.cargo/config.toml` with `[profile.dev] debug = "line-tables-only"` and `[profile.dev.package."*"] debug = 0` (plus `mold` on Linux x86_64 when `clang` + `mold` are installed), cutting Bevy/Rust dev binaries ~8x across parallel worktrees without touching existing user `[profile.dev]` sections.
+  - `wb-run` sets slim dev debug defaults for Cargo commands and respects existing environment and project overrides. Fresh installs leave `~/.cargo/config.toml` alone. Use `./install.sh --remove-global-cargo-slim` to remove a previous managed profile or `./install.sh --global-cargo-slim` to opt in globally.
   - `wb-clean` runs hourly via `wb-clean.timer` (`Nice=19`, `IOSchedulingClass=idle`), sweeping orphaned linker temp files, stale Cargo `build/`/`deps/`/`incremental/` hashes (supporting both classic and Cargo 1.100+ layouts while holding Cargo locks), old workbench logs in `/tmp`, and merged remote-integrated clean idle Orca worktrees (24h grace period normally, tightened to 4h at >= 85% / < 30 GB and 15m at >= 92% / < 15 GB).
   - `os-clean` handles user caches and CLI backups by default. For standalone cleanup, `wb-clean --prune-user-caches` runs `uv cache prune` and `--prune-cli-backups` removes stale `agy.<digits>.old` backups. `WB_CLEAN_SKIP_USER_CACHES=1` disables both options.
   - `wait-guard` includes a < 2 ms fast-path ENOSPC circuit breaker that refuses heavy `cargo`/`blender` builds when free disk drops below 10 GB (or >= 95% used) so agent sessions never crash or lose transcripts to `No space left on device`.
@@ -75,13 +75,38 @@ Works seamlessly with either direction ($0 API keys):
 
 After changing harnesses, use `./install.sh --prune-unselected-harnesses --dry-run` to preview cleanup of workbench rules, hooks and skills in inactive harnesses. Omit `--dry-run` to apply it. Plain upgrades retain ownership of matching systemd user units without activating them.
 
-## Factorio Agent Lab
+## Repository packs and Orca hooks
 
-The bootstrap clones [factorio-agent-lab](https://github.com/davedavidsonfactorio/factorio-agent-lab) into
-`~/code/factorio-agent-lab` (override with `FACTORIO_AGENT_LAB_DIR`), `install.sh` links its skills
-(`factorio-2-1-api`, `headless-testing`, `blender-sprites`) next to the travel skills, and `lab` runs its CLI
-from anywhere: `lab test --all`, `lab new-scenario <slug>`, `lab render ...`, `lab api ...`.
-Re-run `./install.sh` after cloning the lab by hand.
+The installer puts universal skills in `~/.agents/skills/` and keeps Orca's bundled skills. Upgrades remove managed domain links and unchanged copies while preserving custom files. Existing runtime locations stay at `~/.config/factorio-workbench` and `~/.local/share/factorio-workbench`. The path overrides `WB_CONFIG`, `WB_STATE` and `WB_MEMORY_DIR` take precedence over their `FACTORIO_WB_*` equivalents.
+
+Run these commands from a checkout or add `--repo DIR`. All `wb-pack` commands support `--json`.
+
+```sh
+wb-pack list
+wb-pack status
+wb-pack enable factorio blender-3d
+wb-pack sync
+wb-pack disable blender-3d
+wb-pack disable --all
+```
+
+`core` is always active. Explicit choices live in Git's shared `wb-packs.json` and take priority over `.wb.toml` and automatic detection. Linked worktrees get their own `.agents/skills/` links. The shared Git exclude file keeps generated links out of commits. Use `wb-pack sync` after cloning [factorio-agent-lab](https://github.com/davedavidsonfactorio/factorio-agent-lab) to add its four skills to an enabled Factorio checkout. The default lab location is `~/code/factorio-agent-lab`, configurable with `FACTORIO_AGENT_LAB_DIR`. The Ubuntu bootstrap skips Lua tooling and the lab with `--skip-factorio`.
+
+Set the Orca repository setup command to `wb-worktree-setup` and the archive command to `wb-worktree-archive`. Setup uses the shared selection or declared packs and defaults to prototype without building. With neither set, use `wb-pack status` to inspect detection and `wb-pack sync` to apply it in the current checkout. Archive refuses unique `dist/` or `release/` files with exit 2. Preserve them before retrying or explicitly pass `--allow-unique-dist`. Successful archive stops the viewer and removes only that checkout's overlay.
+
+An optional regular `.wb.toml` file (Python 3.11+, at most 64 KiB) accepts only these declarative fields. Unknown keys and symlinks are rejected.
+
+```toml
+packs = ["rust-bevy", "blender-3d"]
+test_adapter = "cargo-nextest"
+viewer_bin = "scene-viewer"
+pytest_jobs = 4
+integration_branch = "integration/game"
+```
+
+Adapter names are limited to `pytest`, `cargo-nextest` and `factorio-lab`. Test selection still checks the repository's stacks. Full pytest worker counts range from 1 to 16 in TOML. Both `--jobs` and `WB_TEST_PYTEST_JOBS` take priority. For cleanup sweeps, `integration_branch` can supply a missing `--merged-into` only below the local user config's explicit `code_dir`.
+
+`wb-viewer` uses an executable path from `WB_VIEWER_BIN`, then a bare Cargo binary name from `viewer_bin`, then a unique workspace binary ending in `-viewer`. Set an explicit value to resolve ambiguity.
 
 ## Everyday commands
 

@@ -1177,10 +1177,8 @@ def test_fast_w1_w2_w3_w4_w7_r52_round2_fixes(tmp_path):
   cr.write_marker([str(pf)],_A0,'plan','Verdict: ISSUES\n### Blocker\nProse blocker paragraph without bullet.\n\n### Major\n- Second major bullet at a.py:2\n',round_num=1,verdict=_K4,has_blockers=True,opposite_family_ok=True,goal='goal-52',series_id='s52');assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(s),goal='goal-52',series_id='s52')is False;assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(z),goal='goal-OTHER',series_id='s52')is False;assert cr._has_prior_round1_evidence('plan','','',[str(pf)],str(z),goal='goal-52',series_id='s52')is True
  A=tp/'hsk';u=tp/'lab52';(u/_K7).mkdir(parents=True);(u/_K7/_S53).write_text('# Lab skill\n');i=tp/'cust_lab_sk';i.mkdir();(i/_S53).write_text('# Custom lab override\n');j=A/'.agents/skills/factorio-2-1-api';j.parent.mkdir(parents=True,exist_ok=True);j.symlink_to(i);(A/_S47).parent.mkdir(parents=True,exist_ok=True);(A/_S47).write_text(json.dumps({_Q4:[str(j)],'skill_links':{str(j):str(u/_K7)}}))
  with _inproc_env(_ec(A),{'FACTORIO_AGENT_LAB_DIR':str(u)}):
-  o=False
-  try:_inst._validate_install_destination_roots()
-  except RuntimeError:o=True
-  assert o and os.readlink(j)==str(i)
+  _inst._validate_install_destination_roots()
+  assert os.readlink(j) == str(i)
  rg=REAL_GIT;D=_ec(tp);sr=tp/'srepo';_g(rg,tp,D,'init','-q','-b','main',str(sr));_g(rg,sr,D,_S31,_S50,_B3);_g(rg,sr,D,_S31,_S52,'T');E='ghp_'+('W'*34);k=b'\x89PNG\r\n\x1a\n'+ih+_ch(b'zTXt',b'Comment\x00\x00'+zlib.compress(f'secret={E}'.encode()))+y+ie;(sr/'s.png').write_bytes(k);_gac(sr,D,'c1','s.png');v=_run_t([rg,'-C',str(sr),_S41,'HEAD'],D).stdout.strip();(sr/'s.png').unlink();(sr/_H4).write_text('ok\n');_gac(sr,D,'c2','-A');F=_run_t([rg,'-C',str(sr),_S41,'HEAD'],D).stdout.strip()
  with _inproc_env(D,{_S0:str(tp/'crs_png')}):
   _,B,_=cr._clean_blob_cache_state();m=_run_t([rg,'-C',str(sr),_S41,f'{v}:s.png'],D).stdout.strip();p=tp/'crs_png/cross-review/clean-blobs-v1.json';p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps({'ver':B,'oids':[m]}));assert cr.scan_commit_range_secrets(str(sr),'',F)is not None

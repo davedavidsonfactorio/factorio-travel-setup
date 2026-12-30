@@ -344,6 +344,14 @@ def main(argv: List[str]) -> int:
     group.add_argument("--all-integrated", action="store_true", help="Strict ancestors only")
     ap.add_argument("--json", action="store_true", help="Print sweep results as JSON")
     args = ap.parse_args(argv)
+    if args.merged_into is None and (args.all_integrated or args.candidates):
+        try:
+            top = _git(args.repo or ".", "rev-parse", "--show-toplevel")
+            branch = wbconf.trusted_integration_branch(os.fsdecode(top).rstrip("\n"))
+            if branch:
+                args.merged_into = f"refs/heads/{branch}"
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            ap.error(str(exc))
     if args.merged_into is not None:
         if args.target or args.worktree_opt or args.force:
             ap.error("--merged-into cannot be combined with a single selector or --force")

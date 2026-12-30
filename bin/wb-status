@@ -412,7 +412,8 @@ def section_disk(cfg:dict,timers:Dict[str,str]) ->List[str]:
  if du['used_pct'] >=92.0:badge='  [CRITICAL]'
  elif du['used_pct'] >=85.0:badge='  [WARN]'
  lines= ['## Disk & Cleanup',f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}"]
- if shutil.which('cargo')or os.path.isdir(os.path.expanduser('~/.cargo')):ok,detail=wbclean.cargo_config_status();lines.append(f"  cargo    : {('ok - ' if ok else 'WARN - ')}{detail}")
+ ok, detail = wbclean.cargo_config_status()
+ lines.append(f"  cargo    : {('ok - ' if ok else 'WARN - ')}{detail}")
  cleanup_bits:List[str] = []
  has_linux_sc=platform.system() =='Linux' and bool(shutil.which('systemctl'))
  if has_linux_sc:cleanup_bits.append(f"wb-clean.timer={timers.get('wb-clean.timer','inactive')}")
@@ -1368,7 +1369,7 @@ def main(argv:Optional[List[str]]=None) ->int:
   dl.extend_for_checkout_count(_estimate_checkout_count_fast(cfg,probes,dl.deadline))
  orca_st,timers,pf,orca_items,orca_def=_prefetch_probes_parallel(cfg,probes,dirty_flag,dl)
  mode_tag=' [DEEP]' if deep else ''
- print(f"# factorio-travel-setup status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})")
+ print(f"# agent-workbench status{mode_tag} ({time.strftime('%Y-%m-%d %H:%M')})")
  blocks= [section_tools(cfg,probes,dirty_flag,orca_st,dl,prefetched=pf),section_disk(cfg,timers),section_vault(cfg,timers,dl),section_triage_and_worktrees(cfg,orca_st['cli'],probes,dirty_flag,dl,prefetched_orca_items=orca_items,orca_deferred=orca_def)]
  if deep:blocks.append(section_deep_tmp_labs(cfg))
  blocks.append(section_runtime(cfg,dl=dl))

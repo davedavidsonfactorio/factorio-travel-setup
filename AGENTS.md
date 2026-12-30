@@ -1,43 +1,29 @@
-# Factorio & Game Workbench Rules
-
-Lean rules for Factorio 2.1 Lua mods and Rust/Bevy/WESL/Blender 3D games on Ubuntu (`Antigravity Carbon` + `Codex`, $0 API).
+# Agent workbench
 
 ## Working style
+- Answer questions in the first sentence. Confirm before widening scope or architecture.
+- Cite actual test and adapter results, including skipped checks. Never commit secrets, keys or private host paths.
 
-- Answer questions in the first sentence; confirm before widening scope or architecture.
-- Report outcomes faithfully: cite real test/adapter output, name skipped checks, never claim "fixed" unverified.
-- Never commit secrets, API keys, or private host paths.
+## Cadence
+- Use `wb-mode prototype` by default. Keep the inner loop under 10 seconds with `wb-test --fast`.
+- Run `wb-test --slice` before review and `wb-test --verify-receipt` for unchanged-tree `--ff-only` merges.
+- Use `wb-mode release` and `wb-test --full` for release. Run `cross-review --kind code` before freezing heavy media or packaging.
 
-## Two-speed cadence (`wb-mode`: `prototype` default vs. `release`)
+## Collaboration
+- Pair Codex and Carbon for implementation and independent review. Default to lighter subagents.
+- Split work spanning > 5 files or multiple subsystems into focused slices of < 30 calls or ~15 minutes each.
+- Around 40 calls or 120k tokens, run `wb-wrap <Topic>` and hand off to a fresh session.
 
-- **`prototype` (default):** `1-2` worktrees max. Fast `< 10s` inner loop (`wb-viewer shot`, `wb-run cargo-test --fast`, `wb-run clippy --fast`, Blender `--fast-dev`, `factorio-run lua-check`). Max `1-2` visual passes on changed shots (`P0/P1` blockers only; no `P2` loops). Defer dual-res packs, GIFs, `archive_tests`, `--release` benches, and `dist/`; run `cross-review` once on plans and once pre-push.
-- **`release` (`wb-mode release` / `verify_release_gate.sh`):** Full dual-res gate, `archive_tests` + doctests + `--release` benches, Steam media, and ABI-checked `dist/`.
+## Cross-family review rounds
+- From Codex request Gemini and Claude (`claude-opus-5-5-high`) in parallel with tools disabled. From Carbon request Codex and Claude.
+- Run `cross-review --kind plan|code|doc|visual` in the background. Adjudicate findings with evidence, at most two rounds.
+- Pushing main requires a fresh committed-range `--kind code --repo . --diff auto` review of `origin/main...HEAD` and committed manifest integrity. Preserve pre-push checks.
+- For visual comparisons use `--kind visual --ref reference.png --image candidate.png` with a vision-capable reviewer.
 
-## Dual-model routing & tokenmaxxing
-
-- **Role split:** **Codex** leads Blender/3D assets, Cycles look-dev, and visual critique; **Carbon** (`agy`) leads Rust/Bevy/WGSL/Lua integration and orchestration, with mutual `cross-review`.
-- **Subagent slicing:** Default subagents to lighter models (`flash`/`flash_lite` in `agy`, `inherit` when needed; lighter default in Codex); never `pro`/`xhigh` unless asked. Split tracks `> 5` files or `> 1` subsystem into focused slices (`< 30` calls, `~15m` max).
-- **Quiet runners:** Run full suites/captures **once** after slices land via `factorio-run test-load|bench|factorio|blender` or `wb-run cargo-test|clippy|bevy-lavapipe|bevy-vulkan` (`/tmp` logs).
-- **Surgical context:** Targeted `grep`/line reads. After milestones, run `vault-log`, update `Next session (start here)` (`vault-compact <Topic>` when `> 25 KB`), and `/clear` before 150k tokens.
-
-## Cross-family review rounds ($0 API)
-
-- Before handing over a plan, milestone visual slice, PR (`gh pr create`), or `git push` to `main`, run `cross-review` in background:
-  - From `agy` -> **Codex** (`codex exec`, `codex:chatgpt`) + **Claude Opus 5.5** (`agy --model claude-opus-5-5-high`, `agy:claude_gpt`) in parallel, caching pool cooldowns separately from `agy:gemini` (`--probe-quota`; `--author-family claude`).
-  - From Codex -> headless **Antigravity Gemini** (`agy`, `agy:gemini`) + **Claude Opus 5.5** in parallel with zero tools (outside sandbox).
-  - Visual parity (`--kind visual --ref <ref.png> --image <cand.png>`) runs from `agy` via `codex exec -i` (fails closed on text-only routes).
-- Pushes require a fresh committed-range `--kind code --repo . --diff auto` (`origin/main...HEAD`) marker (`Verdict: OK` or Round-2 `0`-Blocker) AND committed regular-blob manifest integrity (`pre-push`).
-- Adjudicate on evidence (Accept / Reject / Question), max 2 rounds (`--round 2 --notes notes.md`). `REVIEW_SKIP="<reason>"` is only for chat, read-only, offline, or 1-line fixes (never skips manifests).
-
-## Waiting & Workspaces (Orca or `wt`)
-
-- No foreground `sleep >= 20s`, unbounded loops, or `watch`; use `wait-for --timeout <min> -- <check>` in background.
-- Fresh worktree per task (`orca worktree create --repo path:<repo> --name <task> --no-parent --setup skip` or `wt create <repo> <task>`); set `orca worktree set --comment "..."`.
-- Plans live in `~/vault/Plans/` (`wb-archive-lab` archives `/tmp` labs). Push `main` once green; remove merged worktrees via `wb-rm-worktree` (guards `dist/`/`release/` before `orca worktree rm`/`wt rm`); run `wb-clean`.
-
-## Vault, memory & voice (`~/vault`)
-
-- Start with `vault-recall <topic>` and `wb-status` (`--deep` for hashes/labs).
-- Log milestones via `vault-log "<Topic>" "<tags>"` (`- ` bullets, no em dashes) and `vault-sync`.
-- Save memories via `wb-memory add` (`memory-stale` checks drift).
-- External text: read `~/vault/Projects/Voice Profile.md`, show fenced blocks (no `>`), wait for yes, log edits in `## Corrections log`.
+## Workspaces and memory
+- Start with `vault-recall <Topic>` and `wb-status`. Use a fresh worktree per task and run `wb-worktree-setup`.
+- On Linux use `$ORCA_CLI_COMMAND`, `orca-ide` or `wt`. Never invoke bare `/usr/bin/orca` outside Orca terminals.
+- Use background `wait-for` with a timeout instead of foreground `sleep >= 20s`, unbounded loops or watch.
+- Use `wb-rm-worktree` to protect unique artifacts before removing merged worktrees. Run `wb-clean` afterward.
+- Log milestones with `vault-log`, update the next session note and run `vault-sync`. Save private memory with `wb-memory`.
+- Before drafting external text, read `~/vault/Projects/Voice Profile.md`. Show fenced drafts, wait for approval and log corrections.

@@ -124,7 +124,11 @@ if [ -n "$ORCA_BIN" ] && [ "$ORCA_REAL" != "/usr/bin/orca" ] && "$ORCA_BIN" --he
   echo "==> Orca IDE CLI ready: $("$ORCA_BIN" --version 2>/dev/null || echo "$ORCA_REAL")"
   echo "==> Installing/updating Orca bundled skills (orca-cli, orchestration)..."
   ORCA_SKILL_ARGS=(skills install --skill orca-cli --skill orchestration)
-  WB_CFG="${FACTORIO_WB_CONFIG:-$HOME/.config/factorio-workbench/config.json}"
+  if [ -n "${WB_CONFIG:-}" ] && [ -n "${FACTORIO_WB_CONFIG:-}" ] && [ "$WB_CONFIG" != "$FACTORIO_WB_CONFIG" ]; then
+    echo 'warning: WB_CONFIG overrides conflicting FACTORIO_WB_CONFIG' >&2
+  fi
+  WB_CFG="${WB_CONFIG:-${FACTORIO_WB_CONFIG:-$HOME/.config/factorio-workbench/config.json}}"
+  case "$WB_CFG" in '~/'*) WB_CFG="$HOME/${WB_CFG#??}" ;; esac
   if [ -f "$WB_CFG" ] && command -v python3 >/dev/null 2>&1; then
     WB_AGENTS="$(python3 -c '
 import json, sys

@@ -486,7 +486,7 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
 
     # AGENTS.md has the merged worktree cleanup rule
     agents_md = (REPO / "AGENTS.md").read_text(encoding="utf-8")
-    assert "wb-clean" in agents_md and "orca worktree rm" in agents_md
+    assert "wb-clean" in agents_md and "wb-rm-worktree" in agents_md
 
 
 def test_w4_orca_path_guard_wb_rm_worktree_and_wb_archive_lab(tmp_path, clone_installed_home):

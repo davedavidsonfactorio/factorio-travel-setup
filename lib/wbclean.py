@@ -140,7 +140,7 @@ def cargo_config_status(home_dir: Optional[Path | str] = None) -> Tuple[bool, st
     """Check whether ~/.cargo/config.toml sets slim debuginfo for [profile.dev]."""
     cfg_path = cargo_config_path(home_dir)
     if not cfg_path.is_file():
-        return False, f"missing {cfg_path} (Rust dev/test builds default to full DWARF debuginfo)"
+        return True, "wb-run scoped"
     try:
         raw = cfg_path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -158,7 +158,7 @@ def cargo_config_status(home_dir: Optional[Path | str] = None) -> Tuple[bool, st
             if _is_slim_debug_value(dbg):
                 dep_note = f", deps debug={dep_dbg!r}" if _is_slim_debug_value(dep_dbg) else ""
                 return True, f"profile.dev debug={dbg!r}{dep_note} ({cfg_path})"
-        return False, f"no slim [profile.dev] debug setting in {cfg_path}"
+        return True, "wb-run scoped"
 
     in_dev = False
     for line in raw.splitlines():
@@ -172,7 +172,7 @@ def cargo_config_status(home_dir: Optional[Path | str] = None) -> Tuple[bool, st
             k, v = [p.strip() for p in s.split("=", 1)]
             if k == "debug" and v.strip("\"'").lower() in _SLIM_DEBUG_STRS:
                 return True, f"profile.dev debug={v} ({cfg_path})"
-    return False, f"no slim [profile.dev] debug setting in {cfg_path}"
+    return True, "wb-run scoped"
 
 
 def desired_cargo_block(include_mold: bool) -> str:
@@ -272,7 +272,9 @@ def upsert_cargo_config(home_dir: Optional[Path | str] = None, dry: bool = False
     return "updated", cfg_path
 
 
-def remove_cargo_config_block(home_dir: Optional[Path | str] = None) -> bool:
+def remove_cargo_config_block(
+    home_dir: Optional[Path | str] = None, on_before_mutate=None
+) -> bool:
     cfg_path = cargo_config_path(home_dir)
     if cfg_path.is_symlink() or not cfg_path.is_file():
         return False
@@ -281,8 +283,10 @@ def remove_cargo_config_block(home_dir: Optional[Path | str] = None) -> bool:
         return False
     cleaned = _strip_cargo_block(raw)
     if cleaned:
-        _write_preserving_mode(cfg_path, cleaned)
+        _write_preserving_mode(cfg_path, cleaned, on_before_mutate=on_before_mutate)
     else:
+        if on_before_mutate:
+            on_before_mutate(cfg_path, None)
         cfg_path.unlink()
     return True
 
@@ -1415,7 +1419,7 @@ def clean_dev_caches(
         except OSError as exc:
             errors.append(f"local bin scan failed {local_bin}: {exc}")
 
-    if home_dir is not None and not os.environ.get("FACTORIO_WB_STATE"):
+    if home_dir is not None and not (os.getenv("WB_STATE") or os.getenv("FACTORIO_WB_STATE")):
         cards_file = h / ".local" / "share" / "factorio-workbench" / "state" / "wt" / "cards.json"
     else:
         cards_file = Path(wbconf.state_dir("wt")) / "cards.json"

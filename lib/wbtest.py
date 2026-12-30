@@ -564,6 +564,10 @@ def dependents(touched, reverse):
 
 
 PYTHON_TEST_ALIASES = {
+    "bin/wb-pack": "tests/test_packs_and_rename.py",
+    "bin/wb-worktree-setup": "tests/test_packs_and_rename.py",
+    "bin/wb-worktree-archive": "tests/test_packs_and_rename.py",
+    "lib/wbpacks.py": "tests/test_packs_and_rename.py",
     "bin/wb-wrap": "tests/test_wbwrap.py",
     "bin/wb-resume": "tests/test_wbwrap.py",
     "bin/wb-test": "tests/test_wbtest.py",
@@ -1866,6 +1870,15 @@ def _walk_package_dir_signature(pkg_dir, cache, in_repo=False, touched=None, sha
                     if in_repo:
                         real_target_p = Path(real_target)
                         if real_target_p != root_path and not real_target_p.is_relative_to(root_path):
+                            if cur_rel == ".agents/skills":
+                                import wbpacks
+
+                                if wbpacks.is_managed_skill(root_path, entry.name, target_raw):
+                                    signature = _walk_package_dir_signature(
+                                        real_target_p, cache, touched=touched
+                                    )
+                                    entries.append(f"{rel}:SKILL:{signature}")
+                                    continue
                             raise ValueError(
                                 f"unsupported external directory symlink in workspace: {entry.path}"
                             )
@@ -5183,6 +5196,9 @@ def dispatch(args):
         ).splitlines()
         head, tree = snapshot(Path(top))
     root = Path(top)
+    hints = wbconf.load_repo_config(root)
+    if args.jobs is None:
+        args.jobs = hints.get("pytest_jobs", 1)
     base = integration_base(root, head, args.base)
     non_ignored = list_non_ignored(root)
     stacks, lab = detect(root, base, non_ignored=non_ignored)
@@ -5246,12 +5262,12 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     split = argv.index("--") if "--" in argv else len(argv)
     args, unknown = parser.parse_args(argv[:split])
-    if args.jobs is None:
+    if args.jobs is None and "WB_TEST_PYTEST_JOBS" in os.environ:
         try:
             args.jobs = int(os.getenv("WB_TEST_PYTEST_JOBS", "1"))
         except ValueError:
             parser.error("WB_TEST_PYTEST_JOBS must be a positive integer")
-    if args.jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     if unknown:
         parser.error("use -- before runner arguments")

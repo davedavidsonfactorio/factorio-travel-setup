@@ -778,8 +778,8 @@ def test_w1_visual_cross_review_markers_cooldowns_and_agents_budget(
     c = s.read_text()
     p = c.splitlines()
     q = len(c.encode("utf-8"))
-    assert len(p) <= 65
-    assert q <= 4096
+    assert len(p) <= 32
+    assert q <= 2600
     assert "Codex" in c and "Carbon" in c
     assert "--kind visual" in c
     i = _env(tp)

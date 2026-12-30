@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""wb-viewer: UDS JSON-RPC client & per-worktree preview-overlay manager for `skyblock-viewer`.
+"""wb-viewer: UDS JSON-RPC client & per-worktree preview-overlay manager for Cargo viewers.
 
-Manages an owner-only `0700` Unix domain socket daemon (`skyblock-viewer`) on verified hardware
+Manages an owner-only `0700` Unix domain socket daemon on verified hardware
 Vulkan (`wb-run bevy-vulkan` runtime selected-adapter verification), serializing per-worktree
 lifecycle operations and auto-restarting when the daemon binary is recompiled.
 
@@ -398,23 +398,57 @@ def _resolve_viewer_binary(toplevel: str, wbrun) -> str:
         if not os.path.isfile(ep) or not os.access(ep, os.X_OK):
             raise ValueError(f"WB_VIEWER_BIN {explicit!r} is missing or not executable")
         return ep
-    target_root = os.path.expanduser(os.environ.get("CARGO_TARGET_DIR") or os.path.join(toplevel, "target"))
-    cand = os.path.join(target_root, "debug", "skyblock-viewer")
-    viewer_manifest = os.path.join(toplevel, "crates", "skyblock-viewer", "Cargo.toml")
-    if os.path.isfile(viewer_manifest):
-        cargo_bin = shutil.which("cargo")
-        if not cargo_bin:
-            raise ValueError("cargo not found on PATH to build skyblock-viewer")
-        benv = wbrun.prepare_cargo_sccache_env(dict(os.environ))
-        r = subprocess.run([cargo_bin, "build", "-p", "skyblock-viewer"], cwd=toplevel, env=benv)
-        if r.returncode != 0 or not os.path.isfile(cand):
-            raise ValueError("failed building crates/skyblock-viewer")
-        return os.path.realpath(cand)
-    if os.path.isfile(cand) and os.access(cand, os.X_OK):
-        return os.path.realpath(cand)
-    raise ValueError(
-        f"skyblock-viewer is not built in {toplevel} yet (Track B T7 adds crates/skyblock-viewer, or set WB_VIEWER_BIN)"
+    requested = wbconf.load_repo_config(toplevel).get("viewer_bin")
+    cargo = shutil.which("cargo")
+    advice = "Set WB_VIEWER_BIN to an executable or declare a Cargo binary in .wb.toml as viewer_bin."
+    if not cargo or not (Path(toplevel) / "Cargo.toml").is_file():
+        raise ValueError(f"No Cargo viewer workspace found. {advice}")
+    result = subprocess.run(
+        [cargo, "metadata", "--no-deps", "--format-version", "1"],
+        cwd=toplevel,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
+    if result.returncode:
+        raise ValueError(f"Cargo metadata failed. {advice}")
+    metadata = json.loads(result.stdout)
+    members = set(metadata.get("workspace_members", []))
+    choices = []
+    for package in metadata.get("packages", []):
+        if members and package.get("id") not in members:
+            continue
+        for target in package.get("targets", []):
+            name = target.get("name", "")
+            if "bin" not in target.get("kind", []) or not wbconf.VIEWER_BIN.fullmatch(
+                name
+            ):
+                continue
+            if name == requested if requested else name.endswith("-viewer"):
+                choices.append((package["name"], name))
+    if len(choices) != 1:
+        found = ", ".join(name for _, name in choices) or "none"
+        raise ValueError(
+            f"Expected one matching viewer binary, found {found}. {advice}"
+        )
+    package, name = choices[0]
+    target_dir = (
+        metadata.get("target_directory") or os.getenv("CARGO_TARGET_DIR") or "target"
+    )
+    candidate = Path(toplevel) / target_dir / "debug" / name
+    env = wbrun.prepare_cargo_sccache_env(dict(os.environ))
+    result = subprocess.run(
+        [cargo, "build", "-p", package, "--bin", name],
+        cwd=toplevel,
+        env=env,
+    )
+    if (
+        result.returncode
+        or not candidate.is_file()
+        or not os.access(candidate, os.X_OK)
+    ):
+        raise ValueError(f"Failed building viewer binary {name!r}. {advice}")
+    return str(candidate.resolve())
 
 
 def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeout_s: float = 20.0) -> Tuple[str, Dict[str, Any], str]:
@@ -472,7 +506,7 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             tail = Path(log_path).read_text(encoding="utf-8", errors="replace")[-1500:] if os.path.isfile(log_path) else ""
-            raise ValueError(f"skyblock-viewer exited early (code {proc.returncode}):\n{tail}")
+            raise ValueError(f"viewer exited early (code {proc.returncode}):\n{tail}")
         st_p, ping, spawned_peer_pid, spawned_pfd, spawned_pfd_state = _uds_rpc_with_peer_handle(
             sock_path, {"op": "ping"}, timeout_s=1.0, want_pidfd=True
         )
@@ -515,7 +549,7 @@ def _ensure_daemon_running_locked(toplevel: str, slug: str, wbrun, startup_timeo
             os.unlink(sock_path)
         except OSError:
             pass
-    raise ValueError(f"timed out waiting {startup_timeout_s}s for skyblock-viewer UDS socket {sock_path}")
+    raise ValueError(f"timed out waiting {startup_timeout_s}s for viewer UDS socket {sock_path}")
 
 
 def _png_expected_scanline_layout(w: int, h: int, bit_depth: int, color_type: int, interlace: int) -> Tuple[int, List[int]]:
@@ -839,7 +873,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         sock_path, log_path, lock_path = _viewer_paths(slug)
         wbrun = _load_wbrun()
 
-        if sub == "stop":
+        if sub in ("stop", "archive"):
             with _hold_worktree_lock(lock_path):
                 st_p, _ping, peer_pid, peer_pfd, peer_pfd_state = _uds_rpc_with_peer_handle(
                     sock_path, {"op": "ping"}, timeout_s=1.0, want_pidfd=True
@@ -847,11 +881,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if st_p == "dead" and not os.path.lexists(sock_path):
                     _close_fd_quiet(peer_pfd)
                     print("wb-viewer: not running")
-                    return 0
-                if not _shutdown_confirmed(sock_path, known_pid=peer_pid, known_pidfd=peer_pfd, known_pidfd_state=peer_pfd_state):
-                    print(f"wb-viewer: daemon on {sock_path} did not confirm shutdown; leaving socket intact", file=sys.stderr)
+                elif not _shutdown_confirmed(
+                    sock_path, known_pid=peer_pid, known_pidfd=peer_pfd,
+                    known_pidfd_state=peer_pfd_state,
+                ):
+                    print(f"wb-viewer: daemon on {sock_path} did not confirm shutdown", file=sys.stderr)
                     return 1
-                print("wb-viewer: stopped")
+                else:
+                    print("wb-viewer: stopped")
+                if sub == "archive":
+                    base = _runtime_base_dir("WB_PREVIEW_OVERLAY_ROOT", "wb-preview")
+                    overlay = Path(base) / slug
+                    if overlay.is_symlink():
+                        raise ValueError("refused symlinked preview directory")
+                    if overlay.exists():
+                        shutil.rmtree(overlay)
                 return 0
 
         if sub == "status":
@@ -953,7 +997,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         print(f"wb-viewer: unknown subcommand {sub!r}", file=sys.stderr)
         return 2
-    except ValueError as exc:
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         msg = str(exc)
         print(f"wb-viewer: {msg}", file=sys.stderr)
         return 2

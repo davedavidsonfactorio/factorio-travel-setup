@@ -1598,22 +1598,25 @@ def test_t1_wb_mode_agents_md_and_status(tmp_path: Path):
     # 1. AGENTS.md budget & required two-speed cadence rules
     agents_bytes = (REPO / "AGENTS.md").read_bytes()
     agents_text = agents_bytes.decode("utf-8")
-    assert len(agents_bytes) <= 4096, f"AGENTS.md exceeds 4096 bytes ({len(agents_bytes)})"
-    assert len(agents_text.splitlines()) <= 65, (
-        f"AGENTS.md exceeds 65 lines ({len(agents_text.splitlines())})"
+    assert len(agents_bytes) <= 2600, f"AGENTS.md exceeds 2600 bytes ({len(agents_bytes)})"
+    assert len(agents_text.splitlines()) <= 32, (
+        f"AGENTS.md exceeds 32 lines ({len(agents_text.splitlines())})"
     )
     for required_tok in (
         "prototype",
         "release",
         "wb-mode",
-        "wb-viewer",
+        "wb-test",
+        "--slice",
+        "--verify-receipt",
+        "--full",
         "--fast",
         "wb-rm-worktree",
-        "wb-clean",
+        "wb-worktree-setup",
         "cross-review",
         "wait-for",
         "vault-log",
-        "vault-compact",
+        "wb-wrap",
         "wb-memory",
         "Voice Profile.md",
     ):

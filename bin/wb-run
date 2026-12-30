@@ -993,87 +993,200 @@ def _build_cargo_commands(cargo_bin:str,sub:str,parsed:Dict[str,object],env:dict
    cmds.append([cargo_bin,'test','--doc']+doc_args+dd_tail)
  return cmds
 
-def cmd_cargo(sub:str,argv:List[str])->int:
- _d=shutil.which('cargo')
- if not _d:print('wb-run: cargo not found on PATH',file=sys.stderr);return 1
- try:parsed=_parse_cargo_cli_tokens(argv)
- except ValueError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 2
- _a=float(parsed['timeout_s']) # type: ignore[arg-type]
- t0=time.monotonic()
- deadline=(t0+_a)if _a>0.0 else None
- cargo_env=prepare_cargo_sccache_env(dict(os.environ),deadline=deadline)
- cmds=_build_cargo_commands(_d,sub,parsed,cargo_env,deadline=deadline)
- try:e,d=_open_exclusive_log_fd(sub)
- except OSError as exc:print(f'wb-run {sub}: {exc}',file=sys.stderr);return 1
- rc=0
- _c=False
- try:
-  for cmd in cmds:
-   rem_to=0.0
-   if deadline is not None:
-    rem_to=deadline-time.monotonic()
-    if rem_to<=0.0:
-     os.write(e,f'\nTIMEOUT: deadline expired after {_a}s before running {cmd[0]}\n'.encode('utf-8'))
-     _c=True;rc=124;break
-   step_rc,step_to=run_process_group_to_log(cmd,cargo_env,rem_to,d,log_fd=e)
-   if step_rc!=0 and rc==0:rc=step_rc
-   if step_to:_c=True;rc=124;break
-  g=time.monotonic()-t0
-  f,a,_e,b=filter_cargo_lines(_iter_log_lines(e))
- finally:os.close(e)
- if rc!=0 and(not f):f=_e;b=len(_e)
- for ln in f:print(ln)
- if b>len(f):print(f'... ({b-len(f)} more diagnostic lines in {d})')
- c=''
- if sub=='cargo-test' and a['suites']>0:print(f"test totals: {a['passed']} passed; {a['failed']} failed; {a['ignored']} ignored ({a['suites']} suite(s))");c=f" suites={a['suites']} passed={a['passed']} failed={a['failed']} ignored={a['ignored']}"
- h=' timeout=true' if _c else ''
- print(f'RESULT: {sub} exit={rc}{c} elapsed={g:.1f}s{h} full_log={d}')
- return rc
-def cmd_bevy(mode:str,argv:List[str])->int:
- try:e,f=_split_timeout(argv,strip_leading_dashdash=True)
- except ValueError as exc:print(f'wb-run {mode}: {exc}',file=sys.stderr);return 2
- if f and f[0]=='--':f=f[1:]
- if not f:print(f'Usage: wb-run {mode} [--timeout SEC] -- <cmd...>',file=sys.stderr);return 2
- _e=prepare_bevy_env(mode)
- try:d,b=_open_exclusive_log_fd(mode)
- except OSError as exc:print(f'wb-run {mode}: {exc}',file=sys.stderr);return 1
- try:
-  t0=time.monotonic()
-  try:rc,_f=run_process_group_to_log(f,_e,e,b,log_fd=d)
-  except OSError as exc:print(f'wb-run {mode}: failed launching {f[0]!r}: {exc}',file=sys.stderr);return 1
-  i=time.monotonic()-t0
-  if _f:print(f'[TIMEOUT] Killed process group after {e}s (full_log={b})');return 124
-  _g=extract_selected_adapter_records_from_lines(_iter_log_lines_for_adapter(d))
-  c,_i=verify_adapter_records(mode,_g)
-  print(_i)
-  _l=[]
-  _m=deque(maxlen=40)
-  a=0
-  _k=deque(maxlen=30)
-  _a=0
-  _h=re.compile("(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)",re.IGNORECASE)
-  for _j in _iter_log_lines(d):
-   _b=ANSI_RX.sub('',_j)
-   _k.append(_b)
-   _d=bool(_h.search(_b))
-   if _d:_a=12
-   elif _a>0 and _b.strip():_d=True;_a-=1
-   else:_a=0
-   if _d:a+=1;_m.append(_b)
-   elif _BEVY_KEEP_RX.search(_b):
-    a+=1
-    if len(_l)<MAX_PRINT_LINES:_l.append(_b)
- finally:os.close(d)
- _c=list(_m)
- g=_l[:max(0,MAX_PRINT_LINES-len(_c))]+_c
- if(rc!=0 or not c)and(not g):
-  g=list(_k)
-  a=len(g)
- for ln in g:print(ln)
- if a>len(g):print(f'... ({a-len(g)} more lines in {b})')
- h=rc if rc!=0 else 0 if c else 2
- print(f'RESULT: {mode} exit={h} cmd_exit={rc} verified={str(c).lower()} elapsed={i:.1f}s full_log={b}')
- return h
+
+def _scope_cargo_debug(env: dict) -> None:
+    """Supply runner defaults independently, respecting Cargo's config search."""
+    defaults = {
+        "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+        "CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG": "0",
+    }
+    cwd = Path.cwd()
+    for parent in (cwd, *cwd.parents):
+        folder = parent / ".cargo"
+        path = folder / "config"
+        if not path.is_file():
+            path = folder / "config.toml"
+        if not path.is_file():
+            continue
+        try:
+            import tomllib
+
+            config = tomllib.loads(path.read_text(encoding="utf-8"))
+            dev = config.get("profile", {}).get("dev", {})
+            if "debug" in dev:
+                defaults.pop("CARGO_PROFILE_DEV_DEBUG", None)
+            if "debug" in dev.get("package", {}).get("*", {}):
+                defaults.pop("CARGO_PROFILE_DEV_PACKAGE_WILDCARD_DEBUG", None)
+            for key in config.get("env", {}):
+                defaults.pop(key, None)
+        except (ImportError, OSError, ValueError, AttributeError, TypeError):
+            # Leave unreadable or malformed configuration for Cargo to diagnose.
+            return
+    for key, value in defaults.items():
+        env.setdefault(key, value)
+
+
+def cmd_cargo(sub: str, argv: List[str]) -> int:
+    cargo_bin = shutil.which("cargo")
+    if not cargo_bin:
+        print("wb-run: cargo not found on PATH", file=sys.stderr)
+        return 1
+    try:
+        parsed = _parse_cargo_cli_tokens(argv)
+    except ValueError as exc:
+        print(f"wb-run {sub}: {exc}", file=sys.stderr)
+        return 2
+    timeout_s = float(parsed["timeout_s"])  # type: ignore[arg-type]
+    start = time.monotonic()
+    deadline = (start + timeout_s) if timeout_s > 0.0 else None
+    cargo_env = prepare_cargo_sccache_env(dict(os.environ), deadline=deadline)
+    _scope_cargo_debug(cargo_env)
+    cmds = _build_cargo_commands(cargo_bin, sub, parsed, cargo_env, deadline=deadline)
+    try:
+        log_fd, log_path = _open_exclusive_log_fd(sub)
+    except OSError as exc:
+        print(f"wb-run {sub}: {exc}", file=sys.stderr)
+        return 1
+    rc = 0
+    timed_out = False
+    try:
+        for cmd in cmds:
+            remaining = 0.0
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    os.write(
+                        log_fd,
+                        f"\nTIMEOUT: deadline expired after {timeout_s}s before running {cmd[0]}\n".encode(
+                            "utf-8"
+                        ),
+                    )
+                    timed_out = True
+                    rc = 124
+                    break
+            step_rc, step_timeout = run_process_group_to_log(
+                cmd, cargo_env, remaining, log_path, log_fd=log_fd
+            )
+            if step_rc != 0 and rc == 0:
+                rc = step_rc
+            if step_timeout:
+                timed_out = True
+                rc = 124
+                break
+        elapsed = time.monotonic() - start
+        diagnostics, totals, tail, line_count = filter_cargo_lines(
+            _iter_log_lines(log_fd)
+        )
+    finally:
+        os.close(log_fd)
+    if rc != 0 and (not diagnostics):
+        diagnostics = tail
+        line_count = len(tail)
+    for line in diagnostics:
+        print(line)
+    if line_count > len(diagnostics):
+        print(
+            f"... ({line_count - len(diagnostics)} more diagnostic lines in {log_path})"
+        )
+    summary = ""
+    if sub == "cargo-test" and totals["suites"] > 0:
+        print(
+            f"test totals: {totals['passed']} passed; {totals['failed']} failed; {totals['ignored']} ignored ({totals['suites']} suite(s))"
+        )
+        summary = f" suites={totals['suites']} passed={totals['passed']} failed={totals['failed']} ignored={totals['ignored']}"
+    timeout_note = " timeout=true" if timed_out else ""
+    print(
+        f"RESULT: {sub} exit={rc}{summary} elapsed={elapsed:.1f}s{timeout_note} full_log={log_path}"
+    )
+    return rc
+
+
+def cmd_bevy(mode: str, argv: List[str]) -> int:
+    try:
+        timeout_s, command = _split_timeout(argv, strip_leading_dashdash=True)
+    except ValueError as exc:
+        print(f"wb-run {mode}: {exc}", file=sys.stderr)
+        return 2
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        print(f"Usage: wb-run {mode} [--timeout SEC] -- <cmd...>", file=sys.stderr)
+        return 2
+    env = prepare_bevy_env(mode)
+    if Path(command[0]).name == "cargo":
+        _scope_cargo_debug(env)
+    try:
+        log_fd, log_path = _open_exclusive_log_fd(mode)
+    except OSError as exc:
+        print(f"wb-run {mode}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        start = time.monotonic()
+        try:
+            rc, timed_out = run_process_group_to_log(
+                command, env, timeout_s, log_path, log_fd=log_fd
+            )
+        except OSError as exc:
+            print(
+                f"wb-run {mode}: failed launching {command[0]!r}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        elapsed = time.monotonic() - start
+        if timed_out:
+            print(
+                f"[TIMEOUT] Killed process group after {timeout_s}s (full_log={log_path})"
+            )
+            return 124
+        records = extract_selected_adapter_records_from_lines(
+            _iter_log_lines_for_adapter(log_fd)
+        )
+        verified, message = verify_adapter_records(mode, records)
+        print(message)
+        summary = []
+        errors = deque(maxlen=40)
+        line_count = 0
+        tail = deque(maxlen=30)
+        context_lines = 0
+        error_pattern = re.compile(
+            "(FAIL|ERROR|panic|panicked at|thread\\s+'|Traceback)", re.IGNORECASE
+        )
+        for raw in _iter_log_lines(log_fd):
+            line = ANSI_RX.sub("", raw)
+            tail.append(line)
+            is_error = bool(error_pattern.search(line))
+            if is_error:
+                context_lines = 12
+            elif context_lines > 0 and line.strip():
+                is_error = True
+                context_lines -= 1
+            else:
+                context_lines = 0
+            if is_error:
+                line_count += 1
+                errors.append(line)
+            elif _BEVY_KEEP_RX.search(line):
+                line_count += 1
+                if len(summary) < MAX_PRINT_LINES:
+                    summary.append(line)
+    finally:
+        os.close(log_fd)
+    error_lines = list(errors)
+    output = summary[: max(0, MAX_PRINT_LINES - len(error_lines))] + error_lines
+    if (rc != 0 or not verified) and (not output):
+        output = list(tail)
+        line_count = len(output)
+    for line in output:
+        print(line)
+    if line_count > len(output):
+        print(f"... ({line_count - len(output)} more lines in {log_path})")
+    status = rc if rc != 0 else 0 if verified else 2
+    print(
+        f"RESULT: {mode} exit={status} cmd_exit={rc} verified={str(verified).lower()} elapsed={elapsed:.1f}s full_log={log_path}"
+    )
+    return status
+
+
 def main(argv:List[str])->int:
  if not argv or argv[0]in("-h","--help"):print(__doc__.strip());return 0
  a=argv[0]

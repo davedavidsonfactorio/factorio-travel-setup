@@ -1,8 +1,8 @@
 """Portable configuration and state helpers for factorio-workbench (Ubuntu/Linux + macOS).
 
 Stdlib only, Python 3.9+. Config lives at ~/.config/factorio-workbench/config.json
-(override with FACTORIO_WB_CONFIG). State lives under ~/.local/share/factorio-workbench/state
-(override with FACTORIO_WB_STATE).
+(override with WB_CONFIG). State lives under ~/.local/share/factorio-workbench/state
+(override with WB_STATE).
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
@@ -52,8 +53,100 @@ DEFAULTS: Dict[str, Any] = {
 _PATH_KEYS = ("code_dir", "vault_dir", "codex_home", "gemini_home", "factorio_bin", "voice_profile")
 
 
+PACKS = ("core", "rust", "rust-bevy", "blender-3d", "factorio")
+VIEWER_BIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_CONFIG_LIMIT = 64 * 1024
+_warned_paths = set()
+
+
+def _env_path(key: str, default: str = "") -> str:
+    name = "WB_" + key
+    legacy = "FACTORIO_" + name
+    new = os.getenv(name)
+    old = os.getenv(legacy)
+    if new and old and new != old and key not in _warned_paths:
+        print(f"warning: {name} overrides conflicting {legacy}", file=sys.stderr)
+        _warned_paths.add(key)
+    return os.path.expanduser(new or old or default)
+
+
+def _valid_branch(branch: Any) -> bool:
+    if (
+        not isinstance(branch, str)
+        or branch.startswith("-")
+        or branch == "HEAD"
+        or "\0" in branch
+    ):
+        return False
+    return (
+        subprocess.run(
+            ["git", "check-ref-format", "refs/heads/" + branch],
+            env=scrub_git_context_env(),
+            capture_output=True,
+            timeout=3,
+        ).returncode
+        == 0
+    )
+
+
+def load_repo_config(repo_root: str | Path) -> dict:
+    """Read bounded, strictly declarative hints. Never merge into user config."""
+    path = Path(repo_root) / ".wb.toml"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ValueError(f"cannot safely open {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _CONFIG_LIMIT:
+            raise ValueError(f"{path} must be a regular file of at most 64 KiB")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(_CONFIG_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _CONFIG_LIMIT:
+        raise ValueError(f"{path} exceeds 64 KiB")
+    try:
+        import tomllib
+
+        hints = tomllib.loads(raw.decode("utf-8"))
+    except ImportError as exc:
+        raise ValueError(".wb.toml requires Python 3.11 or newer") from exc
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid {path}: {exc}") from exc
+    validators = {
+        "packs": lambda v: isinstance(v, list) and all(p in PACKS for p in v),
+        "test_adapter": lambda v: v in ("pytest", "cargo-nextest", "factorio-lab"),
+        "pytest_jobs": lambda v: type(v) is int and 1 <= v <= 16,
+        "viewer_bin": lambda v: isinstance(v, str) and VIEWER_BIN.fullmatch(v),
+        "integration_branch": _valid_branch,
+    }
+    for key, value in hints.items():
+        if key not in validators or not validators[key](value):
+            raise ValueError(f"unknown or invalid .wb.toml key {key!r}")
+    return hints
+
+
+def trusted_integration_branch(repo_root: str | Path) -> Optional[str]:
+    """Only an explicitly configured local code directory can authorize cleanup."""
+    root = Path(repo_root).resolve()
+    try:
+        user = json.loads(Path(CONFIG_PATH).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    code_dir = user.get("code_dir") if isinstance(user, dict) else None
+    if not isinstance(code_dir, str) or not code_dir:
+        return None
+    trusted = Path(code_dir).expanduser()
+    if trusted.is_absolute() and trusted.resolve() in root.parents:
+        return load_repo_config(root).get("integration_branch")
+    return None
+
+
 def config_path() -> str:
-    return os.path.expanduser(os.environ.get("FACTORIO_WB_CONFIG") or CONFIG_PATH)
+    return _env_path("CONFIG", CONFIG_PATH)
 
 
 def load(path: Optional[str] = None) -> Dict[str, Any]:
@@ -87,7 +180,7 @@ def trusted_vault_dir()->str:
 
 
 def state_root() -> str:
-    return os.path.expanduser(os.environ.get("FACTORIO_WB_STATE") or STATE_ROOT)
+    return _env_path("STATE", STATE_ROOT)
 
 
 def state_dir(name: str) -> str:
@@ -118,8 +211,8 @@ def ensure_private_dir_0700(dir_path:str|os.PathLike,cfg:Optional[Dict[str,Any]]
 
 def memory_dir(cfg: Optional[Dict[str, Any]] = None) -> str:
     """Private unsynced canonical memory directory (~/.local/share/factorio-workbench/memory)."""
-    if os.environ.get("FACTORIO_WB_MEMORY_DIR"):
-        return os.path.expanduser(os.environ["FACTORIO_WB_MEMORY_DIR"])
+    if override := _env_path("MEMORY_DIR"):
+        return override
     if cfg and cfg.get("memory_dir"):
         return os.path.expanduser(str(cfg["memory_dir"]))
     xdg_data = os.environ.get("XDG_DATA_HOME")
