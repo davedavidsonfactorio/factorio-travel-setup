@@ -245,3 +245,39 @@ def test_wb_status_groups_only_clean_ancestors_and_reads_latest_receipt(ws):
     assert median <= (600 if os.getenv("WB_CI_RELAXED_PERF") == "1" else 150)
     deep = ws.run("wb-status", "--deep")
     assert all(f"slice-{index}" in deep for index in range(3))
+
+
+def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
+    (ws.target / ".gitignore").write_text(
+        "target/\nsrc/target/\n.pytest_cache/\n.env*\ndist/\nrelease/\n__pycache__/\n*.pyc\n"
+    )
+    ws.git("add", ".gitignore", cwd=ws.target)
+    ws.git("commit", "-qm", "ignore-caches", cwd=ws.target)
+    ws.git("tag", "cache-base", cwd=ws.target)
+    ws.commit("third")
+
+    masked_wt = ws.add("masked-edit", "cache-base")
+    (masked_wt / "file").write_text("precious hidden edit\n")
+    ws.git("update-index", "--assume-unchanged", "file", cwd=masked_wt)
+
+    src_tgt_wt = ws.add("src-target-gen", "cache-base")
+    (src_tgt_wt / "src/target").mkdir(parents=True)
+    (src_tgt_wt / "src/target/generated.rs").write_text("pub const X: i32 = 1;\n")
+
+    root_tgt_src_wt = ws.add("root-target-src", "cache-base")
+    (root_tgt_src_wt / "target").mkdir(parents=True)
+    (root_tgt_src_wt / "target/generated.rs").write_text("pub const Y: i32 = 2;\n")
+
+    pytest_cache_wt = ws.add("clean-pytest-cache", "cache-base")
+    (pytest_cache_wt / ".pytest_cache/v/cache").mkdir(parents=True)
+    (pytest_cache_wt / ".pytest_cache/README.md").write_text("# pytest cache\n")
+    (pytest_cache_wt / ".pytest_cache/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (pytest_cache_wt / ".pytest_cache/.gitignore").write_text("*\n")
+    (pytest_cache_wt / ".pytest_cache/v/cache/nodeids").write_text("[]\n")
+
+    out = ws.sweep("--all-integrated")
+    assert masked_wt.exists() and (masked_wt / "file").read_text() == "precious hidden edit\n"
+    assert src_tgt_wt.exists() and root_tgt_src_wt.exists()
+    assert not pytest_cache_wt.exists() and "clean-pytest-cache" in out
+    assert "masked" in ws.sweep("--candidates", "masked-edit", success=False)
+    assert masked_wt.exists()

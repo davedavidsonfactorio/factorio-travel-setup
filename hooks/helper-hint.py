@@ -157,6 +157,7 @@ def budget_notice(event):
             return None
         seen.update({key: True for key, _ in signals})
         wbconf.atomic_write_json(path, seen)
+    wbconf.prune_old(str(meter), (".cnt", ".json"), SESSION_DAYS)
     return (
         f"Session budget notice ({', '.join(reasons)}): finish the current green "
         "atomic commit and run 'wb-wrap <Topic> --summary ...' to hand off "

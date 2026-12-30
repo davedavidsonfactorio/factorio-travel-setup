@@ -748,23 +748,36 @@ def _add_linked_checkouts(common_dirs, cards, known, dl):
 
 def _receipt_badge(common, tree, dl):
     """Show the last recorded tier, without implying current environment validity."""
-    if not tree or dl.expired():
+    if not common or not tree or dl.expired():
         return ""
-    digest = hashlib.sha256(os.fsencode(common)).hexdigest()
+    canon_common = os.path.realpath(common)
+    digest = hashlib.sha256(os.fsencode(canon_common)).hexdigest()
     directory = os.path.join(wbconf.state_root(), "test-receipts", digest, tree)
+    wm_doc = _load_json_dict(os.path.join(directory, ".watermark.json"))
+    failed_seq = wm_doc.get("failed_seq")
+    failed_n = failed_seq if isinstance(failed_seq, int) and not isinstance(failed_seq, bool) else 0
     latest = None
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 if dl.expired():
                     return ""
-                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                if (
+                    entry.name.startswith(".")
+                    or not entry.name.endswith(".json")
+                    or not entry.is_file(follow_symlinks=False)
+                ):
                     continue
                 receipt = _load_json_dict(entry.path)
                 tier = receipt.get("tier")
+                r_seq = receipt.get("run_seq")
                 if receipt.get("tree_oid") != tree or tier not in ("full", "slice"):
                     continue
-                if receipt.get("git_common_dir", common) != common:
+                if receipt.get("error") or receipt.get("no_receipt"):
+                    continue
+                if isinstance(r_seq, int) and not isinstance(r_seq, bool) and r_seq <= failed_n:
+                    continue
+                if receipt.get("git_common_dir", canon_common) != canon_common:
                     continue
                 timestamp = receipt.get("timestamp")
                 if not isinstance(timestamp, (int, float)):
@@ -810,9 +823,10 @@ def _integrated_into(common, head, targets, dl, cap, cache, dirty):
     return None
 
 
-def _integration_summary(branch, slices, deep):
+def _integration_summary(branch, slices, deep, repo_path=""):
     label = "Orca" if all(item[0] for item in slices) else "Git"
-    command = f"wb-rm-worktree --merged-into {shlex.quote(branch)} --all-integrated --dry-run"
+    repo_flag = f" --repo {shlex.quote(str(repo_path))}" if repo_path else ""
+    command = f"wb-rm-worktree --merged-into {shlex.quote(branch)} --all-integrated --dry-run{repo_flag}"
     line = (f"  - {label} {len(slices)} integrated slices [merged -> {branch}] "
             f"clean ancestors ready for: {command}")
     if deep:
@@ -1108,8 +1122,9 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    pr=f"  PR:{c['pr']}" if c.get('pr')else ''
    tail_badges=' '+' '.join(extra_badges)if extra_badges else ''
    wt_lines.append(f"  - {disp_name:20} [{state:8}] {shown_branch:24} {c.get('comment','')}{pr}{tail_badges}".rstrip())
-  for (_, target), slices in groups.items():
-      wt_lines.append(_integration_summary(target, slices, dl.deep))
+  common_to_primary = {v: k for k, v in repo_common.items() if v}
+  for (cd_grp, target), slices in groups.items():
+      wt_lines.append(_integration_summary(target, slices, dl.deep, repo_path=common_to_primary.get(cd_grp, "")))
   merged_n=merged_orca+merged_wt
   if merged_n:
    cmds= []

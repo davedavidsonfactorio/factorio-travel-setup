@@ -239,6 +239,15 @@ def _validate(args, inventory, path, target, cli, *, recheck=False):
         path, "--no-optional-locks", "status", "--porcelain=v1", "-z",
         "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
     )
+    sparse_cfg = subprocess.run(
+        ["git", "-C", str(path), "config", "--bool", "core.sparseCheckout"],
+        env=_clean_git_env(), capture_output=True, text=True, timeout=10,
+    )
+    if sparse_cfg.returncode == 0 and sparse_cfg.stdout.strip() == "true":
+        raise ValueError("sparse checkout enabled")
+    masked = _git(path, "ls-files", "-v", "-z")
+    if any(not rec.startswith(b"H ") for rec in filter(None, masked.split(b"\0"))):
+        raise ValueError("masked assume-unchanged or skip-worktree index entry")
     wbclean.check_sweep_status(path, status)
     inspection = wbclean.inspect_unique_dist_artifacts(path)
     if inspection["unsafe"]:
@@ -284,12 +293,17 @@ def _remove_integrated(args, initial, path, target, cli):
     if args.delete_branch and branch:
         # git branch -d checks the upstream/HEAD, which may lag the integration
         # branch. Compare-and-delete only the exact tip validated above.
-        try:
-            if any(row.get("branch") == branch for row in _worktrees(current.primary).values()):
-                raise ValueError("branch checked out elsewhere")
-            _git(current.primary, "update-ref", "--no-deref", "-d", branch, identity[-1])
-        except ValueError as exc:
-            raise RuntimeError(f"worktree removed, kept {branch}: {exc}") from exc
+        ref_check = subprocess.run(
+            ["git", "-C", str(current.primary), "show-ref", "--verify", "--quiet", branch],
+            env=_clean_git_env(), capture_output=True, timeout=15,
+        )
+        if ref_check.returncode == 0:
+            try:
+                if any(row.get("branch") == branch for row in _worktrees(current.primary).values()):
+                    raise ValueError("branch checked out elsewhere")
+                _git(current.primary, "update-ref", "--no-deref", "-d", branch, identity[-1])
+            except ValueError as exc:
+                raise RuntimeError(f"worktree removed, kept {branch}: {exc}") from exc
     return "removed"
 
 

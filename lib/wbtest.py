@@ -2945,20 +2945,19 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
         return False
     if "rust" in report["stacks"] and not allow_synth:
         rust_env_deps = receipt.get("rust_env_deps")
-        if rust_env_deps is not None:
-            if not isinstance(rust_env_deps, dict):
+        if not isinstance(rust_env_deps, dict):
+            return False
+        cur_env = normalized_repo_env(root)
+        for k_env, exp_tag in rust_env_deps.items():
+            if not isinstance(k_env, str) or not isinstance(exp_tag, str):
                 return False
-            cur_env = normalized_repo_env(root)
-            for k_env, exp_tag in rust_env_deps.items():
-                if not isinstance(k_env, str) or not isinstance(exp_tag, str):
-                    return False
-                act_tag = (
-                    "unset"
-                    if k_env not in cur_env
-                    else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
-                )
-                if act_tag != exp_tag:
-                    return False
+            act_tag = (
+                "unset"
+                if k_env not in cur_env
+                else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
+            )
+            if act_tag != exp_tag:
+                return False
     cmds = receipt.get("commands_run")
     if not (
         isinstance(cmds, list) and cmds
@@ -3646,7 +3645,7 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
     pkg_ident_to_kn = idx["pkg_ident_to_kind_names"]
     counts = {}
     kind_target_counts = {}
-    filter_stats = {"cargo_filtered_out": 0, "nextest_passed": 0, "nextest_skipped": 0}
+    filter_stats = {"cargo_filtered_out": 0, "nextest_passed": 0, "nextest_skipped": 0, "failed_records": 0}
     current_pkg = None
     current_kind_name = None
     in_nextest = False
@@ -3659,10 +3658,14 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
             current_kind_name = None
             continue
         if in_nextest:
+            if re.match(r"^\s*(?:FAIL|ABORT|SIG[A-Z0-9]+|TIMEOUT)\s+\[", clean):
+                filter_stats["failed_records"] += 1
             if m_nxs := re.match(r"^\s*Summary\s+\[[^\]]+\]\s+\d+\s+tests?\s+run:\s+(\d+)\s+passed\b(.*)$", clean):
                 filter_stats["nextest_passed"] += int(m_nxs.group(1))
                 if m_sk := re.search(r"\b(\d+)\s+skipped\b", m_nxs.group(2)):
                     filter_stats["nextest_skipped"] += int(m_sk.group(1))
+                if m_fl := re.search(r"\b([1-9]\d*)\s+failed\b", m_nxs.group(2)):
+                    filter_stats["failed_records"] += int(m_fl.group(1))
                 continue
             if m_nx := re.match(r"^\s*PASS\s+\[[^\]]+\]\s+(?:\(\d+/\d+\)\s+)?([^\s]+)", clean):
                 bin_id = m_nx.group(1)
@@ -3728,8 +3731,15 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
                     if id_kn and len(id_kn) == 1:
                         current_kind_name = next(iter(id_kn))
             continue
+        if not in_nextest and re.search(r"\btest result:\s+FAILED\b", clean):
+            filter_stats["failed_records"] += 1
+            current_pkg = None
+            current_kind_name = None
+            continue
         if not in_nextest and (m_res := re.search(r"\btest result:\s+ok\.\s+(\d+)\s+passed;", clean)):
             n_pass = int(m_res.group(1))
+            if m_fail_n := re.search(r";\s*([1-9]\d*)\s+failed;", clean):
+                filter_stats["failed_records"] += int(m_fail_n.group(1))
             if m_flt := re.search(r";\s*(\d+)\s+filtered out\b", clean):
                 filter_stats["cargo_filtered_out"] += int(m_flt.group(1))
             if n_pass > 0 and current_pkg:
@@ -4217,6 +4227,10 @@ def run_command(
                 if parsed_counts is None:
                     raise ValueError("wb-run produced no readable execution log for certifying Cargo run")
             if certifying and not is_synth_wbrun and filter_stats:
+                if filter_stats.get("failed_records", 0) > 0:
+                    raise ValueError(
+                        f"wb-run execution log recorded {filter_stats['failed_records']} failed Cargo test record(s)"
+                    )
                 if filter_stats.get("cargo_filtered_out", 0) > 0:
                     raise ValueError(
                         f"wb-run cargo test filtered out {filter_stats['cargo_filtered_out']} tests"
@@ -4686,6 +4700,15 @@ def _local_cargo_package_closure(root, selected_pkgs, env):
     return to_clean
 
 
+def _cargo_cert_meta_paths(cert_target_dir):
+    parent = cert_target_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    return (
+        parent / f"{cert_target_dir.name}.lock",
+        parent / f"{cert_target_dir.name}.state.json",
+    )
+
+
 def _with_cargo_cert_lock(cert_target_dir):
     import contextlib
 
@@ -4694,8 +4717,7 @@ def _with_cargo_cert_lock(cert_target_dir):
         if cert_target_dir is None:
             yield
             return
-        cert_target_dir.mkdir(parents=True, exist_ok=True)
-        lock_file = cert_target_dir / ".cert-build.lock"
+        lock_file, _ = _cargo_cert_meta_paths(cert_target_dir)
         with lock_file.open("a+", encoding="utf-8") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
@@ -4724,7 +4746,7 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
         if selected_pkgs else local_closure
     ) or local_closure
     cert_target_dir.mkdir(parents=True, exist_ok=True)
-    state_file = cert_target_dir / ".wbtest-cert-state.json"
+    _, state_file = _cargo_cert_meta_paths(cert_target_dir)
     raw_doc = read_object(state_file)
     raw_states = raw_doc.get("pkg_states")
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
@@ -4735,10 +4757,7 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
         | (in_prog & full_ws_closure)
     )
     orphaned_pkgs = (set(pkg_states.keys()) | in_prog) - full_ws_closure
-    has_artifacts = any(
-        p.name not in {".wbtest-cert-state.json", ".cert-build.lock"}
-        for p in cert_target_dir.iterdir()
-    )
+    has_artifacts = cert_target_dir.is_dir() and any(cert_target_dir.iterdir())
     if (stale_pkgs or orphaned_pkgs) and has_artifacts:
         if orphaned_pkgs or not pkg_states:
             pkg_states = {}
@@ -4870,46 +4889,83 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     )
     sys_roots = (resolved_cert_tgt, ch_dir, rh_dir, sys_usr)
     rust_env_deps = {}
+
+    def _record_env_key(k_env):
+        if not k_env or _is_cargo_injected_env_dep(k_env):
+            return
+        rust_env_deps[k_env] = (
+            "unset"
+            if k_env not in cur_env
+            else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
+        )
+
+    def _check_input_path(raw_p, base_dir):
+        cand = Path(raw_p) if os.path.isabs(raw_p) else (base_dir / raw_p)
+        try:
+            res_p = cand.resolve()
+        except OSError:
+            return
+        if any(res_p == sr or res_p.is_relative_to(sr) for sr in sys_roots):
+            return
+        if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
+            if res_p not in hashed_target_files:
+                raise ValueError(
+                    "certifying Cargo build consumed unhashed input under target directory: "
+                    f"{res_p}"
+                )
+            return
+        covered_ws = _is_covered_by_workspace_tree(resolved_root, res_p) or any(
+            _is_covered_by_workspace_tree(ed, res_p) for ed in ext_dirs
+        )
+        if not covered_ws:
+            raise ValueError(
+                "certifying Cargo build consumed unhashed input outside fingerprinted workspace: "
+                f"{res_p}"
+            )
+
     for d_file in cert_target_dir.rglob("*.d"):
         dep_paths, env_keys = _parse_depinfo_paths_and_env(d_file)
         for k_env in env_keys:
-            if _is_cargo_injected_env_dep(k_env):
-                continue
-            rust_env_deps[k_env] = (
-                "unset"
-                if k_env not in cur_env
-                else f"set:{digest(cur_env[k_env].encode('utf-8', errors='surrogateescape'))}"
-            )
+            _record_env_key(k_env)
         for raw_p in dep_paths:
-            cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
-            try:
-                res_p = cand.resolve()
-            except OSError:
-                continue
-            if any(res_p == sr or res_p.is_relative_to(sr) for sr in sys_roots):
-                continue
-            if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
-                if res_p not in hashed_target_files:
-                    raise ValueError(
-                        "certifying Cargo build consumed unhashed input under target directory: "
-                        f"{res_p}"
-                    )
-                continue
-            covered_ws = _is_covered_by_workspace_tree(resolved_root, res_p) or any(
-                _is_covered_by_workspace_tree(ed, res_p) for ed in ext_dirs
-            )
-            if not covered_ws:
-                raise ValueError(
-                    "certifying Cargo build consumed unhashed input outside fingerprinted workspace: "
-                    f"{res_p}"
-                )
+            _check_input_path(raw_p, root)
+
+    pkg_dir_by_name = {}
+    for mpath in _seed_workspace_cargo_manifests(root):
+        try:
+            doc_m = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
+            pname = ((doc_m.get("package") or {}).get("name") or "").strip()
+            if pname:
+                pkg_dir_by_name[pname] = mpath.parent.resolve()
+        except (OSError, ValueError):
+            continue
+    for out_f in cert_target_dir.rglob("output"):
+        if out_f.parent.parent.name != "build":
+            continue
+        b_dir_name = out_f.parent.name
+        m_bpkg = re.match(r"^(.+)-[0-9a-f]{8,}$", b_dir_name)
+        b_pkg_name = m_bpkg.group(1) if m_bpkg else b_dir_name
+        base_b_dir = pkg_dir_by_name.get(b_pkg_name, resolved_root)
+        try:
+            out_lines = out_f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in out_lines:
+            for env_pfx in ("cargo:rerun-if-env-changed=", "cargo::rerun-if-env-changed="):
+                if ln.startswith(env_pfx):
+                    _record_env_key(ln[len(env_pfx):].strip())
+            for path_pfx in ("cargo:rerun-if-changed=", "cargo::rerun-if-changed="):
+                if ln.startswith(path_pfx):
+                    raw_rp = ln[len(path_pfx):].strip()
+                    if raw_rp:
+                        _check_input_path(raw_rp, base_b_dir)
     return dict(sorted(rust_env_deps.items()))
 
 
 def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp):
     if not cert_target_dir or not local_closure:
         return
-    state_file = cert_target_dir / ".wbtest-cert-state.json"
+    _, state_file = _cargo_cert_meta_paths(cert_target_dir)
     raw_states = read_object(state_file).get("pkg_states")
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
     for pkg in local_closure:
@@ -5094,7 +5150,7 @@ def execute(root, state, report, args, rust_meta=None):
             report["timestamp"] = time.time()
             if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
                 report["synthetic_runners"] = True
-            if rust_env_deps:
+            if started_certifying and "rust" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                 report["rust_env_deps"] = rust_env_deps
             if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                 report["python_executed_modules"] = sorted(python_executed_modules)

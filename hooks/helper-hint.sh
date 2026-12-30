@@ -14,8 +14,17 @@ case "$input" in
   *) rest= ;;
 esac
 rest=${rest#*:}
-rest=${rest#*\"}
-sid=${rest%%\"*}
+tab='	'
+rest=${rest#"${rest%%[! $tab]*}"}
+case "$rest" in
+  \"*)
+    rest=${rest#\"}
+    sid=${rest%%\"*}
+    ;;
+  *)
+    sid=
+    ;;
+esac
 case "$sid" in
   *[!A-Za-z0-9_-]*) sid= ;;
 esac

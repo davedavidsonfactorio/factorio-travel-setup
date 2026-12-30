@@ -373,4 +373,21 @@ def test_helper_hint_compact_json_and_broken_state(env, tmp_path):
         check=True,
     )
     assert "wb-wrap" in result.stdout and "deny" not in result.stdout
+    null_payload = json.dumps(
+        {
+            "session_id": None,
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+        }
+    )
+    subprocess.run(
+        ["/bin/dash", REPO / "hooks/helper-hint.sh"],
+        env=env,
+        input=null_payload,
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=True,
+    )
+    assert not (meter / "tool_name.cnt").exists() and not (meter / "Bash.cnt").exists()
     assert "Helper hint" in hook(dict(env, WB_STATE="/dev/null"), command="cargo test")

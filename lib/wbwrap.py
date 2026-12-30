@@ -153,6 +153,7 @@ def bullets(items):
 
 def packet(repo, args, created):
     tiers, fingerprint = verified_receipt(repo)
+    rev_state = review_status(repo)
     meta = {
         "repo_realpath": repo.realpath,
         "git_common_dir": repo.common,
@@ -162,6 +163,7 @@ def packet(repo, args, created):
         "clean_at_wrap": not repo.dirty,
         "receipt_tiers": tiers,
         "env_fingerprint": fingerprint,
+        "review_status": rev_state,
         "created_utc": created.isoformat().replace("+00:00", "Z"),
     }
     encoded = json.dumps(meta, separators=(",", ":")).replace(">", "\\u003e")
@@ -171,7 +173,7 @@ def packet(repo, args, created):
         f"# Handoff: {repo.name} ({repo.branch} @ {repo.head[:12]})\n\n"
         f"## Verified State\n- Checkout: {state}\n- Tree: {repo.tree}\n"
         f"- wb-test: {', '.join(tiers) or 'no verified receipt'}\n"
-        f"- cross-review: {review_status(repo)}\n"
+        f"- cross-review: {rev_state}\n"
         f"- Linked worktrees merged into HEAD or main: {merged_count(repo)}\n"
     )
     recent = git(repo.root, "log", "-3", "--format=%h %s", repo.head).splitlines()
@@ -351,6 +353,11 @@ def drift(repo, meta):
         tiers, fingerprint = verified_receipt(repo)
         if meta["receipt_tiers"] != tiers or meta.get("env_fingerprint") != fingerprint:
             warnings.append("recorded test receipt no longer valid for current tree/env")
+    rec_rev = meta.get("review_status")
+    if isinstance(rec_rev, str):
+        live_rev = review_status(repo)
+        if rec_rev != live_rev:
+            warnings.append(f"cross-review status changed from {rec_rev} to {live_rev}")
     return ["DRIFT: " + warning for warning in warnings]
 
 
