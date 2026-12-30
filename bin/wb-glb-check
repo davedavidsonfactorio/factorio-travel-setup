@@ -9,7 +9,11 @@ import struct
 import subprocess
 import sys
 
-STREAMS = {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT", "COLOR_0"}
+source = Path(__file__).resolve().parents[1] / "lib"
+installed = Path.home() / ".local/share/factorio-workbench/lib"
+sys.path.insert(0, str(source if (source / "wbmanifest.py").is_file() else installed))
+
+from wbmanifest import STREAMS, glb_chunks, inspect_meshes
 
 
 def inventory(root):
@@ -28,18 +32,14 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").digest()
 
 
-def check(path, trim):
-    with path.open("rb") as stream:
-        magic, version, size, length, kind = struct.unpack("<4sIII4s", stream.read(20))
-        if (magic, version, kind) != (b"glTF", 2, b"JSON") or not (
-            size == path.stat().st_size and length <= size - 20
-        ):
-            raise ValueError("invalid GLB header")
-        doc = json.loads(stream.read(length))
-    for key in ("buffers", "images"):
-        for resource in doc.get(key, []):
-            if not resource.get("uri", "data:").startswith("data:"):
-                raise ValueError("external resource, use gltf_validator -o directly")
+def check(path, trim, strict, maximum, validator):
+    doc, binary = glb_chunks(path.read_bytes())
+    info = None
+    if strict or binary is not None or "buffers" in doc:
+        info = inspect_meshes(doc, binary, trim, maximum)
+    if not validator:
+        print(f"{path.name}: {info.triangles} tris, cavity {info.cavity_range}, Khronos skipped")
+        return
 
     result = subprocess.run(["gltf_validator", "-o", str(path.absolute())],
                             capture_output=True, text=True, timeout=60)
@@ -52,7 +52,7 @@ def check(path, trim):
         detail = (f"{first['code']} {first.get('pointer', '')} {first['message']}"
                   if first else result.stderr.strip())
         raise ValueError(f"{issues['numErrors']} errors: {detail}")
-    if trim:
+    if trim and info is None:
         if not doc.get("meshes"):
             raise ValueError("no meshes")
         for i, mesh in enumerate(doc["meshes"]):
@@ -60,8 +60,9 @@ def check(path, trim):
                 missing = STREAMS.difference(prim["attributes"])
                 if missing:
                     raise ValueError(f"mesh {i} primitive {j} missing {sorted(missing)}")
-    triangles = report.get("info", {}).get("totalTriangleCount", 0)
-    print(f"{path.name}: {triangles} tris, {issues['numWarnings']} warnings")
+    triangles = info.triangles if info else report.get("info", {}).get("totalTriangleCount", 0)
+    cavity = f", cavity {info.cavity_range}" if info else ""
+    print(f"{path.name}: {triangles} tris, {issues['numWarnings']} warnings{cavity}")
 
 
 def main():
@@ -69,8 +70,13 @@ def main():
     parser.add_argument("input", type=Path, help="One GLB or a flat export directory")
     parser.add_argument("--repeat", type=Path, help="Second export with identical GLB names and bytes")
     parser.add_argument("--trim", action="store_true", help="Require per-primitive " + ", ".join(sorted(STREAMS)))
+    parser.add_argument("--budgets", action="store_true", help="Inspect binary triangles and cavity range")
+    parser.add_argument("--max-triangles", type=int, help="Enforce this per-file triangle budget")
+    parser.add_argument("--reject-preview", action="store_true", help="Require non-preview binary GLBs")
     args = parser.parse_args()
-    if not shutil.which("gltf_validator"):
+    strict = args.budgets or args.reject_preview or args.max_triangles is not None
+    validator = shutil.which("gltf_validator")
+    if not validator and not strict:
         parser.error("install Khronos gltf_validator on PATH (see blender-lookdev skill)")
     try:
         files = inventory(args.input)
@@ -89,9 +95,9 @@ def main():
                     raise ValueError("repeat points to the same file")
                 if digest(path) != digest(other[name]):
                     raise ValueError("repeat SHA-256 differs")
-            check(path, args.trim)
+            check(path, args.trim, strict, args.max_triangles, validator)
         except (OSError, ValueError, struct.error, subprocess.TimeoutExpired,
-                KeyError, TypeError, AttributeError, RecursionError) as exc:
+                KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError) as exc:
             print(f"{name}: {exc}", file=sys.stderr)
             failed += 1
     print(f"{len(files)} GLBs checked, {failed} failed")

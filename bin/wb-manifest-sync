@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Verify asset manifests or synchronize explicitly selected changes."""
+from pathlib import Path
+import sys
+
+source = Path(__file__).resolve().parents[1] / "lib"
+installed = Path.home() / ".local/share/factorio-workbench/lib"
+sys.path.insert(0, str(source if (source / "wbmanifest.py").is_file() else installed))
+
+import wbmanifest
+
+if __name__ == "__main__":
+    sys.exit(wbmanifest.main())
