@@ -833,7 +833,6 @@ def test_fast_w4_r43_preserve_dist_bind_mount_and_inode_alias(tmp_path: Path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
-    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     a = tp / "wt43"
@@ -945,7 +944,6 @@ def test_fast_w4_r44_primary_dist_bind_mount_blocked(tmp_path: Path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
-    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     e = tp / "prim44"
@@ -1036,7 +1034,6 @@ def test_fast_r45_mountinfo_fail_closed_and_git_config_scrub(tmp_path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
-    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc, wbconf as _wbcf
 
     orig_open = open
@@ -1206,7 +1203,6 @@ def test_fast_w4_slice(tmp_path):
 
     if str(REPO / "lib") not in _sys.path:
         _sys.path.insert(0, str(REPO / "lib"))
-    sys.path.insert(0, str(REPO / "lib"))
     import wbclean as _wbc
 
     wt = tp / "w4wt"
@@ -1375,6 +1371,7 @@ def test_fast_w4_w7_r55_bin_ownership_and_streaming_manifest_budget(tmp_path):
 
 
 def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Path):
+    import shutil as _shutil
     import time as _time
 
     repo = tmp_path / "code" / "demo-int"
@@ -1409,10 +1406,14 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
 
     wt_clean_slice = ws_root / "r34s1-clean"
     wt_masked_slice = ws_root / "r34s2-masked"
+    wt_skip_slice = ws_root / "r34s2b-skip-worktree"
+    wt_sparse_slice = ws_root / "r34s2c-sparse"
     wt_bad_target = ws_root / "r34s3-draft-in-target"
     for p, br in (
         (wt_clean_slice, "davedavidson/r34s1-clean"),
         (wt_masked_slice, "davedavidson/r34s2-masked"),
+        (wt_skip_slice, "davedavidson/r34s2b-skip-worktree"),
+        (wt_sparse_slice, "davedavidson/r34s2c-sparse"),
         (wt_bad_target, "davedavidson/r34s3-draft-in-target"),
     ):
         subprocess.run(
@@ -1438,9 +1439,17 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
     (wt_clean_slice / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
     (wt_clean_slice / "target" / "debug" / "deps" / "libdemo.rlib").write_bytes(b"ok")
 
-    # Masked edit on wt_masked_slice must block removal
-    (wt_masked_slice / "a.txt").write_text("secret masked edit\n", encoding="utf-8")
+    # Split-index assume-unchanged & skip-worktree, plus sparseCheckout=true (materialized) must all block removal
     subprocess.run(["git", "-C", str(wt_masked_slice), "update-index", "--assume-unchanged", "a.txt"], env=env, check=True)
+    subprocess.run(["git", "-C", str(wt_masked_slice), "update-index", "--split-index"], env=env, check=True)
+    (wt_masked_slice / "a.txt").write_text("secret masked edit\n", encoding="utf-8")
+
+    subprocess.run(["git", "-C", str(wt_skip_slice), "update-index", "--skip-worktree", "a.txt"], env=env, check=True)
+    subprocess.run(["git", "-C", str(wt_skip_slice), "update-index", "--split-index"], env=env, check=True)
+    (wt_skip_slice / "a.txt").write_text("secret skip edit\n", encoding="utf-8")
+
+    subprocess.run(["git", "-C", str(repo), "config", "extensions.worktreeConfig", "true"], env=env, check=True)
+    subprocess.run(["git", "-C", str(wt_sparse_slice), "config", "--worktree", "core.sparseCheckout", "true"], env=env, check=True)
 
     # Unrecognized draft inside target/ on wt_bad_target must block removal
     (wt_bad_target / "target").mkdir(parents=True)
@@ -1449,14 +1458,20 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
 
     now = _time.time()
     old_ts = now - 48 * 3600.0
-    all_wts = [wt_int, wt_clean_slice, wt_masked_slice, wt_bad_target, wt_equal]
-    for p in all_wts:
-        for cur, dirs, files in os.walk(p, topdown=False):
-            for fn in files:
-                os.utime(os.path.join(cur, fn), (old_ts, old_ts))
-            for dn in dirs:
-                os.utime(os.path.join(cur, dn), (old_ts, old_ts))
-        os.utime(p, (old_ts, old_ts))
+    all_wts = [wt_int, wt_clean_slice, wt_masked_slice, wt_skip_slice, wt_sparse_slice, wt_bad_target, wt_equal]
+
+    def _age_all() -> None:
+        for p in all_wts:
+            if not p.exists():
+                continue
+            for cur, dirs, files in os.walk(p, topdown=False):
+                for fn in files:
+                    os.utime(os.path.join(cur, fn), (old_ts, old_ts))
+                for dn in dirs:
+                    os.utime(os.path.join(cur, dn), (old_ts, old_ts))
+            os.utime(p, (old_ts, old_ts))
+
+    _age_all()
 
     wt_payload = [
         {
@@ -1473,27 +1488,29 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
         for p in all_wts
     ]
     orca_stub = tmp_path / "bin" / "orca"
-    # Simulate Orca removing the git worktree but preserving unmerged-to-main branch (real Orca behavior)
+    # Simulate concurrent reset of integration branch inside `orca worktree rm` to prove slice branch ref is never lost
     _stub(
         orca_stub,
         NL.join(
             [
                 "#!/usr/bin/env python3",
-                "import json, subprocess, sys",
+                "import json, os, subprocess, sys",
                 "args = sys.argv[1:]",
                 "if args == ['--help']:",
                 "    print('orca worktree agent-context')",
                 "    sys.exit(0)",
                 f"wts = json.loads({json.dumps(json.dumps(wt_payload))})",
                 "if args[:2] == ['worktree', 'list']:",
-                "    live = [w for w in wts if subprocess.os.path.isdir(w['path'])]",
+                "    live = [w for w in wts if os.path.isdir(w['path'])]",
                 "    print(json.dumps({'ok': True, 'result': {'worktrees': live}}))",
                 "elif args[:2] == ['worktree', 'ps']:",
-                "    live = [w for w in wts if subprocess.os.path.isdir(w['path'])]",
+                "    live = [w for w in wts if os.path.isdir(w['path'])]",
                 "    print(json.dumps({'ok': True, 'result': {'worktrees': [{'path': w['path'], 'liveTerminalCount': 0, 'agents': []} for w in live]}}))",
                 "elif args[:2] == ['worktree', 'rm']:",
+                "    assert '--delete-branch' not in args, f'unexpected --delete-branch: {args}'",
                 "    sel = args[args.index('--worktree') + 1]",
                 "    p = sel.split('::', 1)[1] if '::' in sel else sel.removeprefix('path:')",
+                f"    subprocess.run(['git', '-C', {str(wt_int)!r}, 'reset', '--hard', 'main'], check=True)",
                 f"    subprocess.run(['git', '-C', {str(repo)!r}, 'worktree', 'remove', '--force', p], check=True)",
                 "    print(json.dumps({'ok': True, 'result': {'removed': True, 'branchDeleted': False}}))",
                 "else:",
@@ -1503,7 +1520,8 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
         ),
     )
 
-    sys.path.insert(0, str(REPO / "lib"))
+    if str(REPO / "lib") not in sys.path:
+        sys.path.insert(0, str(REPO / "lib"))
     import wbclean
 
     # Unattended auto_mode=True stays conservative (only prunes remote-main ancestors)
@@ -1512,12 +1530,44 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
     )
     assert res_auto["removed"] == [] and wt_clean_slice.is_dir()
 
-    # Manual prune (auto_mode=False) prunes clean strict integration ancestor + deletes its branch
+    # Dry-run reports planned removal + preserved branch without mutating disk
+    res_dry = wbclean.clean_orca_worktrees(
+        orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=True, now=now
+    )
+    assert [r["name"] for r in res_dry["removed"]] == ["r34s1-clean"]
+    assert res_dry["removed"][0]["branch_preserved"] == "refs/heads/davedavidson/r34s1-clean"
+    assert res_dry["removed"][0]["merged_into"] == "refs/heads/davedavidson/r34-integration"
+    assert wt_clean_slice.is_dir()
+
+    # Prunable/deleted integration target directory must NOT qualify as a live integration target
+    saved_int = tmp_path / "saved-int"
+    _shutil.move(str(wt_int), str(saved_int))
+    try:
+        res_prunable = wbclean.clean_orca_worktrees(
+            orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=False, now=now
+        )
+        assert res_prunable["removed"] == [] and wt_clean_slice.is_dir()
+    finally:
+        _shutil.move(str(saved_int), str(wt_int))
+        _age_all()
+
+    # Manual prune removes clean strict integration ancestor worktree while preserving slice branch ref
     res_manual = wbclean.clean_orca_worktrees(
         orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=False, now=now
     )
     assert [r["name"] for r in res_manual["removed"]] == ["r34s1-clean"], res_manual
     assert not wt_clean_slice.exists()
-    branches = subprocess.check_output(["git", "-C", str(repo), "branch", "--list"], env=env, text=True)
-    assert "r34s1-clean" not in branches
-    assert wt_int.is_dir() and wt_masked_slice.is_dir() and wt_bad_target.is_dir() and wt_equal.is_dir()
+    # Even though the stub reset r34-integration to main during rm, r34s1-clean's branch & commit remain intact!
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "refs/heads/davedavidson/r34s1-clean"], env=env, text=True
+        ).strip()
+        == slice_tip
+    )
+    # And now that r34-integration is at main (not ahead of base), no further integration pruning happens
+    res_not_ahead = wbclean.clean_orca_worktrees(
+        orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=False, dry_run=False, now=now
+    )
+    assert res_not_ahead["removed"] == []
+    for kept in (wt_int, wt_masked_slice, wt_skip_slice, wt_sparse_slice, wt_bad_target, wt_equal):
+        assert kept.is_dir()

@@ -799,88 +799,38 @@ def _is_integration(branch):
     )
 
 
-def _linked_worktree_gitdir(path: str) -> str:
-    dot_git = os.path.join(path, ".git")
-    try:
-        if os.path.isfile(dot_git) and not os.path.islink(dot_git):
-            first = open(dot_git, encoding="utf-8", errors="replace").readline().strip()
-            if first.startswith("gitdir:"):
-                raw = first[len("gitdir:"):].strip()
-                return os.path.realpath(raw if os.path.isabs(raw) else os.path.join(path, raw))
-    except OSError:
-        pass
-    return ""
+_RECONCILABLE_MANIFEST_ERR_MARKERS = (
+    "committed blob SHA-256 mismatch for ",
+    "committed blob byte count ",
+    "working-tree SHA-256 mismatch for ",
+    "working-tree byte count for ",
+)
 
 
-def _has_masked_or_sparse_checkout(path: str, common_dir: str, dl: _Deadline, cap: float) -> bool:
-    import struct as _struct
+def _is_reconcilable_hash_only_manifest_failure(mres: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(mres, dict) or mres.get("ok") or mres.get("timed_out") or mres.get("transient_error"):
+        return False
+    errs = mres.get("errors")
+    if not isinstance(errs, list) or not errs:
+        return False
+    return all(
+        isinstance(e, str) and any(marker in e for marker in _RECONCILABLE_MANIFEST_ERR_MARKERS)
+        for e in errs
+    )
 
-    gd = _linked_worktree_gitdir(path)
-    cfg_texts = []
-    for cfg_p in (
-        os.path.join(common_dir, "config") if common_dir else "",
-        os.path.join(gd, "config.worktree") if gd else "",
-    ):
-        if cfg_p and os.path.isfile(cfg_p):
-            try:
-                cfg_texts.append(open(cfg_p, encoding="utf-8", errors="replace").read().lower())
-            except OSError:
-                return True
-    joined_cfg = "\n".join(cfg_texts)
-    if "sparsecheckout" in joined_cfg or "[include" in joined_cfg:
-        if dl.expired():
-            return True
-        rc_sp, out_sp, to_sp = _run_line_checked(
-            ["git", "-C", path, "config", "--bool", "core.sparseCheckout"],
-            timeout=dl.remaining(cap),
-        )
-        if to_sp or (rc_sp == 0 and out_sp.strip() == "true"):
-            return True
-    if gd and "sha256" not in joined_cfg:
-        idx_p = os.path.join(gd, "index")
-        if not os.path.exists(idx_p):
-            return False
-        try:
-            data = open(idx_p, "rb").read()
-            if len(data) >= 32 and data[:4] == b"DIRC":
-                ver, n_entries = _struct.unpack_from(">II", data, 4)
-                if ver in (2, 3):
-                    pos = 12
-                    end_limit = len(data) - 20
-                    for _ in range(n_entries):
-                        if pos + 62 > end_limit:
-                            raise ValueError("truncated index entry")
-                        flags = _struct.unpack_from(">H", data, pos + 60)[0]
-                        if flags & 0x8000:
-                            return True
-                        hdr_len = 62
-                        if flags & 0x4000:
-                            if pos + 64 > end_limit:
-                                raise ValueError("truncated extended index entry")
-                            ext_flags = _struct.unpack_from(">H", data, pos + 62)[0]
-                            if ext_flags & 0x4000:
-                                return True
-                            hdr_len = 64
-                        nul = data.find(b"\x00", pos + hdr_len, end_limit)
-                        if nul < 0:
-                            raise ValueError("missing index path NUL")
-                        pos += ((nul - pos) + 8) & ~7
-                    return False
-        except (OSError, ValueError, _struct.error):
-            pass
+
+def _working_tree_matches_index(path: str, dl: _Deadline, cap: float) -> bool:
     if dl.expired():
-        return True
+        return False
     try:
-        rc_ls, out_ls, _ = _run_tracked_probe(
-            ["git", "--no-replace-objects", "-C", path, "ls-files", "-v", "-z"],
+        rc, _, _ = _run_tracked_probe(
+            ["git", "--no-replace-objects", "-C", path, "diff-files", "--quiet"],
             timeout=dl.remaining(cap),
             env=_no_replace_git_env(),
         )
-        if rc_ls != 0:
-            return True
-        return any(not rec.startswith("H ") for rec in filter(None, out_ls.split("\0")))
+        return rc == 0
     except (OSError, subprocess.SubprocessError):
-        return True
+        return False
 
 
 def _integration_targets(heads, wt_common, refs_by_common, dl, cap, ahead_cache, dirty):
@@ -1159,17 +1109,19 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
    if (
        not dirty_n and not has_nondisp_ignored and not is_det
        and not _is_integration(branch) and os.path.isfile(os.path.join(path, ".git"))
-       and ((mres and mres.get("ok")) or (dl.deep and mres is not None))
+       and ((mres and mres.get("ok")) or (dl.deep and _is_reconcilable_hash_only_manifest_failure(mres)))
    ):
        target = _integrated_into(
            cd, head_oid, targets, dl, repo_timeout_cap, mb_cache, tree_cache_dirty_flag
        )
-       if target and not _has_masked_or_sparse_checkout(path, cd, dl, repo_timeout_cap):
+       if target and not wbclean.has_masked_or_sparse_checkout(
+           path, common_dir=cd, timeout=dl.remaining(repo_timeout_cap)
+       ):
            can_group = bool(mres and mres.get("ok"))
-           if not can_group and dl.deep and not dl.expired():
+           if not can_group and dl.deep and not dl.expired() and _working_tree_matches_index(path, dl, repo_timeout_cap):
                slice_paths = wbverify.verify_committed_tree_manifests(
                    path, rev="HEAD", verify_hashes=False, check_disk_hashes=False,
-                   timeout=dl.remaining(repo_timeout_cap), deadline_mono=None,
+                   timeout=dl.remaining(repo_timeout_cap), deadline_mono=dl.deadline,
                )
                if slice_paths.get("ok"):
                    t_key = (cd, target)
@@ -1177,9 +1129,9 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
                        t_oid = targets.get(cd, {}).get(target, "")
                        t_res = wbverify.verify_committed_tree_manifests(
                            path, rev=t_oid, verify_hashes=True, check_disk_hashes=False,
-                           timeout=dl.remaining(repo_timeout_cap), deadline_mono=None,
+                           timeout=dl.remaining(repo_timeout_cap), deadline_mono=dl.deadline,
                        ) if t_oid else {"ok": False}
-                       target_deep_manifest_ok[t_key] = bool(t_res.get("ok"))
+                       target_deep_manifest_ok[t_key] = bool(t_res.get("ok") and not t_res.get("timed_out"))
                    can_group = target_deep_manifest_ok[t_key]
            if can_group:
                groups.setdefault((cd, target), []).append((is_orca, disp_name, badge))

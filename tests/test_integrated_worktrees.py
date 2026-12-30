@@ -250,17 +250,35 @@ def test_wb_status_groups_only_clean_ancestors_and_reads_latest_receipt(ws):
 
 def test_wb_status_deep_groups_reconciled_manifest_ancestors_without_hiding_real_gaps(ws):
     asset = ws.target / "asset.bin"
+    other = ws.target / "other.txt"
     manifest = ws.target / "SHA256SUMS.pinned"
     asset.write_bytes(b"v2-bytes")
+    other.write_text("touchable\n")
     stale_sha = hashlib.sha256(b"v1-bytes").hexdigest()
     manifest.write_text(f"{stale_sha}  asset.bin\n")
     ws.git("add", ".", cwd=ws.target)
     ws.git("commit", "-qm", "stale-hash-slice", cwd=ws.target)
     ws.git("tag", "stale-hash-tip", cwd=ws.target)
     reconciled_slice = ws.add("reconciled-hash-slice", "stale-hash-tip")
+
+    # Split-index --assume-unchanged entry living in sharedindex.<sha>
     masked_slice = ws.add("masked-disk-drift", "stale-hash-tip")
-    (masked_slice / "asset.bin").write_bytes(b"tampered-on-disk")
     ws.git("update-index", "--assume-unchanged", "asset.bin", cwd=masked_slice)
+    ws.git("update-index", "--split-index", cwd=masked_slice)
+    ws.git("update-index", "--refresh", cwd=masked_slice)
+    (masked_slice / "asset.bin").write_bytes(b"tampered-on-disk")
+
+    # Split-index --skip-worktree entry living in sharedindex.<sha>
+    skip_slice = ws.add("skip-worktree-drift", "stale-hash-tip")
+    ws.git("update-index", "--skip-worktree", "asset.bin", cwd=skip_slice)
+    ws.git("update-index", "--split-index", cwd=skip_slice)
+    ws.git("update-index", "--refresh", cwd=skip_slice)
+    (skip_slice / "asset.bin").write_bytes(b"skipped-on-disk")
+
+    # Per-worktree core.sparseCheckout=true with all tracked files materialized on disk
+    sparse_slice = ws.add("sparse-materialized", "stale-hash-tip")
+    ws.git("config", "extensions.worktreeConfig", "true")
+    ws.git("config", "--worktree", "core.sparseCheckout", "true", cwd=sparse_slice)
 
     # Missing file on slice must still surface as MANIFEST GAP even after target fixes manifest
     manifest.write_text(f"{stale_sha}  missing.bin\n")
@@ -281,17 +299,23 @@ def test_wb_status_deep_groups_reconciled_manifest_ancestors_without_hiding_real
     assert "1 integrated slices [merged -> feat-integration]" in deep_out
     assert "    - Orca reconciled-hash-slice" in deep_out
     assert "reconciled-hash-slice [unmerged]" not in deep_out
+    for blocked in ("masked-disk-drift", "skip-worktree-drift", "sparse-materialized"):
+        assert f"Orca {blocked}" in fast_out
+        assert f"    - Orca {blocked}" not in deep_out
     missing_deep = next(ln for ln in deep_out.splitlines() if "Orca missing-path-slice" in ln)
     assert "MANIFEST GAP" in missing_deep
     masked_deep = next(ln for ln in deep_out.splitlines() if "Orca masked-disk-drift" in ln)
     assert "MANIFEST GAP" in masked_deep
 
-    # If feat-integration itself still has an unreconciled hash mismatch, --deep must NOT hide slice mismatch
+    # If feat-integration itself still has an unreconciled hash mismatch:
+    # fast mode is path-only (still groups reconciled-hash-slice), whereas --deep verifies blob hashes and refuses to hide it.
     bad_sha = "f" * 64
     manifest.write_text(f"{bad_sha}  asset.bin\n")
     ws.git("add", ".", cwd=ws.target)
     ws.git("commit", "-qm", "break-target-manifest", cwd=ws.target)
+    broken_fast = ws.run("wb-status")
     broken_deep = ws.run("wb-status", "--deep")
+    assert "1 integrated slices [merged -> feat-integration]" in broken_fast
     assert "integrated slices [merged -> feat-integration]" not in broken_deep
     rec_broken = next(ln for ln in broken_deep.splitlines() if "Orca reconciled-hash-slice" in ln)
     assert "MANIFEST GAP" in rec_broken
