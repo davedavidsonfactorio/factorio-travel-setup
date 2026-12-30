@@ -2909,7 +2909,15 @@ def test_t2a_v4_per_module_exec_stale_pyc_flock_watermark_pub_lock_docs_and_trac
     })
     src_calc = pyc_repo / "src/calc.py"
     # Compile passing src/calc.py into src/__pycache__/calc.cpython-*.pyc
-    subprocess.run([str(venv_py), "-c", "import calc; assert calc.VALUE == 1"], cwd=pyc_repo / "src", check=True)
+    # (strip outer PYTHONPYCACHEPREFIX/PYTHONDONTWRITEBYTECODE so outer certifying wb-test runs write local pyc!)
+    warm_pyc_env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"}
+    }
+    subprocess.run(
+        [str(venv_py), "-c", "import calc; assert calc.VALUE == 1"],
+        cwd=pyc_repo / "src", env=warm_pyc_env, check=True,
+    )
     assert list((pyc_repo / "src/__pycache__").glob("calc.*.pyc"))
     st_before = src_calc.stat()
     # Replace src/calc.py with same-size failing source and commit, then restore exact st_mtime_ns matching .pyc!
@@ -3260,3 +3268,141 @@ def test_t2a_v4_r2_f1_to_f7_regressions(repo, tmp_path, monkeypatch):
     f3_fail = run(f3_real_rust, "--full", code=101)
     assert f3_fail["receipt"] is None
     run(f3_real_rust, VERIFY, code=1)
+
+
+def test_t2a_v5_intervening_cargo_build_pwd_switched_venvs_notest_broken_crate_and_nested_fixture(
+    repo, tmp_path, monkeypatch
+):
+    mk_repo = _mk_git_repo
+    venv_a, _, site_a, _ = _build_bounded_pytest_venv(tmp_path, name="pwd_venv_a")
+    venv_b, _, site_b, _ = _build_bounded_pytest_venv(tmp_path, name="pwd_venv_b")
+    saved_path = os.environ["PATH"]
+
+    # 1. Blocker #2: shared launcher selecting between two symlinked venvs (sharing the same realpath python!)
+    # based on $PWD and probe/audit context
+    pwd_launcher_dir = tmp_path / "t2a_v5_pwd_launcher"
+    write(site_a / "pwd_mod.py", "TAG = 'A'\n")
+    write(site_b / "pwd_mod.py", "TAG = 'B'\n")
+    write(
+        pwd_launcher_dir / "pytest",
+        f'#!/bin/sh\n'
+        f'case "$PWD" in\n'
+        f'  *repo_b*) exec "{venv_b / "bin/python"}" -m pytest "$@" ;;\n'
+        f'  *)        exec "{venv_a / "bin/python"}" -m pytest "$@" ;;\n'
+        f'esac\n',
+    )
+    (pwd_launcher_dir / "pytest").chmod(0o755)
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{pwd_launcher_dir}:/usr/bin:/bin")
+    repo_a = mk_repo(tmp_path / "t2a_v5_ws/repo_a", {
+        "tests/test_pwd.py": "import pwd_mod\ndef test_p(): assert pwd_mod.TAG in ('A', 'B')\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    repo_b = tmp_path / "t2a_v5_ws/repo_b"
+    git(repo_a, "worktree", "add", "-q", "-b", "wt-b", str(repo_b), "main")
+    rec_a = run(repo_a, "--full")
+    assert rec_a["receipt"]
+    # repo_b has the exact same tree_oid & git_common_dir, AND both venvs symlink to the same system Python,
+    # yet $PWD selects venv_b so verify() MUST NOT accept repo_a's receipt in repo_b!
+    run(repo_b, VERIFY, code=1)
+
+    # Also verify a deceptive launcher that switches venvs between WBTEST_SITE_PROBE_JSON and WBTEST_AUDIT_JSON
+    # is caught by run_command()'s non-dereferenced sys.executable / sys.prefix check!
+    write(
+        pwd_launcher_dir / "pytest",
+        f'#!/bin/sh\n'
+        f'if [ -n "${{WBTEST_AUDIT_JSON:-}}" ]; then\n'
+        f'  exec "{venv_b / "bin/python"}" -m pytest "$@"\n'
+        f'fi\n'
+        f'exec "{venv_a / "bin/python"}" -m pytest "$@"\n',
+    )
+    (pwd_launcher_dir / "pytest").chmod(0o755)
+    mismatch_res = run(repo_a, "--full", code=1)
+    assert mismatch_res["receipt"] is None and "interpreter mismatch" in mismatch_res["error"]
+
+    # 2. Blocker #1 + Blocker #3 + Major #4 + Major #5 (real Cargo workspace!):
+    # - two passing testable crates (`pass_a`, `pass_b`),
+    # - one `test = false` member (`notest_member`),
+    # - one `[lib] test = false, doctest = true` member (`doctest_only`),
+    # - one unrelated nested fixture crate (`fixtures/unrelated/Cargo.toml` outside workspace graph),
+    # - intervening non-certifying `cargo test` build on temporary passing edit followed by restored-mtime failing tree!
+    assert REAL_CARGO is not None, "real cargo required on workbench host"
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", REAL_CARGO_HOME)
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{venv_a / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    ws_real = mk_repo(tmp_path / "t2a_v5_real_ws", {
+        ".gitignore": "target/\n__pycache__/\n.pytest_cache/\n",
+        "Cargo.toml": (
+            '[workspace]\nresolver = "2"\n'
+            'members = ["crates/pass_a", "crates/pass_b", "crates/notest_member", "crates/doctest_only"]\n'
+            'exclude = ["fixtures/unrelated"]\n'
+        ),
+        "crates/pass_a/Cargo.toml": '[package]\nname = "pass_a"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/pass_a/src/lib.rs": "#[test]\nfn ta() { assert_eq!(2, 2); }\n",
+        "crates/pass_b/Cargo.toml": '[package]\nname = "pass_b"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/pass_b/src/lib.rs": "#[test]\nfn tb() { assert_eq!(3, 3); }\n",
+        "crates/notest_member/Cargo.toml": (
+            '[package]\nname = "notest_member"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\ntest = false\ndoctest = false\n'
+        ),
+        "crates/notest_member/src/lib.rs": "pub fn broken() -> i32 { THIS_DOES_NOT_COMPILE }\n",
+        "crates/doctest_only/Cargo.toml": (
+            '[package]\nname = "doctest_only"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\ntest = false\ndoctest = true\n'
+        ),
+        "crates/doctest_only/src/lib.rs": "/// ```\n/// assert_eq!(doctest_only::dt(), 7);\n/// ```\npub fn dt() -> i32 { 7 }\n",
+        "fixtures/unrelated/Cargo.toml": '[package]\nname = "unrelated_fixture_pkg"\nversion = "9.9.9"\nedition = "2021"\n',
+        "fixtures/unrelated/src/lib.rs": "pub fn u() {}\n",
+        "bin/pytool": "#!/usr/bin/env python3\nprint('ok')\n",
+        "tests/test_pytool.py": "def test_pt(): assert True\n",
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=ws_real, check=True, capture_output=True)
+    commit(ws_real, "canonical workspace Cargo.lock")
+
+    # Blocker #3: broken `test = false` member MUST fail `--full` compilation even though pass_a, pass_b, doctest_only pass!
+    broken_notest_res = run(ws_real, "--full", code=101)
+    assert broken_notest_res["receipt"] is None
+
+    # Fix `notest_member`, warm the workspace & verify Major #4 (unrelated nested fixture crate does NOT break clean!)
+    write(ws_real / "crates/notest_member/src/lib.rs", "pub fn ok_fn() -> i32 { 10 }\n")
+    commit(ws_real, "fix notest_member")
+    ws_base = git(ws_real, "rev-parse", "HEAD")
+    assert run(ws_real, "--full")["receipt"]
+    assert (ws_real / "target").is_dir()
+
+    # Major #5: Python-only slice in mixed Rust+Python repo MUST NOT clean local Rust target artifacts!
+    rlib_files_before = list((ws_real / "target").rglob("*pass_a*"))
+    assert rlib_files_before
+    git(ws_real, "switch", "-qc", "feat-py-only")
+    write(ws_real / "bin/pytool", "#!/usr/bin/env python3\nprint('ok2')\n")
+    commit(ws_real, "python only edit")
+    py_slice_res = run(ws_real, "--slice", "--base", ws_base)
+    assert py_slice_res["receipt"] and py_slice_res["commands_run"] == [["pytest", "-q", "tests/test_pytool.py"]]
+    assert list((ws_real / "target").rglob("*pass_a*"))
+
+    # Blocker #1: certify a slice on tree A where `pass_b` has a committed failing test (`3 == 4`) untouched since base,
+    # warm `target/` with a temporary passing `pass_b` edit via non-certifying `cargo test`, restore failing `pass_b`
+    # bytes with older mtime on tree A, and confirm `wb-test --full` STILL cleans `pass_b` and fails closed (`101`)!
+    git(ws_real, "switch", "-q", "main")
+    pb_src = ws_real / "crates/pass_b/src/lib.rs"
+    write(pb_src, "#[test]\nfn tb() { assert_eq!(3, 4); }\n")
+    bad_base = commit(ws_real, "introduce latent failing pass_b on base")
+    git(ws_real, "switch", "-qc", "feat-pass-a-slice")
+    write(ws_real / "crates/pass_a/src/lib.rs", "#[test]\nfn ta() { assert_eq!(5, 5); }\n")
+    commit(ws_real, "edit pass_a only on tree A")
+    # Certify the `pass_a` slice on tree A (succeeds legitimately for `pass_a` slice)
+    assert run(ws_real, "--slice", "--base", bad_base)["receipt"]
+    old_pb_stat = pb_src.stat()
+    # Intervening dirty passing build of `pass_b` warms `target/` with a passing `pass_b` test binary!
+    write(pb_src, "#[test]\nfn tb() { assert_eq!(3, 3); }\n")
+    subprocess.run([REAL_CARGO, "test", "-p", "pass_b", "-q"], cwd=ws_real, check=True, capture_output=True)
+    # Restore tree A's failing `pass_b` source bytes with the OLDER timestamp so Cargo's mtime fingerprint looks Fresh!
+    write(pb_src, "#[test]\nfn tb() { assert_eq!(3, 4); }\n")
+    os.utime(pb_src, ns=(old_pb_stat.st_atime_ns, old_pb_stat.st_mtime_ns))
+    git(ws_real, "update-index", "--refresh", "-q")
+    assert not git(ws_real, "status", "--porcelain")
+    intervening_full = run(ws_real, "--full", "--base", bad_base, code=101)
+    assert intervening_full["receipt"] is None
