@@ -506,6 +506,166 @@ def git_common_dir(repo_path:str|Path,timeout:float=5.0)->Optional[str]:
  return None
 
 
+VALID_WB_MODES: Tuple[str, ...] = ("prototype", "release")
+WB_MODE_LOCAL_FILENAME = "wb-mode-local"
+WB_MODE_DEFAULT_FILENAME = "wb-mode-default"
+
+
+def fast_git_dirs(repo_path: str | Path, allow_subprocess: bool = True, timeout: float = 3.0) -> Tuple[Optional[str], Optional[str]]:
+    """Return (realpath(git_dir), realpath(git_common_dir)) for a checkout or subdirectory."""
+    cur = os.path.abspath(os.path.expanduser(str(repo_path)))
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    probe = cur
+    while True:
+        dot_git = os.path.join(probe, ".git")
+        if os.path.isdir(dot_git) and not os.path.islink(dot_git):
+            gdir = os.path.realpath(dot_git)
+            cfile = os.path.join(gdir, "commondir")
+            if os.path.isfile(cfile) and not os.path.islink(cfile):
+                try:
+                    rel_c = open(cfile, encoding="utf-8", errors="replace").readline().strip()
+                    if rel_c:
+                        cdir = os.path.realpath(rel_c if os.path.isabs(rel_c) else os.path.join(gdir, rel_c))
+                        return gdir, cdir
+                except OSError:
+                    pass
+            return gdir, gdir
+        if os.path.isfile(dot_git) and not os.path.islink(dot_git):
+            try:
+                first = open(dot_git, encoding="utf-8", errors="replace").readline().strip()
+                if first.startswith("gitdir:"):
+                    raw_gd = first[len("gitdir:"):].strip()
+                    gdir = os.path.realpath(raw_gd if os.path.isabs(raw_gd) else os.path.join(probe, raw_gd))
+                    cfile = os.path.join(gdir, "commondir")
+                    if os.path.isfile(cfile) and not os.path.islink(cfile):
+                        rel_c = open(cfile, encoding="utf-8", errors="replace").readline().strip()
+                        if rel_c:
+                            cdir = os.path.realpath(rel_c if os.path.isabs(rel_c) else os.path.join(gdir, rel_c))
+                            return gdir, cdir
+                    return gdir, gdir
+            except OSError:
+                pass
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    if not allow_subprocess or not os.path.exists(cur):
+        return None, None
+    clean_env = scrub_git_context_env()
+    try:
+        r = subprocess.run(
+            ["git", "-C", cur, "rev-parse", "--git-dir", "--git-common-dir"],
+            capture_output=True, text=True, env=clean_env, timeout=timeout,
+        )
+        if r.returncode == 0:
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                gd = lines[0] if os.path.isabs(lines[0]) else os.path.join(cur, lines[0])
+                cd = lines[1] if os.path.isabs(lines[1]) else os.path.join(cur, lines[1])
+                return os.path.realpath(gd), os.path.realpath(cd)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None, None
+
+
+def _read_validated_mode_file(path: str, strict: bool = True) -> Optional[str]:
+    if not os.path.lexists(path):
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        if strict:
+            raise ValueError(f"cannot stat mode file {path}: {exc}") from exc
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if strict:
+            raise ValueError(f"refused non-regular or symlinked mode file: {path}")
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            val = f.read(64).strip().lower()
+    except OSError as exc:
+        if strict:
+            raise ValueError(f"cannot read mode file {path}: {exc}") from exc
+        return None
+    if val not in VALID_WB_MODES:
+        if strict:
+            raise ValueError(f"invalid mode {val!r} in {path} (expected prototype or release)")
+        return None
+    return val
+
+
+def resolve_wb_mode(
+    repo_path: Optional[str | Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    strict: bool = True,
+    require_git: bool = False,
+    allow_subprocess: bool = True,
+) -> Tuple[str, str]:
+    """Resolve effective (mode, source) where source is 'env', 'worktree', 'repo-default', or 'default'."""
+    src_env = os.environ if env is None else env
+    raw_env = (src_env.get("WB_MODE") or "").strip().lower()
+    target = repo_path if repo_path is not None else os.getcwd()
+    gdir, cdir = fast_git_dirs(target, allow_subprocess=allow_subprocess)
+    if require_git and (not gdir or not cdir):
+        raise ValueError(f"not a git repository: {target}")
+    if raw_env:
+        if raw_env not in VALID_WB_MODES:
+            if strict:
+                raise ValueError(f"invalid WB_MODE={raw_env!r} (expected 'prototype' or 'release')")
+        else:
+            return raw_env, "env"
+    if gdir:
+        loc_val = _read_validated_mode_file(os.path.join(gdir, WB_MODE_LOCAL_FILENAME), strict=strict)
+        if loc_val:
+            return loc_val, "worktree"
+    if cdir:
+        def_val = _read_validated_mode_file(os.path.join(cdir, WB_MODE_DEFAULT_FILENAME), strict=strict)
+        if def_val:
+            return def_val, "repo-default"
+    return "prototype", "default"
+
+
+def write_wb_mode(repo_path: str | Path, mode_or_clear: str, repo_default: bool = False) -> str:
+    """Atomically write or clear wb-mode-local (default) or wb-mode-default (--repo-default)."""
+    import tempfile as _tf
+
+    gdir, cdir = fast_git_dirs(repo_path, allow_subprocess=True)
+    if not gdir or not cdir:
+        raise ValueError(f"not a git repository: {repo_path}")
+    target_dir = cdir if repo_default else gdir
+    target_file = os.path.join(target_dir, WB_MODE_DEFAULT_FILENAME if repo_default else WB_MODE_LOCAL_FILENAME)
+    if os.path.lexists(target_file):
+        st = os.lstat(target_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"refused non-regular or symlinked mode file: {target_file}")
+    norm = mode_or_clear.strip().lower()
+    if norm == "clear":
+        if os.path.exists(target_file):
+            os.unlink(target_file)
+            fsync_dir(target_dir)
+        return target_file
+    if norm not in VALID_WB_MODES:
+        raise ValueError(f"invalid mode {mode_or_clear!r} (expected 'prototype', 'release', or 'clear')")
+    payload = (norm + "\n").encode("utf-8")
+    fd, tmp = _tf.mkstemp(prefix=".wb-mode.", suffix=".tmp", dir=target_dir)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            write_all_bytes(fd, payload)
+            os.fsync(fd)
+            os.fchmod(fd, 0o644)
+        finally:
+            os.close(fd)
+        os.replace(tmp, target_file)
+        fsync_dir(target_dir)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    return target_file
+
+
 def code_review_marker_path(common_dir:str,tree_oid:str,kind:str='code')->str:
  real_common=os.path.realpath(common_dir);digest=hashlib.sha256(f'{real_common}\x00{tree_oid}\x00{kind}'.encode('utf-8')).hexdigest();_a=os.path.join(state_dir('cross-review'),'trees');os.makedirs(_a,exist_ok=True);return os.path.join(_a, f'{digest}.json')
 

@@ -4545,4 +4545,95 @@ def test_r57_workstation_hardening(tmp_path: Path):
     assert "os-maint.timer=failed" in f_lines, f_lines
 
 
+def test_t1_wb_mode_agents_md_and_status(tmp_path: Path):
+    import time
+    rg = REAL_GIT
+    h = tmp_path / "t1-home"
+    (h / "code").mkdir(parents=True)
+    (h / "vault").mkdir(parents=True)
+    env = dict(_ec(h), FACTORIO_BIN="/bin/true")
+
+    # 1. AGENTS.md budget & required two-speed cadence rules
+    agents_bytes = (REPO / "AGENTS.md").read_bytes()
+    agents_text = agents_bytes.decode("utf-8")
+    assert len(agents_bytes) <= 4096, f"AGENTS.md exceeds 4096 bytes ({len(agents_bytes)})"
+    assert len(agents_text.splitlines()) <= 65, f"AGENTS.md exceeds 65 lines ({len(agents_text.splitlines())})"
+    for required_tok in (
+        "prototype", "release", "wb-mode", "wb-viewer", "--fast",
+        "wb-rm-worktree", "wb-clean", "cross-review", "wait-for",
+        "vault-log", "vault-compact", "wb-memory", "Voice Profile.md",
+    ):
+        assert required_tok in agents_text, f"missing required rule token {required_tok!r} in AGENTS.md"
+
+    # 2. Primary checkout + two linked worktrees hold independent wb-mode-local vs wb-mode-default
+    wb_mode = REPO / "bin" / "wb-mode"
+    assert wb_mode.is_file(), "bin/wb-mode missing"
+    primary = h / "code" / "game"
+    primary.mkdir(parents=True)
+    _g(rg, primary, env, "init", "-q", "-b", "main")
+    _g(rg, primary, env, "config", "user.email", "t@e.com")
+    _g(rg, primary, env, "config", "user.name", "T")
+    (primary / "lib.rs").write_text("pub fn v() {}\n", encoding="utf-8")
+    _gac(primary, env, "init", ".")
+    ow = h / "orca" / "workspaces" / "game"
+    ow.mkdir(parents=True)
+    wt_a = ow / "wt-a"
+    wt_b = ow / "wt-b"
+    _g(rg, primary, env, "worktree", "add", "-q", "-b", "feat-a", str(wt_a), "main")
+    _g(rg, primary, env, "worktree", "add", "-q", "-b", "feat-b", str(wt_b), "main")
+
+    def _mode_get(rp: Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+        e = dict(env)
+        if extra_env:
+            e.update(extra_env)
+        return subprocess.run([str(wb_mode), "get", "--repo", str(rp)], env=e, capture_output=True, text=True)
+
+    # Default is prototype everywhere
+    for co in (primary, wt_a, wt_b):
+        r0 = _mode_get(co)
+        assert r0.returncode == 0 and r0.stdout.strip() == "prototype", r0.stdout + r0.stderr
+
+    # Set repo-default to release -> primary, wt_a, and wt_b all inherit release
+    r_def = subprocess.run([str(wb_mode), "release", "--repo-default", "--repo", str(primary)], env=env, capture_output=True, text=True)
+    assert r_def.returncode == 0, r_def.stdout + r_def.stderr
+    for co in (primary, wt_a, wt_b):
+        assert _mode_get(co).stdout.strip() == "release"
+
+    # Setting primary worktree locally to prototype MUST NOT mutate wb-mode-default for wt_a / wt_b
+    r_prim_loc = subprocess.run([str(wb_mode), "prototype", "--repo", str(primary)], env=env, capture_output=True, text=True)
+    assert r_prim_loc.returncode == 0, r_prim_loc.stdout + r_prim_loc.stderr
+    assert _mode_get(primary).stdout.strip() == "prototype"
+    assert _mode_get(wt_a).stdout.strip() == "release"
+    assert _mode_get(wt_b).stdout.strip() == "release"
+
+    # Setting wt_a locally to prototype leaves wt_b on release
+    assert subprocess.run([str(wb_mode), "prototype", "--repo", str(wt_a)], env=env, capture_output=True, text=True).returncode == 0
+    assert _mode_get(wt_a).stdout.strip() == "prototype"
+    assert _mode_get(wt_b).stdout.strip() == "release"
+
+    # Clear wt_a local override -> falls back to repo-default (release)
+    assert subprocess.run([str(wb_mode), "clear", "--repo", str(wt_a)], env=env, capture_output=True, text=True).returncode == 0
+    assert _mode_get(wt_a).stdout.strip() == "release"
+
+    # Env override WB_MODE wins, invalid values & symlinked mode file fail closed (exit 2)
+    assert _mode_get(primary, {"WB_MODE": "release"}).stdout.strip() == "release"
+    assert _mode_get(primary, {"WB_MODE": "turbo"}).returncode == 2
+    assert subprocess.run([str(wb_mode), "turbo", "--repo", str(primary)], env=env, capture_output=True, text=True).returncode == 2
+    prim_local_file = primary / ".git" / "wb-mode-local"
+    prim_local_file.unlink()
+    prim_local_file.symlink_to(tmp_path / "outside-target")
+    assert _mode_get(primary).returncode == 2
+    assert subprocess.run([str(wb_mode), "prototype", "--repo", str(primary)], env=env, capture_output=True, text=True).returncode == 2
+    prim_local_file.unlink()
+
+    # 3. wb-status surfaces mode badge on release worktrees and keeps warm latency within budget
+    r_st1 = subprocess.run([str(REPO / "bin" / "wb-status")], cwd=str(primary), env=env, capture_output=True, text=True)
+    assert r_st1.returncode == 0, r_st1.stdout + r_st1.stderr
+    assert "mode:release" in r_st1.stdout, r_st1.stdout
+    t0 = time.perf_counter()
+    r_st2 = subprocess.run([str(REPO / "bin" / "wb-status")], cwd=str(primary), env=env, capture_output=True, text=True)
+    el_ms = (time.perf_counter() - t0) * 1000.0
+    assert r_st2.returncode == 0 and el_ms <= 220.0, f"wb-status warm took {el_ms:.1f}ms: {r_st2.stdout}"
+
+
 

@@ -394,6 +394,8 @@ def section_tools(cfg:dict,probes:Dict[str,Any],dirty_flag:List[bool],orca_st:Di
  cfg_bits:List[str] = [];git_id_pair=pf['git_id']if 'git_id' in pf else _cached_git_identity(probes,dirty_flag,dl)
  if git_id_pair is None:cfg_bits.append('git-identity:[deferred: use --deep]')
  else:g_name,g_email=git_id_pair;cfg_bits.append('git-identity:ok' if g_name and g_email else 'git-identity:MISSING')
+ cwd_mode,_cwd_msrc=wbconf.resolve_wb_mode(os.getcwd(),strict=False,allow_subprocess=False)
+ cfg_bits.append(f'mode:{cwd_mode}')
  if 'codex' in harnesses:
   codex_home=os.path.expanduser(str(cfg.get('codex_home')or os.environ.get('CODEX_HOME')or '~/.codex'))
   hooks_dir=os.path.expanduser(wbconf.HOOKS_DIR)
@@ -483,7 +485,7 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
    st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
-   refs=(None if dl.deep else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   refs=_collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0),dl=None if dl.deep else dl)
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
@@ -951,6 +953,8 @@ def section_triage_and_worktrees(cfg:dict,orca_cli_bin:Optional[str],probes:Dict
     state='merged'
     if is_orca:merged_orca+=1
     else:merged_wt+=1
+   wt_mode,_wt_msrc=wbconf.resolve_wb_mode(path,env={},strict=False,allow_subprocess=False)
+   if wt_mode=='release':extra_badges.append('[mode:release]')
    if head_oid:
     cached_hit=not dl.deep and bool(tree_oid)and isinstance(tree_cache.get(tree_oid),dict)
     if cached_hit or not dl.expired():

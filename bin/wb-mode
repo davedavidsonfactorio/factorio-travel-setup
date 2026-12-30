@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""wb-mode: get or set per-worktree (`wb-mode-local`) or repo-default (`wb-mode-default`) cadence mode (`prototype|release`).
+
+Usage:
+  wb-mode [get|prototype|release|clear] [--worktree | --repo-default] [--repo <path>] [--source]
+"""
+from __future__ import annotations
+
+import os
+import sys
+from typing import List, Optional
+
+for _p in (
+    os.path.expanduser("~/.local/share/factorio-workbench/lib"),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"),
+):
+    if os.path.isdir(_p):
+        if _p in sys.path:
+            sys.path.remove(_p)
+        sys.path.insert(0, _p)
+
+import wbconf
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(argv if argv is not None else sys.argv[1:])
+    action: Optional[str] = None
+    repo: Optional[str] = None
+    use_worktree = False
+    use_repo_default = False
+    show_source = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        if a == "--worktree":
+            use_worktree = True
+            i += 1
+        elif a == "--repo-default":
+            use_repo_default = True
+            i += 1
+        elif a == "--source":
+            show_source = True
+            i += 1
+        elif a == "--repo":
+            if i + 1 >= len(args):
+                print("wb-mode: --repo requires a path", file=sys.stderr)
+                return 2
+            repo = args[i + 1]
+            i += 2
+        elif a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+            i += 1
+        elif a.startswith("-"):
+            print(f"wb-mode: unknown option {a!r}", file=sys.stderr)
+            return 2
+        elif action is None:
+            action = a.strip().lower()
+            i += 1
+        else:
+            print(f"wb-mode: unexpected argument {a!r}", file=sys.stderr)
+            return 2
+
+    if use_worktree and use_repo_default:
+        print("wb-mode: --worktree and --repo-default are mutually exclusive", file=sys.stderr)
+        return 2
+
+    act = action or "get"
+    target = repo if repo is not None else os.getcwd()
+    try:
+        if act == "get":
+            mode, src = wbconf.resolve_wb_mode(
+                target,
+                strict=True,
+                require_git=(repo is not None),
+            )
+            print(f"{mode} ({src})" if show_source else mode)
+            return 0
+        if act in ("prototype", "release", "clear"):
+            wbconf.write_wb_mode(target, act, repo_default=use_repo_default)
+            mode, src = wbconf.resolve_wb_mode(target, strict=True, require_git=True)
+            print(f"{mode} ({src})" if show_source else mode)
+            return 0
+        print(f"wb-mode: invalid action {act!r} (expected get, prototype, release, or clear)", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"wb-mode: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
