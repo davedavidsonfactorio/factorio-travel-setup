@@ -924,9 +924,9 @@ def integrated_cleanup_lock():
 
 _CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 _PROTECTED_SUFFIXES = tuple(
-    ".blend .blend1 .zip .tar .gz .tgz .xz .zst .7z .clms .sav .key .pem .p12 .png .jpg .jpeg .webp "
+    ".blend .blend1 .blend2 .zip .tar .gz .tgz .xz .zst .7z .clms .sav .key .pem .p12 .png .jpg .jpeg .webp "
     ".gif .mp4 .webm .wav .ogg .flac .mp3 .glb .gltf .ktx2 .hdr .exr .psd .svg "
-    ".md .sqlite .db .scratch".split()
+    ".md .sqlite .db .scratch .patch .diff .wesl .wgsl .bak .orig".split()
 )
 _CARGO_TOP_SUBDIRS = {
     "debug", "release", "doc", "tmp", "package", "nextest", "criterion", "rust-analyzer", ".devtools",
@@ -982,9 +982,18 @@ def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_
         return True
     parents = rel_parts[:-1]
     if "incremental" in parents:
-        return True
+        inc_idx = parents.index("incremental")
+        if len(parents) <= inc_idx + 1 or "-" not in parents[inc_idx + 1]:
+            return False
+        return name.endswith((".o", ".bin", ".lock", ".d", ".rmeta")) or "." not in entry_stem_name(name)
     if "build" in parents and "out" in parents:
-        return True
+        b_idx = parents.index("build")
+        if len(parents) <= b_idx + 2 or "-" not in parents[b_idx + 1] or parents[b_idx + 2] != "out":
+            return False
+        return name.endswith((
+            ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
+            ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".txt", ".d", ".lock", ".spv",
+        ))
     if "doc" in parents or "criterion" in parents:
         return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
     if "rust-analyzer" in parents or "nextest" in parents:
@@ -1013,6 +1022,7 @@ def entry_stem_name(name: str) -> str:
 def _check_cache_entry(entry: Path, cache: Path) -> None:
     name = entry.name.lower()
     rel_parts = entry.relative_to(cache).parts
+    lower_parts = tuple(p.lower() for p in rel_parts)
     cache_kind = cache.name
     mode = entry.lstat().st_mode
     if stat.S_ISLNK(mode):
@@ -1026,9 +1036,13 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
     if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
         raise ValueError(f"special cache entry: {entry}")
     is_dir = stat.S_ISDIR(mode)
+    if (
+        name.startswith(".env")
+        or any(p.startswith(".env") or p in {".git", "private", "captures", "secrets"} for p in lower_parts)
+        or any(tok in name for tok in ("credential", "secret", "private_key", "id_rsa", "id_ed25519"))
+    ):
+        raise ValueError(f"protected cache artifact: {entry}")
     if cache_kind == "target":
-        if name.startswith(".env") or name in {".git", "private", "captures"}:
-            raise ValueError(f"protected cache artifact: {entry}")
         if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
             in_doc_or_crit = (
                 ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1])
@@ -1039,6 +1053,9 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
         return
+    if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
+        if not (cache_kind == ".pytest_cache" and rel_parts == ("README.md",)):
+            raise ValueError(f"protected cache artifact: {entry}")
     if cache_kind == ".pytest_cache":
         if rel_parts in (("README.md",), ("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
             return
@@ -1050,7 +1067,7 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
     if cache_kind == ".ruff_cache":
         if rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
             return
-        if is_dir or "." not in entry_stem_name(name):
+        if is_dir or (not name.startswith(".") and "." not in name):
             return
         raise ValueError(f"unrecognized or protected file inside .ruff_cache: {entry}")
     if cache_kind == ".mypy_cache":
@@ -1059,18 +1076,18 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if is_dir or name.endswith(".json"):
             return
         raise ValueError(f"unrecognized or protected file inside .mypy_cache: {entry}")
-    if (
-        name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name
-        or name.startswith(".env") or name in {".git", "private", "captures"}
-    ):
-        raise ValueError(f"protected cache artifact: {entry}")
+    if cache_kind == "__pycache__":
+        if is_dir or name.endswith((".pyc", ".pyo")):
+            return
+        raise ValueError(f"unexpected file in __pycache__: {entry}")
     if not is_dir:
-        if cache_kind == "__pycache__" and not name.endswith((".pyc", ".pyo")):
-            raise ValueError(f"unexpected file in __pycache__: {entry}")
-        if name.endswith((".py", ".rs", ".lua", ".sh", ".toml", ".yaml", ".yml", ".sql", ".csv", ".ts", ".js")):
-            raise ValueError(f"unrecognized source file in cache: {entry}")
-        if name.endswith((".json", ".txt")) and cache_kind not in {".pytest_cache", ".mypy_cache", ".cache", "cache"}:
-            raise ValueError(f"unrecognized cache metadata: {entry}")
+        if rel_parts in (("CACHEDIR.TAG",), (".gitignore",)):
+            return
+        if name.endswith((".json", ".lock", ".idx", ".pack", ".tag")) or (
+            not name.startswith(".") and bool(re.fullmatch(r"[0-9a-f]{8,64}", name))
+        ):
+            return
+        raise ValueError(f"unrecognized cache entry: {entry}")
 
 
 def check_sweep_status(path: Path, porcelain: bytes) -> None:

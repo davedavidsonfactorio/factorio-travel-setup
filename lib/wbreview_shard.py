@@ -715,6 +715,8 @@ def _read_git_blobs_batch(
     env: dict[str, str],
     *,
     max_blob_bytes: int = 32 * 1024 * 1024,
+    has_nul_out: dict[str, bool] | None = None,
+    oversized_oids_out: set[str] | None = None,
 ) -> dict[str, bytes] | None:
     unique_oids = list(
         dict.fromkeys(oid for oid in oids if oid and not _ZERO_OID_RX.fullmatch(oid))
@@ -760,11 +762,14 @@ def _read_git_blobs_batch(
                 proc.kill()
                 return None
             size = int(hdr[2])
-            if size > max_blob_bytes:
-                proc.kill()
-                return None
+            is_oversized = size > max_blob_bytes
+            if is_oversized and oversized_oids_out is not None:
+                oversized_oids_out.add(expected_oid)
+                oversized_oids_out.add(hdr[0])
             rem = size
             parts: list[bytes] = []
+            inspected = 0
+            saw_nul = False
             while rem > 0:
                 if timed_out[0]:
                     return None
@@ -772,14 +777,24 @@ def _read_git_blobs_batch(
                 if not chunk:
                     proc.kill()
                     return None
-                parts.append(chunk)
+                if not saw_nul and inspected < 8192:
+                    probe_slice = chunk[: 8192 - inspected]
+                    if b"\x00" in probe_slice:
+                        saw_nul = True
+                    inspected += len(probe_slice)
+                if not is_oversized:
+                    parts.append(chunk)
                 rem -= len(chunk)
             if proc.stdout.read(1) != b"\n":
                 proc.kill()
                 return None
-            blob_bytes = b"".join(parts)
-            blobs[expected_oid] = blob_bytes
-            blobs[hdr[0]] = blob_bytes
+            if has_nul_out is not None:
+                has_nul_out[expected_oid] = saw_nul
+                has_nul_out[hdr[0]] = saw_nul
+            if not is_oversized:
+                blob_bytes = b"".join(parts)
+                blobs[expected_oid] = blob_bytes
+                blobs[hdr[0]] = blob_bytes
         proc.stdin.close()
         proc.stdin = None
         proc.wait(timeout=10)
@@ -1494,7 +1509,27 @@ def compact_verified_generated_files(
             if not _ZERO_OID_RX.fullmatch(entry.oid_new):
                 blobs_to_read.append(entry.oid_new)
 
-    blob_map = _read_git_blobs_batch(repo, blobs_to_read, env) if blobs_to_read else {}
+    has_nul_by_oid: dict[str, bool] = {}
+    oversized_oids: set[str] = set()
+    has_binary_probes = any(
+        patches[e.path].is_binary
+        and e.mode_old not in ("120000", "160000")
+        and e.mode_new not in ("120000", "160000")
+        for e in ordered_entries
+    )
+    blob_map = (
+        _read_git_blobs_batch(
+            repo,
+            blobs_to_read,
+            env,
+            has_nul_out=has_nul_by_oid,
+            oversized_oids_out=oversized_oids,
+        )
+        if blobs_to_read
+        else {}
+    )
+    if blob_map is None and has_binary_probes:
+        raise RuntimeError("git cat-file --batch failed during binary classification")
 
     ledger_entries: list[LedgerEntry] = []
     rendered_by_path: dict[str, str] = {}
@@ -1596,22 +1631,42 @@ def compact_verified_generated_files(
             and entry.mode_old != "160000"
             and entry.mode_new != "160000"
         ):
-            is_true_text = False
-            if blob_map is not None:
-                probe_oids = [
-                    oid
-                    for oid in (entry.oid_old, entry.oid_new)
-                    if not _ZERO_OID_RX.fullmatch(oid)
-                ]
-                if probe_oids and all(
-                    oid in blob_map and b"\x00" not in blob_map[oid] for oid in probe_oids
-                ):
-                    is_true_text = True
-            if is_true_text:
+            probe_oids = [
+                oid
+                for oid in (entry.oid_old, entry.oid_new)
+                if not _ZERO_OID_RX.fullmatch(oid)
+            ]
+            if not probe_oids or any(oid not in has_nul_by_oid for oid in probe_oids):
+                raise RuntimeError(f"missing binary NUL-probe classification for {entry.path!r}")
+            all_nul_free = all(
+                not has_nul_by_oid[oid] and oid not in oversized_oids for oid in probe_oids
+            )
+            if all_nul_free:
                 binary_fallback_manifest_paths.append(entry.path)
                 tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
             else:
                 notice_text = _format_binary_notice(entry, file_patch.raw_text)
+                if blob_map is not None:
+                    extra_txt_blocks: list[str] = []
+                    for side_lbl, pfx_ch, s_oid in (
+                        ("old textual blob", "-", entry.oid_old),
+                        ("new textual blob", "+", entry.oid_new),
+                    ):
+                        if (
+                            not _ZERO_OID_RX.fullmatch(s_oid)
+                            and not has_nul_by_oid.get(s_oid, True)
+                            and s_oid in blob_map
+                        ):
+                            decoded_side = blob_map[s_oid].decode("utf-8", errors="surrogateescape")
+                            prefixed = "\n".join(
+                                f"{pfx_ch}{ln}" for ln in decoded_side.splitlines()
+                            )
+                            extra_txt_blocks.append(
+                                f"### {side_lbl} ({s_oid[:12]})\n{prefixed}\n"
+                            )
+                    if extra_txt_blocks:
+                        joined_extra = "\n".join(extra_txt_blocks)
+                        notice_text = notice_text.rstrip("\n") + "\n\n" + joined_extra
                 tentative_results.append((entry, "binary_notice", notice_text, None, None))
         else:
             tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
