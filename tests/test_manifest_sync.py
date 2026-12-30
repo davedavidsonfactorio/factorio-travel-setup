@@ -331,19 +331,23 @@ def test_staged_multi_manifest_rollback(shared, monkeypatch):
 def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_drift(shared, monkeypatch):
     import wbmanifest
 
-    # 1. Approving GLB alone refuses to bless unrelated pre-existing drift in OLD when OLD is pinned in PINS.
-    (shared/PINS).write_text((shared/PINS).read_text() + f"{sha(shared/OLD)}  {OLD.removeprefix('assets/')}\n")
-    commit(shared)
+    # 1. Staging GLB+OWNER alone refuses to bless unrelated pre-existing staged/working drift in OLD.
     (shared/OLD).write_text((shared/OLD).read_text() + "\n")
     (shared/GLB).write_bytes(glb(x=7))
-    sync(shared, "--write", "--paths", GLB, error="drift")
-    git(shared, "checkout", "--", OLD, GLB)
+    doc0 = json.loads((shared/OWNER).read_bytes())
+    doc0["files"][0]["sha256"] = sha(shared/GLB)
+    save(shared/OWNER, doc0)
+    git(shared, "add", GLB, OWNER)
+    sync(shared, "--write", "--staged", "--precedence", ORDER, error="unstaged manifest edits")
+    git(shared, "reset", "-q", "HEAD")
+    git(shared, "checkout", "--", OLD, OWNER, GLB)
 
     # 2. Concurrent external edit to an already-written manifest during rollback is preserved rather than clobbered.
     (shared/GLB).write_bytes(glb(x=8))
     doc = json.loads((shared/OWNER).read_bytes())
     doc["files"][0]["sha256"] = sha(shared/GLB)
     save(shared/OWNER, doc)
+    git(shared, "add", GLB, OWNER)
     real = wbmanifest._replace
 
     def concurrent_on_second(path, data, mode):
@@ -354,6 +358,6 @@ def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_d
 
     with monkeypatch.context() as patch:
         patch.setattr(wbmanifest, "_replace", concurrent_on_second)
-        assert wbmanifest.main(["--repo", str(shared), "--write", "--paths", GLB, OWNER, "--precedence", ORDER])
+        assert wbmanifest.main(["--repo", str(shared), "--write", "--staged", "--precedence", ORDER])
     assert (shared/OLD).read_bytes() == b'{"concurrent_user_edit": true}\n'
 
