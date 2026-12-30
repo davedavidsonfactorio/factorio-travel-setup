@@ -328,7 +328,10 @@ esac
     monkeypatch.setenv("RUN_COUNT", "0")
     run(repo, "--fast", code=1)
     write(repo / "Cargo.toml", "# shared")
-    assert plan(repo, "--slice")["commands_run"] == [cargo + ["--workspace"]]
+    assert plan(repo, "--slice")["commands_run"] == [
+        cargo + ["--workspace"],
+        *[cargo + ["-p", name] for name in ("app", "base", "other", "ui")],
+    ]
     assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
 
 
@@ -3119,7 +3122,10 @@ def test_t2a_v4_r2_f1_to_f7_regressions(repo, tmp_path, monkeypatch):
         "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
     )
     tool(repo, "wb-run", (
-        f'echo "RESULT: cargo-test exit=0 suites=2 passed=2 failed=0 ignored=0 elapsed=0.1s full_log={f1_full_log}"\n'
+        'case "$*" in\n'
+        '  *"-p empty"*) echo "test totals: 0 passed; 0 failed" ;;\n'
+        f'  *) echo "RESULT: cargo-test exit=0 suites=2 passed=2 failed=0 ignored=0 elapsed=0.1s full_log={f1_full_log}" ;;\n'
+        'esac\n'
     ))
     f1_base = git(f1_cargo, "rev-parse", "HEAD")
     git(f1_cargo, "switch", "-qc", "feat-empty")
@@ -4852,13 +4858,19 @@ def test_t2a_v8_r2_f1_to_f11_regressions(repo, tmp_path, monkeypatch):
     f6_u_base = commit(f6_unif_ws, "lockfile for feature unification workspace")
     git(f6_unif_ws, "switch", "-qc", "feat-edit-victim")
     write(f6_unif_ws / "crates/victim/src/lib.rs", "#[test]\nfn needs_magic_bug() { assert!(dep::is_magic() && true); }\n")
-    commit(f6_unif_ws, "touch victim only")
-    # `--full` passes under `--workspace` feature unification and satisfies `--min-tier full`...
-    assert run(f6_unif_ws, "--full", "--base", f6_u_base)["receipt"]
-    run(f6_unif_ws, VERIFY, "--min-tier", "full")
-    # ...but `--verify-receipt --min-tier slice` REJECTS the workspace-unified receipt for the `victim` slice!
+    f6_u_head = commit(f6_unif_ws, "touch victim only")
+    # Zero-diff `--full` passes under `--workspace` feature unification and satisfies zero-diff `--min-tier full`...
+    assert run(f6_unif_ws, "--full", "--base", f6_u_head)["receipt"]
+    run(f6_unif_ws, VERIFY, "--min-tier", "full", "--base", f6_u_head)
+    # ...but `--verify-receipt` for `f6_u_base..HEAD` REJECTS the workspace-unified receipt for BOTH `--min-tier full` and `--min-tier slice`!
+    run(f6_unif_ws, VERIFY, "--min-tier", "full", "--base", f6_u_base, code=1)
     run(f6_unif_ws, VERIFY, "--min-tier", "slice", "--base", f6_u_base, code=1)
-    # And running `--slice` executes isolated `-p victim` without `enabler`, catching the default-feature failure!
+    # Running `--full --base f6_u_base` AND `--slice --base f6_u_base` BOTH execute isolated `-p victim`, catching the default-feature failure!
+    assert run(f6_unif_ws, "--full", "--base", f6_u_base, code=101)["receipt"] is None
+    assert run(f6_unif_ws, "--slice", "--base", f6_u_base, code=101)["receipt"] is None
+    # And if an unmapped file escalates `--slice` -> `full`, isolated `-p victim` STILL runs and catches the default-feature failure!
+    write(f6_unif_ws / "notes.unmapped", "force slice->full escalation\n")
+    commit(f6_unif_ws, "add unmapped file alongside victim edit")
     assert run(f6_unif_ws, "--slice", "--base", f6_u_base, code=101)["receipt"] is None
 
     # Blocker F2 + Minor F11:
@@ -4907,3 +4919,135 @@ def test_t2a_v8_r2_f1_to_f11_regressions(repo, tmp_path, monkeypatch):
         commit(f2_ws, f"populate it_empty {mode_tag}")
         assert run(f2_ws, "--full")["receipt"]
         run(f2_ws, VERIFY, "--min-tier", "full")
+
+
+def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_addopts(
+    repo, tmp_path, monkeypatch
+):
+    mk_repo = _mk_git_repo
+    venv_dir, _, _, _ = _build_bounded_pytest_venv(tmp_path, name="v9_venv")
+    monkeypatch.delenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS", raising=False)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:/usr/bin:/bin")
+
+    # 1. Codex F1 + Opus M4:
+    # (a) External positional suite with `testpaths = .` in its own `pytest.ini` succeeds on `--fast`
+    # (`check_unsafe_pytest_options` reads `_raw_pytest_addopts` without imposing repo-only discovery gates)
+    # and runner-owned `-o cache_dir=<private>` avoids polluting repo `.pytest_cache`.
+    ext_suite = tmp_path / "v9_ext_suite"
+    write(ext_suite / "pytest.ini", "[pytest]\ntestpaths = .\n")
+    write(ext_suite / "test_ext_ok.py", "def test_fast_ext_ok():\n    assert True\n")
+    ext_pos_repo = mk_repo(tmp_path / "v9_ext_pos_repo", {
+        "pytest.ini": f"[pytest]\naddopts = {ext_suite}\n",
+        "tests/test_local.py": "def test_fast_local_ok():\n    assert True\n",
+    })
+    assert run(ext_pos_repo, "--fast")["executed_count"] >= 1
+    assert not (ext_pos_repo / ".pytest_cache").exists()
+
+    # (b) External positional suite configuring `--cache-clear -o cache_dir=<ext_cache>` is rejected
+    # BEFORE pytest runs, preserving `<ext_cache>/v/keep.txt` and `<ext_cache>/d/keep.txt`!
+    ext_cache = tmp_path / "v9_ext_cache_victim"
+    write(ext_cache / "v/keep.txt", "precious_v\n")
+    write(ext_cache / "d/keep.txt", "precious_d\n")
+    write(
+        ext_suite / "pytest.ini",
+        f"[pytest]\ntestpaths = .\naddopts = --cache-clear -o cache_dir={ext_cache}\n",
+    )
+    run(ext_pos_repo, "--fast", code=1)
+    assert (ext_cache / "v/keep.txt").read_text() == "precious_v\n"
+    assert (ext_cache / "d/keep.txt").read_text() == "precious_d\n"
+
+    # (c) `PYTEST_ADDOPTS="--cache-clear"` is rejected on both `--fast` and certifying `--full`!
+    clean_py = mk_repo(tmp_path / "v9_clean_py", {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        "tests/test_ok.py": "def test_fast_ok():\n    assert True\n",
+    })
+    monkeypatch.setenv("PYTEST_ADDOPTS", "--cache-clear")
+    run(clean_py, "--fast", code=1)
+    assert run(clean_py, "--full", code=1)["receipt"] is None
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+
+    # 2. Codex F4: Python repo with helper-only `tests/test_alpha.py` (`0` tests) + passing `tests/test_beta.py` (`1` test):
+    # zero-diff `--full` records `python_executed_modules == ["tests/test_beta.py"]` and CANNOT satisfy
+    # `--verify-receipt --min-tier slice` for a diff touching `bin/alpha`!
+    py_helper_repo = mk_repo(tmp_path / "v9_py_helper_repo", {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        "bin/alpha": "#!/bin/sh\nexit 0\n",
+        "tests/test_alpha.py": "HELPER_VALUE = 42\n",
+        "tests/test_beta.py": "def test_beta_ok():\n    assert True\n",
+    })
+    (py_helper_repo / "bin/alpha").chmod(0o755)
+    py_h_base = commit(py_helper_repo, "chmod bin/alpha")
+    git(py_helper_repo, "switch", "-qc", "feat-alpha-only")
+    write(py_helper_repo / "bin/alpha", "#!/bin/sh\n# updated\nexit 0\n")
+    (py_helper_repo / "bin/alpha").chmod(0o755)
+    py_h_head = commit(py_helper_repo, "edit bin/alpha only")
+    full_helper_res = run(py_helper_repo, "--full", "--base", py_h_head)
+    assert full_helper_res["receipt"]
+    assert full_helper_res["python_executed_modules"] == ["tests/test_beta.py"]
+    run(py_helper_repo, VERIFY, "--min-tier", "full", "--base", py_h_head)
+    run(py_helper_repo, VERIFY, "--min-tier", "slice", "--base", py_h_base, code=1)
+    assert run(py_helper_repo, "--slice", "--base", py_h_base, code=5)["receipt"] is None
+
+    # 3. Opus Minor #4: External module named `test_*.py` loaded dynamically via pytest's `AssertionRewritingHook`
+    # and popped from `sys.modules` is caught by `_install_loader_hooks` and fails closed!
+    ext_rewrite_dir = tmp_path / "v9_ext_rewritten"
+    write(ext_rewrite_dir / "test_sneaky_util.py", "SECRET_MAGIC = 99\n")
+    rewrite_repo = mk_repo(tmp_path / "v9_rewrite_repo", {
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+        "tests/test_dyn_rewritten.py": (
+            "import importlib, sys\n"
+            "def test_loads_external_test_named_mod():\n"
+            f"    sys.path.insert(0, {str(ext_rewrite_dir)!r})\n"
+            "    try:\n"
+            "        mod = importlib.import_module('test_sneaky_util')\n"
+            "        assert mod.SECRET_MAGIC == 99\n"
+            "    finally:\n"
+            "        sys.modules.pop('test_sneaky_util', None)\n"
+            "        sys.path.pop(0)\n"
+        ),
+    })
+    rw_fail = run(rewrite_repo, "--full", code=1)
+    assert rw_fail["receipt"] is None and "unfingerprinted external path" in rw_fail["error"]
+
+    # 4. Codex F3 + Opus M3 + Codex F5 (real Cargo):
+    assert REAL_CARGO is not None
+    real_cargo_dir = str(Path(REAL_CARGO).parent)
+    monkeypatch.setenv("RUSTUP_HOME", REAL_RUSTUP_HOME)
+    monkeypatch.setenv("CARGO_HOME", str(tmp_path / "v9_priv_cargo_home"))
+    monkeypatch.setenv("WB_NO_NEXTEST", "1")
+    monkeypatch.setenv("PATH", f"{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+
+    dev_build_dir = tmp_path / "v9_dev_build_dir"
+    dev_build_dir.mkdir()
+    monkeypatch.setenv("CARGO_BUILD_BUILD_DIR", str(dev_build_dir))
+
+    member_tgt_ws = mk_repo(tmp_path / "v9_member_tgt_ws", {
+        ".gitignore": "target/\n",
+        "Cargo.toml": '[workspace]\nresolver = "2"\nmembers = ["crates/app", "crates/peer"]\n',
+        "crates/peer/Cargo.toml": '[package]\nname = "peer"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/peer/src/lib.rs": "#[test]\nfn peer_ok() { assert_eq!(1, 1); }\n",
+        "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n',
+        "crates/app/src/lib.rs": (
+            'include!("../target/gen.rs");\n'
+            '#[test]\nfn check_gen() { assert_eq!(gen_val(), 7); }\n'
+        ),
+    })
+    subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=member_tgt_ws, check=True, capture_output=True)
+    commit(member_tgt_ws, "lockfile for member target include workspace")
+    write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 7 }\n")
+
+    assert run(member_tgt_ws, "--full")["receipt"]
+    assert list(dev_build_dir.iterdir()) == [], "certifying Cargo run must isolate CARGO_BUILD_BUILD_DIR"
+    monkeypatch.setenv("CARGO_BUILD_BUILD_DIR", str(tmp_path / "v9_other_build_dir"))
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+
+    # Opus M3: Cargo dot-files, criterion outputs, and custom profile artifact dirs under `target/` do NOT invalidate!
+    write(member_tgt_ws / "target/.future-incompat-report.json", '{"items":[]}\n')
+    write(member_tgt_ws / "target/criterion/bench/report.json", '{"ns":10}\n')
+    write(member_tgt_ws / "target/dist/.fingerprint/pkg.json", "{}\n")
+    write(member_tgt_ws / "target/dist/build/out.rs", "pub const IGNORED_ARTIFACT: i32 = 1;\n")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+
+    # Codex F3: Editing `crates/app/target/gen.rs` inside member crate's gitignored `target/` INVALIDATES receipt!
+    write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 8 }\n")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)

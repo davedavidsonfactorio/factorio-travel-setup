@@ -466,7 +466,9 @@ def _populate_reverse_from_resolve(meta_doc, members_set, reverse):
 
 def _cargo_metadata_env(root, env=None):
     base_env = dict(env if env is not None else normalized_repo_env(root))
-    base_env["CARGO_TARGET_DIR"] = str(Path(wbconf.state_root()) / "test-receipts" / "cargo-meta-cache")
+    meta_cache = Path(wbconf.state_root()) / "test-receipts" / "cargo-meta-cache"
+    base_env["CARGO_TARGET_DIR"] = str(meta_cache)
+    base_env["CARGO_BUILD_BUILD_DIR"] = str(meta_cache / "build-dir")
     return base_env
 
 
@@ -728,6 +730,10 @@ def rust_commands(
             cmds.append(["cargo", "check", "--all-targets", "--workspace"])
         cmds.extend(req_feat_check_cmds(all_set))
         cmds.append(runner + ["--workspace"])
+        if packages and reverse and all_members and len(all_members) > 1:
+            dep_names_full = dependents(packages, reverse)
+            isolated_pkgs = [name for name in dep_names_full if name in def_t_set]
+            cmds.extend(runner + ["-p", name] for name in isolated_pkgs)
         cmds.extend(req_feat_test_cmds(all_set))
         return cmds
     if tier == "fast":
@@ -912,6 +918,14 @@ def validate_pytest_discovery_sections(root, path, sections, non_ignored=None):
             pats = _split_cfg_values(sec["norecursedirs"])
             _check_norecursedirs_patterns(root, pats, path.name, inventory)
     return saw_norecursedirs
+
+
+def _raw_pytest_addopts(path):
+    tokens = []
+    for section in pytest_config_sections(path):
+        if "addopts" in section:
+            tokens.extend(_split_cfg_values(section.get("addopts", "")))
+    return tokens
 
 
 def pytest_addopts(root, path, non_ignored=None):
@@ -1102,8 +1116,7 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
     visited_cfgs = set()
     for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
         visited_cfgs.add(cfg_path.resolve())
-        tokens_cfg, _ = pytest_addopts(root, cfg_path, non_ignored=non_ignored)
-        pending_sources.append((label, tokens_cfg))
+        pending_sources.append((label, _raw_pytest_addopts(cfg_path)))
 
     while pending_sources:
         name, tokens = pending_sources.pop(0)
@@ -1115,8 +1128,8 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
             if not sep:
                 return
             k_clean = key.strip()
-            if k_clean == "basetemp":
-                raise ValueError(f"{src_label} addopts set destructive pytest basetemp override: {expr}")
+            if k_clean in {"basetemp", "cache_dir"}:
+                raise ValueError(f"{src_label} addopts set destructive pytest {k_clean} override: {expr}")
             if k_clean == "addopts":
                 pending_sources.append((f"{src_label}:-o:addopts", shlex.split(rhs)))
 
@@ -1127,8 +1140,7 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
             res_cfg = cand_cfg.resolve()
             if res_cfg not in visited_cfgs:
                 visited_cfgs.add(res_cfg)
-                extra_toks, _ = pytest_addopts(root, res_cfg, non_ignored=non_ignored)
-                pending_sources.append((f"{src_label}:-c:{cfg_arg}", extra_toks))
+                pending_sources.append((f"{src_label}:-c:{cfg_arg}", _raw_pytest_addopts(res_cfg)))
 
         def inspect_positional_path(pos_arg, src_label):
             raw_path = pos_arg.split("::", 1)[0]
@@ -1154,8 +1166,7 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
                     secs = pytest_config_sections(cfg_cand)
                     if cfg_name in always_py or any(bool(s) for s in secs):
                         visited_cfgs.add(res_c)
-                        extra_toks, _ = pytest_addopts(root, cfg_cand, non_ignored=non_ignored)
-                        pending_sources.append((f"{src_label}:pos:{cfg_cand}", extra_toks))
+                        pending_sources.append((f"{src_label}:pos:{cfg_cand}", _raw_pytest_addopts(cfg_cand)))
 
         for raw_tok in tokens:
             if raw_tok.startswith("@") or "=@" in raw_tok or "= @" in raw_tok:
@@ -1181,8 +1192,8 @@ def check_unsafe_pytest_options(root, extra_args=(), non_ignored=None):
                 continue
             if raw_tok.startswith("--"):
                 flag, has_eq, val = raw_tok.partition("=")
-                if flag == "--basetemp":
-                    raise ValueError(f"{name} addopts set destructive pytest --basetemp option: {raw_tok}")
+                if flag in {"--basetemp", "--cache-clear"}:
+                    raise ValueError(f"{name} addopts set destructive pytest {flag} option: {raw_tok}")
                 if flag == "--override-ini":
                     if has_eq:
                         inspect_ini_override(val, name)
@@ -2568,61 +2579,89 @@ def _collect_pytest_configured_pythonpaths(root, cfg_map, cache, touched=None):
 
 
 CARGO_TARGET_ARTIFACT_SUBDIRS = {
-    "debug", "release", "doc", "tmp", "package", "nextest", ".devtools",
+    "debug", "release", "doc", "tmp", "package", "nextest", "criterion", ".devtools",
 }
 TARGET_DIR_SOURCE_EXTS = {
     ".rs", ".lua", ".wgsl", ".wesl", ".toml", ".json", ".cfg",
 }
 
 
-def _collect_target_dir_source_signatures(root, cache, touched=None):
+def _is_cargo_profile_artifact_dir(dir_path):
+    return any(
+        os.path.isdir(os.path.join(dir_path, marker))
+        for marker in (".fingerprint", "deps", "build", "incremental", "examples")
+    )
+
+
+def _discover_excluded_target_dirs(root, non_ignored=None, extra_dep_dirs=()):
+    resolved_root = root.resolve()
+    candidates = [resolved_root / "target"]
+    for mpath in _seed_workspace_cargo_manifests(root):
+        candidates.append(mpath.parent.resolve() / "target")
+    if non_ignored:
+        for rel in non_ignored:
+            if Path(rel).name == "Cargo.toml":
+                candidates.append((resolved_root / rel).resolve().parent / "target")
+    for ext_d in extra_dep_dirs:
+        candidates.append(Path(ext_d).resolve() / "target")
+    ordered = []
+    seen = set()
+    for cand in candidates:
+        if not cand.exists() and not cand.is_symlink():
+            continue
+        if cand.is_symlink():
+            raise ValueError(f"unsupported symlinked target directory in workspace: {cand}")
+        if not cand.is_dir():
+            continue
+        rc = cand.resolve()
+        if rc not in seen:
+            seen.add(rc)
+            label = rc.relative_to(resolved_root).as_posix() if rc.is_relative_to(resolved_root) else f"ext:{rc.as_posix()}"
+            ordered.append((label, rc))
+    return sorted(ordered, key=lambda item: item[0])
+
+
+def _collect_target_dir_source_signatures(root, cache, touched=None, non_ignored=None, extra_dep_dirs=()):
     import stat as stat_mod
 
-    target_root = root / "target"
-    if not target_root.exists() and not target_root.is_symlink():
-        return ""
-    if target_root.is_symlink():
-        raise ValueError(f"unsupported symlinked target directory in workspace: {target_root}")
-    if not target_root.is_dir():
-        return ""
     entries = []
-    stack = [(str(target_root.resolve()), "")]
-    while stack:
-        cur_fs, cur_rel = stack.pop()
-        try:
-            with os.scandir(cur_fs) as it:
-                children = sorted(it, key=lambda e: e.name)
-        except OSError as exc:
-            raise ValueError(f"unreadable workspace target directory {cur_fs}") from exc
-        for entry in reversed(children):
-            ename = entry.name
-            if ename in GENERATED_PACKAGE_STATE_DIRS or ename in {"CACHEDIR.TAG", ".rustc_info.json", ".cargo-lock"}:
-                continue
-            if cur_rel == "" and (ename in CARGO_TARGET_ARTIFACT_SUBDIRS or ename.startswith("flycheck")):
-                continue
-            rel = f"{cur_rel}/{ename}" if cur_rel else ename
+    for base_label, target_root in _discover_excluded_target_dirs(
+        root, non_ignored=non_ignored, extra_dep_dirs=extra_dep_dirs,
+    ):
+        stack = [(str(target_root), "")]
+        while stack:
+            cur_fs, cur_rel = stack.pop()
             try:
-                is_sym = entry.is_symlink()
-                if not is_sym and entry.is_dir(follow_symlinks=False):
-                    if cur_rel == "" and "-" in ename and any(
-                        os.path.isdir(os.path.join(entry.path, prof))
-                        for prof in ("debug", "release", "doc")
-                    ):
-                        continue
-                    if "/" not in cur_rel and ename in CARGO_TARGET_ARTIFACT_SUBDIRS:
-                        continue
-                    stack.append((entry.path, rel))
-                    continue
-                st = entry.stat(follow_symlinks=False)
+                with os.scandir(cur_fs) as it:
+                    children = sorted(it, key=lambda e: e.name)
             except OSError as exc:
-                raise ValueError(f"unreadable entry in workspace target directory {entry.path}") from exc
-            if is_sym:
-                raise ValueError(f"unsupported symlink in workspace target directory: {entry.path}")
-            if not stat_mod.S_ISREG(st.st_mode):
-                continue
-            if Path(ename).suffix.lower() in TARGET_DIR_SOURCE_EXTS:
-                fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
-                entries.append(f"{rel}:{st.st_size}:{fsha}")
+                raise ValueError(f"unreadable workspace target directory {cur_fs}") from exc
+            for entry in reversed(children):
+                ename = entry.name
+                if ename in GENERATED_PACKAGE_STATE_DIRS or ename == "CACHEDIR.TAG" or ename.startswith("."):
+                    continue
+                if cur_rel == "" and (ename in CARGO_TARGET_ARTIFACT_SUBDIRS or ename.startswith("flycheck")):
+                    continue
+                rel = f"{cur_rel}/{ename}" if cur_rel else ename
+                try:
+                    is_sym = entry.is_symlink()
+                    if not is_sym and entry.is_dir(follow_symlinks=False):
+                        if _is_cargo_profile_artifact_dir(entry.path):
+                            continue
+                        if "/" not in cur_rel and ename in CARGO_TARGET_ARTIFACT_SUBDIRS:
+                            continue
+                        stack.append((entry.path, rel))
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise ValueError(f"unreadable entry in workspace target directory {entry.path}") from exc
+                if is_sym:
+                    raise ValueError(f"unsupported symlink in workspace target directory: {entry.path}")
+                if not stat_mod.S_ISREG(st.st_mode):
+                    continue
+                if Path(ename).suffix.lower() in TARGET_DIR_SOURCE_EXTS:
+                    fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
+                    entries.append(f"{base_label}/{rel}:{st.st_size}:{fsha}")
     return digest("\n".join(entries).encode("utf-8")) if entries else ""
 
 
@@ -2646,10 +2685,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         "tools": tools,
         "workspace_tree": _walk_package_dir_signature(root, cache, in_repo=True, touched=touched),
     }
-    if "rust" in stacks or "factorio" in stacks:
-        tgt_src_sig = _collect_target_dir_source_signatures(root, cache, touched=touched)
-        if tgt_src_sig:
-            inputs["target_dir_sources"] = tgt_src_sig
+    ext_cargo_dep_dirs = []
     names = []
     wrappers = []
     if "python" in stacks:
@@ -2698,7 +2734,7 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         }
         inputs["cargo_env"] = {
             k: v for k, v in env.items()
-            if k != "CARGO_TARGET_DIR"
+            if k not in {"CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}
             and (k in rust_env or k.startswith(("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_REGISTRIES_")))
         }
         for key in (
@@ -2718,8 +2754,9 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
                 parts = shlex.split(raw_val)
                 if parts:
                     resolved_target_tool = resolve_exec_in_repo(root, parts[0], env=env)
-                    if resolved_target_tool:
-                        tools[key] = executable_identity(resolved_target_tool, cache)
+                    if not resolved_target_tool:
+                        raise ValueError(f"missing executable for {key}: {parts[0]}")
+                    tools[key] = executable_identity(resolved_target_tool, cache)
         files.update(["Cargo.lock", ".cargo/config.toml", ".cargo/config", ".config/nextest.toml"])
         files.update(p.name for p in root.glob("rust-toolchain*"))
         rust_toolchains = {}
@@ -2763,6 +2800,15 @@ def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, ret
         )
         if ext_path_deps:
             inputs["cargo_external_path_deps"] = ext_path_deps
+            for dep_k in ext_path_deps:
+                if dep_k.startswith("dir:"):
+                    ext_cargo_dep_dirs.append(dep_k[4:])
+    if "rust" in stacks or "factorio" in stacks:
+        tgt_src_sig = _collect_target_dir_source_signatures(
+            root, cache, touched=touched, non_ignored=non_ignored, extra_dep_dirs=ext_cargo_dep_dirs,
+        )
+        if tgt_src_sig:
+            inputs["target_dir_sources"] = tgt_src_sig
     if "factorio" in stacks:
         names.append("factorio")
         wrappers.append("factorio-run")
@@ -2879,30 +2925,22 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
         return False
     recorded_norm = {_norm_receipt_cmd(c) for c in cmds}
     if tier == "full":
+        diff_paths = []
+        if report.get("base_oid") and report["base_oid"] != report.get("head_oid"):
+            diff_paths = changed_paths(root, report["base_oid"], report["head_oid"])
         _, req_cmds, _, _, full_rust_meta = select(
-            root, report["stacks"], lab, "full", report["base_oid"], [],
+            root, report["stacks"], lab, "full", report["base_oid"], diff_paths,
             2 if sharded else 1, non_ignored=non_ignored, return_rust_meta=True,
         )
         if not {_norm_receipt_cmd(c) for c in req_cmds}.issubset(recorded_norm):
             return False
-        if (
-            minimum == "slice"
-            and "rust" in report["stacks"]
-            and len(full_rust_meta.get("all_members") or ()) > 1
-            and report.get("base_oid")
-            and report["base_oid"] != report.get("head_oid")
-        ):
-            raw_diff = git(
-                root, "diff", "--no-renames", "--ignore-submodules=none",
-                "--name-only", "-z", f"{report['base_oid']}..{report['head_oid']}", "--",
+        if minimum == "slice" and diff_paths:
+            sl_tier, sl_cmds, _, _ = select(
+                root, report["stacks"], lab, "slice", report["base_oid"], diff_paths,
+                1, non_ignored=non_ignored,
             )
-            diff_paths = sorted(filter(None, raw_diff.split("\0")))
-            if diff_paths:
-                sl_tier, sl_cmds, _, _ = select(
-                    root, report["stacks"], lab, "slice", report["base_oid"], diff_paths,
-                    1, non_ignored=non_ignored,
-                )
-                if sl_tier == "slice":
+            if sl_tier == "slice":
+                if "rust" in report["stacks"] and len(full_rust_meta.get("all_members") or ()) > 1:
                     isolated_rust_reqs = {
                         _norm_receipt_cmd(c)
                         for c in sl_cmds
@@ -2910,6 +2948,15 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
                     }
                     if not isolated_rust_reqs.issubset(recorded_norm):
                         return False
+                if "python" in report["stacks"] and not allow_synth:
+                    exec_py_mods = receipt.get("python_executed_modules")
+                    if not isinstance(exec_py_mods, list):
+                        return False
+                    exec_py_set = {m for m in exec_py_mods if isinstance(m, str)}
+                    for c in sl_cmds:
+                        if c[:2] == ["pytest", "-q"] and len(c) > 2 and c != ["pytest", "-q", "-k", "test_fast_"]:
+                            if not set(c[2:]).issubset(exec_py_set):
+                                return False
         return True
     current_paths = verify_slice(root, receipt, report["base_oid"], report["head_oid"])
     req_tier, req_cmds, _, _ = select(
@@ -3094,20 +3141,34 @@ def _pytest_extra_quiet_compensation(root, env, non_ignored=None):
 
 
 _PYTEST_BASETEMP_GUARD_PLUGIN_CODE = """\
-import os, pytest
+import os, pathlib, pytest
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    if getattr(config.option, "cacheclear", False):
+        raise pytest.UsageError("destructive pytest --cache-clear option rejected")
     exp = os.environ.get("WBTEST_EXPECTED_BASETEMP") or ""
     if exp:
         act = str(getattr(config.option, "basetemp", "") or "")
         if not act or os.path.realpath(act) != os.path.realpath(exp):
             raise pytest.UsageError(f"conflicting pytest basetemp override: {act!r} != {exp!r}")
+    exp_c = os.environ.get("WBTEST_EXPECTED_CACHEDIR") or ""
+    if exp_c:
+        raw_c = str(config.getini("cache_dir") or "")
+        root_p = pathlib.Path(str(getattr(config, "rootpath", None) or os.getcwd()))
+        act_c = str(pathlib.Path(raw_c) if os.path.isabs(raw_c) else (root_p / raw_c))
+        if not raw_c or os.path.realpath(act_c) != os.path.realpath(exp_c):
+            raise pytest.UsageError(f"conflicting pytest cache_dir override: {act_c!r} != {exp_c!r}")
 """
 
 
 _PYTEST_AUDIT_PLUGIN_CODE = """\
 import builtins, importlib.machinery, inspect, json, os, pathlib, pytest, sys, sysconfig, zipimport
+try:
+    from _pytest.assertion.rewrite import AssertionRewritingHook as _AssertionRewritingHook
+except Exception:
+    _AssertionRewritingHook = None
 
 _COLLECTED = set()
 _COLLECTED_NODES = set()
@@ -3142,11 +3203,14 @@ def _snapshot_loaded_modules():
 
 
 def _install_loader_hooks():
-    for cls, meth in (
+    loader_targets = [
         (importlib.machinery.SourceFileLoader, "exec_module"),
         (importlib.machinery.SourcelessFileLoader, "exec_module"),
         (zipimport.zipimporter, "exec_module"),
-    ):
+    ]
+    if _AssertionRewritingHook is not None:
+        loader_targets.append((_AssertionRewritingHook, "exec_module"))
+    for cls, meth in loader_targets:
         orig_fn = getattr(cls, meth, None)
         if orig_fn is None:
             continue
@@ -3188,12 +3252,22 @@ builtins.__import__ = _auditing_import
 _snapshot_loaded_modules()
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    if getattr(config.option, "cacheclear", False):
+        raise pytest.UsageError("destructive pytest --cache-clear option rejected")
     exp = os.environ.get("WBTEST_EXPECTED_BASETEMP") or ""
     if exp:
         act = str(getattr(config.option, "basetemp", "") or "")
         if not act or os.path.realpath(act) != os.path.realpath(exp):
             raise pytest.UsageError(f"conflicting pytest basetemp override: {act!r} != {exp!r}")
+    exp_c = os.environ.get("WBTEST_EXPECTED_CACHEDIR") or ""
+    if exp_c:
+        raw_c = str(config.getini("cache_dir") or "")
+        root_p = pathlib.Path(str(getattr(config, "rootpath", None) or os.getcwd()))
+        act_c = str(pathlib.Path(raw_c) if os.path.isabs(raw_c) else (root_p / raw_c))
+        if not raw_c or os.path.realpath(act_c) != os.path.realpath(exp_c):
+            raise pytest.UsageError(f"conflicting pytest cache_dir override: {act_c!r} != {exp_c!r}")
 
 
 def _launcher_bin_excludes():
@@ -3327,7 +3401,6 @@ def pytest_warning_recorded(warning_message):
 
 
 def pytest_runtest_logreport(report):
-    _snapshot_loaded_modules()
     if report.outcome == "failed":
         _FAILED_REPORTS.append(f"{report.nodeid}:{report.when}")
     if report.when == "call" and report.outcome in ("passed", "failed", "skipped"):
@@ -3526,7 +3599,7 @@ def _parse_wbrun_cargo_log_details(root, log_path, env):
     for raw_ln in raw_lines:
         clean = strip_ansi(raw_ln)
         stripped = clean.strip()
-        if stripped.startswith("Nextest run ID "):
+        if stripped.startswith("Nextest run ID ") or re.match(r"^Starting\s+\d+\s+tests?\s+across\s+\d+\s+binaries\b", stripped):
             in_nextest = True
             current_pkg = None
             current_kind_name = None
@@ -3693,7 +3766,7 @@ def run_command(
     root, command, as_json, parallel=False, check_deselected=False,
     allow_zero_count=False, pytest_cache_dir=None, certifying=False,
     cargo_target_dir=None, rust_pkg_counts=None, all_rust_members=None,
-    required_feature_targets=None, pytest_ctx=None,
+    required_feature_targets=None, pytest_ctx=None, python_executed_modules=None,
 ):
     """Stream diagnostics while checking summaries from runners that allow empty suites."""
     import tempfile
@@ -3704,6 +3777,7 @@ def run_command(
         and command[:2] in (["wb-run", "cargo-test"], ["cargo", "test"], ["cargo", "nextest"], ["cargo", "check"])
     ):
         env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
+        env["CARGO_BUILD_BUILD_DIR"] = str(Path(cargo_target_dir) / "build-dir")
     if command[0] == "pytest" and env.get("WB_ALLOW_PYTEST_PLUGIN_AUTOLOAD") != "1":
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     if command[0] == "lab":
@@ -3742,8 +3816,10 @@ def run_command(
             basetemp_tmpdir = tempfile.TemporaryDirectory(prefix="wbtest-basetemp-")
             bt_root = Path(basetemp_tmpdir.name)
             owned_basetemp = str(bt_root / "run")
+            owned_cachedir = pytest_cache_dir or str(bt_root / "cache")
             env["WBTEST_EXPECTED_BASETEMP"] = owned_basetemp
-            extra_pytest_flags.extend(["--basetemp", owned_basetemp])
+            env["WBTEST_EXPECTED_CACHEDIR"] = owned_cachedir
+            extra_pytest_flags.extend(["--basetemp", owned_basetemp, "-o", f"cache_dir={owned_cachedir}"])
             if not is_gated_pytest:
                 guard_dir = bt_root / "guard"
                 guard_dir.mkdir(parents=True, exist_ok=True)
@@ -3754,7 +3830,7 @@ def run_command(
                 env["PYTHONPATH"] = f"{guard_dir}{os.pathsep}{orig_pp_bt}" if orig_pp_bt else str(guard_dir)
                 env["PYTHONPYCACHEPREFIX"] = str(bt_root / "pycache")
                 extra_pytest_flags.extend(["-p", "_wbtest_basetemp_guard"])
-        if pytest_cache_dir:
+        elif pytest_cache_dir:
             extra_pytest_flags.extend(["-o", f"cache_dir={pytest_cache_dir}"])
         if q_comp > 0:
             extra_pytest_flags.extend(["-v"] * q_comp)
@@ -4047,6 +4123,16 @@ def run_command(
                 raise ValueError("gated pytest run executed 0 tests in modules: " + ", ".join(unexecuted))
         if total_audit_executed < 1:
             raise ValueError("gated pytest audit observed 0 genuinely executed tests")
+        if isinstance(python_executed_modules, set):
+            resolved_root_exec = root.resolve()
+            for f_str, f_cnt in executed_by_file.items():
+                if _is_strict_int(f_cnt) and f_cnt >= 1:
+                    try:
+                        fp_res = Path(f_str).resolve()
+                        if fp_res.is_relative_to(resolved_root_exec):
+                            python_executed_modules.add(fp_res.relative_to(resolved_root_exec).as_posix())
+                    except OSError:
+                        pass
         count = total_audit_executed
     if command[0] == "wb-run" and not status:
         count = wb_result_count if wb_result_count is not None else wb_totals_count
@@ -4114,7 +4200,7 @@ def run_command(
     return status, count
 
 
-def parallel_pytest(root, commands, jobs, as_json, certifying=False):
+def parallel_pytest(root, commands, jobs, as_json, certifying=False, python_executed_modules=None):
     """Keep at most jobs files in flight. Stop scheduling at the first failure."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     import tempfile
@@ -4123,6 +4209,7 @@ def parallel_pytest(root, commands, jobs, as_json, certifying=False):
     shared_ctx = _build_shared_pytest_context(root, certifying)
     pending = iter(enumerate(commands))
     count = 0
+    worker_mod_sets = []
     with tempfile.TemporaryDirectory(prefix="wbtest-pytest-cache-") as cache_base:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             running = set()
@@ -4133,6 +4220,9 @@ def parallel_pytest(root, commands, jobs, as_json, certifying=False):
                         break
                     w_idx, command = item
                     w_cache = str(Path(cache_base) / f"w{w_idx}")
+                    w_mods = set() if isinstance(python_executed_modules, set) else None
+                    if w_mods is not None:
+                        worker_mod_sets.append(w_mods)
                     running.add(
                         pool.submit(
                             run_command, root, command, as_json, True,
@@ -4140,9 +4230,13 @@ def parallel_pytest(root, commands, jobs, as_json, certifying=False):
                             pytest_cache_dir=w_cache,
                             certifying=certifying,
                             pytest_ctx=shared_ctx,
+                            python_executed_modules=w_mods,
                         )
                     )
                 if not running:
+                    if isinstance(python_executed_modules, set):
+                        for wm in worker_mod_sets:
+                            python_executed_modules.update(wm)
                     return 0, count
                 completed, running = wait(running, return_when=FIRST_COMPLETED)
                 for future in completed:
@@ -4502,7 +4596,11 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     cargo_exe = resolve_exec_in_repo(root, "cargo", env=env)
     if not cargo_exe or _is_authorized_synthetic_pytest(cargo_exe, env):
         return set()
-    cert_env = dict(env, CARGO_TARGET_DIR=str(cert_target_dir))
+    cert_env = dict(
+        env,
+        CARGO_TARGET_DIR=str(cert_target_dir),
+        CARGO_BUILD_BUILD_DIR=str(Path(cert_target_dir) / "build-dir"),
+    )
     local_closure = _local_cargo_package_closure(root, selected_pkgs=selected_pkgs, env=cert_env)
     if not local_closure:
         return set()
@@ -4588,6 +4686,7 @@ def execute(root, state, report, args, rust_meta=None):
     all_rust_members = set((rust_meta or {}).get("all_members") or ())
     req_feature_targets = dict((rust_meta or {}).get("req_feature_targets") or {})
     rust_executed_by_pkg = {}
+    python_executed_modules = set()
     rust_slice_executed = 0
     cert_target_dir = (
         state / "cargo-cert-targets" / digest(os.fsencode(report["git_common_dir"]))[:16]
@@ -4636,6 +4735,7 @@ def execute(root, state, report, args, rust_meta=None):
                     status, count = parallel_pytest(
                         root, commands[index:], args.jobs, args.json,
                         certifying=started_certifying,
+                        python_executed_modules=python_executed_modules,
                     )
                 else:
                     check_desel = (
@@ -4669,6 +4769,7 @@ def execute(root, state, report, args, rust_meta=None):
                         rust_pkg_counts=rust_executed_by_pkg,
                         all_rust_members=all_rust_members,
                         required_feature_targets=req_feature_targets,
+                        python_executed_modules=python_executed_modules,
                     )
                     if is_rust_pkg_cmd:
                         rust_slice_executed += count
@@ -4701,6 +4802,8 @@ def execute(root, state, report, args, rust_meta=None):
             report["timestamp"] = time.time()
             if os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") == "1":
                 report["synthetic_runners"] = True
+            if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+                report["python_executed_modules"] = sorted(python_executed_modules)
             integrity_lost = ""
             superseded = ""
             if started_certifying:
