@@ -2049,7 +2049,8 @@ def _is_authorized_synthetic_pytest(pytest_exe, env):
     if (env or os.environ).get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
         return False
     try:
-        head = Path(pytest_exe).read_bytes()[:256]
+        with open(pytest_exe, "rb") as fh:
+            head = fh.read(256)
     except OSError:
         return False
     return b"# wb-test-synthetic-runner" in head
@@ -2659,9 +2660,8 @@ def _collect_target_dir_source_signatures(root, cache, touched=None, non_ignored
                     raise ValueError(f"unsupported symlink in workspace target directory: {entry.path}")
                 if not stat_mod.S_ISREG(st.st_mode):
                     continue
-                if Path(ename).suffix.lower() in TARGET_DIR_SOURCE_EXTS:
-                    fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
-                    entries.append(f"{base_label}/{rel}:{st.st_size}:{fsha}")
+                fsha = _lookup_or_store_file_sha(entry.path, st, cache, touched=touched)
+                entries.append(f"{base_label}/{rel}:{st.st_size}:{fsha}")
     return digest("\n".join(entries).encode("utf-8")) if entries else ""
 
 
@@ -2934,13 +2934,13 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
         )
         if not {_norm_receipt_cmd(c) for c in req_cmds}.issubset(recorded_norm):
             return False
-        if minimum == "slice" and diff_paths:
+        if diff_paths:
             sl_tier, sl_cmds, _, _ = select(
                 root, report["stacks"], lab, "slice", report["base_oid"], diff_paths,
                 1, non_ignored=non_ignored,
             )
             if sl_tier == "slice":
-                if "rust" in report["stacks"] and len(full_rust_meta.get("all_members") or ()) > 1:
+                if minimum == "slice" and "rust" in report["stacks"] and len(full_rust_meta.get("all_members") or ()) > 1:
                     isolated_rust_reqs = {
                         _norm_receipt_cmd(c)
                         for c in sl_cmds
@@ -3782,6 +3782,7 @@ def run_command(
         env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     if command[0] == "lab":
         env["FACTORIO_AGENT_LAB_DIR"] = str(root)
+    if command[0] in {"lab", "factorio-run"}:
         if binary := factorio_binary(root):
             env["FACTORIO_BIN"] = binary
     if command[:3] == ["git", "diff", "--check"]:
@@ -4163,12 +4164,22 @@ def run_command(
                                 f"wb-run executed 0 tests in feature-gated targets for {cmd_pkgs[0]} "
                                 f"(--features {feat_csv}): {', '.join(unexecuted_req)}"
                             )
+            is_synth_wbrun = bool(resolved_exe and _is_authorized_synthetic_pytest(resolved_exe, env))
+            is_multi_member_rust = bool(all_rust_members and len(all_rust_members) > 1)
+            if certifying and len(cmd_pkgs) == 1 and not is_synth_wbrun and "--features" not in command:
+                if parsed_counts is not None:
+                    if parsed_counts.get(cmd_pkgs[0], 0) < 1:
+                        raise ValueError(
+                            f"wb-run log recorded 0 executed tests for requested package {cmd_pkgs[0]}"
+                        )
+                elif is_multi_member_rust or env.get("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
+                    raise ValueError(f"wb-run produced no package execution log for {cmd_pkgs[0]}")
             if isinstance(rust_pkg_counts, dict):
-                if len(cmd_pkgs) == 1:
-                    rust_pkg_counts[cmd_pkgs[0]] = rust_pkg_counts.get(cmd_pkgs[0], 0) + count
-                elif parsed_counts is not None:
+                if parsed_counts is not None:
                     for k_pkg, v_cnt in parsed_counts.items():
                         rust_pkg_counts[k_pkg] = rust_pkg_counts.get(k_pkg, 0) + v_cnt
+                elif len(cmd_pkgs) == 1 and (is_synth_wbrun or not is_multi_member_rust):
+                    rust_pkg_counts[cmd_pkgs[0]] = rust_pkg_counts.get(cmd_pkgs[0], 0) + count
                 elif "--workspace" in command and all_rust_members and len(all_rust_members) == 1:
                     only_m = next(iter(all_rust_members))
                     rust_pkg_counts[only_m] = rust_pkg_counts.get(only_m, 0) + count
@@ -4627,6 +4638,72 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
     return local_closure
 
 
+def _parse_depinfo_paths(dep_file):
+    try:
+        raw = dep_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+    paths = []
+    for line in raw.splitlines():
+        if ":" not in line or line.startswith("#"):
+            continue
+        _, rhs = line.split(":", 1)
+        cur = []
+        esc = False
+        for ch in rhs:
+            if esc:
+                cur.append(ch)
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch.isspace():
+                if cur:
+                    paths.append("".join(cur))
+                    cur = []
+            else:
+                cur.append(ch)
+        if cur:
+            paths.append("".join(cur))
+    return paths
+
+
+def _check_cert_cargo_depinfo_excluded_inputs(root, cert_target_dir):
+    if not cert_target_dir or not cert_target_dir.is_dir():
+        return
+    excluded_prefixes = []
+    for _, target_root in _discover_excluded_target_dirs(root):
+        try:
+            with os.scandir(target_root) as it:
+                for entry in it:
+                    ename = entry.name
+                    if ename in GENERATED_PACKAGE_STATE_DIRS or ename == "CACHEDIR.TAG" or ename.startswith("."):
+                        excluded_prefixes.append(Path(entry.path).resolve())
+                        continue
+                    if entry.is_dir(follow_symlinks=False) and (
+                        ename in CARGO_TARGET_ARTIFACT_SUBDIRS
+                        or ename.startswith("flycheck")
+                        or _is_cargo_profile_artifact_dir(entry.path)
+                    ):
+                        excluded_prefixes.append(Path(entry.path).resolve())
+        except OSError:
+            continue
+    if not excluded_prefixes:
+        return
+    for d_file in cert_target_dir.rglob("*.d"):
+        for raw_p in _parse_depinfo_paths(d_file):
+            cand = Path(raw_p) if os.path.isabs(raw_p) else (root / raw_p)
+            try:
+                res_p = cand.resolve()
+            except OSError:
+                continue
+            for ex_pref in excluded_prefixes:
+                if res_p == ex_pref or res_p.is_relative_to(ex_pref):
+                    raise ValueError(
+                        "certifying Cargo build consumed untracked input inside excluded target artifact directory: "
+                        f"{res_p}"
+                    )
+
+
 def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp):
     if not cert_target_dir or not local_closure:
         return
@@ -4786,6 +4863,8 @@ def execute(root, state, report, args, rust_meta=None):
                     break
             if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
                 raise ValueError("wb-run reported no executed tests across affected Rust packages")
+            if started_certifying and cert_target_dir is not None and cert_local_closure:
+                _check_cert_cargo_depinfo_excluded_inputs(root, cert_target_dir)
             if started_certifying and expected_testable_rust:
                 missing_rust_pkgs = sorted(
                     pkg for pkg in expected_testable_rust
@@ -4816,7 +4895,21 @@ def execute(root, state, report, args, rust_meta=None):
                     else:
                         if "python" in report["stacks"]:
                             check_pytest_selection(root)
-                        if fingerprint(root, report["stacks"], state, sharded) != fp:
+                        pub_ni = list_non_ignored(root)
+                        pub_stacks, pub_lab = detect(root, report["base_oid"], non_ignored=pub_ni)
+                        pub_paths = changed_paths(root, report["base_oid"], report["head_oid"])
+                        pub_tier, pub_cmds = select(
+                            root, pub_stacks, pub_lab, report["requested_tier"],
+                            report["base_oid"], pub_paths,
+                            args.jobs if sharded else 1, non_ignored=pub_ni,
+                        )[:2]
+                        if (
+                            pub_stacks != report["stacks"]
+                            or pub_tier != report["tier"]
+                            or pub_cmds != report["commands_run"]
+                        ):
+                            integrity_lost = "selected test plan changed during testing"
+                        elif fingerprint(root, report["stacks"], state, sharded, non_ignored=pub_ni) != fp:
                             integrity_lost = "test environment changed during testing"
                         elif not clean(root) or snapshot(root) != before:
                             integrity_lost = "worktree, HEAD or tree changed during testing"
@@ -4835,6 +4928,11 @@ def execute(root, state, report, args, rust_meta=None):
                                 active_lock = None
                                 _release_active_seq_lock(wm_path_pub, run_seq, lh)
                             else:
+                                _record_cert_cargo_target_state(cert_target_dir, cert_local_closure, before[1], fp)
+                                report["run_seq"] = run_seq
+                                report["timestamp"] = time.time()
+                                wbconf.atomic_write_json(path, report)
+                                report["receipt"] = str(path)
                                 live_act = _live_active_seqs_locked(wm_path_pub, self_seq=run_seq)
                                 live_act.pop(str(run_seq), None)
                                 wbconf.atomic_write_json(
@@ -4844,11 +4942,6 @@ def execute(root, state, report, args, rust_meta=None):
                                 lh = active_lock
                                 active_lock = None
                                 _release_active_seq_lock(wm_path_pub, run_seq, lh)
-                                _record_cert_cargo_target_state(cert_target_dir, cert_local_closure, before[1], fp)
-                                report["run_seq"] = run_seq
-                                report["timestamp"] = time.time()
-                                wbconf.atomic_write_json(path, report)
-                                report["receipt"] = str(path)
         if integrity_lost:
             maybe_invalidate()
             report["no_receipt"] = integrity_lost

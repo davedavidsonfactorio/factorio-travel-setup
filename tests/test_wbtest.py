@@ -4985,6 +4985,7 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     assert full_helper_res["receipt"]
     assert full_helper_res["python_executed_modules"] == ["tests/test_beta.py"]
     run(py_helper_repo, VERIFY, "--min-tier", "full", "--base", py_h_head)
+    run(py_helper_repo, VERIFY, "--min-tier", "full", "--base", py_h_base, code=1)
     run(py_helper_repo, VERIFY, "--min-tier", "slice", "--base", py_h_base, code=1)
     assert run(py_helper_repo, "--slice", "--base", py_h_base, code=5)["receipt"] is None
 
@@ -5029,12 +5030,16 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
         "crates/app/Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n',
         "crates/app/src/lib.rs": (
             'include!("../target/gen.rs");\n'
-            '#[test]\nfn check_gen() { assert_eq!(gen_val(), 7); }\n'
+            'const GEN_TXT: &str = include_str!("../target/generated.txt");\n'
+            'const GEN_BIN: &[u8] = include_bytes!("../target/generated.bin");\n'
+            '#[test]\nfn check_gen() { assert_eq!(gen_val(), 7); assert!(!GEN_TXT.is_empty()); assert!(!GEN_BIN.is_empty()); }\n'
         ),
     })
     subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=member_tgt_ws, check=True, capture_output=True)
     commit(member_tgt_ws, "lockfile for member target include workspace")
     write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 7 }\n")
+    write(member_tgt_ws / "crates/app/target/generated.txt", "hello_txt_v1\n")
+    (member_tgt_ws / "crates/app/target/generated.bin").write_bytes(b"\x01\x02\x03")
 
     assert run(member_tgt_ws, "--full")["receipt"]
     assert list(dev_build_dir.iterdir()) == [], "certifying Cargo run must isolate CARGO_BUILD_BUILD_DIR"
@@ -5048,6 +5053,59 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     write(member_tgt_ws / "target/dist/build/out.rs", "pub const IGNORED_ARTIFACT: i32 = 1;\n")
     run(member_tgt_ws, VERIFY, "--min-tier", "full")
 
-    # Codex F3: Editing `crates/app/target/gen.rs` inside member crate's gitignored `target/` INVALIDATES receipt!
+    # Codex F1 + F3: Mutating `.txt`, `.bin`, or `.rs` under member `target/` EACH invalidates the receipt!
+    write(member_tgt_ws / "crates/app/target/generated.txt", "hello_txt_v2\n")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
+    write(member_tgt_ws / "crates/app/target/generated.txt", "hello_txt_v1\n")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+
+    (member_tgt_ws / "crates/app/target/generated.bin").write_bytes(b"\x09\x09\x09")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
+    (member_tgt_ws / "crates/app/target/generated.bin").write_bytes(b"\x01\x02\x03")
+    run(member_tgt_ws, VERIFY, "--min-tier", "full")
+
     write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 8 }\n")
     run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
+
+    # Codex F1 (dep-info): `include_str!` inside an excluded Cargo profile artifact dir (`target/debug/...`) fails certification closed!
+    write(member_tgt_ws / "crates/app/target/gen.rs", "pub fn gen_val() -> i32 { 7 }\n")
+    write(member_tgt_ws / "target/debug/sneaky.txt", "from_excluded_profile_dir\n")
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        'const SNEAKY: &str = include_str!("../../../target/debug/sneaky.txt");\n'
+        '#[test]\nfn check_sneaky() { assert!(!SNEAKY.is_empty()); }\n',
+    )
+    commit(member_tgt_ws, "include from excluded target/debug profile dir")
+    depinfo_fail = run(member_tgt_ws, "--full", code=1)
+    assert depinfo_fail["receipt"] is None and "excluded target artifact directory" in depinfo_fail["error"]
+
+    # 5. Codex F2 (Rust `-p` package execution accounting): a non-synthetic `wb-run` wrapper that drops `-p app`
+    # and logs only sibling `peer` tests while printing `passed=1` fails certification closed!
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        '#[test]\nfn check_clean() { assert_eq!(2 + 2, 4); }\n',
+    )
+    clean_base = commit(member_tgt_ws, "restore clean app lib.rs")
+    git(member_tgt_ws, "switch", "-qc", "feat-edit-app-only")
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        '#[test]\nfn check_clean() { assert_eq!(3 + 3, 6); }\n',
+    )
+    commit(member_tgt_ws, "edit app crate only")
+    spoof_wbrun_dir = tmp_path / "v9_spoof_wbrun_bin"
+    spoof_wbrun_dir.mkdir()
+    fake_peer_log = tmp_path / "v9_fake_peer_only.log"
+    write(
+        fake_peer_log,
+        "     Running unittests src/lib.rs (target/debug/deps/peer-1111111111111111)\n"
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+    )
+    write(
+        spoof_wbrun_dir / "wb-run",
+        "#!/bin/sh\n"
+        f'echo "RESULT: cargo-test exit=0 suites=1 passed=1 failed=0 ignored=0 elapsed=0.1s full_log={fake_peer_log}"\n',
+    )
+    (spoof_wbrun_dir / "wb-run").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{spoof_wbrun_dir}:{ROOT / 'bin'}:{real_cargo_dir}:/usr/bin:/bin")
+    spoof_res = run(member_tgt_ws, "--slice", "--base", clean_base, code=1)
+    assert spoof_res["receipt"] is None and "0 executed tests for requested package app" in spoof_res["error"]
