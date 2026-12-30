@@ -1,0 +1,1969 @@
+"""Exercise wb-test with real Git indexes, worktrees and isolated runner doubles."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin/wb-test"
+PYTEST = ["pytest", "-q"]
+SMOKE = PYTEST + ["-k", "test_fast_"]
+VERIFY = "--verify-receipt"
+RELAXED_PERF = os.getenv("WB_CI_RELAXED_PERF") == "1"
+
+
+def _clean_git_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
+def git(repo, *args):
+    return subprocess.check_output(
+        ["git", *args], cwd=repo, env=_clean_git_env(), text=True,
+    ).strip()
+
+
+def write(path, content=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def commit(repo, name="change"):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", name)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def tool(repo, name, body):
+    path = repo.parent / "tools" / name
+    write(path, "#!/bin/sh\nset -eu\n" + body + "\n")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    from _wb_test_helpers import _env
+
+    root = tmp_path / "project"
+    root.mkdir()
+    isolated = _env(
+        tmp_path,
+        {
+            "FACTORIO_WB_STATE": str(tmp_path / "state"),
+            "WB_MODE": "prototype",
+            "CARGO_HOME": str(tmp_path / "cargo-home"),
+            "RUSTUP_HOME": str(tmp_path / "rustup-home"),
+            "XDG_CONFIG_HOME": str(tmp_path / ".config"),
+            "XDG_CACHE_HOME": str(tmp_path / ".cache"),
+            "XDG_STATE_HOME": str(tmp_path / ".local/state"),
+            "PATH": f"{tmp_path}/tools:/usr/bin:/bin",
+        },
+    )
+    for key in list(os.environ):
+        if key not in isolated:
+            monkeypatch.delenv(key, raising=False)
+    for key, val in isolated.items():
+        monkeypatch.setenv(key, val)
+    for py_var in (
+        "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+        "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONNOUSERSITE",
+        "PYTHONOPTIMIZE", "VIRTUAL_ENV", "RUSTC", "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET", "WB_NO_NEXTEST", "NEXTEST_PROFILE",
+    ):
+        monkeypatch.delenv(py_var, raising=False)
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.invalid")
+    write(root / ".gitignore", "__pycache__/\n.pytest_cache/\n")
+    write(root / "tests/test_alpha.py", "def test_fast_example():\n    pass\n")
+    write(root / "tests/test_beta.py", "def test_other():\n    pass\n")
+    write(root / "bin/alpha")
+    commit(root, "initial")
+    git(root, "switch", "-qc", "feat-x")
+    tool(root, "pytest", """
+if [ "${1:-}" = --version ]; then
+    echo queried >> "$HOME/versions"
+    echo 'pytest 8'
+    exit 0
+fi
+echo "$*" >> "$HOME/runs"
+if [ -f "$HOME/action" ]; then . "$HOME/action"; fi
+echo '1 passed in 0.01s'
+""")
+    return root
+
+
+def run(repo, *args, code=0):
+    result = subprocess.run(
+        [CLI, "--json", "--repo", repo, *args],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == code, (result.stdout, result.stderr)
+    return json.loads(result.stdout)
+
+
+def plan(repo, *args):
+    return run(repo, "--dry-run", *args)
+
+
+def receipts(repo):
+    state = repo.parent / "state/test-receipts"
+    return sorted(state.glob("*/*/*.json"))
+
+
+def test_published_feature_and_all_diff_sources(repo):
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    git(repo, "remote", "add", "origin", ".")
+    write(repo / "bin/alpha", "changed")
+    head = commit(repo)
+    git(repo, "update-ref", "refs/remotes/origin/feat-x", head)
+    git(repo, "branch", "--set-upstream-to", "origin/feat-x")
+    assert git(repo, "rev-parse", "@{upstream}") == head
+    assert plan(repo, "--slice")["commands_run"] == [PYTEST + ["tests/test_alpha.py"]]
+    git(repo, "mv", "tests/test_beta.py", "tests/test_new name.py")
+    (repo / "tests/test_alpha.py").unlink()
+    write(repo / "untracked\nname")
+    report = plan(repo, "--slice")
+    assert report["base_oid"] == base
+    assert report["covered_diff_paths"] == sorted([
+        "bin/alpha", "tests/test_alpha.py", "tests/test_beta.py",
+        "tests/test_new name.py", "untracked\nname",
+    ])
+    assert report["escalated_to_full"]
+    run(repo, "--base", "missing", code=2)
+
+
+@pytest.mark.parametrize("extra", [
+    "unknown", "install.py", "lib/wbconf.py", "tests/conftest.py",
+    "skills/example/SKILL.md", "hooks/unknown.py", "bin/unknown",
+])
+def test_one_uncovered_path_forces_full(repo, extra):
+    write(repo / "lib/alpha.py")
+    write(repo / extra)
+    assert plan(repo, "--slice")["commands_run"] == [PYTEST]
+    fast = plan(repo, "--fast")["commands_run"]
+    assert SMOKE in fast
+    assert PYTEST + ["tests/test_alpha.py"] in fast
+
+
+def test_zero_diff_mode_docs_and_no_integration_base(repo, monkeypatch):
+    assert plan(repo)["commands_run"] == [SMOKE]
+    assert run(repo, "--slice")["tier"] == "full"
+    assert (repo.parent / "runs").read_text() == "-q\n"
+    monkeypatch.setenv("WB_MODE", "release")
+    assert plan(repo)["tier"] == "full"
+    write(repo / "docs/example.md")
+    assert plan(repo, "--slice")["commands_run"] == [SMOKE]
+    assert plan(repo, "--fast")["commands_run"][0][:2] == ["git", "diff"]
+    git(repo, "branch", "-D", "main")
+    report = plan(repo, "--slice")
+    assert report["base_oid"] == ""
+    assert report["escalated_to_full"]
+    (repo / "tests/test_alpha.py").unlink()
+    assert plan(repo, "--fast")["commands_run"] == [PYTEST]
+
+
+@pytest.mark.parametrize("dirty", ["bin/alpha", "untracked"])
+def test_dirty_before_and_after(repo, dirty):
+    write(repo / dirty, "dirty")
+    assert not run(repo, "--full")["receipt"]
+    assert not receipts(repo)
+    commit(repo)
+    run(repo, "--full")
+    write(repo / dirty, "dirty again")
+    run(repo, VERIFY, code=1)
+    commit(repo)
+    write(repo.parent / "action", "touch leaked\n")
+    assert not run(repo, "--full", code=1)["receipt"]
+    assert len(receipts(repo)) == 1
+
+
+@pytest.mark.parametrize("same_tree", [True, False])
+def test_concurrent_switch_between_clean_commits(repo, same_tree):
+    if same_tree:
+        target_commit = git(repo, "commit", "--allow-empty", "-qm", "identical") or git(repo, "rev-parse", "HEAD")
+    else:
+        write(repo / "bin/alpha", "change")
+        target_commit = commit(repo)
+    assert run(repo, "--full")["receipt"]
+    run(repo, VERIFY)
+    write(repo.parent / "action", "git switch -q main\n")
+    assert not run(repo, "--full", code=1)["receipt"]
+    assert not git(repo, "status", "--porcelain")
+    assert not receipts(repo)
+    git(repo, "switch", "-q", "feat-x")
+    assert git(repo, "rev-parse", "HEAD") == target_commit
+    run(repo, VERIFY, code=1)
+
+
+def test_tier_isolation_and_tool_cache(repo):
+    write(repo / "bin/alpha", "change")
+    commit(repo)
+    for tier in ("--fast", "--static"):
+        run(repo, tier)
+    assert not receipts(repo)
+    narrow = Path(run(repo, "--slice")["receipt"])
+    assert narrow.name.startswith("slice-")
+    run(repo, VERIFY, "--min-tier", "full", code=1)
+    full = Path(run(repo, "--full")["receipt"])
+    saved = full.read_bytes()
+    run(repo, "--slice")
+    assert full.read_bytes() == saved
+    assert len(receipts(repo)) == 2
+    run(repo, VERIFY, "--min-tier", "full")
+    assert (repo.parent / "versions").read_text().splitlines() == ["queried"]
+    binary = repo.parent / "tools/pytest"
+    stamp = binary.stat().st_mtime_ns + 1_000_000_000
+    os.utime(binary, ns=(stamp, stamp))
+    run(repo, VERIFY, code=1)
+    assert len((repo.parent / "versions").read_text().splitlines()) == 2
+
+
+def test_wider_base_and_clean_fast_forward_reuse(repo):
+    pre_merge = git(repo, "rev-parse", "main")
+    coordinator = repo.parent / "coordinator"
+    git(repo, "worktree", "add", "-q", str(coordinator), "main")
+    write(repo / "tests/test_beta.py", "# changed")
+    partial = commit(repo)
+    write(repo / "bin/alpha", "changed")
+    commit(repo)
+    run(repo, "--slice", "--base", partial)
+    run(repo, VERIFY, "--base", "main", code=1)
+    run(repo, VERIFY, "--base", partial)
+    git(coordinator, "merge", "--ff-only", "feat-x")
+    run(coordinator, VERIFY, "--min-tier", "slice", code=1)
+    run(coordinator, VERIFY, "--base", pre_merge, code=1)
+    run(repo, "--slice", "--base", pre_merge)
+    run(coordinator, VERIFY, "--base", pre_merge)
+    run(coordinator, VERIFY, "--base", partial)
+    git(repo, "update-ref", "refs/remotes/origin/main", pre_merge)
+    run(coordinator, VERIFY, "--min-tier", "slice")
+    run(coordinator, VERIFY, "--min-tier", "slice")
+    assert (repo.parent / "versions").read_text().splitlines() == ["queried"]
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    run(coordinator, VERIFY, code=1)
+    run(repo, "--full")
+    run(repo, VERIFY, "--base", "HEAD~2")
+    run(coordinator, VERIFY)
+
+
+def test_no_tests_or_filtered_run_does_not_certify(repo):
+    run(repo, "--full", "--", "-k", "alpha")
+    assert not receipts(repo)
+    tool(repo, "pytest", "echo '1 skipped in 0.02s'")
+    run(repo, "--full", code=1)
+    tool(repo, "pytest", 'if [ "$1" = --version ]; then echo pytest; exit 0; fi\nexit 5')
+    run(repo, "--full", code=5)
+    assert not receipts(repo)
+
+
+def test_cargo_reverse_dependencies_shared_config_and_flags(repo, monkeypatch):
+    (repo / "tests").rename(repo.parent / "old-tests")
+    write(repo / "Cargo.toml")
+    packages = []
+    for name, dependency in [
+        ("base", None), ("app", "base"), ("ui", "app"), ("other", None),
+    ]:
+        manifest = repo / name / "Cargo.toml"
+        write(manifest)
+        deps = [{"name": dependency, "path": str(repo / dependency)}] if dependency else []
+        packages.append({
+            "name": name, "id": name, "manifest_path": str(manifest),
+            "dependencies": deps,
+            "targets": [{"kind": ["bin" if name == "other" else "lib"]}],
+        })
+    metadata = {"packages": packages, "workspace_members": [p["id"] for p in packages]}
+    tool(repo, "cargo", f"echo '{json.dumps(metadata)}'")
+    tool(repo, "rustc", "echo 'rustc 1'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed; 0 failed'")
+    git(repo, "branch", "-f", "main", commit(repo))
+    write(repo / "base/src/lib.rs")
+    commit(repo)
+    assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "-p", "base"]]
+    cargo = ["wb-run", "cargo-test"]
+    assert plan(repo)["commands_run"] == [cargo + ["--fast", "-p", "base"]]
+    assert run(repo, "--slice")["commands_run"] == [
+        cargo + ["-p", name] for name in ("app", "base", "ui")
+    ]
+    run(repo, VERIFY)
+    monkeypatch.setenv("RUSTFLAGS", "-C opt-level=3")
+    run(repo, VERIFY, code=1)
+    write(repo / "other/src/lib.rs")
+    assert plan(repo)["commands_run"] == [
+        cargo + ["--fast", "-p", "base"],
+        cargo + ["--fast", "-p", "other"],
+    ]
+    tool(repo, "wb-run", """
+echo "wb-run $*" >> "$HOME/wbrun_calls"
+case "$*" in
+    *"-p other"*)
+        if [ "${BIN_STATUS:-0}" != 0 ]; then exit "$BIN_STATUS"; fi
+        echo "test totals: ${RUN_COUNT:-0} passed; 0 failed"
+        ;;
+    *)
+        echo "test totals: 0 passed; 0 failed"
+        ;;
+esac
+""")
+    run(repo, "--fast", code=1)
+    monkeypatch.setenv("RUN_COUNT", "2")
+    monkeypatch.setenv("BIN_STATUS", "101")
+    run(repo, "--fast", code=101)
+    monkeypatch.setenv("BIN_STATUS", "0")
+    run(repo, "--fast")
+    monkeypatch.setenv("RUN_COUNT", "0")
+    run(repo, "--fast", code=1)
+    write(repo / "Cargo.toml", "# shared")
+    assert plan(repo, "--slice")["commands_run"] == [cargo]
+    assert plan(repo, "--static")["commands_run"] == [["cargo", "check", "--all-targets", "--workspace"]]
+
+
+def test_lab_scenario_and_mixed_python_layout(repo):
+    write(repo / "src/factorio_agent_lab/__init__.py")
+    write(repo / "sandbox/scenarios/demo/control.lua")
+    base = commit(repo)
+    git(repo, "branch", "-f", "main", base)
+    write(repo / "sandbox/scenarios/demo/control.lua", "-- changed")
+    commit(repo)
+    check = ["factorio-run", "lua-check", str(repo)]
+    assert plan(repo)["commands_run"] == [
+        check, ["lab", "lint", "--changed-since", base],
+    ]
+    tool(repo, "factorio", "echo 'Version 2.1'")
+    tool(repo, "factorio-run", "exit 0")
+    tool(repo, "lab", 'test "$FACTORIO_AGENT_LAB_DIR" = "$PWD"\necho "PASS demo: 2 passed"')
+    assert run(repo, "--slice")["commands_run"] == [
+        ["lab", "test", "demo", "--no-bench"],
+    ]
+    run(repo, VERIFY)
+    write(repo / "sandbox/scenarios/other/control.lua")
+    tool(repo, "lab", "echo 'PASS other: 1 passed'\necho 'PASS demo: 2 passed'")
+    assert run(repo, "--slice")["commands_run"] == [
+        ["lab", "test", "demo", "other", "--no-bench"],
+    ]
+    (repo / "sandbox/scenarios/demo/control.lua").unlink()
+    assert plan(repo, "--slice")["tier"] == "full"
+    git(repo, "restore", "sandbox/scenarios/demo/control.lua")
+    tool(repo, "lab", "echo 'test: no scenarios to test'")
+    run(repo, "--slice", code=1)
+    write(repo / "workbench/helper.py")
+    assert ["lab", "test", "--all"] in plan(repo, "--slice")["commands_run"]
+
+
+def test_standalone_mod(repo):
+    (repo / "tests").rename(repo.parent / "old-tests")
+    write(repo / "info.json", '{"name": "demo-mod", "factorio_version": "2.1"}')
+    git(repo, "branch", "-f", "main", commit(repo))
+    write(repo / "control.lua", "-- clean\n")
+    commit(repo, "add control.lua")
+    checks = [["factorio-run", op, str(repo)] for op in ("lua-check", "test-load")]
+    assert plan(repo, "--fast")["commands_run"] == checks[:1]
+    assert plan(repo, "--slice")["commands_run"] == checks
+    # F9: silent no-op wrapper fails closed on both lua-check and test-load
+    tool(repo, "factorio", "echo 'Version 2.1'")
+    tool(repo, "factorio-run", "exit 0")
+    run(repo, "--slice", code=1)
+    assert not receipts(repo)
+    tool(
+        repo, "factorio-run",
+        'if [ "$1" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod other-mod 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"',
+    )
+    run(repo, "--slice", code=1)
+    assert not receipts(repo)
+    tool(
+        repo, "factorio-run",
+        'if [ "$1" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod demo-mod 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"',
+    )
+    assert run(repo, "--slice")["receipt"]
+    write(repo / "data-updates.lua")
+    assert plan(repo, "--slice")["escalated_to_full"]
+
+
+def test_fast_skill_frontmatter():
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    for skill in (ROOT / "skills").glob("*/SKILL.md"):
+        prefix, header, _ = skill.read_text().split("---", 2)
+        assert not prefix.strip(), skill
+        for line in header.splitlines():
+            if re.match(r"^(name|description): ", line):
+                value = line.split(": ", 1)[1]
+                if ": " in value:
+                    assert value.startswith(("'", '"')), skill
+        if yaml:
+            fields = yaml.safe_load(header)
+            assert fields["name"] and fields["description"], skill
+
+
+def test_unborn_repository_and_bad_base(repo):
+    git(repo, "switch", "--orphan", "new")
+    git(repo, "branch", "-D", "main")
+    write(repo / "tests/test_first.py", "def test_first():\n    pass\n")
+    report = run(repo, "--slice")
+    assert report["tier"] == "full"
+    assert not report["receipt"]
+    run(repo, VERIFY, "--base", "no-such-ref", code=2)
+
+
+def test_ignored_environment_file_invalidates_clean_receipt(repo):
+    write(repo / ".gitignore", "pyproject.toml\n")
+    commit(repo)
+    config = repo / "pyproject.toml"
+    write(config, "# original")
+    run(repo, "--full")
+    run(repo, VERIFY)
+    write(config, "# different")
+    assert not git(repo, "status", "--porcelain")
+    run(repo, VERIFY, code=1)
+
+
+def test_filtered_extra_and_bad_tiers(repo):
+    report = plan(repo, "--fast", "--", "-x", "--tb=short")
+    assert report["commands_run"] == [SMOKE + ["-x", "--tb=short"]]
+    result = subprocess.run([CLI, "--fast", "--slice"], capture_output=True)
+    assert result.returncode == 2
+
+
+def test_copies_and_deletions(repo):
+    source = repo / "tests/test_alpha.py"
+    write(repo / "tests/test_copy.py", source.read_text())
+    commit(repo)
+    assert plan(repo, "--slice")["covered_diff_paths"] == [
+        "tests/test_alpha.py", "tests/test_copy.py",
+    ]
+    source.unlink()
+    assert plan(repo, "--slice")["tier"] == "full"
+
+
+def test_narrower_receipt_base_rejected_even_for_identical_path_sets(repo):
+    write(repo / "bin/alpha", "first")
+    partial = commit(repo)
+    write(repo / "bin/alpha", "second")
+    commit(repo)
+    run(repo, "--slice", "--base", partial)
+    run(repo, VERIFY, "--base", "main", code=1)
+
+
+@pytest.mark.parametrize("action", ["git switch -q main", "touch leaked"])
+def test_verify_rechecks_snapshot_after_fingerprinting(repo, action):
+    write(repo / "bin/alpha", "changed")
+    commit(repo)
+    tool(repo, "pytest", """
+if [ "$1" = --version ]; then
+    if [ -f "$HOME/action" ]; then . "$HOME/action"; fi
+    echo 'pytest 8'
+else
+    echo '1 passed in 0.1s'
+fi
+""")
+    run(repo, "--full")
+    write(repo.parent / "action", action)
+    (repo.parent / "state/test-receipts/tool-fp-cache.json").unlink()
+    report = run(repo, VERIFY, code=1)
+    assert "changed" in report["error"]
+
+
+def test_wrapper_and_active_rustup_compiler(repo, monkeypatch):
+    write(repo / "Cargo.toml")
+    commit(repo)
+    tool(repo, "cargo", "echo cargo")
+    wrapper = tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    rustup = tool(repo, "rustup", """
+test "$1" = which
+test "$2" = rustc
+echo query >> "$HOME/queries"
+echo "$HOME/tools/compiler-$RUSTUP_TOOLCHAIN"
+""")
+    (rustup.parent / "rustc").symlink_to(rustup)
+    tool(repo, "compiler-stable", "echo rustc")
+    tool(repo, "compiler-nightly", "echo rustc")
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
+    run(repo, "--full")
+    run(repo, VERIFY)
+    assert (repo.parent / "queries").read_text().splitlines() == ["query"]
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "nightly")
+    run(repo, VERIFY, code=1)
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "stable")
+    wrapper.write_text(wrapper.read_text() + "# replacement\n")
+    run(repo, VERIFY, code=1)
+    run(repo, "--full")
+    tool(repo, "compiler-stable", "echo rustc-upgraded")
+    run(repo, VERIFY, code=1)
+
+
+def test_missing_factorio_runtime_and_replaced_runner(repo):
+    write(repo / "info.json", '{"name": "demo-mod", "factorio_version": "2.1"}')
+    commit(repo)
+    ok_factorio_run = (
+        'if [ "$1" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod demo-mod 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"'
+    )
+    tool(repo, "factorio-run", ok_factorio_run)
+    run(repo, "--full", code=1)
+    assert not receipts(repo)
+    binary = tool(repo, "factorio", "echo 'Version 2.1'")
+    run(repo, "--full")
+    run(repo, VERIFY)
+    tool(repo, "factorio-run", ok_factorio_run + "\n# replaced")
+    run(repo, VERIFY, code=1)
+    run(repo, "--full")
+    binary.unlink()
+    run(repo, VERIFY, code=1)
+
+
+def test_exact_module_name_and_docs_extensions(repo):
+    write(repo / "tests/test_runner.py", "def test_runner():\n    pass\n")
+    write(repo / "lib/run.py")
+    assert plan(repo, "--slice")["tier"] == "full"
+    write(repo / "tests/test_run.py")
+    assert plan(repo, "--slice")["tier"] == "slice"
+    for name in (
+        "README.md", "LICENSE", "CONTRIBUTING.txt", "NOTICE", "CHANGELOG.rst",
+        "docs/intro.adoc", "docs/nested/first.rst",
+    ):
+        write(repo / name)
+    assert plan(repo, "--slice")["tier"] == "slice"
+    for name in (
+        "docs/generate.py", "docs/example.rs", "docs/guide.txt", "assets/levels.txt",
+        "tests/fixtures/input.txt", "crates/code.md", "other.rst", "README.py",
+    ):
+        path = repo / name
+        write(path)
+        assert plan(repo, "--slice")["tier"] == "full"
+        path.unlink()
+
+
+def test_full_parallel_file_counts_filters_and_failures(repo, monkeypatch):
+    for name in ("gamma", "delta", "omega"):
+        write(repo / f"tests/test_{name}.py", "def test_safe():\n    pass\n")
+    write(repo / "tests/test_compat.py", "def _helper():\n    pass\n")
+    commit(repo)
+    assert plan(repo, "--full")["commands_run"] == [PYTEST]
+    monkeypatch.setenv("WB_TEST_PYTEST_JOBS", "3")
+    assert len(plan(repo, "--full")["commands_run"]) == 5
+    assert plan(repo, "--full", "--jobs", "1")["commands_run"] == [PYTEST]
+    assert plan(repo, "--full", "--", "-k", "alpha")["commands_run"] == [
+        PYTEST + ["-k", "alpha"]
+    ]
+    tool(repo, "pytest", """
+if [ "$1" = --version ]; then
+    echo 'pytest 8'
+    exit 0
+fi
+echo "$*" >> "$HOME/workers"
+case "$*" in
+    *alpha*) exit 7 ;;
+esac
+echo '1 passed in 0.1s'
+""")
+    run(repo, "--full", "--jobs", "2", code=7)
+    assert not receipts(repo)
+    tool(repo, "pytest", """
+if [ "$1" = --version ]; then
+    echo 'pytest 8'
+    exit 0
+fi
+echo '2 passed, 1 skipped in 0.01s'
+""")
+    report = run(repo, "--full", "--jobs", "2")
+    commands = report["commands_run"]
+    assert len(commands) == 5
+    assert {f for cmd in commands for f in cmd[2:]} == {
+        str(path.relative_to(repo)) for path in (repo / "tests").glob("test_*.py")
+    }
+    assert report["executed_count"] == 10
+    assert json.loads(Path(report["receipt"]).read_text())["executed_count"] == 10
+    run(repo, VERIFY, "--min-tier", "full")
+    assert report["pytest_sharded"]
+    monkeypatch.delenv("WB_TEST_PYTEST_JOBS")
+    run(repo, VERIFY, code=1)
+    serial = run(repo, "--full")
+    assert not serial["pytest_sharded"]
+    assert serial["env_fingerprint"] != report["env_fingerprint"]
+    assert len(receipts(repo)) == 2
+    run(repo, VERIFY)
+    run(repo, VERIFY, "--jobs", "2")
+
+
+def test_full_rejects_pytest_ini_hiding_failure(repo):
+    (repo.parent / "tools/pytest").unlink()
+    write(repo / "pytest.ini", "[pytest]\naddopts = -k test_fast_\n")
+    write(repo / "tests/test_beta.py", "def test_slow():\n    assert False\n")
+    commit(repo)
+    smoke = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q"], cwd=repo,
+        capture_output=True, text=True, check=True,
+    )
+    assert "1 passed, 1 deselected" in smoke.stdout
+    report = run(repo, "--full", code=1)
+    assert "addopts" in report["error"]
+    assert not receipts(repo)
+
+
+@pytest.mark.parametrize(("name", "text"), [
+    ("setup.cfg", "[tool:pytest]\naddopts =\n  -m selected\n"),
+    ("tox.ini", "[pytest]\naddopts = --lf\n"),
+    ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = ["-q", "--stepwise"]\n'),
+    ("pyproject.toml", '[tool.pytest]\naddopts = "--collect-only"\n'),
+    ("pytest.ini", "[pytest]\naddopts = --last-failed\n"),
+    ("pytest.ini", "[pytest]\naddopts = --ff\n"),
+    ("pytest.ini", "[pytest]\naddopts = --sw\n"),
+])
+def test_configured_selection_blocks_escalated_full(repo, name, text):
+    write(repo / name, text)
+    commit(repo)
+    assert "addopts" in run(repo, "--slice", code=1)["error"]
+    assert not receipts(repo)
+
+
+@pytest.mark.parametrize("jobs", ["1", "2"])
+def test_full_rejects_summary_deselection(repo, jobs):
+    for name in ("gamma", "delta"):
+        write(repo / f"tests/test_{name}.py", "def test_extra():\n    pass\n")
+    commit(repo)
+    tool(repo, "pytest", """
+if [ "$1" = --version ]; then
+    echo pytest
+else
+    echo '2 passed, 1 deselected in 0.1s'
+fi
+""")
+    run(repo, "--fast")
+    assert "deselected" in run(repo, "--full", "--jobs", jobs, code=1)["error"]
+    assert not receipts(repo)
+
+
+@pytest.mark.parametrize(("marker", "replacement"), [
+    ("info.json", None), ("info.json", "bad JSON"), ("info.json", "{}"),
+    ("Cargo.toml", None), ("Cargo.toml", "[invalid"),
+    ("sandbox/scenarios", None), ("src/factorio_agent_lab", None), ("tests", None),
+])
+def test_stack_loss_cannot_certify_remaining_stack(repo, marker, replacement):
+    write(repo / "pytest.ini", "[pytest]\n")
+    if marker == "info.json":
+        write(repo / marker, '{"factorio_version":"2.1"}')
+    elif marker == "Cargo.toml":
+        write(repo / marker, "[workspace]\n")
+    elif marker != "tests":
+        write(repo / "src/factorio_agent_lab/__init__.py")
+        write(repo / "sandbox/scenarios/example/control.lua")
+    git(repo, "branch", "-f", "main", commit(repo))
+    if replacement is None:
+        git(repo, "rm", "-qr", marker)
+    else:
+        write(repo / marker, replacement)
+    commit(repo)
+    report = run(repo, "--full", code=1)
+    assert marker in report["error"]
+    assert not receipts(repo)
+    run(repo, "--slice", "--dry-run", code=1)
+    run(repo, VERIFY, code=1)
+
+
+def test_partial_lab_passes_cannot_cover_two_scenarios(repo):
+    write(repo / "src/factorio_agent_lab/__init__.py")
+    for name in ("demo", "demo-extra"):
+        write(repo / f"sandbox/scenarios/{name}/control.lua")
+    git(repo, "branch", "-f", "main", commit(repo))
+    for name in ("demo", "demo-extra"):
+        write(repo / f"sandbox/scenarios/{name}/control.lua", f"-- {name}")
+    commit(repo)
+    tool(repo, "factorio", "echo Factorio")
+    tool(repo, "factorio-run", "exit 0")
+    tool(repo, "lab", "echo 'PASS demo-extra: 1 passed'\necho 'PASS demo-extra: 1 passed'")
+    assert "demo" in run(repo, "--slice", code=1)["error"]
+    assert not receipts(repo)
+
+
+@pytest.mark.parametrize("variable", ["RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"])
+def test_rust_override_identity_and_missing_executable(repo, monkeypatch, variable):
+    write(repo / "Cargo.toml", "[workspace]\n")
+    commit(repo)
+    tool(repo, "cargo", "echo cargo")
+    tool(repo, "rustc", "echo rustc")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    override = tool(repo, "override", "echo original")
+    monkeypatch.setenv(variable, "override" if variable == "RUSTC" else str(override))
+    run(repo, "--full")
+    run(repo, VERIFY)
+    tool(repo, "override", "echo replacement")
+    run(repo, VERIFY, code=1)
+    override.unlink()
+    assert variable in run(repo, "--full", code=1)["error"]
+
+
+@pytest.mark.parametrize("tier", ["--fast", "--static"])
+def test_untracked_doc_whitespace(repo, tier):
+    write(repo / "docs/guide.md", "good\ntrailing spaces  \n")
+    assert "docs/guide.md" in run(repo, tier, code=1)["error"]
+    write(repo / "docs/guide.md", "clean\n")
+    run(repo, tier)
+
+
+def test_round1_codex_f1_to_f12_regressions(repo, tmp_path, monkeypatch):
+    # F4: inherited GIT_DIR / GIT_WORK_TREE cannot redirect git() helper to a sentinel repo.
+    sentinel = tmp_path / "sentinel"
+    sentinel.mkdir()
+    git(sentinel, "init", "-q", "-b", "main")
+    git(sentinel, "config", "user.name", "S")
+    git(sentinel, "config", "user.email", "s@example.invalid")
+    write(sentinel / "keep.txt", "untouched\n")
+    sentinel_head = commit(sentinel, "sentinel")
+    monkeypatch.setenv("GIT_DIR", str(sentinel / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(sentinel))
+    assert plan(repo, "--slice")["head_oid"] == git(repo, "rev-parse", "HEAD")
+    assert git(repo, "rev-parse", "--show-toplevel") == str(repo.resolve())
+    assert git(sentinel, "rev-parse", "HEAD") == sentinel_head
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.delenv("GIT_WORK_TREE")
+
+    # F1 + F7: targeted --slice rejects addopts (-k or positional test selector) and deselection.
+    write(repo / "pytest.ini", "[pytest]\naddopts = tests/test_alpha.py\n")
+    write(repo / "bin/alpha", "v2\n")
+    commit(repo, "positional addopts")
+    assert "addopts" in run(repo, "--slice", code=1)["error"]
+    assert "addopts" in run(repo, "--full", code=1)["error"]
+    assert not receipts(repo)
+    (repo / "pytest.ini").unlink()
+    commit(repo, "drop pytest.ini")
+
+    # F9: tag named 'main' or branch named 'origin/main' does not shadow refs/remotes/origin/main.
+    real_base = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-ref", "refs/remotes/origin/main", real_base)
+    write(repo / "bin/alpha", "v3\n")
+    tip = commit(repo, "v3")
+    git(repo, "tag", "origin/main", tip)
+    assert plan(repo, "--slice")["base_oid"] == real_base
+    git(repo, "tag", "-d", "origin/main")
+
+    # F6 + F10: WB_CI_RELAXED_PERF changes fingerprint, and a failed rerun (both exit!=0 and ValueError 0-tests) with IDENTICAL pytest executable invalidates prior green receipt.
+    ok_res = run(repo, "--slice")
+    assert ok_res["receipt"]
+    assert Path(ok_res["receipt"]).is_file()
+    run(repo, VERIFY, "--min-tier", "slice")
+    monkeypatch.setenv("WB_CI_RELAXED_PERF", "1")
+    run(repo, VERIFY, "--min-tier", "slice", code=1)
+    monkeypatch.delenv("WB_CI_RELAXED_PERF")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k test_fast_")
+    run(repo, VERIFY, "--min-tier", "slice", code=1)
+    monkeypatch.delenv("PYTEST_ADDOPTS")
+    write(repo.parent / "action", "exit 1\n")
+    run(repo, "--slice", code=1)
+    assert not Path(ok_res["receipt"]).exists()
+    run(repo, VERIFY, "--min-tier", "slice", code=1)
+    (repo.parent / "action").unlink()
+    ok_res2 = run(repo, "--full")
+    assert Path(ok_res2["receipt"]).is_file()
+    write(repo.parent / "action", "echo '0 passed, 1 deselected in 0.01s'; exit 0\n")
+    run(repo, "--full", code=1)
+    assert not Path(ok_res2["receipt"]).exists()
+    (repo.parent / "action").unlink()
+
+    # F2 (assume-unchanged) + F12 (skip-worktree): incomplete/masked checkouts refuse to mint or verify receipts.
+    assert run(repo, "--full")["receipt"]
+    git(repo, "update-index", "--assume-unchanged", "tests/test_beta.py")
+    write(repo / "tests/test_beta.py", "def test_other():\n    assert False\n")
+    assert not run(repo, "--full")["receipt"]
+    run(repo, VERIFY, code=1)
+    git(repo, "update-index", "--no-assume-unchanged", "tests/test_beta.py")
+    git(repo, "checkout", "--", "tests/test_beta.py")
+
+    git(repo, "update-index", "--skip-worktree", "tests/test_beta.py")
+    assert not run(repo, "--full")["receipt"]
+    git(repo, "update-index", "--no-skip-worktree", "tests/test_beta.py")
+    assert run(repo, "--full")["receipt"]
+    git(repo, "update-index", "--skip-worktree", "tests/test_beta.py")
+    run(repo, VERIFY, code=1)
+    git(repo, "update-index", "--no-skip-worktree", "tests/test_beta.py")
+
+    # F3 + F4: -o python_files=... / --override-ini=testpaths=... and pytest.toml addopts rejected; --verify-receipt --dry-run rejected.
+    for cfg_name, cfg_body in (
+        ("pytest.ini", "[pytest]\naddopts = -o python_files=test_alpha.py\n"),
+        ("pytest.ini", "[pytest]\naddopts = --override-ini=testpaths=tests/unit\n"),
+        ("pytest.toml", '[pytest]\naddopts = ["--ignore=tests/test_beta.py"]\n'),
+    ):
+        write(repo / cfg_name, cfg_body)
+        commit(repo, f"bad {cfg_name}")
+        assert run(repo, "--full", code=1)["error"]
+        (repo / cfg_name).unlink()
+        commit(repo, f"remove {cfg_name}")
+    bad_cli = subprocess.run([CLI, "--verify-receipt", "--dry-run", "--repo", repo], capture_output=True, text=True)
+    assert bad_cli.returncode == 2
+
+    # F8: full lab test --all also requires every discovered scenario slug to PASS.
+    write(repo / "src/factorio_agent_lab/__init__.py")
+    for slug in ("demo", "second"):
+        write(repo / f"sandbox/scenarios/{slug}/scenario.json", "{}")
+        write(repo / f"sandbox/scenarios/{slug}/control.lua", "-- ok")
+    git(repo, "branch", "-f", "main", commit(repo, "lab setup"))
+    tool(repo, "factorio", "echo Factorio")
+    tool(repo, "factorio-run", "exit 0")
+    tool(repo, "lab", "echo 'PASS demo: 1 passed'")
+    assert "second" in run(repo, "--full", code=1)["error"]
+    tool(repo, "lab", "echo 'PASS demo: 1 passed'\necho 'PASS second: 1 passed'")
+
+    # F3 + F5 + F11: root Cargo package does not swallow shaders/foo.wesl, *_test.py is detected, and NEXTEST_PROFILE is guarded.
+    r2 = tmp_path / "mixed_cargo"
+    r2.mkdir()
+    git(r2, "init", "-q", "-b", "main")
+    git(r2, "config", "user.name", "T")
+    git(r2, "config", "user.email", "t@example.invalid")
+    write(r2 / "Cargo.toml", '[package]\nname = "rootpkg"\nversion = "0.1.0"\nedition = "2021"\n')
+    write(r2 / "src/lib.rs", "pub fn a() {}\n")
+    write(r2 / "shaders/mat.wesl", "// v1\n")
+    write(r2 / "tests/alpha_test.py", "def test_py():\n    pass\n")
+    commit(r2, "init mixed")
+    git(r2, "switch", "-qc", "feat-cargo")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    meta = json.dumps({
+        "workspace_members": ["rootpkg 0.1.0"],
+        "packages": [{
+            "id": "rootpkg 0.1.0",
+            "name": "rootpkg",
+            "manifest_path": str((r2 / "Cargo.toml").resolve()),
+            "dependencies": [],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{meta}'; exit 0; fi\necho 'cargo 1.85'")
+    write(r2 / "shaders/mat.wesl", "// v2\n")
+    p_rep = plan(r2, "--slice")
+    assert "python" in p_rep["stacks"] and "rust" in p_rep["stacks"]
+    assert p_rep["escalated_to_full"]
+    git(r2, "checkout", "--", "shaders/mat.wesl")
+    # F5: Python file beneath src/ in a mixed Rust/Python repo must NOT map to root Rust package alone.
+    write(r2 / "src/mypkg/service.py", "def f(): return 1\n")
+    assert plan(r2, "--slice")["escalated_to_full"]
+    (r2 / "src/mypkg/service.py").unlink()
+    # F7: NEXTEST_PROFILE=ci still rejects inherited [profile.default] default-filter.
+    write(r2 / ".config/nextest.toml", '[profile.default]\ndefault-filter = "test(smoke)"\n[profile.ci]\n')
+    monkeypatch.setenv("NEXTEST_PROFILE", "ci")
+    assert "default-filter" in run(r2, "--full", code=1)["error"]
+    (r2 / ".config/nextest.toml").unlink()
+    monkeypatch.setenv("NEXTEST_PROFILE", "quick-subset")
+    assert "NEXTEST_PROFILE" in run(r2, "--full", code=1)["error"]
+    monkeypatch.delenv("NEXTEST_PROFILE")
+
+    # F2: diff.ignoreSubmodules=all cannot hide dirty or changed submodules.
+    sub_src = tmp_path / "sub_src"
+    sub_src.mkdir()
+    git(sub_src, "init", "-q", "-b", "main")
+    git(sub_src, "config", "user.name", "T")
+    git(sub_src, "config", "user.email", "t@example.invalid")
+    write(sub_src / "s.txt", "1\n")
+    commit(sub_src, "sub1")
+    subprocess.run(
+        ["git", "-c", "protocol.file.allow=always", "submodule", "-q", "add", str(sub_src), "vendor/sub"],
+        cwd=r2, env=_clean_git_env(), check=True,
+    )
+    git(r2, "branch", "-f", "main", commit(r2, "add sub"))
+    git(r2, "config", "diff.ignoreSubmodules", "all")
+    write(r2 / "vendor/sub/dirty.txt", "dirty\n")
+    assert not run(r2, "--full")["receipt"]
+
+    # Round-2 F1..F7 regressions: python_files discovery restriction in base on targeted slice,
+    # git replace blob rejection, failed full invalidating prior slice receipt, and warning/xfail summary spoofing.
+    write(repo / "pytest.ini", "[pytest]\npython_files = test_alpha.py\n")
+    git(repo, "branch", "-f", "main", commit(repo, "restrictive python_files in base"))
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"))
+    write(repo / "bin/alpha", "targeted slice only\n")
+    commit(repo, "only alpha changed")
+    assert "python_files" in run(repo, "--slice", code=1)["error"]
+    (repo / "pytest.ini").unlink()
+    git(repo, "branch", "-f", "main", commit(repo, "drop python_files"))
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"))
+
+    write(repo / "bin/alpha", "for slice+full invalidation\n")
+    commit(repo, "alpha clean")
+    slice_rec = run(repo, "--slice")["receipt"]
+    assert slice_rec and Path(slice_rec).is_file()
+    write(repo.parent / "action", "echo 'UserWarning: 1 passed in fake message'; echo '1 xfailed in 0.01s'; exit 0\n")
+    run(repo, "--full", code=1)
+    assert not Path(slice_rec).exists()
+    (repo.parent / "action").unlink()
+
+    orig_blob = git(repo, "rev-parse", "HEAD:bin/alpha")
+    fake_blob = subprocess.check_output(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo, env=_clean_git_env(), input="replaced bytes\n", text=True,
+    ).strip()
+    git(repo, "replace", orig_blob, fake_blob)
+    assert not run(repo, "--full")["receipt"]
+    git(repo, "replace", "-d", orig_blob)
+    assert run(repo, "--full")["receipt"]
+    git(repo, "replace", orig_blob, fake_blob)
+    run(repo, VERIFY, code=1)
+    git(repo, "replace", "-d", orig_blob)
+
+    # Blocker 1-3 & Major 7: python_functions=test_* rejected while python_classes=Test accepted;
+    # test*.txt doctest falls back to serial; ignored conftest.py rejected; multiline fake summary line before final xfailed rejected.
+    write(repo / "pytest.ini", "[pytest]\npython_functions = test_*\n")
+    git(repo, "branch", "-f", "main", commit(repo, "bad python_functions"))
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"))
+    assert "python_functions" in run(repo, "--full", code=1)["error"]
+
+    write(repo / "pytest.ini", "[pytest]\npython_classes = Test\npython_functions = test\n")
+    git(repo, "branch", "-f", "main", commit(repo, "default python_classes"))
+    git(repo, "update-ref", "refs/remotes/origin/main", git(repo, "rev-parse", "main"))
+    assert run(repo, "--full")["receipt"]
+    (repo / "pytest.ini").unlink()
+    commit(repo, "remove pytest.ini")
+
+    for extra_mod in ("gamma", "delta"):
+        write(repo / f"tests/test_{extra_mod}.py", "def test_m(): pass\n")
+    write(repo / "tests/test_doctest.txt", ">>> 1 + 1\n2\n")
+    commit(repo, "add doctest txt")
+    doctest_cmds = plan(repo, "--full", "--jobs", "2")["commands_run"]
+    assert [c for c in doctest_cmds if c[0] == "pytest"] == [["pytest", "-q"]]
+
+    write(repo / ".gitignore", "__pycache__/\n.pytest_cache/\ntests/conftest.py\ntests/test_ignored.py\n")
+    commit(repo, "ignore conftest and test_ignored")
+    write(repo / "tests/conftest.py", 'collect_ignore = ["test_beta.py"]\n')
+    assert "conftest.py" in run(repo, "--full", code=1)["error"]
+    (repo / "tests/conftest.py").unlink()
+
+    write(repo / "tests/test_ignored.py", "def test_ig(): pass\n")
+    assert "test_ignored.py" in run(repo, "--full", code=1)["error"]
+    (repo / "tests/test_ignored.py").unlink()
+
+    write(repo / "conftest.py", "def pytest_collection_modifyitems(items):\n    items[:] = items[:1]\n")
+    commit(repo, "modifyitems conftest")
+    assert "conftest.py" in run(repo, "--full", code=1)["error"]
+    (repo / "conftest.py").unlink()
+
+    write(repo / "pytest.ini", "[pytest]\naddopts = --basetemp /tmp/unsafe-wipe\n")
+    commit(repo, "basetemp addopts")
+    assert "addopts" in run(repo, "--full", code=1)["error"]
+    (repo / "pytest.ini").unlink()
+    commit(repo, "clean basetemp")
+
+    # F5: extra CLI args (-- -k alpha) disable receipt AND allow deselection without error.
+    write(repo.parent / "action", "echo '1 passed, 3 deselected in 0.01s'; exit 0\n")
+    filtered = run(repo, "--full", "--", "-k", "alpha")
+    assert not filtered["receipt"] and "no_receipt" in filtered
+    (repo.parent / "action").unlink()
+
+    # F6: CARGO_HOME/config.toml fingerprint invalidation.
+    ch = tmp_path / "custom_cargo_home"
+    ch.mkdir()
+    write(ch / "config.toml", '[build]\nrustflags = ["-C", " debuginfo=1"]\n')
+    monkeypatch.setenv("CARGO_HOME", str(ch))
+    write(r2 / "vendor/sub/dirty.txt", "")
+    (r2 / "vendor/sub/dirty.txt").unlink()
+    assert run(r2, "--full")["receipt"]
+    run(r2, VERIFY)
+    write(ch / "config.toml", '[build]\nrustflags = ["-C", "opt-level=2"]\n')
+    run(r2, VERIFY, code=1)
+    monkeypatch.delenv("CARGO_HOME")
+
+    slice_rec2 = run(repo, "--full")["receipt"]
+    assert slice_rec2 and Path(slice_rec2).is_file()
+    write(repo.parent / "action", "printf '1 passed in 0.01s\\n1 xfailed in 0.02s\\n'; exit 0\n")
+    run(repo, "--full", code=1)
+    assert not Path(slice_rec2).exists()
+    (repo.parent / "action").unlink()
+
+
+def test_nested_and_ancestor_configs_assertions_venv_toolchains_and_watermarks(repo, tmp_path, monkeypatch):
+    import importlib
+    import threading
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+
+    def mk_repo(target, files):
+        target.mkdir(parents=True, exist_ok=True)
+        git(target, "init", "-q", "-b", "main")
+        git(target, "config", "user.name", "T")
+        git(target, "config", "user.email", "t@example.invalid")
+        for rel, content in files.items():
+            write(target / rel, content)
+        commit(target, "init")
+        return target
+
+    # 1. Nested pytest config (F1) + absolute/ancestor testpaths (F6) + .venv ignored conftest (F4)
+    ws = tmp_path / "anc_ws"
+    ws.mkdir()
+    py_repo = mk_repo(ws / "py_repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): pass\n",
+        "tests/test_beta.py": "def test_b(): pass\n",
+        "tests/test_gamma.py": "def test_g(): pass\n",
+        "tests/test_delta.py": "def test_d(): pass\n",
+        ".gitignore": ".venv/\n__pycache__/\n.pytest_cache/\n",
+    })
+
+    # F4: ignored .venv/.../conftest.py must NOT block gated runs
+    write(
+        py_repo / ".venv/lib/python3.12/site-packages/pkg/conftest.py",
+        'collect_ignore = ["everything.py"]\n',
+    )
+    assert run(py_repo, "--full")["receipt"]
+
+    # F1: nested tests/pytest.ini restricting selection or setting --basetemp is rejected;
+    # benign nested tests/pytest.ini forces serial collection and changes fingerprint.
+    fp_before_nested = run(py_repo, "--full")["env_fingerprint"]
+    write(py_repo / "tests/pytest.ini", "[pytest]\naddopts = --ignore=test_beta.py\n")
+    commit(py_repo, "nested ignore")
+    assert "addopts" in run(py_repo, "--full", code=1)["error"]
+
+    write(py_repo / "tests/pytest.ini", "[pytest]\naddopts = --basetemp /tmp/bad\n")
+    commit(py_repo, "nested basetemp")
+    assert "addopts" in run(py_repo, "--full", code=1)["error"]
+
+    write(py_repo / "tests/pytest.ini", "[pytest]\nlog_cli = false\n")
+    commit(py_repo, "benign nested pytest.ini")
+    sharded_plan = plan(py_repo, "--full", "--jobs", "2")
+    assert [c for c in sharded_plan["commands_run"] if c[0] == "pytest"] == [["pytest", "-q"]]
+    fp_with_nested = run(py_repo, "--full")["env_fingerprint"]
+    assert fp_with_nested != fp_before_nested
+    (py_repo / "tests/pytest.ini").unlink()
+    commit(py_repo, "remove nested pytest.ini")
+
+    # F6: absolute testpaths (/tests and /) and ancestor pytest.ini testpaths not covering repo/tests
+    for bad_tp in ("/tests", "/"):
+        write(py_repo / "pytest.ini", f"[pytest]\ntestpaths = {bad_tp}\n")
+        commit(py_repo, f"bad testpaths {bad_tp}")
+        assert "testpaths" in run(py_repo, "--full", code=1)["error"]
+    (py_repo / "pytest.ini").unlink()
+    commit(py_repo, "remove root pytest.ini")
+
+    write(ws / "pytest.ini", "[pytest]\ntestpaths = unrelated_tests\n")
+    assert "testpaths" in run(py_repo, "--full", code=1)["error"]
+    write(ws / "pytest.ini", "[pytest]\ntestpaths = py_repo/tests\n")
+    anc_rec = run(py_repo, "--full")
+    assert anc_rec["receipt"]
+    write(ws / "pytest.ini", "[pytest]\ntestpaths = .\n")
+    run(py_repo, VERIFY, code=1)
+    (ws / "pytest.ini").unlink()
+
+    # 2. F2: real pytest binary with assert False under PYTHONOPTIMIZE=1 and --assert=plain
+    real_ws = tmp_path / "real_py_ws"
+    real_bin = real_ws / "bin"
+    real_bin.mkdir(parents=True)
+    pytest_wrap = real_bin / "pytest"
+    pytest_wrap.write_text(
+        f"#!/bin/sh\nexec {sys.executable} -m pytest -o cache_dir={real_ws}/cache \"$@\"\n",
+        encoding="utf-8",
+    )
+    pytest_wrap.chmod(0o755)
+    real_repo = mk_repo(real_ws / "assert_repo", {
+        "tests/test_fail_assert.py": "def test_boom():\n    assert False\n",
+    })
+    saved_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{real_bin}:{saved_path}")
+
+    write(real_repo / "pytest.ini", "[pytest]\naddopts = --assert=plain\n")
+    commit(real_repo, "assert plain addopts")
+    assert "addopts" in run(real_repo, "--full", code=1)["error"]
+    (real_repo / "pytest.ini").unlink()
+    commit(real_repo, "remove assert plain")
+
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    assert "PYTHONOPTIMIZE" in run(real_repo, "--full", code=1)["error"]
+    monkeypatch.delenv("PYTHONOPTIMIZE")
+    failed_real = run(real_repo, "--full", code=1)
+    assert not failed_real.get("receipt")
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 3. F5: ancestor rust-toolchain.toml invalidates rustc cache & receipt fingerprint
+    rust_ws = tmp_path / "rust_anc_ws"
+    rust_ws.mkdir()
+    tc_180 = rust_ws / "tc-1.80"
+    write(tc_180, "#!/bin/sh\necho 'rustc 1.80.0'\n")
+    tc_180.chmod(0o755)
+    tc_181 = rust_ws / "tc-1.81"
+    write(tc_181, "#!/bin/sh\necho 'rustc 1.81.0'\n")
+    tc_181.chmod(0o755)
+    rustup_bin = tool(
+        repo, "rustup",
+        f"if [ \"${{1:-}}\" = \"which\" ]; then\n"
+        f"  if grep -q '1.81' \"{rust_ws}/rust-toolchain.toml\" 2>/dev/null; then echo \"{tc_181}\"; else echo \"{tc_180}\"; fi\n"
+        f"  exit 0\nfi\necho 'rustup 1.27.0'",
+    )
+    rustc_proxy = tmp_path / "tools/rustc"
+    if rustc_proxy.exists():
+        rustc_proxy.unlink()
+    os.link(rustup_bin, rustc_proxy)
+    rust_repo = mk_repo(rust_ws / "crate_repo", {
+        "Cargo.toml": '[package]\nname = "anc_tc"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "pub fn ok() -> bool { true }\n",
+    })
+    meta = json.dumps({
+        "workspace_members": ["anc_tc 0.1.0"],
+        "packages": [{
+            "id": "anc_tc 0.1.0",
+            "name": "anc_tc",
+            "manifest_path": str((rust_repo / "Cargo.toml").resolve()),
+            "dependencies": [],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{meta}'; exit 0; fi\necho 'cargo 1.80.0'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    write(rust_ws / "rust-toolchain.toml", '[toolchain]\nchannel = "1.80.0"\n')
+    r_fp1 = run(rust_repo, "--full")["env_fingerprint"]
+    run(rust_repo, VERIFY)
+    write(rust_ws / "rust-toolchain.toml", '[toolchain]\nchannel = "1.81.0"\n')
+    run(rust_repo, VERIFY, code=1)
+    r_fp2 = run(rust_repo, "--full")["env_fingerprint"]
+    assert r_fp1 != r_fp2
+
+    # 4. F7: lab shared sandbox/scenarios/_common/ escalates slice -> full (lab test --all)
+    lab_repo = mk_repo(tmp_path / "lab_ws/lab_repo", {
+        "src/factorio_agent_lab/__init__.py": "",
+        "sandbox/scenarios/_common/shared.lua": "return {}\n",
+        "sandbox/scenarios/belt-alpha/control.lua": "-- alpha\n",
+    })
+    tool(repo, "factorio", "echo Factorio")
+    tool(repo, "factorio-run", "exit 0")
+    tool(repo, "lab", "echo 'PASS belt-alpha: 1 passed'")
+    git(lab_repo, "branch", "base-main")
+    write(lab_repo / "sandbox/scenarios/_common/shared.lua", "return {v = 2}\n")
+    commit(lab_repo, "edit shared scenario helper")
+    lab_plan = plan(lab_repo, "--slice", "--base", "base-main")
+    assert lab_plan["tier"] == "full"
+    assert lab_plan["escalated_to_full"] is True
+    assert ["lab", "test", "--all"] in lab_plan["commands_run"]
+
+    # 5. F3 + F8: deterministic barrier-synchronized overlapping runner + verifier + interrupted watermark invalidation
+    conc_repo = mk_repo(tmp_path / "conc_ws/conc_repo", {
+        "bin/tool": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_tool.py": "def test_ok(): pass\n",
+    })
+    conc_state = Path(os.environ["FACTORIO_WB_STATE"]) / "test-receipts"
+    _, common_dir = git(
+        conc_repo, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    common_real = os.path.realpath(common_dir)
+    _, tree_oid = wbtest.snapshot(conc_repo)
+
+    # 5a. Interrupted invalidation: watermark advances failed_seq >= receipt.run_seq while receipt JSON remains on disk
+    initial = run(conc_repo, "--full")
+    rec_file = Path(initial["receipt"])
+    assert rec_file.is_file()
+    saved_bytes = rec_file.read_bytes()
+    wm_file = wbtest._watermark_path(conc_state, common_real, tree_oid)
+    wm_data = json.loads(wm_file.read_text(encoding="utf-8"))
+    wbtest.wbconf.atomic_write_json(
+        wm_file,
+        {"next_seq": wm_data["next_seq"] + 1, "failed_seq": wm_data["next_seq"] + 1},
+    )
+    assert rec_file.is_file() and rec_file.read_bytes() == saved_bytes
+    assert "no matching receipt" in run(conc_repo, VERIFY, code=1)["error"]
+
+    # 5b. Deterministic concurrent runner race: Run A allocates seq N and pauses mid-run;
+    # Run B allocates seq N+1 and fails (advancing failed_seq); Run A finishes passing and MUST NOT publish a green receipt!
+    both_allocated = threading.Barrier(2, timeout=10)
+    run_b_failed = threading.Event()
+    orig_run_command = wbtest.run_command
+    thread_tag = threading.local()
+
+    def synced_run_command(root_arg, command, as_json, *a, **kw):
+        role = getattr(thread_tag, "role", None)
+        if role == "slow_pass":
+            both_allocated.wait()
+            assert run_b_failed.wait(timeout=10)
+            return 0, 1
+        if role == "fast_fail":
+            both_allocated.wait()
+            return 1, 0
+        return orig_run_command(root_arg, command, as_json, *a, **kw)
+
+    monkeypatch.setattr(wbtest, "run_command", synced_run_command)
+    results = {}
+
+    def worker_slow_pass():
+        thread_tag.role = "slow_pass"
+        code, rep = wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(conc_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "slice", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+        results["A"] = (code, rep)
+
+    def worker_fast_fail():
+        thread_tag.role = "fast_fail"
+        code, rep = wbtest.dispatch(
+            type("Args", (), {
+                "repo": str(conc_repo), "base": None, "jobs": 1, "extra": [],
+                "verify_receipt": False, "min_tier": "slice", "tier": "full",
+                "dry_run": False, "json": True,
+            })()
+        )
+        results["B"] = (code, rep)
+        run_b_failed.set()
+
+    t_a = threading.Thread(target=worker_slow_pass)
+    t_b = threading.Thread(target=worker_fast_fail)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15)
+    t_b.join(timeout=15)
+    assert results["B"][0] == 1
+    assert results["A"][0] == 1
+    assert results["A"][1]["receipt"] is None
+    assert "superseded" in results["A"][1].get("no_receipt", "")
+    assert "superseded" in results["A"][1].get("error", "")
+    assert "no matching receipt" in run(conc_repo, VERIFY, code=1)["error"]
+
+    # 5c. Concurrent verifier waiting on tree receipt lock during overlapping failed rerun
+    monkeypatch.setattr(wbtest, "run_command", orig_run_command)
+    green = run(conc_repo, "--full")
+    assert green["receipt"] and Path(green["receipt"]).is_file()
+    lock_entered = threading.Event()
+    release_invalidator = threading.Event()
+    verify_results = {}
+
+    def holding_invalidator():
+        with wbtest._with_tree_receipt_lock(conc_state, common_real, tree_oid):
+            lock_entered.set()
+            assert release_invalidator.wait(timeout=10)
+            wm_curr = wbtest.read_object(wm_file)
+            nxt = int(wm_curr.get("next_seq") or 0) + 1
+            wbtest.wbconf.atomic_write_json(wm_file, {"next_seq": nxt, "failed_seq": nxt})
+            Path(green["receipt"]).unlink(missing_ok=True)
+
+    def concurrent_verifier():
+        assert lock_entered.wait(timeout=10)
+        release_invalidator.set()
+        try:
+            wbtest.dispatch(
+                type("Args", (), {
+                    "repo": str(conc_repo), "base": None, "jobs": 1, "extra": [],
+                    "verify_receipt": True, "min_tier": "slice", "tier": None,
+                    "dry_run": False, "json": True,
+                })()
+            )
+            verify_results["ok"] = True
+        except ValueError as exc:
+            verify_results["err"] = str(exc)
+
+    t_inv = threading.Thread(target=holding_invalidator)
+    t_ver = threading.Thread(target=concurrent_verifier)
+    t_inv.start()
+    t_ver.start()
+    t_inv.join(timeout=15)
+    t_ver.join(timeout=15)
+    assert "ok" not in verify_results
+    assert "no matching receipt" in verify_results.get("err", "")
+
+
+def test_t2_v2_round2_discovery_allowlist_watermarks_rust_and_perf(repo, tmp_path, monkeypatch):
+    import statistics
+    import time
+
+    def mk_repo(target, files):
+        target.mkdir(parents=True, exist_ok=True)
+        git(target, "init", "-q", "-b", "main")
+        git(target, "config", "user.name", "T")
+        git(target, "config", "user.email", "t@example.invalid")
+        for rel, content in files.items():
+            write(target / rel, content)
+        commit(target, "init")
+        return target
+
+    # 1. F1 + F2: testpaths omitting integration/test_beta.py is rejected (real pytest);
+    # addopts = -pno:python with passing doctest is rejected by strict allowlist.
+    real_ws = tmp_path / "f1_f2_ws"
+    real_bin = real_ws / "bin"
+    real_bin.mkdir(parents=True)
+    pytest_wrap = real_bin / "pytest"
+    pytest_wrap.write_text(
+        f"#!/bin/sh\nexec {sys.executable} -m pytest -o cache_dir={real_ws}/cache \"$@\"\n",
+        encoding="utf-8",
+    )
+    pytest_wrap.chmod(0o755)
+    saved_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{real_bin}:{saved_path}")
+
+    f1_repo = mk_repo(real_ws / "f1_repo", {
+        "tests/test_alpha.py": "def test_ok():\n    assert True\n",
+        "integration/test_beta.py": "def test_fail_integration():\n    assert False\n",
+        "pytest.ini": "[pytest]\ntestpaths = tests\n",
+    })
+    err_f1 = run(f1_repo, "--full", code=1)["error"]
+    assert "testpaths" in err_f1 and "integration" in err_f1
+
+    write(f1_repo / "pytest.ini", "[pytest]\naddopts = -pno:python --doctest-glob=test*.txt\n")
+    write(f1_repo / "test_doc.txt", ">>> 1 + 1\n2\n")
+    commit(f1_repo, "disable python plugin")
+    assert "addopts" in run(f1_repo, "--full", code=1)["error"]
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 2. F3: Rust repo with integration/test_api.py (no tests/ dir, no pytest.ini) detects python stack
+    # and rejects removing integration/test_api.py relative to integration base.
+    f3_repo = mk_repo(tmp_path / "f3_ws/repo", {
+        "Cargo.toml": '[package]\nname = "f3pkg"\nversion = "0.1.0"\nedition = "2021"\n',
+        "src/lib.rs": "pub fn x() -> i32 { 1 }\n",
+        "integration/test_api.py": "def test_api():\n    pass\n",
+    })
+    meta_f3 = json.dumps({
+        "workspace_members": ["f3pkg 0.1.0"],
+        "packages": [{
+            "id": "f3pkg 0.1.0", "name": "f3pkg",
+            "manifest_path": str((f3_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{meta_f3}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    f3_plan = plan(f3_repo, "--full")
+    assert "python" in f3_plan["stacks"] and "rust" in f3_plan["stacks"]
+    assert ["pytest", "-q"] in f3_plan["commands_run"]
+    git(f3_repo, "switch", "-qc", "drop-int-tests")
+    git(f3_repo, "rm", "-q", "integration/test_api.py")
+    commit(f3_repo, "drop integration test")
+    assert "Python tests" in run(f3_repo, "--full", code=1)["error"]
+
+    # 3. F5: same-size + restored-mtime replacement of runner script AND site-packages distribution file
+    f5_pkg_dir = tmp_path / "f5_site_pkgs"
+    f5_mod = f5_pkg_dir / "helper_pkg/__init__.py"
+    write(f5_mod, "VALUE = 'alpha_111'\n")
+    monkeypatch.setenv("PYTHONPATH", str(f5_pkg_dir))
+    f5_repo = mk_repo(tmp_path / "f5_ws/repo", {
+        "tests/test_f5.py": "def test_x(): pass\n",
+    })
+    assert run(f5_repo, "--full")["receipt"]
+    run(f5_repo, VERIFY)
+
+    # Same-size, restored-mtime edit on pytest runner executable
+    pytest_tool = tmp_path / "tools/pytest"
+    orig_pytest_bytes = pytest_tool.read_bytes()
+    orig_st = pytest_tool.stat()
+    replaced_bytes = orig_pytest_bytes.replace(b"pytest 8", b"pytest 9")
+    assert len(replaced_bytes) == len(orig_pytest_bytes)
+    pytest_tool.write_bytes(replaced_bytes)
+    os.utime(pytest_tool, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    run(f5_repo, VERIFY, code=1)
+
+    # Mint fresh receipt, then same-size + restored-mtime edit on PYTHONPATH package module
+    assert run(f5_repo, "--full")["receipt"]
+    run(f5_repo, VERIFY)
+    mod_st = f5_mod.stat()
+    f5_mod.write_text("VALUE = 'omega_999'\n", encoding="utf-8")
+    assert f5_mod.stat().st_size == mod_st.st_size
+    os.utime(f5_mod, ns=(mod_st.st_atime_ns, mod_st.st_mtime_ns))
+    run(f5_repo, VERIFY, code=1)
+    monkeypatch.delenv("PYTHONPATH")
+
+    # 4. F6: missing/corrupt .watermark or receipt run_seq > next_seq is rejected
+    f6_repo = mk_repo(tmp_path / "f6_ws/repo", {
+        "tests/test_f6.py": "def test_ok(): pass\n",
+    })
+    f6_rec = Path(run(f6_repo, "--full")["receipt"])
+    wm_f6 = f6_rec.parent / ".watermark"
+    assert wm_f6.is_file()
+    saved_wm = wm_f6.read_bytes()
+    # Receipt sequence exceeding watermark next_seq is rejected
+    wb_wm = json.loads(saved_wm.decode("utf-8"))
+    rec_json = json.loads(f6_rec.read_text(encoding="utf-8"))
+    rec_json["run_seq"] = wb_wm["next_seq"] + 5
+    f6_rec.write_text(json.dumps(rec_json), encoding="utf-8")
+    run(f6_repo, VERIFY, code=1)
+    rec_json["run_seq"] = wb_wm["next_seq"]
+    f6_rec.write_text(json.dumps(rec_json), encoding="utf-8")
+    run(f6_repo, VERIFY)
+    # Corrupt and missing watermark are both rejected
+    wm_f6.write_text("{corrupt-json", encoding="utf-8")
+    run(f6_repo, VERIFY, code=1)
+    wm_f6.unlink()
+    run(f6_repo, VERIFY, code=1)
+
+    # 5. F7: multi-package Rust --slice requires >0 executed tests for EVERY testable package,
+    # while allowing 0 only for packages whose Cargo targets all have test=false.
+    f7_repo = mk_repo(tmp_path / "f7_ws/repo", {
+        "Cargo.toml": "[workspace]\n",
+        "crate_a/Cargo.toml": '[package]\nname = "crate_a"\nversion = "0.1.0"\n',
+        "crate_a/src/lib.rs": "pub fn a() {}\n",
+        "crate_b/Cargo.toml": '[package]\nname = "crate_b"\nversion = "0.1.0"\n',
+        "crate_b/src/lib.rs": "pub fn b() {}\n",
+        "crate_notest/Cargo.toml": '[package]\nname = "crate_notest"\nversion = "0.1.0"\n',
+        "crate_notest/src/lib.rs": "pub fn nt() {}\n",
+    })
+    meta_f7 = json.dumps({
+        "workspace_members": ["crate_a", "crate_b", "crate_notest"],
+        "packages": [
+            {
+                "id": "crate_a", "name": "crate_a",
+                "manifest_path": str((f7_repo / "crate_a/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+            },
+            {
+                "id": "crate_b", "name": "crate_b",
+                "manifest_path": str((f7_repo / "crate_b/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+            },
+            {
+                "id": "crate_notest", "name": "crate_notest",
+                "manifest_path": str((f7_repo / "crate_notest/Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": False}],
+            },
+        ],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{meta_f7}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(
+        repo, "wb-run",
+        'case "$*" in\n'
+        '  *"-p crate_a"*) echo "test totals: 2 passed; 0 failed" ;;\n'
+        '  *) echo "test totals: 0 passed; 0 failed" ;;\n'
+        'esac',
+    )
+    git(f7_repo, "switch", "-qc", "feat-f7")
+    write(f7_repo / "crate_a/src/lib.rs", "pub fn a() { let _ = 1; }\n")
+    write(f7_repo / "crate_b/src/lib.rs", "pub fn b() { let _ = 2; }\n")
+    commit(f7_repo, "touch a and b")
+    # crate_b has test=true targets so 0 executed tests in crate_b MUST fail --slice!
+    assert "no executed tests" in run(f7_repo, "--slice", code=1)["error"]
+
+    # Touching crate_a (test=true, 2 passed) + crate_notest (test=false, 0 passed) succeeds!
+    git(f7_repo, "reset", "--hard", "main")
+    write(f7_repo / "crate_a/src/lib.rs", "pub fn a() { let _ = 3; }\n")
+    write(f7_repo / "crate_notest/src/lib.rs", "pub fn nt() { let _ = 4; }\n")
+    commit(f7_repo, "touch a and notest")
+    assert run(f7_repo, "--slice")["receipt"]
+
+    # 6. Minor #11: tests/test_setup.py is treated as PYTHON_SHARED (escalating --slice -> full)
+    shared_repo = mk_repo(tmp_path / "m11_ws/repo", {
+        "tests/test_setup.py": "def test_s(): pass\n",
+        "tests/test_other.py": "def test_o(): pass\n",
+    })
+    git(shared_repo, "switch", "-qc", "edit-setup-test")
+    write(shared_repo / "tests/test_setup.py", "def test_s(): assert True\n")
+    commit(shared_repo, "edit test_setup")
+    assert plan(shared_repo, "--slice")["escalated_to_full"] is True
+
+    # 7. Minor #12: warm wb-test --verify-receipt benchmark on a linked worktree
+    perf_main = mk_repo(tmp_path / "perf_ws/main", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): pass\n",
+        "tests/test_beta.py": "def test_b(): pass\n",
+    })
+    base_oid = git(perf_main, "rev-parse", "HEAD")
+    linked = tmp_path / "perf_ws/linked"
+    git(perf_main, "worktree", "add", "-q", "-b", "feat-perf", str(linked), "main")
+    write(linked / "bin/alpha", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(linked, "feat change")
+    assert run(linked, "--slice", "--base", base_oid)["receipt"]
+    git(perf_main, "merge", "--ff-only", "-q", "feat-perf")
+    # Warm cache call first with a representative 120-file site-packages tree
+    venv_pkgs = tmp_path / "perf_ws/venv_site_pkgs"
+    for pkg_idx in range(12):
+        for mod_idx in range(10):
+            write(venv_pkgs / f"pkg_{pkg_idx}/sub/mod_{mod_idx}.py", f"X = {pkg_idx * 10 + mod_idx}\n")
+    monkeypatch.setenv("PYTHONPATH", str(venv_pkgs))
+    assert run(linked, "--slice", "--base", base_oid)["receipt"]
+    run(perf_main, VERIFY, "--min-tier", "slice", "--base", base_oid)
+    samples_ms = []
+    for _ in range(7):
+        t0 = time.monotonic()
+        run(perf_main, VERIFY, "--min-tier", "slice", "--base", base_oid)
+        samples_ms.append((time.monotonic() - t0) * 1000.0)
+    median_ms = statistics.median(samples_ms)
+    budget_ms = 250.0 if RELAXED_PERF else 100.0
+    assert median_ms <= budget_ms, f"warm verify-receipt median {median_ms:.1f} ms exceeded {budget_ms} ms"
+
+    # Nested module edit inside recursive package scan invalidates receipt even with same size + restored mtime
+    nested_mod = venv_pkgs / "pkg_3/sub/mod_4.py"
+    nst = nested_mod.stat()
+    old_txt = nested_mod.read_text(encoding="utf-8")
+    new_txt = "Y" + old_txt[1:]
+    assert len(new_txt) == len(old_txt)
+    nested_mod.write_text(new_txt, encoding="utf-8")
+    os.utime(nested_mod, ns=(nst.st_atime_ns, nst.st_mtime_ns))
+    run(perf_main, VERIFY, "--min-tier", "slice", "--base", base_oid, code=1)
+    monkeypatch.delenv("PYTHONPATH")
+
+    # 8. F1: norecursedirs = */integration and default build/test_hidden.py rejected (real pytest)
+    monkeypatch.setenv("PATH", f"{real_bin}:{saved_path}")
+    nr_repo = mk_repo(real_ws / "nr_repo", {
+        "tests/test_ok.py": "def test_ok():\n    assert True\n",
+        "integration/test_fail.py": "def test_fail():\n    assert False\n",
+        "pytest.ini": "[pytest]\nnorecursedirs = */integration\n",
+    })
+    assert "norecursedirs" in run(nr_repo, "--full", code=1)["error"]
+
+    build_repo = mk_repo(real_ws / "build_repo", {
+        "tests/test_ok.py": "def test_ok():\n    assert True\n",
+        "build/test_hidden.py": "def test_hidden():\n    assert False\n",
+    })
+    assert "norecursedirs" in run(build_repo, "--full", code=1)["error"]
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 9. F4: relative PATH and PYTHONPATH resolved against --repo (not caller cwd)
+    caller_cwd = tmp_path / "caller_cwd"
+    write(caller_cwd / "reltools/pytest", "#!/bin/sh\necho 'WRONG_CWD_PYTEST' >&2\nexit 91\n")
+    (caller_cwd / "reltools/pytest").chmod(0o755)
+    rel_repo = mk_repo(tmp_path / "rel_target/repo", {
+        "tests/test_rel.py": "def test_r(): pass\n",
+    })
+    write(
+        tmp_path / "rel_target/repo_tools/pytest",
+        "#!/bin/sh\nif [ \"${1:-}\" = --version ]; then echo 'pytest 8.9'; exit 0; fi\necho '1 passed in 0.01s'\n",
+    )
+    (tmp_path / "rel_target/repo_tools/pytest").chmod(0o755)
+    rel_env = dict(os.environ, PATH=f"../repo_tools:reltools:/usr/bin:/bin")
+    rel_res = subprocess.run(
+        [CLI, "--json", "--repo", str(rel_repo), "--full"],
+        cwd=caller_cwd, env=rel_env, capture_output=True, text=True, timeout=15,
+    )
+    assert rel_res.returncode == 0, (rel_res.stdout, rel_res.stderr)
+    assert json.loads(rel_res.stdout)["receipt"]
+
+    # 10. F5: Factorio mod prefix collision (demo vs demo-extra) and files=0 with Lua sources rejected
+    fac_repo = mk_repo(tmp_path / "fac_prefix/repo", {
+        "info.json": '{"name": "demo", "factorio_version": "2.1"}',
+        "control.lua": "-- mod logic\n",
+    })
+    tool(repo, "factorio", "echo 'Version 2.1'")
+    tool(
+        repo, "factorio-run",
+        'if [ "$1" = "lua-check" ]; then echo "RESULT: lua-check files=0 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod demo 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"',
+    )
+    assert "files=0" in run(fac_repo, "--full", code=1)["error"]
+    tool(
+        repo, "factorio-run",
+        'if [ "$1" = "lua-check" ]; then echo "RESULT: lua-check files=1 errors=0 warnings=0 elapsed=0.01s"; exit 0; fi\n'
+        'echo "Loading mod demo-extra 0.1.0"\necho "RESULT: factorio exit=0 elapsed=0.1s"',
+    )
+    assert "no executed tests" in run(fac_repo, "--full", code=1)["error"]
+
+    # 11. F6: cdylib, staticlib, and test-enabled example targets are recognized as testable
+    for nonstd_kind in ("cdylib", "staticlib", "example"):
+        meta_nonstd = json.dumps({
+            "workspace_members": ["crate_a", "crate_b"],
+            "packages": [
+                {
+                    "id": "crate_a", "name": "crate_a",
+                    "manifest_path": str((f7_repo / "crate_a/Cargo.toml").resolve()),
+                    "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+                },
+                {
+                    "id": "crate_b", "name": "crate_b",
+                    "manifest_path": str((f7_repo / "crate_b/Cargo.toml").resolve()),
+                    "dependencies": [], "targets": [{"kind": [nonstd_kind], "test": True}],
+                },
+            ],
+        })
+        tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{meta_nonstd}'; exit 0; fi\necho 'cargo 1.85'")
+        git(f7_repo, "reset", "--hard", "main")
+        write(f7_repo / "crate_a/src/lib.rs", f"pub fn a() {{ let _ = {nonstd_kind!r}; }}\n")
+        write(f7_repo / "crate_b/src/lib.rs", f"pub fn b() {{ let _ = {nonstd_kind!r}; }}\n")
+        commit(f7_repo, f"touch {nonstd_kind}")
+        assert "no executed tests" in run(f7_repo, "--slice", code=1)["error"]
+
+    # 12. F7: runner deleting its own executable during test run raises during final fingerprint and invalidates prior receipt
+    del_repo = mk_repo(tmp_path / "f7_del/repo", {
+        "tests/test_del.py": "def test_d(): pass\n",
+    })
+    assert run(del_repo, "--full")["receipt"]
+    run(del_repo, VERIFY)
+    pytest_bin_path = tmp_path / "tools/pytest"
+    saved_pytest_bin = pytest_bin_path.read_bytes()
+    write(repo.parent / "action", f"rm -f '{pytest_bin_path}'\n")
+    run(del_repo, "--full", code=1)
+    (repo.parent / "action").unlink()
+    pytest_bin_path.write_bytes(saved_pytest_bin)
+    pytest_bin_path.chmod(0o755)
+    run(del_repo, VERIFY, code=1)
+
+
+def test_t2_v3_round2_venv_symlinks_receipt_payload_fifo_rustup_and_lock_toctou(repo, tmp_path, monkeypatch):
+    import importlib
+    import statistics
+    import time
+    import venv
+
+    sys.path.insert(0, str(ROOT / "lib"))
+    wbtest = importlib.import_module("wbtest")
+
+    def mk_repo(target, files):
+        target.mkdir(parents=True, exist_ok=True)
+        git(target, "init", "-q", "-b", "main")
+        git(target, "config", "user.name", "T")
+        git(target, "config", "user.email", "t@example.invalid")
+        for rel, content in files.items():
+            write(target / rel, content)
+        commit(target, "init")
+        return target
+
+    # 1. F1 + F5 + F7: real symlinked venv (system_site_packages=False) with explicit .pth pytest provider
+    venv_dir = tmp_path / "real_symlink_venv"
+    venv.EnvBuilder(system_site_packages=False, symlinks=True, with_pip=False).create(venv_dir)
+    venv_py = venv_dir / "bin/python"
+    assert venv_py.is_symlink()
+    venv_site = next((venv_dir / "lib").glob("python*/site-packages"))
+    provider_dirs = []
+    for mod_name in ("pytest", "_pytest", "pluggy", "iniconfig", "packaging"):
+        try:
+            mod_obj = __import__(mod_name)
+            pdir = str(Path(mod_obj.__file__).resolve().parent.parent)
+            if pdir not in provider_dirs:
+                provider_dirs.append(pdir)
+        except ImportError:
+            pass
+    write(venv_site / "pytest_provider.pth", "\n".join(provider_dirs) + "\n")
+    venv_pytest = venv_dir / "bin/pytest"
+    write(
+        venv_pytest,
+        f"#!{venv_py}\nimport pytest, sys\nsys.exit(pytest.console_main())\n",
+    )
+    venv_pytest.chmod(0o755)
+    for idx in range(60):
+        write(venv_site / f"vdep_{idx // 10}/mod_{idx % 10}.py", f"VAL = {idx}\n")
+    # Symlinked dependency pointing outside site-packages (with cycle back-link inside target)
+    ext_sym_target = tmp_path / "ext_symlink_dep"
+    write(ext_sym_target / "core.py", "SYM_VAL = 10\n")
+    (ext_sym_target / "loop").symlink_to(ext_sym_target)
+    (venv_site / "sym_pkg").symlink_to(ext_sym_target)
+
+    saved_path = os.environ["PATH"]
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    monkeypatch.setenv("VIRTUAL_ENV", str(venv_dir))
+    v_repo = mk_repo(tmp_path / "venv_ws/main", {
+        "bin/app": "#!/usr/bin/env python3\nprint('ok')\n",
+        "tests/test_app.py": "import vdep_0.mod_0\ndef test_v(): assert vdep_0.mod_0.VAL == 0\n",
+        ".gitignore": "__pycache__/\n.pytest_cache/\n",
+    })
+    v_base = git(v_repo, "rev-parse", "HEAD")
+    v_linked = tmp_path / "venv_ws/linked"
+    git(v_repo, "worktree", "add", "-q", "-b", "feat-venv", str(v_linked), "main")
+    write(v_linked / "bin/app", "#!/usr/bin/env python3\nprint('ok2')\n")
+    commit(v_linked, "venv slice edit")
+    assert run(v_linked, "--slice", "--base", v_base)["receipt"]
+    git(v_repo, "merge", "--ff-only", "-q", "feat-venv")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base)
+
+    # Benchmark warm verification on real symlinked venv + real pytest interpreter
+    cache_doc = json.loads((tmp_path / "state/test-receipts/tool-fp-cache.json").read_text(encoding="utf-8"))
+    cached_pkg_files = sum(1 for k in cache_doc if k.startswith("fsha:"))
+    assert cached_pkg_files >= 60
+    warm_samples = []
+    for _ in range(5):
+        t0 = time.monotonic()
+        run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base)
+        warm_samples.append((time.monotonic() - t0) * 1000.0)
+    assert statistics.median(warm_samples) <= (250.0 if RELAXED_PERF else 100.0)
+
+    # Mutating a package inside the symlinked venv invalidates the receipt
+    write(venv_site / "vdep_0/mod_0.py", "VAL = 999\n")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base, code=1)
+    write(venv_site / "vdep_0/mod_0.py", "VAL = 0\n")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base)
+
+    # F1: mutating the TARGET of an unchanged symlink inside site-packages invalidates the receipt
+    write(ext_sym_target / "core.py", "SYM_VAL = 42\n")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base, code=1)
+    write(ext_sym_target / "core.py", "SYM_VAL = 10\n")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base)
+
+    # F5: mutating pyvenv.cfg (e.g. include-system-site-packages) invalidates site_dirs cache & receipt
+    pyvenv_cfg = venv_dir / "pyvenv.cfg"
+    orig_pyvenv = pyvenv_cfg.read_text(encoding="utf-8")
+    pyvenv_cfg.write_text(
+        orig_pyvenv.replace("include-system-site-packages = false", "include-system-site-packages = true"),
+        encoding="utf-8",
+    )
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base, code=1)
+    pyvenv_cfg.write_text(orig_pyvenv, encoding="utf-8")
+    run(v_repo, VERIFY, "--min-tier", "slice", "--base", v_base)
+
+    # F8: PYTHONPATH=. ignores .git and .pytest_cache state changes during real pytest runs
+    write(venv_site / "vdep_0/mod_0.py", "VAL = 0\n")
+    monkeypatch.setenv("PYTHONPATH", ".")
+    assert run(v_repo, "--full")["receipt"]
+    run(v_repo, VERIFY)
+    monkeypatch.delenv("PYTHONPATH")
+    monkeypatch.delenv("VIRTUAL_ENV")
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 2. F2: nested examples/pytest.ini setting norecursedirs does NOT suppress default build/ check at root
+    f2_repo = mk_repo(tmp_path / "f2_nested_nr/repo", {
+        "tests/test_ok.py": "def test_ok(): pass\n",
+        "examples/pytest.ini": "[pytest]\nnorecursedirs = generated\n",
+        "build/test_hidden.py": "def test_hidden(): assert False\n",
+    })
+    assert "norecursedirs" in run(f2_repo, "--full", code=1)["error"]
+
+    # 3. F3: verify() rejects receipts with zeroed/missing executed_count, commands_run, or missing suite coverage
+    f3_repo = mk_repo(tmp_path / "f3_schema/repo", {
+        "tests/test_a.py": "def test_a(): pass\n",
+    })
+    f3_rec_path = Path(run(f3_repo, "--full")["receipt"])
+    orig_rec = json.loads(f3_rec_path.read_text(encoding="utf-8"))
+    for mut in (
+        {"executed_count": 0},
+        {"executed_count": None},
+        {"commands_run": []},
+        {"commands_run": [["echo", "noop"]]},
+        {"stacks": []},
+        {"head_oid": ""},
+    ):
+        corrupted = dict(orig_rec, **mut)
+        f3_rec_path.write_text(json.dumps(corrupted), encoding="utf-8")
+        run(f3_repo, VERIFY, code=1)
+    # Deleting key independently
+    for missing_key in ("executed_count", "commands_run", "timestamp", "duration_ms"):
+        trimmed = dict(orig_rec)
+        trimmed.pop(missing_key, None)
+        f3_rec_path.write_text(json.dumps(trimmed), encoding="utf-8")
+        run(f3_repo, VERIFY, code=1)
+    f3_rec_path.write_text(json.dumps(orig_rec), encoding="utf-8")
+    run(f3_repo, VERIFY)
+
+    # 4. F4: FIFO in PYTHONPATH fails closed immediately without hanging
+    fifo_dir = tmp_path / "fifo_pkgs"
+    fifo_dir.mkdir()
+    os.mkfifo(fifo_dir / "trap.fifo")
+    monkeypatch.setenv("PYTHONPATH", str(fifo_dir))
+    assert "non-regular file" in run(f3_repo, "--full", code=1)["error"]
+    monkeypatch.delenv("PYTHONPATH")
+
+    # 5. F5: both hard-linked and symlinked cargo/rustc -> rustup basename-dispatched proxies work
+    for link_mode in ("symlink", "hardlink"):
+        proxy_ws = tmp_path / f"proxy_{link_mode}"
+        proxy_bin = proxy_ws / "bin"
+        proxy_bin.mkdir(parents=True)
+        r_repo = mk_repo(proxy_ws / "crate", {
+            "Cargo.toml": '[package]\nname = "pxpkg"\nversion = "0.1.0"\nedition = "2021"\n',
+            "src/lib.rs": "pub fn f() {}\n",
+        })
+        px_meta = json.dumps({
+            "workspace_members": ["pxpkg 0.1.0"],
+            "packages": [{
+                "id": "pxpkg 0.1.0", "name": "pxpkg",
+                "manifest_path": str((r_repo / "Cargo.toml").resolve()),
+                "dependencies": [], "targets": [{"kind": ["lib"], "test": True}],
+            }],
+        })
+        rustup_multi = proxy_bin / "rustup"
+        real_tc_rustc = proxy_ws / "real-rustc"
+        write(real_tc_rustc, "#!/bin/sh\necho 'rustc 1.86.0'\n")
+        real_tc_rustc.chmod(0o755)
+        write(
+            rustup_multi,
+            f"#!/bin/sh\nbase=$(basename \"$0\")\n"
+            f"if [ \"$base\" = \"cargo\" ]; then\n"
+            f"  if [ \"${{1:-}}\" = \"metadata\" ]; then printf '%s\\n' '{px_meta}'; exit 0; fi\n"
+            f"  if [ \"${{1:-}}\" = \"check\" ]; then exit 0; fi\n"
+            f"  echo 'cargo 1.86.0'; exit 0\n"
+            f"fi\n"
+            f"if [ \"$base\" = \"rustc\" ]; then echo 'rustc 1.86.0'; exit 0; fi\n"
+            f"if [ \"$base\" = \"rustup\" ] && [ \"${{1:-}}\" = \"which\" ]; then echo '{real_tc_rustc}'; exit 0; fi\n"
+            f"echo \"bad argv0 basename: $base $*\" >&2; exit 93\n",
+        )
+        rustup_multi.chmod(0o755)
+        for tool_name in ("cargo", "rustc"):
+            dest = proxy_bin / tool_name
+            if link_mode == "symlink":
+                dest.symlink_to(rustup_multi)
+            else:
+                os.link(rustup_multi, dest)
+        write(proxy_bin / "wb-run", "#!/bin/sh\necho 'test totals: 1 passed'\n")
+        (proxy_bin / "wb-run").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{proxy_bin}:/usr/bin:/bin")
+        git(r_repo, "switch", "-qc", "feat-px")
+        write(r_repo / "src/lib.rs", "pub fn f() { let _ = 1; }\n")
+        commit(r_repo, "edit src")
+        run(r_repo, "--static")
+        px_slice = run(r_repo, "--slice")
+        assert px_slice["tier"] == "slice" and px_slice["receipt"]
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 6. F6: mixed Python + single testless Rust package escalates slice -> full
+    mix_repo = mk_repo(tmp_path / "f6_mix/repo", {
+        "Cargo.toml": '[package]\nname = "nt_only"\nversion = "0.1.0"\n',
+        "src/lib.rs": "pub fn x() {}\n",
+        "bin/tool": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_tool.py": "def test_t(): pass\n",
+    })
+    mix_meta = json.dumps({
+        "workspace_members": ["nt_only"],
+        "packages": [{
+            "id": "nt_only", "name": "nt_only",
+            "manifest_path": str((mix_repo / "Cargo.toml").resolve()),
+            "dependencies": [], "targets": [{"kind": ["lib"], "test": False}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{mix_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    git(mix_repo, "switch", "-qc", "feat-mix-nt")
+    write(mix_repo / "src/lib.rs", "pub fn x() { let _ = 2; }\n")
+    write(mix_repo / "bin/tool", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(mix_repo, "touch testless rust + python")
+    assert plan(mix_repo, "--slice")["escalated_to_full"] is True
+
+    # 7. F7: deterministic checkout mutation during the SECOND (post-run) fingerprint fails closed and invalidates prior receipt
+    toctou_repo = mk_repo(tmp_path / "f7_toctou/repo", {
+        "tests/test_tc.py": "def test_tc(): pass\n",
+    })
+    assert run(toctou_repo, "--full")["receipt"]
+    run(toctou_repo, VERIFY)
+    orig_fp_fn = wbtest.fingerprint
+    fp_calls = {"n": 0}
+
+    def mutating_second_fp(root_arg, *a, **kw):
+        fp_calls["n"] += 1
+        res = orig_fp_fn(root_arg, *a, **kw)
+        if fp_calls["n"] == 2:
+            write(Path(root_arg) / "sneaky_during_fp.txt", "dirty\n")
+        return res
+
+    monkeypatch.setattr(wbtest, "fingerprint", mutating_second_fp)
+    code_tc, rep_tc = wbtest.dispatch(
+        type("Args", (), {
+            "repo": str(toctou_repo), "base": None, "jobs": 1, "extra": [],
+            "verify_receipt": False, "min_tier": "slice", "tier": "full",
+            "dry_run": False, "json": True,
+        })()
+    )
+    monkeypatch.setattr(wbtest, "fingerprint", orig_fp_fn)
+    assert code_tc == 1 and rep_tc["receipt"] is None
+    (toctou_repo / "sneaky_during_fp.txt").unlink()
+    run(toctou_repo, VERIFY, code=1)
+
+    # 8. F2: node_modules/example/test_hidden.py and in-repo virtualenv dir with tracked test rejected (real pytest)
+    monkeypatch.setenv("PATH", f"{venv_dir / 'bin'}:{saved_path}")
+    nm_repo = mk_repo(tmp_path / "f2_nm/repo", {
+        "tests/test_ok.py": "def test_ok(): assert True\n",
+        "node_modules/example/test_hidden.py": "def test_hidden(): assert False\n",
+    })
+    assert "norecursedirs" in run(nm_repo, "--full", code=1)["error"]
+
+    subvenv_repo = mk_repo(tmp_path / "f2_subvenv/repo", {
+        "tests/test_ok.py": "def test_ok(): assert True\n",
+        "custom_env/pyvenv.cfg": "home = /usr/bin\n",
+        "custom_env/test_inside_venv.py": "def test_fail(): assert False\n",
+    })
+    assert "virtual environment" in run(subvenv_repo, "--full", code=1)["error"]
+    monkeypatch.setenv("PATH", saved_path)
+
+    # 9. F3: barrier invalidation AFTER verify()'s initial receipt read fails closed on final re-lock
+    import threading
+
+    f3_lock_repo = mk_repo(tmp_path / "f3_relock/repo", {
+        "tests/test_rl.py": "def test_rl(): pass\n",
+    })
+    f3_green = run(f3_lock_repo, "--full")
+    f3_rec_file = Path(f3_green["receipt"])
+    f3_wm_file = f3_rec_file.parent / ".watermark"
+    initial_read_done = threading.Event()
+    post_invalidation_done = threading.Event()
+    orig_validate_payload = wbtest._validate_receipt_payload
+
+    def hooked_validate_payload(*a, **kw):
+        res = orig_validate_payload(*a, **kw)
+        initial_read_done.set()
+        assert post_invalidation_done.wait(timeout=10)
+        return res
+
+    monkeypatch.setattr(wbtest, "_validate_receipt_payload", hooked_validate_payload)
+    ver_outcome = {}
+
+    def run_verifier_thread():
+        try:
+            wbtest.dispatch(
+                type("Args", (), {
+                    "repo": str(f3_lock_repo), "base": None, "jobs": 1, "extra": [],
+                    "verify_receipt": True, "min_tier": "slice", "tier": None,
+                    "dry_run": False, "json": True,
+                })()
+            )
+            ver_outcome["ok"] = True
+        except ValueError as exc:
+            ver_outcome["err"] = str(exc)
+
+    tv = threading.Thread(target=run_verifier_thread)
+    tv.start()
+    assert initial_read_done.wait(timeout=10)
+    _, f3_common = git(
+        f3_lock_repo, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir"
+    ).splitlines()
+    _, f3_tree = wbtest.snapshot(f3_lock_repo)
+    f3_state = Path(os.environ["FACTORIO_WB_STATE"]) / "test-receipts"
+    wbtest.invalidate_stale_receipts(f3_state, os.path.realpath(f3_common), f3_tree, (f3_green["env_fingerprint"],))
+    assert not f3_rec_file.exists() and f3_wm_file.is_file()
+    post_invalidation_done.set()
+    tv.join(timeout=15)
+    monkeypatch.setattr(wbtest, "_validate_receipt_payload", orig_validate_payload)
+    assert "ok" not in ver_outcome and "no matching receipt" in ver_outcome.get("err", "")
+
+    # 10. F4: external Cargo path dependency (including transitive ../shared -> ../common) fingerprinted
+    ext_common = tmp_path / "f4_ext/common"
+    write(ext_common / "Cargo.toml", '[package]\nname = "common"\nversion = "0.1.0"\n')
+    write(ext_common / "src/lib.rs", "pub const C: i32 = 1;\n")
+    ext_shared = tmp_path / "f4_ext/shared"
+    write(
+        ext_shared / "Cargo.toml",
+        '[package]\nname = "shared"\nversion = "0.1.0"\n[dependencies]\ncommon = { path = "../common" }\n',
+    )
+    write(ext_shared / "src/lib.rs", "pub fn s() -> i32 { 1 }\n")
+    ext_app = mk_repo(tmp_path / "f4_ext/app", {
+        "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\nshared = { path = "../shared" }\n',
+        "src/lib.rs": "pub fn a() -> i32 { 1 }\n",
+    })
+    app_meta = json.dumps({
+        "workspace_members": ["app"],
+        "packages": [{
+            "id": "app", "name": "app",
+            "manifest_path": str((ext_app / "Cargo.toml").resolve()),
+            "dependencies": [{"name": "shared", "path": str(ext_shared.resolve())}],
+            "targets": [{"kind": ["lib"], "test": True}],
+        }],
+    })
+    tool(repo, "cargo", f"if [ \"${{1:-}}\" = metadata ]; then printf '%s\\n' '{app_meta}'; exit 0; fi\necho 'cargo 1.85'")
+    tool(repo, "rustc", "echo 'rustc 1.85'")
+    tool(repo, "wb-run", "echo 'test totals: 1 passed'")
+    assert run(ext_app, "--full")["receipt"]
+    run(ext_app, VERIFY)
+    write(ext_common / "src/lib.rs", "pub const C: i32 = 2;\n")
+    run(ext_app, VERIFY, code=1)
+
+    # 11. F6: appending -k subset to recorded slice pytest command in receipt fails verify()
+    f6_sl = mk_repo(tmp_path / "f6_shape/repo", {
+        "bin/alpha": "#!/usr/bin/env python3\nprint(1)\n",
+        "tests/test_alpha.py": "def test_a(): pass\n",
+        "tests/test_beta.py": "def test_b(): pass\n",
+    })
+    f6_base = git(f6_sl, "rev-parse", "HEAD")
+    git(f6_sl, "switch", "-qc", "feat-shape")
+    write(f6_sl / "bin/alpha", "#!/usr/bin/env python3\nprint(2)\n")
+    commit(f6_sl, "alpha change")
+    sl_rec_file = Path(run(f6_sl, "--slice", "--base", f6_base)["receipt"])
+    sl_doc = json.loads(sl_rec_file.read_text(encoding="utf-8"))
+    sl_doc["commands_run"] = [["pytest", "-q", "tests/test_alpha.py", "-k", "subset"]]
+    sl_rec_file.write_text(json.dumps(sl_doc), encoding="utf-8")
+    run(f6_sl, VERIFY, "--min-tier", "slice", "--base", f6_base, code=1)
+
+    # 12. F9: relative configured factorio_bin symlink preserves symlink invocation pathname
+    fac_sym_repo = mk_repo(tmp_path / "f9_fac/repo", {
+        "info.json": '{"name": "symmod", "factorio_version": "2.1"}',
+    })
+    real_fac_target = tmp_path / "f9_fac/real-engine"
+    write(real_fac_target, "#!/bin/sh\necho 'Factorio 2.1'\n")
+    real_fac_target.chmod(0o755)
+    (fac_sym_repo / "bin").mkdir(exist_ok=True)
+    (fac_sym_repo / "bin/factorio-link").symlink_to(real_fac_target)
+    cfg_f9 = tmp_path / "f9_wb_config.json"
+    write(cfg_f9, '{"factorio_bin": "bin/factorio-link"}\n')
+    monkeypatch.setenv("FACTORIO_WB_CONFIG", str(cfg_f9))
+    resolved_fb = wbtest.factorio_binary(fac_sym_repo)
+    assert resolved_fb == str(fac_sym_repo / "bin/factorio-link")
+    assert Path(resolved_fb).is_symlink()
+    monkeypatch.delenv("FACTORIO_WB_CONFIG")

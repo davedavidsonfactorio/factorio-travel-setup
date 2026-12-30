@@ -30,9 +30,11 @@ description: "Factorio 2.1 mod and scenario development conventions: Lua 5.2 pre
 
 ```bash
 lab api class LuaEntity disabled_by_script     # shipped 2.1 reference; never trust 2.0 memory
-lab new-scenario my-idea && lab test my-idea   # sandbox scenario: in-engine test + UPS delta
+lab new-scenario my-idea && lab test my-idea --no-bench
 lab render pulse-forge art/anvil.py --footprint 2x2 --quick   # OptiX/CUDA on NVIDIA, Metal on macOS
 ```
+
+In `prototype`, use `lab test --changed-since main --no-bench` for committed scenario changes in inner and slice loops (2 Factorio launches per slug versus 10). `wb-test --slice` passes the affected slugs directly, including staged, unstaged and untracked scenarios. When invoking `lab test` manually, name uncommitted slugs explicitly. Reserve paired UPS benchmarks (`lab test --all` or `lab bench`) for `wb-test --full` and release gates.
 
 For your own mod: `sys.path.insert(0, os.path.expanduser("~/code/factorio-agent-lab/workbench"))` and use
 `test_runner.run_mod`, `test_runner.load_data_stage` and `art/` (`camera`, `cycles_gpu`, `pack`).

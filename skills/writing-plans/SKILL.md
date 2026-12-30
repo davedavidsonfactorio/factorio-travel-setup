@@ -5,7 +5,7 @@ description: Use after a design doc is approved (or for any multi-step engineeri
 
 # Writing Plans
 
-Save plans to `~/vault/Plans/YYYY-MM-DD-<topic>-plan.md`.
+Save plans to `~/vault/Plans/YYYY-MM-DD-<topic>-plan.md`. For medium multi-step tasks with clear product architecture, use **one Design+Plan** document covering the design decisions and tasks. Run `cross-review --kind plan` once and seek one approval for both. Reuse an approved combined document from brainstorming.
 
 Each task in the plan must specify:
 - **Files:** exact paths to create or modify.
@@ -15,4 +15,11 @@ Each task in the plan must specify:
 Rules:
 - Keep steps atomic and ordered so tests stay green between steps.
 - Prefer minimal dependencies and reuse existing patterns.
-- Run `cross-review --kind plan` on non-trivial plans before presenting for approval.
+- Run `cross-review --kind plan` once before presenting a non-trivial plan for approval.
+
+## Release gate order
+
+1. Run `wb-test --slice` and `cross-review --kind code` and resolve findings before 24-shot dual-resolution captures, Steam GIF/WebM loops, `--release` benchmarks or `dist/` archives. Record the media commit as `media_sha`.
+2. Any later commit touching compiled crate or engine code, `Cargo.*`, `assets/**`, `shaders/**` or packaging scripts invalidates the archives. Rebuild `dist/` and rerun `--smoke`.
+3. Regenerate captures and media unless **every** path in `git diff --no-renames --name-only -z <media_sha>..HEAD` is under `docs/**`, is `README.md`, or is under `.github/**`.
+4. Always require `wb-test --full` (or `wb-test --verify-receipt --min-tier full`), a fresh committed-range `cross-review --kind code --repo . --diff auto` marker, and a passing `wb-verify` manifest check for the final pushed HEAD.

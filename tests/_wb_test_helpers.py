@@ -27,6 +27,8 @@ _HOST_KEYS = (
     "XDG_STATE_HOME",
     "AGY_STUB_LOG",
     "AGY_STUB_STATUS",
+    "VIEWER_RAN_MARKER",
+    "EXPECT_FAST_DEV",
     "DBUS_SESSION_BUS_ADDRESS",
     "ORCA_CLI_COMMAND",
     "ORCA_PANE_KEY",
@@ -82,7 +84,12 @@ def _ensure_fast_host_stubs(base: Path) -> Path:
 case "${1:-}" in
     --help|-h) echo 'orca worktree agent-context' ;;
     --version|-V) echo '1.4.312' ;;
-    skills) exit 0 ;;
+    skills)
+        case "${2:-}" in
+            install|get) exit 0 ;;
+            *) echo "unexpected unstubbed orca skills op: $*" >&2; exit 97 ;;
+        esac
+        ;;
     status) echo '{"ok":true,"result":{"app":{"running":false}}}' ;;
     agent)
         case "${2:-}" in
@@ -165,6 +172,8 @@ exit 97
 
 
 def _isolated_paths(root: Path) -> dict:
+    if os.pathsep in str(root):
+        raise ValueError(f"Refusing test root containing PATH separator ({os.pathsep!r}): {root}")
     if root.is_symlink():
         raise ValueError(f"Refusing symlinked test root at {root}")
     runtime = root / ".runtime"
@@ -185,8 +194,12 @@ def _isolated_paths(root: Path) -> dict:
 
 
 def _host_override(key: str) -> bool:
-    return key in _HOST_KEYS or key.startswith(
-        ("GIT_", "WB_", "FACTORIO_WB_", "STUB_", "FAKE_", "ORCA_")
+    import re
+
+    return (
+        key in _HOST_KEYS
+        or key.startswith(("GIT_", "WB_", "FACTORIO_WB_", "STUB_", "FAKE_", "ORCA_"))
+        or bool(re.match(r"^W[0-9]+_", key))
     )
 
 

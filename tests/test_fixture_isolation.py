@@ -276,3 +276,18 @@ def test_incomplete_stub_dirs_fail_closed_orca_systemctl_and_stub_env_vars(tmp_p
     explicit = _env(tmp_path / "f3_home", {"STUB_AGY_MODE": "ok"})
     assert explicit["STUB_AGY_MODE"] == "ok"
     assert ext_sentinel.read_text(encoding="utf-8") == "UNTOUCHED\n"
+
+    # Colon in root path is rejected before constructing PATH; extra fixture markers stripped; orca/orca-ide skills restricted
+    colon_home = tmp_path / "bad:colon"
+    colon_home.mkdir()
+    with pytest.raises(ValueError, match="PATH separator"):
+        _env(colon_home)
+    for extra_k in ("VIEWER_RAN_MARKER", "EXPECT_FAST_DEV", "W1_CODEX_MODE", "W3_CARGO_MODE"):
+        monkeypatch.setenv(extra_k, str(ext_sentinel))
+    scrubbed2 = _env(tmp_path / "f3_home2")
+    for extra_k in ("VIEWER_RAN_MARKER", "EXPECT_FAST_DEV", "W1_CODEX_MODE", "W3_CARGO_MODE"):
+        assert extra_k not in scrubbed2
+    for orca_name in ("orca", "orca-ide"):
+        obin = shutil.which(orca_name, path=env_f2["PATH"])
+        assert subprocess.run([obin, "skills", "install"], env=env_f2, capture_output=True).returncode == 0
+        assert subprocess.run([obin, "skills", "rm"], env=env_f2, capture_output=True).returncode == 97

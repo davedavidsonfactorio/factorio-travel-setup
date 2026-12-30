@@ -1,0 +1,2179 @@
+"""Diff-aware workbench test selection and reusable clean-tree receipts."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+from optparse import OptionParser
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+import wbconf
+
+
+SCHEMA = 1
+INTEGRATION_REFS = (
+    "refs/remotes/origin/main",
+    "refs/heads/main",
+    "refs/remotes/origin/master",
+    "refs/heads/master",
+)
+PYTEST_CONFIGS = (
+    "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml",
+    "pyproject.toml", "setup.cfg", "tox.ini",
+)
+PYTHON_SHARED = {
+    "install.py", "install.sh", "bootstrap-ubuntu.sh", "lib/wbconf.py",
+    "lib/wbhook.py", "tests/conftest.py", "tests/_wb_test_helpers.py",
+    "tests/test_setup.py", *PYTEST_CONFIGS,
+}
+RUST_SHARED = {"Cargo.toml", "Cargo.lock", "config.toml", ".config/nextest.toml"}
+DEFAULT_PYTEST_NORECURSEDIRS = (
+    ".*", "build", "dist", "CVS", "_darcs", "{arch}", "*.egg", "venv", "node_modules",
+)
+
+
+def _abs_nonresolving(base, raw):
+    return os.path.normpath(os.path.join(str(base), raw))
+
+
+def _abs_search_path(root, raw_path):
+    if not raw_path:
+        return raw_path
+    base = os.path.abspath(str(root))
+    out = []
+    for entry in raw_path.split(os.pathsep):
+        if entry == "":
+            out.append(base)
+        else:
+            expanded = os.path.expanduser(entry)
+            if os.path.isabs(expanded):
+                out.append(os.path.normpath(expanded))
+            else:
+                out.append(_abs_nonresolving(base, expanded))
+    return os.pathsep.join(out)
+
+
+def normalized_repo_env(root):
+    base = os.path.abspath(str(root))
+    env = wbconf.scrub_git_context_env()
+    if "PATH" in env:
+        env["PATH"] = _abs_search_path(base, env["PATH"])
+    if env.get("PYTHONPATH"):
+        env["PYTHONPATH"] = _abs_search_path(base, env["PYTHONPATH"])
+    for key in ("FACTORIO_BIN", "CARGO_HOME", "RUSTUP_HOME"):
+        val = env.get(key)
+        if val:
+            expanded = os.path.expanduser(val)
+            if not os.path.isabs(expanded):
+                env[key] = _abs_nonresolving(base, expanded)
+    return env
+
+
+def resolve_exec_in_repo(root, name, env=None):
+    """Preserve symlink pathname for argv[0] dispatch (venv python, cargo->rustup)."""
+    if not name:
+        return None
+    base = os.path.abspath(str(root))
+    expanded = os.path.expanduser(name)
+    if os.path.dirname(expanded):
+        cand = os.path.normpath(expanded) if os.path.isabs(expanded) else _abs_nonresolving(base, expanded)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+        return None
+    search_path = (env if env is not None else normalized_repo_env(base)).get("PATH")
+    found = shutil.which(expanded, path=search_path)
+    return os.path.abspath(found) if found else None
+
+
+def git(root, *args, optional=False):
+    env = wbconf.scrub_git_context_env()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    result = subprocess.run(
+        ["git", "--no-replace-objects", *args], cwd=root, env=env,
+        capture_output=True,
+    )
+    if result.returncode:
+        if optional:
+            return ""
+        raise ValueError(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed")
+    return os.fsdecode(result.stdout).removesuffix("\n")
+
+
+def snapshot(root):
+    """Return one commit/tree pair, including a sentinel for an unborn branch."""
+    pair = git(root, "rev-parse", "HEAD", "HEAD^{tree}", optional=True)
+    if not pair:
+        return "", ""
+    head, tree = pair.splitlines()
+    return head, tree
+
+
+def clean(root):
+    if git(root, "status", "--porcelain", "--ignore-submodules=none", "--untracked-files=normal"):
+        return False
+    if git(root, "config", "--bool", "core.sparseCheckout", optional=True).strip().lower() == "true":
+        return False
+    if git(root, "for-each-ref", "--format=%(refname)", "refs/replace", optional=True).strip():
+        return False
+    tracked = git(root, "ls-files", "-v", "-z")
+    return all(entry.startswith("H ") for entry in tracked.split("\0") if entry)
+
+
+class InvalidBase(ValueError):
+    pass
+
+
+def integration_base(root, head, explicit):
+    if explicit is not None:
+        oid = git(root, "rev-parse", "--verify", "--end-of-options",
+                  f"{explicit}^{{commit}}", optional=True)
+        if not oid:
+            raise InvalidBase(f"invalid --base {explicit!r}")
+        return git(root, "merge-base", oid, head, optional=True) if head else ""
+    if not head:
+        return ""
+    raw_refs = git(
+        root, "for-each-ref", "--format=%(refname) %(objectname)",
+        *INTEGRATION_REFS, optional=True,
+    )
+    found = {}
+    for line in raw_refs.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            found[parts[0]] = parts[1]
+    for ref in INTEGRATION_REFS:
+        oid = found.get(ref)
+        if oid:
+            base = git(root, "merge-base", oid, head, optional=True)
+            if base:
+                return base
+    return ""
+
+
+def changed_paths(root, base, head):
+    paths = set()
+
+    def include_diff(*args):
+        raw = git(
+            root, "diff", "--name-status", "-z", "--ignore-submodules=none",
+            "--find-copies-harder", "--no-rename-empty", *args, "--",
+        )
+        fields = iter(raw.split("\0"))
+        for status in fields:
+            if status:
+                paths.add(next(fields))
+                if status.startswith(("R", "C")):
+                    paths.add(next(fields))
+
+    if base and base != head:
+        include_diff(f"{base}..{head}")
+    include_diff("--cached")
+    include_diff()
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    paths.update(filter(None, untracked.split("\0")))
+    return sorted(paths)
+
+
+def read_object(path):
+    try:
+        data = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def parse_toml(text, name):
+    for module in ("tomllib", "tomli"):
+        try:
+            parser = __import__(module)
+        except ImportError:
+            continue
+        try:
+            return parser.loads(text)
+        except ValueError as error:
+            raise ValueError(f"invalid {name}: {error}") from error
+    raise ValueError(f"cannot validate {name} without tomllib or tomli")
+
+
+def is_pytest_module(name):
+    base = Path(name).name
+    return base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py"))
+
+
+def list_non_ignored(root):
+    raw = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    return {rel for rel in raw.split("\0") if rel}
+
+
+def check_base_stacks(root, base, mod, has_tests):
+    """A surviving stack may not stand in for one lost since integration."""
+    lab_markers = {"src/factorio_agent_lab", "sandbox/scenarios"}
+    all_base_files = [
+        name for name in git(root, "ls-tree", "-r", "--name-only", "-z", base).split("\0") if name
+    ]
+    top_markers = {name.split("/", 1)[0] for name in all_base_files}
+    has_lab_base = all(
+        any(name == m or name.startswith(m + "/") for name in all_base_files)
+        for m in lab_markers
+    )
+    if "info.json" in top_markers and not mod:
+        try:
+            old = json.loads(git(root, "show", f"{base}:info.json"))
+        except json.JSONDecodeError:
+            old = None
+        if isinstance(old, dict) and "factorio_version" in old:
+            raise ValueError("missing or invalid Factorio info.json")
+    if "Cargo.toml" in top_markers:
+        manifest = root / "Cargo.toml"
+        if not manifest.is_file():
+            raise ValueError("missing Cargo.toml")
+        original = git(root, "show", f"{base}:Cargo.toml")
+        current = manifest.read_text(encoding="utf-8")
+        if current.rstrip("\n") != original:
+            cargo = parse_toml(current, "Cargo.toml")
+            valid = any(isinstance(cargo.get(k), dict) for k in ("package", "workspace"))
+            if original.strip() and not valid:
+                raise ValueError("Cargo.toml lost its package or workspace")
+    if has_lab_base:
+        for directory in sorted(lab_markers):
+            if not (root / directory).is_dir():
+                raise ValueError(f"missing Factorio lab directory {directory}")
+    if not has_tests and any(is_pytest_module(name) for name in all_base_files):
+        raise ValueError("missing Python tests present in integration base (e.g. tests/)")
+
+
+def detect(root, base, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    lab = (root / "src/factorio_agent_lab").is_dir() and (
+        root / "sandbox/scenarios"
+    ).is_dir()
+    info = read_object(root / "info.json")
+    mod = "factorio_version" in info
+    has_tests = bool(_non_ignored_python_test_modules(root, non_ignored))
+    if base:
+        check_base_stacks(root, base, mod, has_tests)
+    if mod and not lab:
+        mod_name = info.get("name")
+        if not isinstance(mod_name, str) or not mod_name.strip():
+            raise ValueError("missing or invalid Factorio mod name in info.json")
+    stacks = []
+    if lab or mod:
+        stacks.append("factorio")
+    if (root / "Cargo.toml").is_file():
+        stacks.append("rust")
+    has_py_cfg = any((root / cfg).is_file() for cfg in ("pyproject.toml", "pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml"))
+    if has_py_cfg or has_tests:
+        stacks.append("python")
+    if not stacks:
+        raise ValueError("no supported Python, Cargo or Factorio stack found")
+    return stacks, lab
+
+
+def _package_has_testable_targets(package):
+    targets = package.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return True
+    for target in targets:
+        if not isinstance(target, dict):
+            return True
+        if "test" in target:
+            if target["test"] is not False:
+                return True
+        else:
+            kinds = set(target.get("kind") or ())
+            if kinds != {"custom-build"}:
+                return True
+    return False
+
+
+def cargo_workspace(root):
+    """Use workspace membership and local dependency paths, including renames."""
+    env = normalized_repo_env(root)
+    cargo_exe = resolve_exec_in_repo(root, "cargo", env=env) or "cargo"
+    result = subprocess.run(
+        [cargo_exe, "metadata", "--no-deps", "--format-version", "1"],
+        cwd=root, env=env, capture_output=True, check=True,
+    )
+    metadata = json.loads(result.stdout)
+    members = set(metadata["workspace_members"])
+    packages = [p for p in metadata["packages"] if p["id"] in members]
+    directories = {
+        Path(p["manifest_path"]).resolve().parent: p["name"] for p in packages
+    }
+    testable = {
+        p["name"] for p in packages if _package_has_testable_targets(p)
+    }
+    reverse = {name: set() for name in directories.values()}
+    for package in packages:
+        for dep in package["dependencies"]:
+            name = dep["name"]
+            if dep.get("path"):
+                name = directories.get(Path(dep["path"]).resolve(), name)
+            if name in reverse:
+                reverse[name].add(package["name"])
+    return directories, reverse, testable
+
+
+def dependents(touched, reverse):
+    affected = set(touched)
+    pending = list(touched)
+    while pending:
+        for name in reverse[pending.pop()] - affected:
+            affected.add(name)
+            pending.append(name)
+    return sorted(affected)
+
+
+PYTHON_TEST_ALIASES = {
+    "bin/wb-test": "tests/test_wbtest.py",
+    "bin/factorio-run": "tests/test_runners_and_vault.py",
+    "bin/wb-art-board": "tests/test_art_board.py",
+    "bin/wb-glb-check": "tests/test_glb_check.py",
+    "bin/blender-gpu-check": "tests/test_blender_gpu_check.py",
+}
+
+
+def python_targets(path, tests):
+    if path.startswith("tests/"):
+        return {path} & tests
+    file = Path(path)
+    if file.parent.as_posix() not in {"bin", "lib", "hooks"}:
+        return set()
+    if path.startswith("lib/") and not path.endswith(".py"):
+        return set()
+    stem = file.stem.replace("-", "_")
+    candidates = {f"tests/test_{stem}.py", PYTHON_TEST_ALIASES.get(path)}
+    matches = tests & candidates
+    return matches if len(matches) == 1 else set()
+
+
+def documentation(path):
+    file = Path(path)
+    if path.startswith("docs/"):
+        return file.suffix in {".md", ".rst", ".adoc"}
+    prefixes = ("README", "CHANGELOG", "CONTRIBUTING", "LICENSE", "NOTICE")
+    return (
+        file.parent == Path(".") and file.name.startswith(prefixes)
+        and file.suffix in {"", ".md", ".txt", ".rst", ".adoc"}
+    )
+
+
+def check_untracked_docs(root):
+    untracked = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    for name in untracked.split("\0"):
+        if not name or not documentation(name):
+            continue
+        path = root / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"cannot check untracked documentation file {name}")
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                if line.rstrip(b"\r\n").endswith((b" ", b"\t")):
+                    raise ValueError(f"{name}:{number}: trailing whitespace")
+
+
+def shared(path, stacks):
+    if "python" in stacks and (
+        path in PYTHON_SHARED or Path(path).match("requirements*.txt")
+        or (path.startswith("skills/") and path.endswith("/SKILL.md"))
+    ):
+        return True
+    if "rust" in stacks and (
+        path in RUST_SHARED or path.startswith((".cargo/", "rust-toolchain"))
+    ):
+        return True
+    return "factorio" in stacks and (
+        path == "info.json" or path.startswith(("workbench/", "src/factorio_agent_lab/"))
+        or (path.startswith(("data", "settings")) and path.endswith(".lua"))
+    )
+
+
+def python_smoke(root, tests):
+    fast = re.compile(rb"^\s*(?:async\s+)?def test_fast_", re.MULTILINE)
+    if any(fast.search((root / test).read_bytes()) for test in sorted(tests)):
+        return ["pytest", "-q", "-k", "test_fast_"]
+    return ["pytest", "-q"]
+
+
+def python_static(root, paths):
+    sources = []
+    for path in paths:
+        file = root / path
+        if not file.is_file():
+            continue
+        if path.endswith(".py"):
+            sources.append(path)
+        elif path.startswith(("bin/", "hooks/")):
+            with file.open("rb") as stream:
+                if b"python" in stream.readline(256):
+                    sources.append(path)
+    if not sources:
+        return []
+    # compile() leaves no untracked bytecode in the checkout.
+    code = (
+        "import sys, pathlib\n"
+        "for p in sys.argv[1:]:\n"
+        "    compile(pathlib.Path(p).read_bytes(), p, 'exec')"
+    )
+    return [[sys.executable, "-c", code, *sources]]
+
+
+def rust_commands(tier, packages, reverse, smoke):
+    runner = ["wb-run", "cargo-test"]
+    scope = [arg for pkg in sorted(packages) for arg in ("-p", pkg)]
+    if tier == "static":
+        return [["cargo", "check", "--all-targets"] + (["--workspace"] if smoke or not scope else scope)]
+    if tier == "full":
+        return [runner]
+    if tier == "fast":
+        pkg_cmds = [runner + ["--fast", "-p", pkg] for pkg in sorted(packages)]
+        if smoke:
+            return [runner + ["--fast"], *pkg_cmds]
+        return pkg_cmds or [runner + ["--fast"]]
+    if smoke or not packages:
+        return [runner + ["--fast"]]
+    return [runner + ["-p", name] for name in dependents(packages, reverse)]
+
+
+def factorio_commands(root, lab, tier, base, docs_only, slugs):
+    lua = ["factorio-run", "lua-check", str(root)]
+    if tier in {"fast", "static"}:
+        if lab and tier == "fast":
+            scope = ["--changed-since", base] if base else []
+            return [lua, ["lab", "lint", *scope]]
+        return [lua]
+    if not lab:
+        return [lua, ["factorio-run", "test-load", str(root)]]
+    if tier == "full":
+        return [["lab", "test", "--all"]]
+    if docs_only:
+        valid_slugs = sorted(lab_scenario_slugs(root))
+        return [["lab", "test", *(valid_slugs[:1] or ["--all"]), "--no-bench"]]
+    if not slugs:
+        return [["lab", "test", "--all"]]
+    return [["lab", "test", *sorted(slugs), "--no-bench"]]
+
+
+def pytest_config_sections(path):
+    import configparser
+
+    text = path.read_text(encoding="utf-8")
+    if path.name in {"pyproject.toml", "pytest.toml", ".pytest.toml"}:
+        config = parse_toml(text, path.name)
+        if path.name == "pyproject.toml":
+            for key in ("tool", "pytest"):
+                config = config.get(key, {})
+                if not isinstance(config, dict):
+                    raise ValueError(f"invalid pytest configuration in {path.name}")
+            sections = [config, config.get("ini_options", {})]
+        else:
+            pytest_tbl = config.get("pytest", {})
+            if not isinstance(pytest_tbl, dict):
+                raise ValueError(f"invalid pytest configuration in {path.name}")
+            sections = [pytest_tbl, pytest_tbl.get("ini_options", {})]
+    else:
+        config = configparser.ConfigParser(interpolation=None, strict=False)
+        try:
+            config.read_string(text)
+        except configparser.Error as error:
+            raise ValueError(f"invalid {path.name}: {error}") from error
+        sections = [config[key] for key in ("pytest", "tool:pytest") if key in config]
+    return [sec for sec in sections if hasattr(sec, "get")]
+
+
+def _split_cfg_values(raw):
+    import shlex
+    if isinstance(raw, str):
+        return shlex.split(raw)
+    if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+        return list(raw)
+    raise ValueError("invalid pytest configuration value type")
+
+
+def _non_ignored_doctests(root, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    return {
+        rel for rel in non_ignored
+        if Path(rel).name.startswith("test") and rel.endswith(".txt") and (root / rel).is_file()
+    }
+
+
+def _check_virtualenv_test_dirs(root, inventory):
+    test_dirs = {
+        parent
+        for mod in inventory
+        for parent in Path(mod).parents
+        if parent != Path(".")
+    }
+    for rel_dir in sorted(test_dirs):
+        abs_d = root / rel_dir
+        if (
+            (abs_d / "pyvenv.cfg").is_file()
+            or (abs_d / "conda-meta").is_dir()
+            or (abs_d / "bin/activate").is_file()
+            or (abs_d / "Scripts/activate").is_file()
+        ):
+            raise ValueError(f"pytest skips virtual environment directory containing tracked tests: {rel_dir.as_posix()}")
+
+
+def _check_norecursedirs_patterns(root, pats, source_label, inventory):
+    import fnmatch
+
+    resolved_root = root.resolve()
+    test_dirs = ({"tests"} if (root / "tests").is_dir() else set()) | {
+        parent.as_posix()
+        for mod in inventory
+        for parent in Path(mod).parents
+        if parent != Path(".")
+    }
+    for tdir in sorted(test_dirs):
+        leaf = Path(tdir).name
+        abs_posix = (resolved_root / tdir).resolve().as_posix()
+        for pat in pats:
+            norm_pat = pat.replace("\\", "/")
+            if "/" in norm_pat:
+                matched = (
+                    fnmatch.fnmatch(tdir, norm_pat)
+                    or fnmatch.fnmatch(f"/{tdir}", norm_pat)
+                    or fnmatch.fnmatch(abs_posix, norm_pat)
+                )
+            else:
+                matched = fnmatch.fnmatch(leaf, norm_pat)
+            if matched:
+                raise ValueError(f"{source_label} norecursedirs excludes test directory {tdir}")
+
+
+def validate_pytest_discovery_sections(root, path, sections, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    cfg_dir = path.resolve().parent
+    all_mods = _non_ignored_python_test_modules(root, non_ignored)
+    all_doctests = _non_ignored_doctests(root, non_ignored)
+    inventory = all_mods | all_doctests
+    required_targets = set()
+    if (root / "tests").is_dir():
+        required_targets.add((root / "tests").resolve())
+    for rel in inventory:
+        required_targets.add((root / rel).resolve())
+    saw_norecursedirs = False
+    for sec in sections:
+        if "assert" in sec and str(sec["assert"]).strip() != "rewrite":
+            raise ValueError(f"{path} disables pytest assertion rewriting: {sec['assert']!r}")
+        if "python_files" in sec:
+            pats = set(_split_cfg_values(sec["python_files"]))
+            if not ({"test_*.py", "*_test.py"} <= pats):
+                raise ValueError(f"{path.name} python_files restricts pytest discovery: {pats}")
+        if "python_classes" in sec:
+            pats = set(_split_cfg_values(sec["python_classes"]))
+            if not ({"Test", "Test*"} & pats):
+                raise ValueError(f"{path.name} python_classes restricts pytest discovery: {pats}")
+        if "python_functions" in sec:
+            pats = set(_split_cfg_values(sec["python_functions"]))
+            if not ({"test", "test*"} & pats):
+                raise ValueError(f"{path.name} python_functions restricts pytest discovery: {pats}")
+        if "testpaths" in sec and required_targets:
+            raw_tpaths = _split_cfg_values(sec["testpaths"])
+            resolved_tps = []
+            for raw_tp in raw_tpaths:
+                tp = Path(raw_tp)
+                if tp.is_absolute():
+                    raise ValueError(f"{path} testpaths uses absolute path: {raw_tp}")
+                resolved_tps.append((cfg_dir / tp).resolve())
+            for req in sorted(required_targets):
+                if not any(req == rtp or req.is_relative_to(rtp) for rtp in resolved_tps):
+                    raise ValueError(f"{path} testpaths omits {req}: {raw_tpaths}")
+        if "norecursedirs" in sec:
+            saw_norecursedirs = True
+            pats = _split_cfg_values(sec["norecursedirs"])
+            _check_norecursedirs_patterns(root, pats, path.name, inventory)
+    return saw_norecursedirs
+
+
+def pytest_addopts(root, path, non_ignored=None):
+    sections = pytest_config_sections(path)
+    saw_norecursedirs = validate_pytest_discovery_sections(root, path, sections, non_ignored=non_ignored)
+    tokens = []
+    for section in sections:
+        if "addopts" in section:
+            tokens.extend(_split_cfg_values(section.get("addopts", "")))
+    return tokens, saw_norecursedirs
+
+
+def _non_ignored_python_test_modules(root, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    return {
+        rel
+        for rel in non_ignored
+        if is_pytest_module(rel) and (root / rel).is_file()
+    }
+
+
+def relevant_pytest_conftests(root, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    resolved_root = root.resolve()
+    found = {}
+    for rel in sorted(non_ignored):
+        if Path(rel).name == "conftest.py" and (root / rel).is_file():
+            found[f"repo:{rel}"] = root / rel
+    for parent in resolved_root.parents:
+        cand = parent / "conftest.py"
+        if cand.is_file():
+            found[f"ancestor:{cand}"] = cand
+    return found
+
+
+def _collection_ancestor_dirs(root, non_ignored=None):
+    dirs = {Path(".")}
+    if (root / "tests").is_dir():
+        dirs.add(Path("tests"))
+    for mod in _non_ignored_python_test_modules(root, non_ignored):
+        for parent in Path(mod).parents:
+            dirs.add(parent)
+    return dirs
+
+
+def relevant_pytest_configs(root, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    resolved_root = root.resolve()
+    found = {}
+    for name in PYTEST_CONFIGS:
+        top = root / name
+        if top.is_file():
+            found[f"root:{name}"] = top
+    cfg_set = set(PYTEST_CONFIGS)
+    for rel in sorted(non_ignored):
+        if "/" in rel and Path(rel).name in cfg_set and (root / rel).is_file():
+            found[f"nested:{rel}"] = root / rel
+    for rel_dir in sorted(_collection_ancestor_dirs(root, non_ignored)):
+        if rel_dir == Path("."):
+            continue
+        abs_dir = root / rel_dir
+        if not abs_dir.is_dir():
+            continue
+        for name in PYTEST_CONFIGS:
+            cand = abs_dir / name
+            if cand.is_file():
+                rel = cand.relative_to(root).as_posix()
+                found[f"nested:{rel}"] = cand
+    for parent in resolved_root.parents:
+        for name in PYTEST_CONFIGS:
+            cand = parent / name
+            if cand.is_file():
+                found[f"ancestor:{cand}"] = cand
+    return found
+
+
+def _check_ignored_pytest_files(root, non_ignored=None):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    for rel_dir in sorted(_collection_ancestor_dirs(root, non_ignored)):
+        abs_dir = root / rel_dir
+        if not abs_dir.is_dir():
+            continue
+        for entry in abs_dir.iterdir():
+            if not entry.is_file():
+                continue
+            rel = entry.relative_to(root).as_posix()
+            if rel in non_ignored:
+                continue
+            if entry.name == "conftest.py" or is_pytest_module(rel):
+                raise ValueError(f"ignored Python test or conftest file present: {rel}")
+    if (root / "tests").is_dir():
+        ignored_in_tests = git(
+            root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+            "--", "tests",
+        )
+        for rel in ignored_in_tests.split("\0"):
+            if not rel:
+                continue
+            parts = Path(rel).parts
+            if any(part in {"__pycache__", ".pytest_cache"} for part in parts):
+                continue
+            if rel.endswith(".py") and (root / rel).is_file():
+                raise ValueError(f"ignored Python test or conftest file present: {rel}")
+
+
+def _active_root_pytest_config(root):
+    always_pytest = {"pytest.ini", ".pytest.ini", "pytest.toml", ".pytest.toml"}
+    order = ("pytest.ini", ".pytest.ini", "pyproject.toml", "pytest.toml", ".pytest.toml", "tox.ini", "setup.cfg")
+    for base in (root.resolve(), *root.resolve().parents):
+        for name in order:
+            cand = base / name
+            if not cand.is_file():
+                continue
+            secs = pytest_config_sections(cand)
+            if name in always_pytest or any(bool(s) for s in secs):
+                return cand.resolve()
+    return None
+
+
+def _pytest_executable_runs_optimized(pytest_exe):
+    import shlex
+
+    try:
+        with Path(pytest_exe).open("rb") as stream:
+            first = stream.readline(256)
+    except OSError:
+        return False
+    if not first.startswith(b"#!"):
+        return False
+    parts = shlex.split(first[2:].decode("utf-8", errors="replace").strip())
+    for token in parts[1:]:
+        if token == "--":
+            break
+        if token.startswith("-") and not token.startswith("--") and "O" in token[1:]:
+            return True
+    return False
+
+
+def check_pytest_selection(root, non_ignored=None):
+    import shlex
+
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    py_opt = os.getenv("PYTHONOPTIMIZE", "").strip()
+    if sys.flags.optimize > 0 or (py_opt and py_opt != "0"):
+        raise ValueError("PYTHONOPTIMIZE disables Python assertions during gated pytest runs")
+    pytest_exe = resolve_exec_in_repo(root, "pytest")
+    if pytest_exe and _pytest_executable_runs_optimized(pytest_exe):
+        raise ValueError("pytest interpreter shebang enables -O optimization")
+
+    _check_ignored_pytest_files(root, non_ignored=non_ignored)
+
+    safe_flag_opts = {
+        "--quiet", "--verbose", "--showlocals", "--strict-markers",
+        "--strict-config", "--strict", "--no-header", "--no-summary",
+        "--full-trace",
+    }
+    safe_value_opts = {
+        "--color", "--tb", "--durations", "--durations-min",
+        "--capture", "--log-level", "--log-format", "--log-date-format",
+        "-W", "--pythonwarnings", "--code-highlight", "--show-capture",
+    }
+    safe_ini_keys = {
+        "cache_dir", "console_output_style", "junit_family",
+        "log_cli", "log_cli_level", "xfail_strict",
+    }
+
+    def check_ini_override(expr, source_name):
+        key, sep, _ = expr.partition("=")
+        if not sep or key.strip() not in safe_ini_keys:
+            raise ValueError(f"{source_name} addopts override restricted pytest ini key: {expr}")
+
+    for label, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
+        if re.search(
+            rb"\b(?:collect_ignore(?:_glob)?|pytest_ignore_collect|pytest_collection_modifyitems|pytest_itemcollected|pytest_collect_file|pytest_pycollect_makemodule)\b",
+            cf.read_bytes(),
+        ):
+            raise ValueError(f"{label} modifies or restricts pytest collection")
+    sources = {"PYTEST_ADDOPTS": shlex.split(os.getenv("PYTEST_ADDOPTS", ""))}
+    active_root_cfg = _active_root_pytest_config(root)
+    active_root_overrides_norecursedirs = False
+    for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
+        tokens_cfg, saw_nr = pytest_addopts(root, cfg_path, non_ignored=non_ignored)
+        sources[label] = tokens_cfg
+        if saw_nr and active_root_cfg is not None and cfg_path.resolve() == active_root_cfg:
+            active_root_overrides_norecursedirs = True
+    inventory_all = _non_ignored_python_test_modules(root, non_ignored) | _non_ignored_doctests(root, non_ignored)
+    _check_virtualenv_test_dirs(root, inventory_all)
+    if not active_root_overrides_norecursedirs:
+        _check_norecursedirs_patterns(root, DEFAULT_PYTEST_NORECURSEDIRS, "default pytest", inventory_all)
+    for name, tokens in sources.items():
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            if token.startswith("@") or not token.startswith("-") or token == "--":
+                raise ValueError(f"{name} addopts restrict pytest selection: {token}")
+            flag, has_eq, attached_val = token.partition("=")
+            if flag in {"-o", "--override-ini"}:
+                if has_eq:
+                    check_ini_override(attached_val, name)
+                else:
+                    idx += 1
+                    if idx >= len(tokens):
+                        raise ValueError(f"{name} addopts missing argument for {flag}")
+                    check_ini_override(tokens[idx], name)
+                idx += 1
+                continue
+            if flag.startswith("-o") and len(flag) > 2 and not flag.startswith("--"):
+                check_ini_override(token[2:], name)
+                idx += 1
+                continue
+            if not has_eq and re.fullmatch(r"-(?:[qvsl]+|r[aAfEpPsSxXwW]*)", token):
+                idx += 1
+                continue
+            if not has_eq and flag in safe_flag_opts:
+                idx += 1
+                continue
+            if flag in safe_value_opts:
+                if not has_eq:
+                    idx += 1
+                    if idx >= len(tokens):
+                        raise ValueError(f"{name} addopts missing argument for {flag}")
+                idx += 1
+                continue
+            raise ValueError(f"{name} addopts restrict pytest selection: {token}")
+
+
+def check_nextest_selection(root):
+    profile = os.getenv("NEXTEST_PROFILE", "")
+    if profile not in {"", "default", "ci"}:
+        raise ValueError(f"NEXTEST_PROFILE={profile!r} restricts gated test selection")
+    cfg_path = root / ".config/nextest.toml"
+    if cfg_path.is_file():
+        cfg = parse_toml(cfg_path.read_text(encoding="utf-8"), ".config/nextest.toml")
+        profiles = cfg.get("profile")
+        if isinstance(profiles, dict):
+            for name in dict.fromkeys(("default", profile or "default")):
+                active = profiles.get(name)
+                if isinstance(active, dict) and active.get("default-filter"):
+                    raise ValueError(f".config/nextest.toml profile.{name}.default-filter restricts gated test selection")
+
+
+def python_tests(root, non_ignored=None):
+    if not (root / "tests").is_dir():
+        return set()
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    return {
+        rel
+        for rel in non_ignored
+        if rel.startswith("tests/") and is_pytest_module(rel) and (root / rel).is_file()
+    }
+
+
+def full_pytest(root, tests, jobs, non_ignored=None, already_checked=False):
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    if not already_checked:
+        check_pytest_selection(root, non_ignored=non_ignored)
+    if jobs <= 1 or len(tests) < 4:
+        return [["pytest", "-q"]]
+    # Fall back to serial collection whenever pytest config customizes discovery/options,
+    # nested pytest config files exist, or conftest defines custom collection hooks.
+    discovery_keys = {"python_files", "python_classes", "python_functions", "testpaths", "norecursedirs", "addopts"}
+    for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
+        if label.startswith("nested:"):
+            return [["pytest", "-q"]]
+        for sec in pytest_config_sections(cfg_path):
+            if any(k in sec for k in discovery_keys):
+                return [["pytest", "-q"]]
+    for _, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
+        if re.search(rb"\bpytest_(?:collect_file|ignore_collect|pycollect_makemodule|collection_modifyitems)\b", cf.read_bytes()):
+            return [["pytest", "-q"]]
+    if _non_ignored_doctests(root, non_ignored=non_ignored):
+        return [["pytest", "-q"]]
+    modules = _non_ignored_python_test_modules(root, non_ignored=non_ignored) | tests
+    if any(not name.startswith("tests/") for name in modules):
+        return [["pytest", "-q"]]
+
+    # Collect helper-only compatibility files with a real module. Running such a
+    # file alone would exit 5, and skipping collection could hide import errors.
+    commands = []
+    helpers = []
+    test_definition = re.compile(rb"^\s*(?:(?:async\s+)?def test|class Test)", re.M)
+    # Start larger modules first so long-running files do not wait behind small ones.
+    for name in sorted(modules, key=lambda p: (-(root / p).stat().st_size, p)):
+        if test_definition.search((root / name).read_bytes()):
+            commands.append(["pytest", "-q", name])
+        else:
+            helpers.append(name)
+    if not commands:
+        return [["pytest", "-q"]]
+    commands[-1].extend(helpers)
+    return commands
+
+
+def python_commands(root, tier, paths, targets, tests, smoke, jobs):
+    if tier == "static":
+        if not paths:
+            tracked_py = git(
+                root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                "--", "*.py", "bin/*", "hooks/*",
+            )
+            all_candidates = sorted(f for f in tracked_py.split("\0") if f)
+            return python_static(root, all_candidates or sorted(tests))
+        return python_static(root, paths)
+    if tier == "full":
+        return full_pytest(root, tests, jobs)
+    if tier == "slice":
+        check_pytest_selection(root)
+    commands = [["pytest", "-q", *sorted(targets)]] if targets else []
+    if smoke:
+        command = python_smoke(root, tests)
+        if command == ["pytest", "-q"]:
+            return [command]
+        commands.append(command)
+    return commands
+
+
+def owning_cargo_package(root, path, directories, stacks):
+    resolved_root = root.resolve()
+    full_path = (resolved_root / path).resolve()
+    owner_dir = next((d for d in full_path.parents if d in directories), None)
+    if owner_dir is None:
+        return None
+    rel = full_path.relative_to(owner_dir)
+    if rel.as_posix() == "Cargo.toml":
+        return None
+    if rel.as_posix() == "build.rs":
+        return directories[owner_dir]
+    if rel.suffix != ".rs":
+        return None
+    top = rel.parts[0]
+    if owner_dir == resolved_root:
+        if top in {"src", "benches", "examples"}:
+            return directories[owner_dir]
+        if top == "tests" and "python" not in stacks:
+            return directories[owner_dir]
+        return None
+    if top in {"src", "tests", "benches", "examples"}:
+        return directories[owner_dir]
+    return None
+
+
+def doc_whitespace_commands(base, head):
+    cmds = []
+    if base and base != head:
+        cmds.append(["git", "diff", "--check", f"{base}..{head}", "--"])
+    cmds.append(["git", "diff", "--check", "--cached", "--"])
+    cmds.append(["git", "diff", "--check", "--"])
+    return cmds
+
+
+def select(root, stacks, lab, tier, base, paths, jobs, non_ignored=None):
+    """Map each path once. A single uncovered path widens the entire slice."""
+    if non_ignored is None and "python" in stacks:
+        non_ignored = list_non_ignored(root)
+    tests = python_tests(root, non_ignored=non_ignored) if "python" in stacks else set()
+    directories, reverse, testable_rust = {}, {}, None
+    if "rust" in stacks and tier != "full":
+        try:
+            directories, reverse, testable_rust = cargo_workspace(root)
+        except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
+            # Missing metadata cannot justify a package-scoped run.
+            directories = {}
+            testable_rust = None
+
+    valid_scenarios = lab_scenario_slugs(root) if lab else set()
+    uncovered = []
+    targets = set()
+    packages = set()
+    factorio = False
+    slugs = set()
+    docs = []
+    for path in paths:
+        if shared(path, stacks):
+            uncovered.append(path)
+        elif lab and path.startswith("sandbox/scenarios/"):
+            parts = path.split("/")
+            if (
+                len(parts) < 4
+                or parts[2].startswith(("-", "_"))
+                or parts[2] not in valid_scenarios
+                or not (root / path).is_file()
+            ):
+                uncovered.append(path)
+            else:
+                slugs.add(parts[2])
+                factorio = True
+        elif documentation(path):
+            docs.append(path)
+        elif path.startswith("docs/") or Path(path).suffix == ".txt":
+            uncovered.append(path)
+        elif matches := python_targets(path, tests):
+            targets.update(matches)
+        elif "factorio" in stacks and not lab and path.endswith(".lua"):
+            factorio = True
+        else:
+            package = owning_cargo_package(root, path, directories, stacks)
+            if package:
+                packages.add(package)
+            else:
+                uncovered.append(path)
+
+    smoke = bool(uncovered or not paths or not base)
+    affected_rust = dependents(packages, reverse) if (packages and reverse) else []
+    testless_rust = []
+    if testable_rust is not None and affected_rust:
+        testless_rust = sorted(pkg for pkg in affected_rust if pkg not in testable_rust)
+    if tier == "slice" and (
+        smoke
+        or (affected_rust and len(testless_rust) == len(affected_rust))
+    ):
+        tier = "full"
+    docs_only = bool(paths) and len(docs) == len(paths) and bool(base)
+    head_oid, _ = snapshot(root)
+    ws_cmds = doc_whitespace_commands(base, head_oid)
+    if docs_only and tier in {"fast", "static"}:
+        return tier, ws_cmds, uncovered, []
+
+    commands = []
+    all_stacks = smoke or docs_only or tier in {"full", "static"}
+    if "rust" in stacks and tier in {"slice", "full"}:
+        check_nextest_selection(root)
+    if "factorio" in stacks and (factorio or all_stacks):
+        commands.extend(factorio_commands(root, lab, tier, base, docs_only, slugs))
+    if "rust" in stacks and (packages or all_stacks):
+        commands.extend(rust_commands(tier, packages, reverse, smoke))
+    if "python" in stacks and (targets or all_stacks):
+        commands.extend(python_commands(
+            root, tier, paths, targets, tests, smoke or docs_only, jobs,
+        ))
+    if not commands:
+        if tier != "static":
+            raise ValueError(f"no tests selected for {tier}")
+        commands.extend(ws_cmds)
+    return tier, commands, uncovered, (testless_rust if tier == "slice" else [])
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def factorio_binary(root=None):
+    env = normalized_repo_env(root) if root is not None else os.environ
+    candidates = [
+        env.get("FACTORIO_BIN"), wbconf.load().get("factorio_bin"),
+        resolve_exec_in_repo(root, "factorio", env=env) if root is not None else shutil.which("factorio"),
+        "~/.local/opt/factorio/bin/x64/factorio",
+        "~/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio",
+        "/opt/factorio/bin/x64/factorio",
+        "~/Library/Application Support/Steam/steamapps/common/Factorio/"
+        "factorio.app/Contents/MacOS/factorio",
+    ]
+    for path in candidates:
+        if not path:
+            continue
+        expanded = os.path.expanduser(path)
+        if root is not None and not os.path.isabs(expanded):
+            expanded = _abs_nonresolving(os.path.abspath(str(root)), expanded)
+        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
+            return os.path.abspath(expanded)
+    return None
+
+
+def _hash_regular_file(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _cached_file_sha256(path, st, cache, direct_max=4 * 1024 * 1024):
+    import stat as stat_mod
+
+    if not stat_mod.S_ISREG(st.st_mode):
+        raise ValueError(f"cannot fingerprint non-regular file {path}")
+    if st.st_size <= direct_max or cache is None:
+        return _hash_regular_file(path)
+    ckey = json.dumps([
+        "file_sha256", str(path), st.st_dev, st.st_ino,
+        st.st_ctime_ns, st.st_mtime_ns, st.st_size,
+    ])
+    if not isinstance(cache.get(ckey), str) or not cache[ckey]:
+        cache[ckey] = _hash_regular_file(path)
+    return cache[ckey]
+
+
+def executable_identity(exe, cache=None):
+    inv_path = os.path.abspath(str(exe))
+    path = Path(exe).resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"cannot fingerprint executable {exe}")
+    stat = path.stat()
+    sha = _cached_file_sha256(path, stat, cache)
+    return [inv_path, str(path), stat.st_mtime_ns, stat.st_size, sha]
+
+
+def tool_output(root, *command):
+    env = normalized_repo_env(root)
+    result = subprocess.run(
+        command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        check=True, timeout=10,
+    )
+    text = os.fsdecode(result.stdout).strip()
+    if not text:
+        raise ValueError(f"empty fingerprint from {command[0]}")
+    return text
+
+
+def active_rustc(root, proxy, toolchains, cache, env=None):
+    if env is None:
+        env = normalized_repo_env(root)
+    rustup = resolve_exec_in_repo(root, "rustup", env=env)
+    if not rustup or not os.path.samefile(proxy, rustup):
+        return proxy
+    home = Path(env.get("RUSTUP_HOME") or "~/.rustup").expanduser()
+    settings = home / "settings.toml"
+    key = json.dumps([
+        "rustup which rustc", executable_identity(proxy, cache), env.get("RUSTUP_TOOLCHAIN"),
+        sorted(toolchains.items()),
+        str(home), digest(settings.read_bytes()) if settings.is_file() else None,
+        str(root.resolve()),
+    ])
+    if not isinstance(cache.get(key), str):
+        cache[key] = tool_output(root, rustup, "which", "rustc")
+    return cache[key]
+
+
+GENERATED_PACKAGE_STATE_DIRS = {
+    ".git", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", ".tox", ".nox", ".hypothesis", ".wb",
+}
+IN_REPO_GENERATED_DIRS = GENERATED_PACKAGE_STATE_DIRS | {
+    "target", "node_modules", ".venv", "venv",
+}
+
+
+def _walk_package_dir_signature(pkg_dir, cache, in_repo=False):
+    import stat as stat_mod
+
+    skip_dirs = IN_REPO_GENERATED_DIRS if in_repo else GENERATED_PACKAGE_STATE_DIRS
+    entries = []
+    root_path = Path(pkg_dir).resolve()
+    try:
+        root_st = root_path.stat()
+    except OSError as exc:
+        raise ValueError(f"unreadable Python package directory {pkg_dir}") from exc
+    visited_dirs = {(root_st.st_dev, root_st.st_ino)}
+    stack = [(str(root_path), "")]
+    while stack:
+        cur_fs, cur_rel = stack.pop()
+        try:
+            with os.scandir(cur_fs) as it:
+                children = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            raise ValueError(f"unreadable Python package directory {cur_fs}") from exc
+        for entry in reversed(children):
+            if entry.name in skip_dirs or entry.name.endswith((".pyc", ".pyo")):
+                continue
+            rel = f"{cur_rel}/{entry.name}" if cur_rel else entry.name
+            try:
+                is_symlink = entry.is_symlink()
+                if not is_symlink and entry.is_dir(follow_symlinks=False):
+                    dst = entry.stat(follow_symlinks=False)
+                    dkey = (dst.st_dev, dst.st_ino)
+                    if dkey not in visited_dirs:
+                        visited_dirs.add(dkey)
+                        stack.append((entry.path, rel))
+                    else:
+                        entries.append(f"{rel}:CYCLE")
+                    continue
+                st = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise ValueError(f"unreadable Python package entry {entry.path}") from exc
+            if is_symlink:
+                try:
+                    target_raw = os.readlink(entry.path)
+                    target_st = os.stat(entry.path)
+                    real_target = os.path.realpath(entry.path)
+                except OSError as exc:
+                    raise ValueError(f"broken or unreadable symlink in package path: {entry.path}") from exc
+                entries.append(f"{rel}:L:{target_raw}")
+                if stat_mod.S_ISDIR(target_st.st_mode):
+                    dkey = (target_st.st_dev, target_st.st_ino)
+                    if dkey not in visited_dirs:
+                        visited_dirs.add(dkey)
+                        stack.append((real_target, rel))
+                    else:
+                        entries.append(f"{rel}:CYCLE")
+                elif stat_mod.S_ISREG(target_st.st_mode):
+                    ckey = f"fsha:{real_target}:{target_st.st_dev}:{target_st.st_ino}:{target_st.st_ctime_ns}:{target_st.st_mtime_ns}:{target_st.st_size}"
+                    fsha = cache.get(ckey)
+                    if not isinstance(fsha, str) or not fsha:
+                        fsha = _hash_regular_file(real_target)
+                        cache[ckey] = fsha
+                    entries.append(f"{rel}:LT:{target_st.st_size}:{fsha}")
+                else:
+                    raise ValueError(f"unsupported symlink target in package path: {entry.path}")
+            else:
+                if not stat_mod.S_ISREG(st.st_mode):
+                    raise ValueError(f"unsupported non-regular file in Python package path: {entry.path}")
+                ckey = f"fsha:{entry.path}:{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
+                fsha = cache.get(ckey)
+                if not isinstance(fsha, str) or not fsha:
+                    try:
+                        fsha = _hash_regular_file(entry.path)
+                    except OSError as exc:
+                        raise ValueError(f"unreadable Python package file {entry.path}") from exc
+                    cache[ckey] = fsha
+                entries.append(f"{rel}:{st.st_size}:{fsha}")
+    return digest("\n".join(entries).encode("utf-8"))
+
+
+def _discover_editable_and_pth_dirs(site_dirs):
+    import urllib.parse
+    import urllib.request
+
+    extra = []
+    for sdir in site_dirs:
+        sp = Path(sdir)
+        if not sp.is_dir():
+            continue
+        try:
+            children = sorted(sp.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.name.endswith(".pth") and child.is_file():
+                try:
+                    lines = child.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError as exc:
+                    raise ValueError(f"unreadable .pth file {child}") from exc
+                for raw_line in lines:
+                    stripped = raw_line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if stripped.startswith(("import ", "import\t")):
+                        continue
+                    cand = Path(stripped) if os.path.isabs(stripped) else (sp / stripped)
+                    if cand.is_dir():
+                        extra.append(str(cand.resolve()))
+            elif child.name.endswith(".dist-info") and child.is_dir():
+                durl = child / "direct_url.json"
+                if durl.is_file():
+                    doc = read_object(durl)
+                    dir_info = doc.get("dir_info")
+                    url = doc.get("url")
+                    if isinstance(dir_info, dict) and dir_info.get("editable") and isinstance(url, str):
+                        parsed = urllib.parse.urlparse(url)
+                        if parsed.scheme == "file":
+                            local_dir = Path(urllib.request.url2pathname(parsed.path))
+                            if local_dir.is_dir():
+                                extra.append(str(local_dir.resolve()))
+    return extra
+
+
+def pytest_runtime_signature(root, pytest_exe, cache, env=None):
+    import shlex
+
+    if env is None:
+        env = normalized_repo_env(root)
+    py_exe = sys.executable
+    try:
+        with Path(pytest_exe).open("rb") as stream:
+            first = stream.readline(256)
+        if first.startswith(b"#!"):
+            parts = shlex.split(first[2:].decode("utf-8", errors="replace").strip())
+            if parts:
+                cand = (
+                    resolve_exec_in_repo(root, parts[1], env=env)
+                    if Path(parts[0]).name == "env" and len(parts) > 1
+                    else resolve_exec_in_repo(root, parts[0], env=env)
+                )
+                if cand and Path(cand).name.startswith(("python", "pypy")):
+                    py_exe = cand
+    except OSError:
+        pass
+    py_id = executable_identity(py_exe, cache)
+    py_inv_dir = Path(os.path.abspath(str(py_exe))).parent
+    pyvenv_cfgs = {}
+    for cfg_cand in (py_inv_dir / "pyvenv.cfg", py_inv_dir.parent / "pyvenv.cfg"):
+        if cfg_cand.is_file():
+            pyvenv_cfgs[os.path.abspath(str(cfg_cand))] = digest(cfg_cand.read_bytes())
+    norm_pypath = env.get("PYTHONPATH") or ""
+    pypath_dirs = [p for p in norm_pypath.split(os.pathsep) if p]
+    cache_key = json.dumps([
+        "py_site_dirs", *py_id, sorted(pyvenv_cfgs.items()), str(root.resolve()),
+        env.get("VIRTUAL_ENV"), env.get("PYTHONHOME"),
+        env.get("PYTHONUSERBASE"), env.get("PYTHONNOUSERSITE"), norm_pypath,
+    ])
+    site_dirs = cache.get(cache_key)
+    if not isinstance(site_dirs, list):
+        code = "import json, os, sys; print(json.dumps([os.path.abspath(p) for p in sys.path if 'packages' in p]))"
+        try:
+            raw = subprocess.check_output(
+                [py_exe, "-c", code], cwd=root, env=env, text=True, timeout=5,
+            )
+            site_dirs = json.loads(raw)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"cannot inspect pytest interpreter site-packages ({py_exe})") from exc
+        if not isinstance(site_dirs, list):
+            raise ValueError(f"invalid site-packages list from {py_exe}")
+        cache[cache_key] = site_dirs
+    extra_editable_dirs = _discover_editable_and_pth_dirs([*pypath_dirs, *site_dirs])
+    resolved_root = root.resolve()
+    external_dists = []
+    in_repo_pypath = []
+    for sdir in dict.fromkeys([*pypath_dirs, *site_dirs, *extra_editable_dirs]):
+        sp = Path(sdir)
+        if not sp.is_dir():
+            continue
+        sp_res = sp.resolve()
+        is_in_repo = sp_res == resolved_root or sp_res.is_relative_to(resolved_root)
+        if is_in_repo:
+            rel_tag = sp_res.relative_to(resolved_root).as_posix()
+            in_repo_pypath.append([rel_tag, _walk_package_dir_signature(sp_res, cache, in_repo=True)])
+        else:
+            external_dists.append([str(sp_res), _walk_package_dir_signature(sp_res, cache, in_repo=False)])
+    sig_obj = {"interpreter": py_id, "distributions": external_dists}
+    if pyvenv_cfgs:
+        sig_obj["pyvenv_cfgs"] = pyvenv_cfgs
+    if in_repo_pypath:
+        sig_obj["in_repo_pythonpath"] = in_repo_pypath
+    return sig_obj
+
+
+def _extract_toml_path_deps(doc):
+    paths = []
+    stack = [doc]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for key, val in cur.items():
+                if key == "path" and isinstance(val, str) and val.strip():
+                    paths.append(val.strip())
+                elif isinstance(val, (dict, list)):
+                    stack.append(val)
+        elif isinstance(cur, list):
+            for item in cur:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return paths
+
+
+def _collect_external_cargo_path_deps(root, cache, non_ignored=None):
+    resolved_root = root.resolve()
+    if non_ignored is None:
+        non_ignored = list_non_ignored(root)
+    manifests = []
+    for rel in sorted(non_ignored):
+        if Path(rel).name == "Cargo.toml" and (root / rel).is_file():
+            manifests.append((root / rel).resolve())
+    if (root / "Cargo.toml").is_file():
+        top_m = (root / "Cargo.toml").resolve()
+        if top_m not in manifests:
+            manifests.append(top_m)
+    visited_manifests = set(manifests)
+    pending = list(manifests)
+    external_sigs = {}
+    while pending:
+        mpath = pending.pop()
+        try:
+            parsed = parse_toml(mpath.read_text(encoding="utf-8"), str(mpath))
+        except OSError as exc:
+            raise ValueError(f"unreadable Cargo manifest {mpath}") from exc
+        mdir = mpath.parent
+        for rel_dep in _extract_toml_path_deps(parsed):
+            dep_dir = (mdir / rel_dep).resolve()
+            is_inside_repo = dep_dir == resolved_root or dep_dir.is_relative_to(resolved_root)
+            if not is_inside_repo:
+                if not dep_dir.is_dir():
+                    raise ValueError(f"missing external Cargo path dependency: {dep_dir}")
+                dep_key = str(dep_dir)
+                if dep_key not in external_sigs:
+                    external_sigs[dep_key] = _walk_package_dir_signature(dep_dir, cache, in_repo=True)
+            dep_manifest = dep_dir / "Cargo.toml"
+            if dep_manifest.is_file() and dep_manifest not in visited_manifests:
+                visited_manifests.add(dep_manifest)
+                pending.append(dep_manifest)
+    return external_sigs
+
+
+def fingerprint(root, stacks, state, pytest_sharded=False, non_ignored=None, return_pair=False):
+    env = normalized_repo_env(root)
+    cache_path = state / "tool-fp-cache.json"
+    cache = read_object(cache_path)
+    tools = {}
+    files = set()
+    inputs = {
+        "receipt_schema_version": SCHEMA,
+        "wbtest_sha256": digest(Path(__file__).read_bytes()),
+        "stack": stacks[0] if len(stacks) == 1 else stacks,
+        "tools": tools,
+    }
+    names = []
+    wrappers = []
+    if "python" in stacks:
+        if non_ignored is None:
+            non_ignored = list_non_ignored(root)
+        inputs["python"] = sys.version_info[:3]
+        inputs["pytest_sharded"] = pytest_sharded
+        py_env_keys = (
+            "WB_CI_RELAXED_PERF", "PYTEST_PLUGINS",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTHONHASHSEED", "PYTHONPATH",
+            "PYTHONOPTIMIZE", "PYTHONNOUSERSITE", "PYTHONUSERBASE",
+            "PYTHONHOME", "VIRTUAL_ENV",
+        )
+        inputs["python_env"] = {
+            k: env[k] for k in py_env_keys if k in env
+        }
+        names.append("pytest")
+        files.update([*PYTEST_CONFIGS, "uv.lock"])
+        files.update(p.name for p in root.glob("requirements*.txt"))
+        extra_digests = {}
+        for label, cf in relevant_pytest_conftests(root, non_ignored=non_ignored).items():
+            extra_digests[label] = digest(cf.read_bytes())
+        for label, cfg_path in relevant_pytest_configs(root, non_ignored=non_ignored).items():
+            extra_digests[label] = digest(cfg_path.read_bytes())
+        if extra_digests:
+            inputs["pytest_ancestors_and_conftests"] = extra_digests
+    if "rust" in stacks:
+        names.extend(["rustc", "cargo"])
+        if env.get("WB_NO_NEXTEST") != "1" and resolve_exec_in_repo(root, "cargo-nextest", env=env):
+            names.append("cargo-nextest")
+        wrappers.append("wb-run")
+        rust_env = {
+            "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME", "RUSTC", "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_BUILD_TARGET",
+            "CARGO_ENCODED_RUSTFLAGS", "WB_NO_NEXTEST", "NEXTEST_PROFILE",
+        }
+        inputs["cargo_env"] = {
+            k: v for k, v in env.items()
+            if k in rust_env or k.startswith("CARGO_PROFILE_")
+        }
+        for key in ("RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+            override = env.get(key)
+            if not override:
+                continue
+            executable = resolve_exec_in_repo(root, override, env=env)
+            if not executable:
+                raise ValueError(f"missing executable for {key}: {override}")
+            tools[key] = executable_identity(executable, cache)
+        files.update(["Cargo.lock", ".cargo/config.toml", ".cargo/config", ".config/nextest.toml"])
+        files.update(p.name for p in root.glob("rust-toolchain*"))
+        rust_toolchains = {}
+        for anc in (root.resolve(), *root.resolve().parents):
+            for tname in ("rust-toolchain.toml", "rust-toolchain"):
+                tfile = anc / tname
+                if tfile.is_file():
+                    rust_toolchains[str(tfile)] = digest(tfile.read_bytes())
+        if rust_toolchains:
+            inputs["rust_toolchains"] = rust_toolchains
+        cargo_cfgs = {}
+        cargo_home = Path(env.get("CARGO_HOME") or (Path.home() / ".cargo")).expanduser()
+        for cname in ("config.toml", "config"):
+            ch_file = cargo_home / cname
+            if ch_file.is_file():
+                cargo_cfgs[f"cargo_home:{ch_file}"] = digest(ch_file.read_bytes())
+        for anc in root.resolve().parents:
+            for cname in ("config.toml", "config"):
+                anc_file = anc / ".cargo" / cname
+                if anc_file.is_file():
+                    cargo_cfgs[f"ancestor:{anc_file}"] = digest(anc_file.read_bytes())
+        if cargo_cfgs:
+            inputs["cargo_external_configs"] = cargo_cfgs
+        ext_path_deps = _collect_external_cargo_path_deps(root, cache, non_ignored=non_ignored)
+        if ext_path_deps:
+            inputs["cargo_external_path_deps"] = ext_path_deps
+    if "factorio" in stacks:
+        names.append("factorio")
+        wrappers.append("factorio-run")
+        if (root / "src/factorio_agent_lab").is_dir() and (root / "sandbox/scenarios").is_dir():
+            wrappers.append("lab")
+        files.add("info.json")
+    inputs["files"] = {
+        name: digest((root / name).read_bytes())
+        for name in files if (root / name).is_file()
+    }
+
+    before = dict(cache)
+    for name in wrappers + names:
+        exe = factorio_binary(root) if name == "factorio" else resolve_exec_in_repo(root, name, env=env)
+        if not exe:
+            raise ValueError(f"cannot fingerprint missing executable {name}")
+        identity = executable_identity(exe, cache)
+        if name in wrappers:
+            tools[name] = identity
+            continue
+        if name == "rustc":
+            compiler = active_rustc(root, exe, inputs.get("rust_toolchains", {}), cache, env=env)
+            if compiler != exe:
+                tools["rustup_proxy"] = identity
+                exe = compiler
+                identity = executable_identity(exe, cache)
+        if name == "pytest":
+            inputs["pytest_runtime"] = pytest_runtime_signature(root, exe, cache, env=env)
+        key = json.dumps([name, *identity])
+        if not isinstance(cache.get(key), str) or not cache[key]:
+            cache[key] = tool_output(root, exe, "--version")
+        tools[name] = [*identity, cache[key]]
+    if cache != before:
+        wbconf.atomic_write_json(cache_path, cache)
+    primary_fp = digest(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
+    if not return_pair:
+        return primary_fp
+    if "python" not in stacks:
+        return primary_fp, None
+    alt_inputs = dict(inputs, pytest_sharded=not pytest_sharded)
+    alt_fp = digest(json.dumps(alt_inputs, sort_keys=True, separators=(",", ":")).encode())
+    return primary_fp, alt_fp
+
+
+def receipt_path(state, common, tree, tier, fingerprint_id):
+    return state / digest(os.fsencode(common)) / tree / f"{tier}-{fingerprint_id[:16]}.json"
+
+
+def verify_slice(root, receipt, base, head):
+    # integration_base() returns a merge base, hence an ancestor of HEAD.
+    if not base or base == head:
+        raise ValueError("slice requires an older integration base: use --base or a full run")
+    tested_base = receipt.get("base_oid")
+    if not (
+        isinstance(tested_base, str) and len(tested_base) == len(head)
+        and re.fullmatch(r"[0-9a-f]+", tested_base)
+    ):
+        raise ValueError("invalid receipt base")
+    if tested_base != base and git(root, "merge-base", tested_base, base) != tested_base:
+        raise ValueError("slice receipt starts after or outside the current integration base")
+    raw = git(
+        root, "diff", "--no-renames", "--ignore-submodules=none",
+        "--name-only", "-z", f"{base}..{head}", "--",
+    )
+    paths = set(filter(None, raw.split("\0")))
+    covered = receipt.get("covered_diff_paths")
+    if not (
+        paths and isinstance(covered, list)
+        and all(isinstance(p, str) for p in covered)
+        and paths.issubset(covered)
+    ):
+        raise ValueError("slice receipt does not cover a non-empty current diff")
+    return sorted(paths)
+
+
+def _norm_receipt_cmd(cmd):
+    if len(cmd) == 3 and cmd[:2] in (["factorio-run", "lua-check"], ["factorio-run", "test-load"]):
+        return (cmd[0], cmd[1], "<REPO>")
+    return tuple(cmd)
+
+
+def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ignored):
+    if not (_is_strict_int(receipt.get("executed_count")) and receipt["executed_count"] > 0):
+        return False
+    head_rec = receipt.get("head_oid")
+    if not (isinstance(head_rec, str) and re.fullmatch(r"[0-9a-f]{40,64}", head_rec)):
+        return False
+    for num_key, min_val in (("timestamp", 0.000001), ("duration_ms", 0)):
+        val = receipt.get(num_key)
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or val < min_val:
+            return False
+    if receipt.get("stacks") != report["stacks"] or receipt.get("pytest_sharded") is not sharded:
+        return False
+    if receipt.get("error") or receipt.get("no_receipt"):
+        return False
+    cmds = receipt.get("commands_run")
+    if not (
+        isinstance(cmds, list) and cmds
+        and all(
+            isinstance(c, list) and c and all(isinstance(t, str) and t for t in c)
+            for c in cmds
+        )
+    ):
+        return False
+    recorded_norm = {_norm_receipt_cmd(c) for c in cmds}
+    if tier == "full":
+        _, req_cmds, _, _ = select(
+            root, report["stacks"], lab, "full", report["base_oid"], [],
+            2 if sharded else 1, non_ignored=non_ignored,
+        )
+        return {_norm_receipt_cmd(c) for c in req_cmds}.issubset(recorded_norm)
+    current_paths = verify_slice(root, receipt, report["base_oid"], report["head_oid"])
+    req_tier, req_cmds, _, _ = select(
+        root, report["stacks"], lab, "slice", report["base_oid"], current_paths,
+        1, non_ignored=non_ignored,
+    )
+    if req_tier != "slice":
+        return False
+    valid_py_mods = _non_ignored_python_test_modules(root, non_ignored) if "python" in report["stacks"] else set()
+    recorded_py_targets = set()
+    for c in cmds:
+        if c[0] != "pytest":
+            continue
+        if c in (["pytest", "-q"], ["pytest", "-q", "-k", "test_fast_"]):
+            continue
+        if c[:2] == ["pytest", "-q"] and len(c) > 2 and all(arg in valid_py_mods for arg in c[2:]):
+            recorded_py_targets.update(c[2:])
+            continue
+        return False
+    has_full_pytest = ("pytest", "-q") in recorded_norm
+    for req in req_cmds:
+        if req[:2] == ["pytest", "-q"] and len(req) > 2 and req != ["pytest", "-q", "-k", "test_fast_"]:
+            if not (has_full_pytest or set(req[2:]).issubset(recorded_py_targets)):
+                return False
+        elif _norm_receipt_cmd(req) not in recorded_norm:
+            return False
+    return True
+
+
+def verify(root, state, report, minimum, jobs, lab=False, non_ignored=None):
+    before = report["head_oid"], report["tree_oid"]
+    if not before[0] or not before[1]:
+        raise ValueError("no committed tree")
+    if not clean(root):
+        raise ValueError("dirty worktree or untracked files")
+    tree = report["tree_oid"]
+    if "python" in report["stacks"]:
+        if non_ignored is None:
+            non_ignored = list_non_ignored(root)
+        check_pytest_selection(root, non_ignored=non_ignored)
+    if "rust" in report["stacks"]:
+        check_nextest_selection(root)
+    common = report["git_common_dir"]
+    sharded = False
+    if jobs > 1 and "python" in report["stacks"]:
+        sharded = len(
+            full_pytest(
+                root, python_tests(root, non_ignored=non_ignored), jobs,
+                non_ignored=non_ignored, already_checked=True,
+            )
+        ) > 1
+    fp = fingerprint(root, report["stacks"], state, sharded, non_ignored=non_ignored)
+    for tier in ("full", "slice") if minimum == "slice" else ("full",):
+        if tier == "slice" and sharded:
+            sharded = False
+            fp = fingerprint(root, report["stacks"], state, sharded, non_ignored=non_ignored)
+        path = receipt_path(state, common, tree, tier, fp)
+        with _with_tree_receipt_lock(state, common, tree):
+            wm_pair = _read_valid_watermark(_watermark_path(state, common, tree))
+            receipt = read_object(path)
+        if wm_pair is None:
+            continue
+        next_seq, failed_seq = wm_pair
+        expected = {
+            "schema_version": SCHEMA, "git_common_dir": common,
+            "tree_oid": tree, "tier": tier, "env_fingerprint": fp,
+        }
+        if any(receipt.get(k) != v for k, v in expected.items()):
+            continue
+        run_seq = receipt.get("run_seq")
+        if (
+            not isinstance(run_seq, int)
+            or isinstance(run_seq, bool)
+            or not (0 <= failed_seq < run_seq <= next_seq)
+        ):
+            continue
+        if not _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ignored):
+            continue
+        if not clean(root) or snapshot(root) != before:
+            raise ValueError("worktree, HEAD or tree changed during verification")
+        with _with_tree_receipt_lock(state, common, tree):
+            wm_final = _read_valid_watermark(_watermark_path(state, common, tree))
+            receipt_final = read_object(path)
+        if wm_final is None or receipt_final != receipt:
+            continue
+        if not (0 <= wm_final[1] < run_seq <= wm_final[0]):
+            continue
+        return dict(report, tier=tier, receipt=str(path), env_fingerprint=fp,
+                    pytest_sharded=sharded)
+    raise ValueError(f"no matching receipt for this tree and environment (minimum {minimum})")
+
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text):
+    return ANSI_ESCAPE_RE.sub("", text)
+
+
+def executed_tests(command, line):
+    """Count only anchored runner summary lines, excluding unexecuted xfail(run=False)."""
+    cleaned = strip_ansi(line)
+    if command[0] == "pytest":
+        stripped = cleaned.strip()
+        if not re.match(
+            r"^(?:=+\s*)?\d+\s+[a-z]+(?:,\s*\d+\s+[a-z]+)*(?:\s*,\s*\d+\s+warnings?)?\s+in\s+\d+(?:\.\d+)?s\b",
+            stripped,
+        ):
+            return 0
+        return sum(int(n) for n in re.findall(r"\b(\d+)\s+(?:passed|xpassed)\b", stripped))
+    if command[0] == "wb-run":
+        match = re.match(r"test totals: (\d+) passed", cleaned)
+    elif command[:2] == ["cargo", "nextest"]:
+        match = re.search(r"Summary\s+\[[^]]+\]\s+(\d+) tests? run:", cleaned)
+    elif command[:2] == ["cargo", "test"]:
+        match = re.search(r"test result: ok\. (\d+) passed", cleaned)
+    else:
+        return int(command[:2] == ["lab", "test"] and cleaned.startswith("PASS "))
+    return int(match[1]) if match else 0
+
+
+def lab_scenario_slugs(root):
+    scenarios = root / "sandbox/scenarios"
+    if not scenarios.is_dir():
+        return set()
+    return {
+        p.name
+        for p in scenarios.iterdir()
+        if p.is_dir()
+        and not p.name.startswith("_")
+        and ((p / "scenario.json").is_file() or (p / "control.lua").is_file())
+    }
+
+
+def _has_exact_factorio_mod_record(text, expected_mod_name):
+    if not expected_mod_name:
+        return False
+    for match in re.finditer(r"\bLoading mod\s+([^\s]+)", text):
+        if match.group(1) == expected_mod_name:
+            return True
+    for match in re.finditer(r"(?:^|\s)mod=([^\s]+)", text):
+        if match.group(1) == expected_mod_name:
+            return True
+    return False
+
+
+def run_command(root, command, as_json, parallel=False, check_deselected=False, allow_zero_count=False):
+    """Stream diagnostics while checking summaries from runners that allow empty suites."""
+    env = normalized_repo_env(root)
+    if parallel:
+        # Parallel workers must not race on shared .pytest_cache entries.
+        env["PYTEST_ADDOPTS"] = "-p no:cacheprovider"
+    if command[0] == "lab":
+        env["FACTORIO_AGENT_LAB_DIR"] = str(root)
+        if binary := factorio_binary(root):
+            env["FACTORIO_BIN"] = binary
+    if command[:3] == ["git", "diff", "--check"]:
+        check_untracked_docs(root)
+    resolved_exe = resolve_exec_in_repo(root, command[0], env=env)
+    exec_command = [resolved_exe, *command[1:]] if resolved_exe else command
+    stream = sys.stderr if as_json else sys.stdout
+    print("+", *command, file=stream, flush=True)
+    require_count = not allow_zero_count and (
+        command[0] in {"pytest", "wb-run"}
+        or command[:2] in (
+            ["lab", "test"], ["cargo", "test"], ["cargo", "nextest"],
+            ["factorio-run", "test-load"],
+        )
+    )
+    is_lua_check = command[:2] == ["factorio-run", "lua-check"]
+    is_mod_load = command[:2] == ["factorio-run", "test-load"]
+    expected_mod_name = ""
+    if is_mod_load:
+        raw_mod = read_object(root / "info.json").get("name")
+        expected_mod_name = raw_mod.strip() if isinstance(raw_mod, str) else ""
+    has_lua_sources = False
+    if is_lua_check:
+        has_lua_sources = any(rel.endswith(".lua") for rel in list_non_ignored(root))
+    saw_lua_check_ok = False
+    lua_checked_files = 0
+    saw_mod_record = False
+    saw_factorio_result_ok = False
+    factorio_full_log = ""
+    count = 0
+    deselected = 0
+    last_nonempty_line = ""
+    missing = set()
+    if command[:2] == ["lab", "test"]:
+        if "--all" in command:
+            missing = lab_scenario_slugs(root)
+        else:
+            end = command.index("--no-bench") if "--no-bench" in command else len(command)
+            missing = {arg for arg in command[2:end] if not arg.startswith("-")}
+    with subprocess.Popen(
+        exec_command, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace",
+    ) as process:
+        for line in process.stdout:
+            print(line, end="", file=stream, flush=True)
+            stripped_clean = strip_ansi(line).strip()
+            if stripped_clean:
+                last_nonempty_line = stripped_clean
+            if is_lua_check and (lua_m := re.match(r"^RESULT:\s+lua-check\s+files=(\d+)\s+errors=0\b", stripped_clean)):
+                saw_lua_check_ok = True
+                lua_checked_files = int(lua_m.group(1))
+            if is_mod_load:
+                if _has_exact_factorio_mod_record(stripped_clean, expected_mod_name):
+                    saw_mod_record = True
+                if re.match(r"^RESULT:\s+factorio\s+exit=0\b", stripped_clean):
+                    saw_factorio_result_ok = True
+                    log_m = re.search(r"\bfull_log=(\S+)", stripped_clean)
+                    if log_m:
+                        factorio_full_log = log_m[1]
+            if command[0] != "pytest":
+                count += executed_tests(command, line)
+            elif parallel or check_deselected:
+                match = re.search(r"\b(\d+)\s+deselected\b", stripped_clean)
+                if match:
+                    deselected += int(match[1])
+            if missing and (match := re.match(r"^PASS\s+([^:\s]+)(?=:|\s|$)", stripped_clean)):
+                missing.discard(match[1])
+        status = process.wait()
+    if is_mod_load and not status:
+        if not saw_mod_record and expected_mod_name and factorio_full_log:
+            log_p = Path(factorio_full_log)
+            if log_p.is_file():
+                try:
+                    log_text = log_p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    log_text = ""
+                if _has_exact_factorio_mod_record(log_text, expected_mod_name):
+                    saw_mod_record = True
+        if saw_factorio_result_ok and saw_mod_record:
+            count = 1
+    if command[0] == "pytest" and last_nonempty_line:
+        count = executed_tests(command, last_nonempty_line)
+    if not status and is_lua_check:
+        if not saw_lua_check_ok:
+            raise ValueError("factorio-run lua-check reported no clean RESULT record")
+        if has_lua_sources and lua_checked_files == 0:
+            raise ValueError("factorio-run lua-check reported files=0 despite Lua sources in repository")
+    if not status and deselected:
+        raise ValueError(f"gated pytest run deselected {deselected} tests")
+    if not status and missing:
+        raise ValueError("lab did not report PASS for " + ", ".join(sorted(missing)))
+    if not status and require_count and not count:
+        raise ValueError(f"{command[0]} reported no executed tests")
+    return status, count
+
+
+def parallel_pytest(root, commands, jobs, as_json):
+    """Keep at most jobs files in flight. Stop scheduling at the first failure."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+    pending = iter(commands)
+    count = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        running = set()
+        while True:
+            while len(running) < jobs:
+                command = next(pending, None)
+                if command is None:
+                    break
+                running.add(pool.submit(run_command, root, command, as_json, True))
+            if not running:
+                return 0, count
+            completed, running = wait(running, return_when=FIRST_COMPLETED)
+            for future in completed:
+                status, executed = future.result()
+                count += executed
+                if status:
+                    return status, count
+
+
+def _with_tree_receipt_lock(state, common, tree):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _ctx():
+        tree_dir = state / digest(os.fsencode(common)) / tree
+        tree_dir.mkdir(parents=True, exist_ok=True)
+        lock_file = tree_dir / ".receipt.lock"
+        with lock_file.open("a+", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    return _ctx()
+
+
+def _watermark_path(state, common, tree):
+    return state / digest(os.fsencode(common)) / tree / ".watermark"
+
+
+def _is_strict_int(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _read_valid_watermark(wm_path):
+    try:
+        raw = json.loads(wm_path.read_bytes())
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    next_seq = raw.get("next_seq")
+    failed_seq = raw.get("failed_seq")
+    if not (_is_strict_int(next_seq) and _is_strict_int(failed_seq)):
+        return None
+    if not (0 <= failed_seq <= next_seq and next_seq >= 1):
+        return None
+    return next_seq, failed_seq
+
+
+def _max_existing_receipt_seq(tree_dir):
+    if not tree_dir.is_dir():
+        return 0
+    highest = 0
+    for rec_file in tree_dir.glob("*.json"):
+        seq = read_object(rec_file).get("run_seq")
+        if _is_strict_int(seq) and seq > highest:
+            highest = seq
+    return highest
+
+
+def _allocate_run_seq(state, common, tree):
+    if not tree:
+        return 0
+    with _with_tree_receipt_lock(state, common, tree):
+        wm_path = _watermark_path(state, common, tree)
+        max_rec = _max_existing_receipt_seq(wm_path.parent)
+        wm_pair = _read_valid_watermark(wm_path)
+        if wm_pair is not None and wm_pair[0] >= max_rec:
+            seq = wm_pair[0] + 1
+            failed = wm_pair[1]
+        elif max_rec == 0 and not wm_path.exists():
+            seq = 1
+            failed = 0
+        else:
+            failed = max(max_rec, 1)
+            seq = failed + 1
+        wbconf.atomic_write_json(wm_path, {"next_seq": seq, "failed_seq": failed})
+        return seq
+
+
+def invalidate_stale_receipts(state, common, tree, fps):
+    if not tree or not fps:
+        return
+    valid_fps = {fp for fp in fps if fp}
+    with _with_tree_receipt_lock(state, common, tree):
+        wm_path = _watermark_path(state, common, tree)
+        max_rec = _max_existing_receipt_seq(wm_path.parent)
+        wm_pair = _read_valid_watermark(wm_path)
+        cur_next = max((wm_pair[0] if wm_pair is not None else 0), max_rec) + 1
+        wbconf.atomic_write_json(
+            wm_path,
+            {"next_seq": cur_next, "failed_seq": cur_next},
+        )
+        for target_tier in ("slice", "full"):
+            for fp in valid_fps:
+                path = receipt_path(state, common, tree, target_tier, fp)
+                existing = read_object(path)
+                seq = existing.get("run_seq")
+                if existing and (not _is_strict_int(seq) or seq <= cur_next):
+                    path.unlink(missing_ok=True)
+
+
+def execute(root, state, report, args):
+    start = time.monotonic()
+    before = report["head_oid"], report["tree_oid"]
+    gated = report["tier"] in ("slice", "full")
+    sharded = report["pytest_sharded"]
+    reason = ""
+    alt_fp = None
+    run_seq = 0
+    if gated:
+        if args.extra or ("python" in report["stacks"] and os.getenv("PYTEST_ADDOPTS")):
+            reason = "runner options may restrict coverage"
+        elif not before[0] or not clean(root) or snapshot(root) != before:
+            reason = "uncommitted changes or HEAD changed before testing"
+        else:
+            fp_main, alt_fp = fingerprint(
+                root, report["stacks"], state, sharded, return_pair=True,
+            )
+            report["env_fingerprint"] = fp_main
+            run_seq = _allocate_run_seq(state, report["git_common_dir"], before[1])
+    started_certifying = bool(gated and not reason)
+
+    commands = report["commands_run"]
+    report["executed_count"] = 0
+    rust_pkg_cmds = [
+        cmd for cmd in commands
+        if cmd[:2] == ["wb-run", "cargo-test"] and "-p" in cmd
+    ]
+    multi_rust_batch = len(rust_pkg_cmds) > 1
+    testless_rust_set = set(report.get("testless_rust_packages") or ())
+    rust_slice_executed = 0
+
+    def maybe_invalidate():
+        if started_certifying:
+            invalidate_stale_receipts(
+                state, report["git_common_dir"], before[1],
+                (report.get("env_fingerprint"), alt_fp),
+            )
+
+    try:
+        for index, command in enumerate(commands):
+            # The selector always puts the Python suite last, after other stacks.
+            parallel = sharded and command[0] == "pytest"
+            if parallel:
+                status, count = parallel_pytest(root, commands[index:], args.jobs, args.json)
+            else:
+                check_desel = (
+                    started_certifying
+                    and command[:4] != ["pytest", "-q", "-k", "test_fast_"]
+                )
+                is_rust_pkg_cmd = command in rust_pkg_cmds
+                allow_zero = False
+                if is_rust_pkg_cmd:
+                    if report["tier"] == "fast" and multi_rust_batch:
+                        allow_zero = True
+                    elif report["tier"] == "slice":
+                        pkg_idx = command.index("-p") + 1
+                        if pkg_idx < len(command) and command[pkg_idx] in testless_rust_set:
+                            allow_zero = True
+                status, count = run_command(
+                    root, command, args.json,
+                    check_deselected=check_desel,
+                    allow_zero_count=allow_zero,
+                )
+                if is_rust_pkg_cmd:
+                    rust_slice_executed += count
+            report["executed_count"] += count
+            if status:
+                maybe_invalidate()
+                report["error"] = f"{command[0]} exited {status}"
+                return status, report
+            if parallel:
+                workers = len(commands) - index
+                print(f"wb-test: {count} tests executed across {workers} pytest commands",
+                      file=sys.stderr if args.json else sys.stdout)
+                break
+        if rust_pkg_cmds and rust_slice_executed == 0:
+            raise ValueError("wb-run reported no executed tests across affected Rust packages")
+        report["duration_ms"] = round((time.monotonic() - start) * 1000)
+        report["timestamp"] = time.time()
+        integrity_lost = ""
+        superseded = ""
+        if started_certifying:
+            fp = report["env_fingerprint"]
+            if not clean(root) or snapshot(root) != before:
+                integrity_lost = "worktree, HEAD or tree changed during testing"
+            elif fingerprint(root, report["stacks"], state, sharded) != fp:
+                integrity_lost = "test environment changed during testing"
+            else:
+                path = receipt_path(state, report["git_common_dir"], before[1], report["tier"], fp)
+                with _with_tree_receipt_lock(state, report["git_common_dir"], before[1]):
+                    if not clean(root) or snapshot(root) != before:
+                        integrity_lost = "worktree, HEAD or tree changed during testing"
+                    else:
+                        wm_pair = _read_valid_watermark(_watermark_path(state, report["git_common_dir"], before[1]))
+                        if wm_pair is None or not (0 <= wm_pair[1] < run_seq <= wm_pair[0]):
+                            superseded = "superseded by concurrent failed test run"
+                        else:
+                            report["run_seq"] = run_seq
+                            report["timestamp"] = time.time()
+                            wbconf.atomic_write_json(path, report)
+                            report["receipt"] = str(path)
+    except Exception:
+        maybe_invalidate()
+        raise
+    if integrity_lost:
+        maybe_invalidate()
+        report["no_receipt"] = integrity_lost
+        report["error"] = f"gated test run lost integrity: {integrity_lost}"
+        return 1, report
+    if superseded:
+        report["no_receipt"] = superseded
+        report["error"] = f"gated test run aborted: {superseded}"
+        return 1, report
+    if reason:
+        report["no_receipt"] = reason
+    return 0, report
+
+
+def dispatch(args):
+    location = Path(args.repo).expanduser()
+    combined = git(
+        location, "rev-parse", "--show-toplevel", "--path-format=absolute",
+        "--git-common-dir", "HEAD", "HEAD^{tree}", optional=True,
+    ).splitlines()
+    if len(combined) == 4:
+        top, common, head, tree = combined
+    else:
+        top, common = git(
+            location, "rev-parse", "--show-toplevel", "--path-format=absolute",
+            "--git-common-dir",
+        ).splitlines()
+        head, tree = snapshot(Path(top))
+    root = Path(top)
+    base = integration_base(root, head, args.base)
+    non_ignored = list_non_ignored(root)
+    stacks, lab = detect(root, base, non_ignored=non_ignored)
+    report = {
+        "schema_version": SCHEMA, "git_common_dir": os.path.realpath(common),
+        "head_oid": head, "tree_oid": tree, "base_oid": base,
+        "stacks": stacks, "receipt": None,
+    }
+    state = Path(wbconf.state_root()) / "test-receipts"
+    jobs = 1 if args.extra or os.getenv("PYTEST_ADDOPTS") else args.jobs
+    if args.verify_receipt:
+        return 0, verify(root, state, report, args.min_tier, jobs, lab=lab, non_ignored=non_ignored)
+    tier = args.tier
+    if not tier:
+        mode, _ = wbconf.resolve_wb_mode(root)
+        tier = "full" if mode == "release" else "fast"
+    paths = changed_paths(root, base, head)
+    actual, commands, uncovered, testless_rust = select(
+        root, stacks, lab, tier, base, paths, jobs, non_ignored=non_ignored,
+    )
+    report.update(
+        tier=actual, requested_tier=tier, escalated_to_full=actual != tier,
+        covered_diff_paths=paths, unmapped_or_shared=uncovered,
+        testless_rust_packages=testless_rust,
+        pytest_sharded=actual == "full" and sum(cmd[0] == "pytest" for cmd in commands) > 1,
+        commands_run=[command + args.extra for command in commands],
+    )
+    if args.dry_run:
+        return 0, report
+    return execute(root, state, report, args)
+
+
+def main(argv=None):
+    parser = OptionParser(
+        usage="%prog [options] [-- runner-args...]", description=__doc__,
+    )
+    tiers = {
+        "static": "Check syntax or compilation",
+        "fast": "Run targeted tests or smoke checks (prototype default)",
+        "slice": "Test the affected slice, expanding to full when needed",
+        "full": "Run all suites (release default)",
+    }
+    for tier, help_text in tiers.items():
+        parser.add_option("--" + tier, dest="tiers", action="append_const",
+                          const=tier, help=help_text)
+    parser.add_option("--verify-receipt", action="store_true",
+                      help="Check a clean-tree receipt without running tests")
+    parser.add_option("--min-tier", type="choice", choices=("slice", "full"),
+                      default="slice", metavar="{slice,full}")
+    parser.add_option("--jobs", type="int",
+                      help="Opt into pytest workers (WB_TEST_PYTEST_JOBS, default 1)")
+    parser.add_option("--repo", default=".")
+    parser.add_option("--base")
+    parser.add_option("--dry-run", action="store_true")
+    parser.add_option("--json", action="store_true")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    split = argv.index("--") if "--" in argv else len(argv)
+    args, unknown = parser.parse_args(argv[:split])
+    if args.jobs is None:
+        try:
+            args.jobs = int(os.getenv("WB_TEST_PYTEST_JOBS", "1"))
+        except ValueError:
+            parser.error("WB_TEST_PYTEST_JOBS must be a positive integer")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if unknown:
+        parser.error("use -- before runner arguments")
+    if args.tiers and len(args.tiers) != 1:
+        parser.error("select only one test tier")
+    args.tier = args.tiers[0] if args.tiers else None
+    args.extra = argv[split + 1:]
+    if args.verify_receipt and (args.dry_run or args.tiers or args.extra):
+        parser.error("--verify-receipt cannot be combined with tier flags, --dry-run, or runner arguments")
+    try:
+        status, report = dispatch(args)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        status = 2 if isinstance(error, InvalidBase) else 1
+        report = {"error": str(error)}
+    if args.json:
+        print(json.dumps(dict(report, ok=status == 0), sort_keys=True))
+    elif status:
+        print(f"wb-test: {report['error']}", file=sys.stderr)
+    elif args.dry_run:
+        import shlex
+        print(f"wb-test {report['tier']}")
+        for command in report["commands_run"]:
+            print(shlex.join(command))
+    elif report["receipt"]:
+        print(f"wb-test {report['tier']} receipt {report['receipt']}")
+    elif report.get("no_receipt"):
+        print(f"wb-test skipped receipt: {report['no_receipt']}", file=sys.stderr)
+    return status
