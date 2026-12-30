@@ -4898,7 +4898,10 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     _, hashed_target_files = _collect_target_dir_source_signatures(
         root, {}, non_ignored=ni, extra_dep_dirs=ext_dirs, return_hashed_paths=True,
     )
-    sys_roots = (resolved_cert_tgt, ch_dir, rh_dir, sys_usr)
+    sys_roots = (
+        resolved_cert_tgt, ch_dir / "registry", ch_dir / "git",
+        rh_dir / "toolchains", sys_usr,
+    )
     rust_env_deps = {}
 
     def _record_env_key(k_env):

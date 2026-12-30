@@ -145,11 +145,28 @@ def _worktrees(repo):
 
 
 def _target(repo, ref):
-    oid = _git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+    effective = ref
+    if not ref.startswith("refs/"):
+        matching_refs = []
+        for cand_ref in (f"refs/heads/{ref}", f"refs/remotes/{ref}", f"refs/tags/{ref}"):
+            probe = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(repo), "show-ref", "--verify", "--quiet", cand_ref],
+                env=_clean_git_env(), capture_output=True, timeout=15,
+            )
+            if probe.returncode == 0:
+                matching_refs.append(cand_ref)
+        if len(matching_refs) > 1:
+            raise ValueError(f"ambiguous target ref {ref!r} matches {', '.join(matching_refs)}")
+        if len(matching_refs) == 1:
+            effective = matching_refs[0]
+    oid = _git(repo, "rev-parse", "--verify", "--end-of-options", effective + "^{commit}")
     symbolic = _git(
-        repo, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", ref
+        repo, "rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", effective
     )
-    return oid.decode().strip(), os.fsdecode(symbolic).strip()
+    sym_str = os.fsdecode(symbolic).strip()
+    if not sym_str.startswith("refs/"):
+        raise ValueError(f"target {ref!r} must resolve to an explicit branch or ref, not raw OID")
+    return oid.decode().strip(), sym_str
 
 
 class SweepInventory:

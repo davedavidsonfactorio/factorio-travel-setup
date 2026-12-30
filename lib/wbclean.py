@@ -981,17 +981,23 @@ def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_
     if is_dir:
         return True
     parents = rel_parts[:-1]
+    if "incremental" in parents:
+        return True
+    if "build" in parents and "out" in parents:
+        return True
     if "doc" in parents or "criterion" in parents:
         return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
     if "rust-analyzer" in parents or "nextest" in parents:
         return name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
     if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
         return True
-    if "build" in parents and "out" in parents and name.endswith(".rs"):
-        return True
     if name.endswith((".json", ".txt")) and (".fingerprint" in parents or "build" in parents):
         return True
-    if "." not in entry_stem_name(name) and any(p in parents for p in ("deps", "examples", "incremental", ".fingerprint", "build", "debug", "release")):
+    if (
+        "." not in entry_stem_name(name)
+        and parents
+        and parents[-1] in {"deps", "examples", ".fingerprint", "build", "debug", "release"}
+    ):
         return True
     return False
 
@@ -1018,8 +1024,14 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if not _is_recognized_cargo_target_entry(rel_parts, name, is_dir):
             raise ValueError(f"unrecognized or protected file inside Cargo target directory: {entry}")
         return
-    if cache_kind == ".pytest_cache" and rel_parts in (("README.md",), ("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
-        return
+    if cache_kind == ".pytest_cache":
+        if rel_parts in (("README.md",), ("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
+            return
+        if is_dir and rel_parts[0] in {"v", "d"}:
+            return
+        if not is_dir and len(rel_parts) >= 2 and rel_parts[0] in {"v", "d"} and "." not in entry_stem_name(name):
+            return
+        raise ValueError(f"unrecognized or protected file inside .pytest_cache: {entry}")
     if cache_kind in {".mypy_cache", ".ruff_cache"} and rel_parts in (("CACHEDIR.TAG",), (".gitignore",)) and not is_dir:
         return
     if (
