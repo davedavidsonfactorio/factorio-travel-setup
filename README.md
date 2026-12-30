@@ -96,7 +96,9 @@ Re-run `./install.sh` after cloning the lab by hand.
 - `vault-log "<Topic>" "<tags>"` — append milestone bullets (stdin, no em dashes)
 - `vault-sync` — offline-safe commit + pull --rebase + push for `~/vault`
 - `factorio-run lua-check <dir>` / `test-load <mod>` / `bench <mod> --save <file.zip>` / `factorio ...` / `blender ...`
-- `blender-gpu-check` — verify NVIDIA driver & Cycles OptiX/CUDA backend
+- `blender-gpu-check` — report Cycles backend and denoiser, fail on broken or missing probe output
+- `wb-glb-check DIR_A --repeat DIR_B --trim` — check self-contained exports for Khronos errors, identical GLB sets and bytes, and per-primitive trim attributes. Requires Python 3.11+ and the optional [Khronos validator](https://github.com/KhronosGroup/glTF-Validator/releases).
+- `wb-art-board --out NEW_DIR ref.png candidate.png` — labelled contact sheet, display luma statistics and aspect-preserving previews within 1920×1080 and 1280×800. Uses Ubuntu's `python3-pil`. See [blender-lookdev](skills/blender-lookdev/SKILL.md) for the Cycles to Bevy workflow and optional KTX tools.
 - `wt create ~/code/my-mod my-feature` / `wt list` / `wt path my-feature` / `wt attach my-feature` / `wb-rm-worktree my-feature`
 - `memory-stale` — check stale/undated memories and `MEMORY.md` bloat
 - `hook-timings` — inspect hook p50/p95 latency (`pytest -q -k test_fast_` runs the `< 5s` inner-loop fast tests; target track slices via `pytest -q -k test_fast_w1`, `pytest -q -k test_fast_w3`, etc., and run full `pytest -q` once at the outer gate)

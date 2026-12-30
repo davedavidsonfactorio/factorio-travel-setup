@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check self-contained GLBs with Khronos gltf_validator without writing sidecars."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+STREAMS = {"POSITION", "NORMAL", "TEXCOORD_0", "TANGENT", "COLOR_0"}
+
+
+def inventory(root):
+    paths = sorted(root.iterdir()) if root.is_dir() else [root]
+    files = {p.name: p for p in paths if p.suffix.lower() == ".glb"}
+    if not files:
+        raise ValueError(f"{root}: no GLBs")
+    for path in files.values():
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{path}: expected a regular GLB")
+    return files
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def check(path, trim):
+    with path.open("rb") as stream:
+        magic, version, size, length, kind = struct.unpack("<4sIII4s", stream.read(20))
+        if (magic, version, kind) != (b"glTF", 2, b"JSON") or not (
+            size == path.stat().st_size and length <= size - 20
+        ):
+            raise ValueError("invalid GLB header")
+        doc = json.loads(stream.read(length))
+    for key in ("buffers", "images"):
+        for resource in doc.get(key, []):
+            if not resource.get("uri", "data:").startswith("data:"):
+                raise ValueError("external resource, use gltf_validator -o directly")
+
+    result = subprocess.run(["gltf_validator", "-o", str(path.absolute())],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode and not result.stdout.strip():
+        raise ValueError(result.stderr.strip() or f"validator exited {result.returncode}")
+    report = json.loads(result.stdout)
+    issues = report["issues"]
+    if result.returncode or issues["numErrors"]:
+        first = next((m for m in issues.get("messages", []) if m["severity"] == 0), {})
+        detail = (f"{first['code']} {first.get('pointer', '')} {first['message']}"
+                  if first else result.stderr.strip())
+        raise ValueError(f"{issues['numErrors']} errors: {detail}")
+    if trim:
+        if not doc.get("meshes"):
+            raise ValueError("no meshes")
+        for i, mesh in enumerate(doc["meshes"]):
+            for j, prim in enumerate(mesh["primitives"]):
+                missing = STREAMS.difference(prim["attributes"])
+                if missing:
+                    raise ValueError(f"mesh {i} primitive {j} missing {sorted(missing)}")
+    triangles = report.get("info", {}).get("totalTriangleCount", 0)
+    print(f"{path.name}: {triangles} tris, {issues['numWarnings']} warnings")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path, help="One GLB or a flat export directory")
+    parser.add_argument("--repeat", type=Path, help="Second export with identical GLB names and bytes")
+    parser.add_argument("--trim", action="store_true", help="Require per-primitive " + ", ".join(sorted(STREAMS)))
+    args = parser.parse_args()
+    if not shutil.which("gltf_validator"):
+        parser.error("install Khronos gltf_validator on PATH (see blender-lookdev skill)")
+    try:
+        files = inventory(args.input)
+        if args.repeat:
+            other = inventory(args.repeat)
+            delta = files.keys() ^ other.keys()
+            if delta:
+                parser.error(f"GLB sets differ: {sorted(delta)}")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    failed = 0
+    for name, path in files.items():
+        try:
+            if args.repeat:
+                if path.samefile(other[name]):
+                    raise ValueError("repeat points to the same file")
+                if digest(path) != digest(other[name]):
+                    raise ValueError("repeat SHA-256 differs")
+            check(path, args.trim)
+        except (OSError, ValueError, struct.error, subprocess.TimeoutExpired,
+                KeyError, TypeError, AttributeError, RecursionError) as exc:
+            print(f"{name}: {exc}", file=sys.stderr)
+            failed += 1
+    print(f"{len(files)} GLBs checked, {failed} failed")
+    return int(bool(failed))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

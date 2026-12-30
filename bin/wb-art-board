@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Make a labelled contact sheet and fitted PNGs for comparing display captures."""
+import argparse
+from bisect import bisect_left
+from collections import Counter
+from itertools import accumulate
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+SIZES = {"1080p": (1920, 1080), "800p": (1280, 800)}
+TILE_W, TILE_H = 640, 450
+
+
+def values(image):
+    """Nearest-rank percentiles on 8-bit display luma, excluding alpha zero."""
+    luma = image.convert("RGB").convert("L", (0.2126, 0.7152, 0.0722, 0))
+    counts = list(accumulate(luma.histogram(mask=image.getchannel("A"))))
+    total = counts[-1]
+    if not total:
+        return "Fully transparent"
+    levels = "/".join(str(bisect_left(counts, total * p / 100)) for p in (5, 50, 95))
+    return (f"P5/50/95 {levels}    <15 {counts[14] / total:.2%}    "
+            f">240 {(total - counts[240]) / total:.2%}")
+
+
+def fit(image, size):
+    preview = image.copy()
+    preview.thumbnail(size, Image.Resampling.LANCZOS)
+    return preview
+
+
+def board(paths, out):
+    out.mkdir(parents=True)
+    cols = min(len(paths), 2)
+    rows = (len(paths) + cols - 1) // cols
+    sheet = Image.new("RGB", (cols * TILE_W, rows * TILE_H), "#202125")
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 16)
+    except OSError:
+        font = ImageFont.load_default()
+    names = Counter(path.name for path in paths)
+    for i, path in enumerate(paths):
+        with Image.open(path) as src:
+            image = ImageOps.exif_transpose(src).convert("RGBA")
+        index = f"{i + 1:02d}"
+        for tag, size in SIZES.items():
+            fit(image, size).save(out / f"{index}-{tag}.png", compress_level=2)
+        stats = values(image)
+        name = path.name if names[path.name] == 1 else f"{path.absolute().parent.name}/{path.name}"
+        name = " ".join(name.splitlines())
+        label = f"{index}    {image.width}x{image.height}    {name}"
+        print(label, stats, sep="    ")
+        tile = fit(image, (TILE_W - 24, TILE_H - 70))
+        x = i % cols * TILE_W
+        y = i // cols * TILE_H
+        sheet.paste(tile, (x + (TILE_W - tile.width) // 2, y + (TILE_H - tile.height) // 2), tile)
+        for end in range(len(label), 0, -1):
+            if draw.textlength(label, font=font) <= TILE_W - 24:
+                break
+            label = label[:end - 1] + "..."
+        draw.text((x + 12, y + 8), label, fill="#ffffff", font=font)
+        draw.text((x + 12, y + TILE_H - 27), stats, fill="#c2c7cb", font=font)
+    sheet.save(out / "contact.png")
+    print(out / "contact.png")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Previews fit within 1920x1080 and 1280x800 without cropping or enlarging. "
+        "Stats use original 8-bit display luma (Rec.709 weights) where alpha > 0."
+    ))
+    parser.add_argument("--out", type=Path, required=True, help="New output directory")
+    parser.add_argument("images", nargs="+", type=Path, help="Stills in review order")
+    args = parser.parse_args()
+    try:
+        board(args.images, args.out)
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

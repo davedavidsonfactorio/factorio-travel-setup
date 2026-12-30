@@ -15,7 +15,7 @@ if ! command -v blender >/dev/null 2>&1; then
 fi
 
 echo "==> Blender version:"
-blender --version | head -n 2
+blender --version | sed -n '1,2p'
 
 LIB_DIR="$HOME/.local/share/factorio-workbench/lib"
 if [ ! -d "$LIB_DIR" ]; then
@@ -23,12 +23,21 @@ if [ ! -d "$LIB_DIR" ]; then
 fi
 
 echo "==> Cycles GPU probe:"
-blender -b --factory-startup --python-expr "
-import sys, bpy
-sys.path.insert(0, '$LIB_DIR')
+probe=$(WB_BLENDER_LIB="$LIB_DIR" blender -b --factory-startup --python-exit-code 1 --python-expr "
+import os, sys, bpy
+sys.path.insert(0, os.environ['WB_BLENDER_LIB'])
 import blender_gpu
 found = blender_gpu.probe_devices()
 chosen = blender_gpu.configure_cycles(bpy.context.scene)
 print('CYCLES_BACKENDS:', found)
 print('CYCLES_SELECTED:', chosen, 'denoiser:', getattr(bpy.context.scene.cycles, 'denoiser', 'n/a'))
-" 2>&1 | grep -E 'CYCLES_|Error|Traceback' || true
+" 2>&1) || {
+  status=$?
+  printf '%s\n' "$probe" >&2
+  exit "$status"
+}
+if ! grep -Eq '^CYCLES_SELECTED: [A-Z][A-Z0-9_]*( |$)' <<< "$probe"; then
+  printf '%s\n' "$probe" "Blender probe missing CYCLES_SELECTED result" >&2
+  exit 1
+fi
+grep '^CYCLES_' <<< "$probe"
