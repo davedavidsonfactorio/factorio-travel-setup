@@ -37,13 +37,41 @@ _HOST_KEYS = (
 )
 
 
+_REQUIRED_FAST_STUBS = (
+    "orca",
+    "orca-ide",
+    "systemctl",
+    "codex",
+    "agy",
+    "gemini",
+    "claude",
+    "blender",
+    "nvidia-smi",
+)
+
+
+def _validate_stubs_dir(stubs: Path) -> None:
+    if stubs.is_symlink() or not stubs.is_dir():
+        raise ValueError(f"Invalid or symlinked host stubs directory at {stubs}")
+    for name in _REQUIRED_FAST_STUBS:
+        cand = stubs / name
+        if cand.is_symlink():
+            raise ValueError(f"Refusing symlinked stub executable at {cand}")
+        if not cand.exists():
+            raise ValueError(f"Missing required host stub executable at {cand}")
+        st = cand.lstat()
+        if not stat.S_ISREG(st.st_mode) or not os.access(cand, os.X_OK):
+            raise ValueError(f"Non-regular or non-executable host stub at {cand}")
+
+
 def _ensure_fast_host_stubs(base: Path) -> Path:
     if base.is_symlink():
         raise ValueError(f"Refusing symlinked stub base directory at {base}")
     stubs = base / ".wb-fast-host-stubs"
     if stubs.is_symlink():
         raise ValueError(f"Refusing symlinked host stubs directory at {stubs}")
-    if stubs.is_dir():
+    if stubs.exists():
+        _validate_stubs_dir(stubs)
         return stubs
     stage = Path(tempfile.mkdtemp(dir=base, prefix=".wb-stubs-stage-"))
     try:
@@ -51,21 +79,66 @@ def _ensure_fast_host_stubs(base: Path) -> Path:
             _stub(
                 stage / tool,
                 """#!/bin/sh
-case "$1" in
-    --help) echo 'orca worktree agent-context' ;;
-    --version) echo '1.4.312' ;;
+case "${1:-}" in
+    --help|-h) echo 'orca worktree agent-context' ;;
+    --version|-V) echo '1.4.312' ;;
     skills) exit 0 ;;
-    *) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+    status) echo '{"ok":true,"result":{"app":{"running":false}}}' ;;
+    agent)
+        case "${2:-}" in
+            list|installed) echo '{"ok":true,"result":{"agents":[]}}' ;;
+            *) echo "unexpected unstubbed orca agent op: $*" >&2; exit 97 ;;
+        esac
+        ;;
+    worktree)
+        case "${2:-}" in
+            list) echo '{"ok":true,"result":{"worktrees":[]}}' ;;
+            ps) echo '{"ok":true,"result":{"worktrees":[],"terminals":[],"agents":[]}}' ;;
+            agent-context) echo '{"ok":true,"result":{}}' ;;
+            *) echo "unexpected unstubbed orca worktree op: $*" >&2; exit 97 ;;
+        esac
+        ;;
+    *) echo "unexpected unstubbed orca invocation: $*" >&2; exit 97 ;;
 esac
 """,
             )
         _stub(
             stage / "systemctl",
             """#!/bin/sh
-if [ -n "$WB_TEST_SYSTEMCTL_LOG" ]; then
-    echo "$@" >> "$WB_TEST_SYSTEMCTL_LOG"
+if [ "${1:-}" = "--version" ]; then
+    echo "systemd 255 (test-stub)"
+    exit 0
 fi
-exit 0
+if [ "${1:-}" != "--user" ]; then
+    echo "unexpected non-user systemctl invocation in test: $*" >&2
+    exit 97
+fi
+case "${2:-}" in
+    daemon-reload|enable|disable|start|stop|restart|status|list-timers|show)
+        if [ -n "${WB_TEST_SYSTEMCTL_LOG:-}" ]; then
+            echo "$@" >> "$WB_TEST_SYSTEMCTL_LOG"
+        fi
+        exit 0
+        ;;
+    is-enabled)
+        if [ -n "${WB_TEST_SYSTEMCTL_LOG:-}" ]; then
+            echo "$@" >> "$WB_TEST_SYSTEMCTL_LOG"
+        fi
+        echo "enabled"
+        exit 0
+        ;;
+    is-active)
+        if [ -n "${WB_TEST_SYSTEMCTL_LOG:-}" ]; then
+            echo "$@" >> "$WB_TEST_SYSTEMCTL_LOG"
+        fi
+        echo "active"
+        exit 0
+        ;;
+    *)
+        echo "unexpected unstubbed systemctl --user op in test: $*" >&2
+        exit 97
+        ;;
+esac
 """,
         )
         for tool in ("codex", "agy", "gemini", "claude"):
@@ -85,8 +158,9 @@ exit 97
         os.replace(stage, stubs)
     except OSError:
         shutil.rmtree(stage, ignore_errors=True)
-        if not stubs.is_dir():
+        if not stubs.exists():
             raise
+    _validate_stubs_dir(stubs)
     return stubs
 
 
@@ -111,7 +185,9 @@ def _isolated_paths(root: Path) -> dict:
 
 
 def _host_override(key: str) -> bool:
-    return key in _HOST_KEYS or key.startswith(("GIT_", "WB_", "FACTORIO_WB_"))
+    return key in _HOST_KEYS or key.startswith(
+        ("GIT_", "WB_", "FACTORIO_WB_", "STUB_", "FAKE_", "ORCA_")
+    )
 
 
 def _ec(home: Path) -> dict:
@@ -284,5 +360,15 @@ def _run_c(c, e, **k):
 
 def _fast_no_orca(h):
     (h / ".local/bin").mkdir(parents=True, exist_ok=True)
-    for a in ("orca", "orca-ide", "codex", "blender", "nvidia-smi"):
+    for a in ("orca", "orca-ide"):
+        _stub(
+            h / ".local/bin" / a,
+            """#!/bin/sh
+case "${1:-}" in
+    --help|-h|--version|-V) exit 1 ;;
+    *) echo "unexpected orca invocation under _fast_no_orca: $*" >&2; exit 97 ;;
+esac
+""",
+        )
+    for a in ("blender", "nvidia-smi"):
         _stub(h / ".local/bin" / a, "#!/bin/sh\nexit 0\n")

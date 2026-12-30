@@ -201,3 +201,78 @@ def test_reviewer_host_clis_are_fail_closed_stubs_and_per_test_overridable(tmp_p
     assert resolved_override == str(custom_agy)
     ok = subprocess.run([resolved_override, "review"], env=env, capture_output=True, text=True)
     assert ok.returncode == 0 and "Verdict: OK" in ok.stdout
+
+
+def test_incomplete_stub_dirs_fail_closed_orca_systemctl_and_stub_env_vars(tmp_path, monkeypatch):
+    import shutil
+    from _wb_test_helpers import _fast_no_orca
+
+    # F1: sentinel host directory later on PATH cannot be reached through incomplete/non-exec stubs
+    sentinel_dir = tmp_path / "host_sentinel_bin"
+    sentinel_dir.mkdir()
+    sentinel_marker = tmp_path / "host_sentinel_ran"
+    sentinel_codex = sentinel_dir / "codex"
+    sentinel_codex.write_text(
+        f"#!/bin/sh\necho ran > '{sentinel_marker}'\nexit 0\n",
+        encoding="utf-8",
+    )
+    sentinel_codex.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{sentinel_dir}:{os.environ.get('PATH', '')}")
+
+    empty_home = tmp_path / "empty_stubs_home"
+    (empty_home / ".wb-fast-host-stubs").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Missing required host stub"):
+        _env(empty_home)
+
+    good_home = tmp_path / "good_stubs_home"
+    env_good = _env(good_home)
+    codex_stub = good_home / ".wb-fast-host-stubs/codex"
+    codex_stub.chmod(0o644)
+    with pytest.raises(ValueError, match="Non-regular or non-executable"):
+        _env(good_home)
+    codex_stub.unlink()
+    codex_stub.symlink_to(sentinel_codex)
+    with pytest.raises(ValueError, match="symlinked stub"):
+        _env(good_home)
+    assert not sentinel_marker.exists()
+
+    # F2: orca, orca-ide, systemctl allowlist expected probes and reject unexpected ops with 97;
+    # _fast_no_orca does NOT shadow codex with exit 0.
+    fresh_home = tmp_path / "f2_home"
+    env_f2 = _env(fresh_home)
+    orca_bin = shutil.which("orca", path=env_f2["PATH"])
+    sc_bin = shutil.which("systemctl", path=env_f2["PATH"])
+    assert subprocess.run([orca_bin, "worktree", "list"], env=env_f2, capture_output=True).returncode == 0
+    assert subprocess.run([orca_bin, "worktree", "rm", "victim"], env=env_f2, capture_output=True).returncode == 97
+    assert subprocess.run([orca_bin, "open"], env=env_f2, capture_output=True).returncode == 97
+    assert subprocess.run([sc_bin, "--user", "daemon-reload"], env=env_f2, capture_output=True).returncode == 0
+    assert subprocess.run([sc_bin, "reboot"], env=env_f2, capture_output=True).returncode == 97
+    assert subprocess.run([sc_bin, "--user", "mask", "foo"], env=env_f2, capture_output=True).returncode == 97
+
+    no_orca_home = tmp_path / "no_orca_home"
+    _fast_no_orca(no_orca_home)
+    env_no = _env(no_orca_home)
+    codex_no = shutil.which("codex", path=env_no["PATH"])
+    assert ".wb-fast-host-stubs" in codex_no
+    assert subprocess.run([codex_no, "exec", "x"], env=env_no, capture_output=True).returncode == 97
+    orca_no = shutil.which("orca", path=env_no["PATH"])
+    assert subprocess.run([orca_no, "--help"], env=env_no, capture_output=True).returncode == 1
+    assert subprocess.run([orca_no, "worktree", "rm", "x"], env=env_no, capture_output=True).returncode == 97
+
+    # F3: inherited STUB_AGY_*, STUB_CODEX_*, FAKE_*, and ORCA_* control variables are stripped before extra
+    ext_sentinel = tmp_path / "external_agy_args.json"
+    ext_sentinel.write_text("UNTOUCHED\n", encoding="utf-8")
+    for k in (
+        "STUB_AGY_ARGS_FILE", "STUB_AGY_COUNT_FILE", "STUB_AGY_MODE",
+        "STUB_CODEX_MODE", "STUB_CODEX_ECHO", "FAKE_SCCACHE_MODE", "ORCA_ENVIRONMENT",
+    ):
+        monkeypatch.setenv(k, str(ext_sentinel))
+    scrubbed = _env(tmp_path / "f3_home")
+    for k in (
+        "STUB_AGY_ARGS_FILE", "STUB_AGY_COUNT_FILE", "STUB_AGY_MODE",
+        "STUB_CODEX_MODE", "STUB_CODEX_ECHO", "FAKE_SCCACHE_MODE", "ORCA_ENVIRONMENT",
+    ):
+        assert k not in scrubbed
+    explicit = _env(tmp_path / "f3_home", {"STUB_AGY_MODE": "ok"})
+    assert explicit["STUB_AGY_MODE"] == "ok"
+    assert ext_sentinel.read_text(encoding="utf-8") == "UNTOUCHED\n"
