@@ -2946,23 +2946,6 @@ def _validate_receipt_payload(root, receipt, tier, report, lab, sharded, non_ign
                 )
                 if act_tag != exp_tag:
                     return False
-        rust_ext_files = receipt.get("rust_external_file_deps")
-        if rust_ext_files is not None:
-            if not isinstance(rust_ext_files, dict):
-                return False
-            for ext_path, exp_sig in rust_ext_files.items():
-                if not isinstance(ext_path, str) or not isinstance(exp_sig, str):
-                    return False
-                p_ext = Path(ext_path)
-                try:
-                    if not p_ext.is_file() or p_ext.is_symlink():
-                        return False
-                    st_e = p_ext.stat()
-                    act_sig = f"{st_e.st_size}:{digest(p_ext.read_bytes())}"
-                except OSError:
-                    return False
-                if act_sig != exp_sig:
-                    return False
     cmds = receipt.get("commands_run")
     if not (
         isinstance(cmds, list) and cmds
@@ -4045,13 +4028,13 @@ def run_command(
             raise ValueError(
                 f"gated pytest collection restricted (mark={mk_expr!r}, collectonly={is_coll_only!r}, maxfail={maxfail_val!r})"
             )
-        exp_disc = {
-            "python_files": ["test_*.py", "*_test.py"],
-            "python_classes": ["Test"],
-            "python_functions": ["test"],
-        }
         act_disc = audit_doc.get("ini_discovery")
-        if act_disc != exp_disc:
+        if not (
+            isinstance(act_disc, dict)
+            and {"test_*.py", "*_test.py"} <= set(act_disc.get("python_files") or ())
+            and bool({"Test", "Test*"} & set(act_disc.get("python_classes") or ()))
+            and bool({"test", "test*"} & set(act_disc.get("python_functions") or ()))
+        ):
             raise ValueError(f"gated pytest runtime altered discovery patterns: {act_disc!r}")
         if is_smoke_filter:
             if kw_expr != "test_fast_":
@@ -4233,23 +4216,26 @@ def run_command(
                             [cargo_exe_nx, "nextest", "list", "--message-format", "json", *nx_sel],
                             cwd=root, env=env, capture_output=True, text=True,
                         )
-                        if nx_list.returncode == 0:
-                            try:
-                                nx_doc = json.loads(nx_list.stdout)
-                            except ValueError:
-                                nx_doc = {}
-                            exp_non_ignored = sum(
-                                1
-                                for suite in (nx_doc.get("rust-suites") or {}).values()
-                                if isinstance(suite, dict)
-                                for tc in (suite.get("testcases") or {}).values()
-                                if isinstance(tc, dict) and not tc.get("ignored")
+                        if nx_list.returncode != 0:
+                            raise ValueError("wb-run failed to query cargo nextest inventory")
+                        try:
+                            nx_doc = json.loads(nx_list.stdout)
+                        except ValueError as exc:
+                            raise ValueError("wb-run received invalid JSON from cargo nextest list") from exc
+                        if not isinstance(nx_doc, dict) or not isinstance(nx_doc.get("rust-suites"), dict):
+                            raise ValueError("wb-run cargo nextest list omitted rust-suites inventory")
+                        exp_non_ignored = sum(
+                            1
+                            for suite in nx_doc["rust-suites"].values()
+                            if isinstance(suite, dict)
+                            for tc in (suite.get("testcases") or {}).values()
+                            if isinstance(tc, dict) and not tc.get("ignored")
+                        )
+                        if filter_stats.get("nextest_passed", 0) < exp_non_ignored:
+                            raise ValueError(
+                                "wb-run nextest filtered out "
+                                f"{exp_non_ignored - filter_stats.get('nextest_passed', 0)} non-ignored tests"
                             )
-                            if filter_stats.get("nextest_passed", 0) < exp_non_ignored:
-                                raise ValueError(
-                                    "wb-run nextest filtered out "
-                                    f"{exp_non_ignored - filter_stats.get('nextest_passed', 0)} non-ignored tests"
-                                )
             if certifying and "--features" in command and len(cmd_pkgs) == 1 and required_feature_targets:
                 f_idx = command.index("--features") + 1
                 feat_csv = command[f_idx] if f_idx < len(command) else ""
@@ -4722,23 +4708,41 @@ def _prepare_cert_cargo_target_dir(root, cert_target_dir, tree_oid, fp, selected
         return set()
     cert_target_dir.mkdir(parents=True, exist_ok=True)
     state_file = cert_target_dir / ".wbtest-cert-state.json"
-    raw_states = read_object(state_file).get("pkg_states")
+    raw_doc = read_object(state_file)
+    raw_states = raw_doc.get("pkg_states")
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
+    in_prog = set(raw_doc.get("in_progress_closure") or ())
     cur_pair = [tree_oid, fp]
-    stale_pkgs = sorted(pkg for pkg in local_closure if pkg_states.get(pkg) != cur_pair)
+    stale_pkgs = sorted(pkg for pkg in local_closure if pkg_states.get(pkg) != cur_pair or pkg in in_prog)
+    orphaned_pkgs = (set(pkg_states.keys()) | in_prog) - local_closure
     has_artifacts = any(
         p.name not in {".wbtest-cert-state.json", ".cert-build.lock"}
         for p in cert_target_dir.iterdir()
     )
-    if stale_pkgs and has_artifacts:
-        for pkg in stale_pkgs:
-            pkg_states.pop(pkg, None)
-        wbconf.atomic_write_json(state_file, {"pkg_states": pkg_states})
-        clean_args = [cargo_exe, "clean"]
-        for pkg in stale_pkgs:
-            clean_args.extend(["-p", pkg])
-        subprocess.run(
-            clean_args, cwd=root, env=cert_env, capture_output=True, text=True, check=True,
+    if (stale_pkgs or orphaned_pkgs) and has_artifacts:
+        if orphaned_pkgs or not pkg_states:
+            pkg_states = {}
+            wbconf.atomic_write_json(
+                state_file, {"pkg_states": {}, "in_progress_closure": sorted(local_closure)},
+            )
+            subprocess.run(
+                [cargo_exe, "clean"], cwd=root, env=cert_env, capture_output=True, text=True, check=True,
+            )
+        else:
+            for pkg in stale_pkgs:
+                pkg_states.pop(pkg, None)
+            wbconf.atomic_write_json(
+                state_file, {"pkg_states": pkg_states, "in_progress_closure": sorted(local_closure)},
+            )
+            clean_args = [cargo_exe, "clean"]
+            for pkg in stale_pkgs:
+                clean_args.extend(["-p", pkg])
+            subprocess.run(
+                clean_args, cwd=root, env=cert_env, capture_output=True, text=True, check=True,
+            )
+    else:
+        wbconf.atomic_write_json(
+            state_file, {"pkg_states": pkg_states, "in_progress_closure": sorted(local_closure)},
         )
     return local_closure
 
@@ -4805,9 +4809,19 @@ def _parse_depinfo_paths_and_env(dep_file):
     return paths, env_keys
 
 
+def _is_cargo_injected_env_dep(key):
+    return (
+        key in {
+            "CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_CRATE_NAME",
+            "CARGO_PRIMARY_PACKAGE", "CARGO_BIN_NAME", "OUT_DIR",
+        }
+        or key.startswith(("CARGO_PKG_", "CARGO_MANIFEST_", "CARGO_BIN_EXE_"))
+    )
+
+
 def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     if not cert_target_dir or not cert_target_dir.is_dir():
-        return {}, {}
+        return {}
     resolved_root = root.resolve()
     resolved_cert_tgt = cert_target_dir.resolve()
     ni = list_non_ignored(root)
@@ -4834,13 +4848,12 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
     _, hashed_target_files = _collect_target_dir_source_signatures(
         root, {}, non_ignored=ni, extra_dep_dirs=ext_dirs, return_hashed_paths=True,
     )
-    covered_roots = [resolved_root, resolved_cert_tgt, ch_dir, rh_dir, sys_usr, *ext_dirs]
+    sys_roots = (resolved_cert_tgt, ch_dir, rh_dir, sys_usr)
     rust_env_deps = {}
-    rust_ext_files = {}
     for d_file in cert_target_dir.rglob("*.d"):
         dep_paths, env_keys = _parse_depinfo_paths_and_env(d_file)
         for k_env in env_keys:
-            if k_env in {"CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"}:
+            if _is_cargo_injected_env_dep(k_env):
                 continue
             rust_env_deps[k_env] = (
                 "unset"
@@ -4853,6 +4866,8 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
                 res_p = cand.resolve()
             except OSError:
                 continue
+            if any(res_p == sr or res_p.is_relative_to(sr) for sr in sys_roots):
+                continue
             if any(res_p == tr or res_p.is_relative_to(tr) for tr in target_roots):
                 if res_p not in hashed_target_files:
                     raise ValueError(
@@ -4860,12 +4875,15 @@ def _check_cert_cargo_depinfo_and_env(root, cert_target_dir):
                         f"{res_p}"
                     )
                 continue
-            if not any(res_p == cr or res_p.is_relative_to(cr) for cr in covered_roots):
-                if cand.is_symlink() or not res_p.is_file():
-                    raise ValueError(f"certifying Cargo build consumed invalid external file input: {cand}")
-                st_e = res_p.stat()
-                rust_ext_files[str(res_p)] = f"{st_e.st_size}:{digest(res_p.read_bytes())}"
-    return dict(sorted(rust_env_deps.items())), dict(sorted(rust_ext_files.items()))
+            covered_ws = _is_covered_by_workspace_tree(resolved_root, res_p) or any(
+                _is_covered_by_workspace_tree(ed, res_p) for ed in ext_dirs
+            )
+            if not covered_ws:
+                raise ValueError(
+                    "certifying Cargo build consumed unhashed input outside fingerprinted workspace: "
+                    f"{res_p}"
+                )
+    return dict(sorted(rust_env_deps.items()))
 
 
 def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp):
@@ -4876,7 +4894,7 @@ def _record_cert_cargo_target_state(cert_target_dir, local_closure, tree_oid, fp
     pkg_states = dict(raw_states) if isinstance(raw_states, dict) else {}
     for pkg in local_closure:
         pkg_states[pkg] = [tree_oid, fp]
-    wbconf.atomic_write_json(state_file, {"pkg_states": pkg_states})
+    wbconf.atomic_write_json(state_file, {"pkg_states": pkg_states, "in_progress_closure": []})
 
 
 def execute(root, state, report, args, rust_meta=None):
@@ -5028,9 +5046,8 @@ def execute(root, state, report, args, rust_meta=None):
             if rust_pkg_cmds and rust_slice_executed == 0 and "--workspace" not in [t for c in commands for t in c]:
                 raise ValueError("wb-run reported no executed tests across affected Rust packages")
             rust_env_deps = {}
-            rust_ext_files = {}
             if started_certifying and cert_target_dir is not None and cert_local_closure:
-                rust_env_deps, rust_ext_files = _check_cert_cargo_depinfo_and_env(root, cert_target_dir)
+                rust_env_deps = _check_cert_cargo_depinfo_and_env(root, cert_target_dir)
             if started_certifying and expected_testable_rust:
                 missing_rust_pkgs = sorted(
                     pkg for pkg in expected_testable_rust
@@ -5059,8 +5076,6 @@ def execute(root, state, report, args, rust_meta=None):
                 report["synthetic_runners"] = True
             if rust_env_deps:
                 report["rust_env_deps"] = rust_env_deps
-            if rust_ext_files:
-                report["rust_external_file_deps"] = rust_ext_files
             if started_certifying and "python" in report["stacks"] and os.getenv("WB_TEST_ALLOW_SYNTHETIC_RUNNERS") != "1":
                 report["python_executed_modules"] = sorted(python_executed_modules)
             integrity_lost = ""

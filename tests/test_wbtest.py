@@ -5112,26 +5112,46 @@ def test_t2a_v9_cache_clear_member_target_src_helper_slice_build_dir_and_raw_add
     ext_depinfo_fail = run(member_tgt_ws, "--full", code=1)
     assert ext_depinfo_fail["receipt"] is None and "unhashed input under target directory" in ext_depinfo_fail["error"]
 
-    # Compile-time `option_env!("GAME_CONFIG_TOKEN")` (`# env-dep:`) AND external `include_str!("../../shared_ext.txt")`
-    # BOTH invalidate the receipt when mutated!
+    # Uncovered inputs outside workspace (`include_str!("/tmp/outside.txt")`) AND inside excluded in-repo
+    # generated dirs (`.wb/generated.rs`) BOTH fail certification closed!
     ext_shared_txt = tmp_path / "v9_shared_outside_repo.txt"
     write(ext_shared_txt, "shared_v1\n")
     write(member_tgt_ws / "crates/app/Cargo.toml", '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n')
     write(
         member_tgt_ws / "crates/app/src/lib.rs",
         f'const SHARED_TXT: &str = include_str!({json.dumps(str(ext_shared_txt))});\n'
-        '#[test]\nfn check_env_macro() { assert_eq!(option_env!("GAME_CONFIG_TOKEN"), Some("alpha")); assert!(!SHARED_TXT.is_empty()); }\n',
+        '#[test]\nfn check_ext_fail() { assert!(!SHARED_TXT.is_empty()); }\n',
     )
     subprocess.run([REAL_CARGO, "generate-lockfile"], cwd=member_tgt_ws, check=True, capture_output=True)
-    commit(member_tgt_ws, "compile-time option_env and external include_str dependency")
+    commit(member_tgt_ws, "external include_str outside workspace")
+    ext_out_fail = run(member_tgt_ws, "--full", code=1)
+    assert ext_out_fail["receipt"] is None and "outside fingerprinted workspace" in ext_out_fail["error"]
+
+    write(member_tgt_ws / ".gitignore", "target/\n.wb/\n")
+    write(member_tgt_ws / ".wb/generated.rs", "pub fn wb_gen() -> i32 { 11 }\n")
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        'include!("../../../.wb/generated.rs");\n'
+        '#[test]\nfn check_wb_gen() { assert_eq!(wb_gen(), 11); }\n',
+    )
+    commit(member_tgt_ws, "include from excluded .wb generated dir")
+    wb_gen_fail = run(member_tgt_ws, "--full", code=1)
+    assert wb_gen_fail["receipt"] is None and "outside fingerprinted workspace" in wb_gen_fail["error"]
+
+    # Compile-time `option_env!("GAME_CONFIG_TOKEN")` (`# env-dep:`) invalidates receipt when env var changes
+    # while Cargo-injected `env!("CARGO_PKG_VERSION")` does NOT break verification!
+    write(
+        member_tgt_ws / "crates/app/src/lib.rs",
+        '#[test]\nfn check_env_macro() {\n'
+        '    assert_eq!(option_env!("GAME_CONFIG_TOKEN"), Some("alpha"));\n'
+        '    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0");\n'
+        '}\n',
+    )
+    commit(member_tgt_ws, "compile-time option_env dependency")
     monkeypatch.setenv("GAME_CONFIG_TOKEN", "alpha")
     env_dep_res = run(member_tgt_ws, "--full")
     assert env_dep_res["receipt"] and "GAME_CONFIG_TOKEN" in env_dep_res.get("rust_env_deps", {})
-    assert str(ext_shared_txt.resolve()) in env_dep_res.get("rust_external_file_deps", {})
-    run(member_tgt_ws, VERIFY, "--min-tier", "full")
-    write(ext_shared_txt, "shared_v2\n")
-    run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
-    write(ext_shared_txt, "shared_v1\n")
+    assert "CARGO_PKG_VERSION" not in env_dep_res.get("rust_env_deps", {})
     run(member_tgt_ws, VERIFY, "--min-tier", "full")
     monkeypatch.setenv("GAME_CONFIG_TOKEN", "beta")
     run(member_tgt_ws, VERIFY, "--min-tier", "full", code=1)
