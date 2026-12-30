@@ -4,6 +4,7 @@ Antigravity CLI (agy: Gemini + Claude Opus 5.5) and Codex CLI, or optionally Cla
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
@@ -17,6 +18,7 @@ import stat
 import subprocess
 import tempfile
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -170,7 +172,7 @@ _INLINE_BLOCKER_RX = re.compile(
 _ANY_BLOCKER_WORD_RX = re.compile(r"\bblockers?\b", re.IGNORECASE)
 _EXPLICIT_NO_BLOCKER_LINE_RX = re.compile(
     r"^\s*(?:[-*+#>]|\d+[.)])?\s*(?:[*_`]*blockers?[*_`]*\s*[:\-—]\s*(?:none|n/?a|nil|0)\.?|"
-    r"(?:0|no|zero)\s+blockers?\b.*)$",
+    r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+(?:unresolved\s+|new\s+|remaining\s+)?blockers?\b.*)$",
     re.IGNORECASE,
 )
 _NONE_TEXT_RX = re.compile(r"^\s*[-*+]?\s*(?:none|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$", re.IGNORECASE)
@@ -1573,14 +1575,15 @@ def run_reviewers_parallel(
             states.append((idx, st))
 
         old_handlers = {}
-        for sig_name in ("SIGTERM", "SIGHUP"):
-            sig_num = getattr(signal, sig_name, None)
-            if sig_num is not None:
-                try:
-                    old_handlers[sig_num] = signal.getsignal(sig_num)
-                    signal.signal(sig_num, lambda signum, _frame: sys.exit(128 + signum))
-                except (ValueError, OSError):
-                    pass
+        if threading.current_thread() is threading.main_thread():
+            for sig_name in ("SIGTERM", "SIGHUP"):
+                sig_num = getattr(signal, sig_name, None)
+                if sig_num is not None:
+                    try:
+                        old_handlers[sig_num] = signal.getsignal(sig_num)
+                        signal.signal(sig_num, lambda signum, _frame: sys.exit(128 + signum))
+                    except (ValueError, OSError):
+                        pass
 
         try:
             for _idx, st in states:
@@ -3299,17 +3302,37 @@ def _execute_code_range_sharded(
     seen_ok_labels: List[str] = []
     seen_quota_labels: List[str] = []
 
-    for shard, s_prompt in zip(shards, shard_prompts):
-        rc_s, s_outcomes, s_elapsed, hit_cache, s_ts = _run_shard_with_cache_and_retry(
-            shard,
-            s_prompt,
+    try:
+        req_par = int(os.environ.get("WB_MAX_PARALLEL_SHARDS") or "1")
+    except ValueError:
+        req_par = 1
+    par_workers = max(1, min(len(shards), 8, req_par))
+
+    def _exec_one_shard(pair: Tuple[wbreview_shard.ReviewShard, str]):
+        sh, sp = pair
+        return _run_shard_with_cache_and_retry(
+            sh,
+            sp,
             targets,
             author_fam,
             probe_quota=args.probe_quota,
             ttl_minutes=ttl_cfg,
         )
+
+    shard_pairs = list(zip(shards, shard_prompts))
+    t_multi0 = time.monotonic()
+    if par_workers > 1:
+        with ThreadPoolExecutor(max_workers=par_workers) as pool:
+            raw_shard_results = list(pool.map(_exec_one_shard, shard_pairs))
+        total_wall_elapsed = time.monotonic() - t_multi0
+    else:
+        raw_shard_results = [_exec_one_shard(pair) for pair in shard_pairs]
+        total_wall_elapsed = sum(r[2] for r in raw_shard_results)
+
+    for (shard, _s_prompt), (rc_s, s_outcomes, s_elapsed, hit_cache, s_ts) in zip(
+        shard_pairs, raw_shard_results
+    ):
         contributing_shard_ts.append(s_ts)
-        total_wall_elapsed += s_elapsed
         if rc_s == 3:
             for out in s_outcomes:
                 if out.kind == "secret":

@@ -569,7 +569,7 @@ def _plan(args, config, names, read, executable, approved):
             sizes[ref.manifest] += len(data)
             if allowed:
                 targets.add(ref.manifest)
-                if ref.manifest not in approved and ref.manifest in refs:
+                if not ref.producer and ref.manifest not in approved and ref.manifest in original and ref.manifest in refs:
                     orig_m_sha = hashlib.sha256(original[ref.manifest]).hexdigest()
                     for mref in refs[ref.manifest]:
                         if "sha256" in mref.row:
@@ -643,7 +643,7 @@ def _apply(root, original, updates, targets, head, index, blob, staged):
                     errors.append(f"{path}: concurrent edit detected during rollback (preserved current file)")
                     continue
                 _replace(root/path, original[path], modes[path])
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 errors.append(f"{path}: {exc}")
         if errors:
             raise OSError("rollback failed: " + ", ".join(errors))

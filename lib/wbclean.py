@@ -924,7 +924,7 @@ def integrated_cleanup_lock():
 
 _CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 _PROTECTED_SUFFIXES = tuple(
-    ".blend .blend1 .zip .tar .gz .tgz .xz .zst .7z .clms .png .jpg .jpeg .webp "
+    ".blend .blend1 .zip .tar .gz .tgz .xz .zst .7z .clms .sav .key .pem .p12 .png .jpg .jpeg .webp "
     ".gif .mp4 .webm .wav .ogg .flac .mp3 .glb .gltf .ktx2 .hdr .exr .psd .svg "
     ".md .sqlite .db .scratch".split()
 )
@@ -996,7 +996,11 @@ def _is_recognized_cargo_target_entry(rel_parts: Tuple[str, ...], name: str, is_
     if (
         "." not in entry_stem_name(name)
         and parents
-        and parents[-1] in {"deps", "examples", ".fingerprint", "build", "debug", "release"}
+        and (
+            parents[-1] in {"deps", "examples", ".fingerprint", "build", "debug", "release"}
+            or ".fingerprint" in parents
+            or "build" in parents
+        )
     ):
         return True
     return False
@@ -1026,7 +1030,12 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         if name.startswith(".env") or name in {".git", "private", "captures"}:
             raise ValueError(f"protected cache artifact: {entry}")
         if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
-            in_doc_or_crit = ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1]) and name.endswith((".png", ".svg"))
+            if name.endswith((".blend", ".blend1", ".clms", ".sav", ".key", ".pem", ".p12")):
+                raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
+            in_doc_or_crit = (
+                ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1])
+                and name.endswith((".png", ".svg", ".md"))
+            )
             in_build_out = (
                 len(rel_parts) >= 4
                 and any(
@@ -1034,7 +1043,7 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
                     for idx in range(len(rel_parts) - 3)
                 )
                 and ".tar." not in name
-                and not name.endswith((".blend", ".blend1", ".clms", ".sav", ".zip", ".key", ".pem", ".p12"))
+                and not name.endswith(".zip")
             )
             if not (in_doc_or_crit or in_build_out):
                 raise ValueError(f"protected cache artifact inside Cargo target directory: {entry}")
