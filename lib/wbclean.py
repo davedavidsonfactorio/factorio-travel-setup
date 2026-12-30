@@ -1218,7 +1218,7 @@ def clean_dev_caches(
                 and os.access(live_agy, os.X_OK)
             )
             if live_ok:
-                candidates: List[Tuple[float, str, Path]] = []
+                candidates: List[Tuple[float, str, Path, bool]] = []
                 for entry in sorted(local_bin.iterdir(), key=lambda p: p.name):
                     m_old = re.fullmatch(r"agy\.(\d+)\.old", entry.name)
                     if not m_old or entry.is_symlink() or not entry.is_file():
@@ -1240,13 +1240,15 @@ def clean_dev_caches(
                         name_ts = 0.0
                     valid_name_ts = name_ts if (0.0 < name_ts <= now + 3600.0) else 0.0
                     eff_ts = valid_name_ts if valid_name_ts > 0.0 else float(st.st_mtime)
-                    candidates.append((eff_ts, entry.name, entry))
+                    usable_rb = st.st_size > 0 and bool(st.st_mode & 0o111) and os.access(entry, os.X_OK)
+                    candidates.append((eff_ts, entry.name, entry, usable_rb))
                 candidates.sort(key=lambda item: (item[0], item[1]))
                 keep_n = max(0, int(keep_newest_cli_backups))
-                prunable = candidates[:-keep_n] if (keep_n > 0 and len(candidates) >= keep_n) else (candidates if keep_n == 0 else [])
+                usable_only = [item for item in candidates if item[3]]
+                kept_paths = {item[2] for item in usable_only[-keep_n:]} if keep_n > 0 else set()
                 backup_cutoff = now - max(0.0, float(cli_backup_min_age_hours)) * 3600.0
-                for eff_ts, _ename, entry in prunable:
-                    if eff_ts > backup_cutoff:
+                for eff_ts, _ename, entry, _usable in candidates:
+                    if entry in kept_paths or eff_ts > backup_cutoff:
                         continue
                     sz = _delete_path(entry, lbin_root, dry_run=dry_run, errors=errors)
                     if sz > 0:

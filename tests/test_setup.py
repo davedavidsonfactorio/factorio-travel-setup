@@ -4191,15 +4191,28 @@ def test_r56_audit_fixes(tmp_path: Path):
     aged_backup = lbin / f"agy.{old_aged_ns}.old"
     newest_backup = lbin / f"agy.{recent_ns}.old"
     for bf in (aged_backup, newest_backup):
-        bf.write_bytes(b"O" * 4096)
+        bf.write_bytes(b"#!/bin/sh\necho old\n" + (b"#" * 4096))
+        bf.chmod(0o755)
         os.utime(bf, (now_ts - 90 * 3600, now_ts - 90 * 3600))
     # Non-executable live agy -> nothing deleted
     live_agy.write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
     live_agy.chmod(0o644)
     _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
     assert aged_backup.is_file() and newest_backup.is_file()
-    # Executable live agy -> aged extra swept, newest rollback preserved
+    # Damaged (non-executable) newer backup must NOT evict the older executable rollback copy
+    damaged_newer_ns = int((now_ts - 36 * 3600) * 1_000_000_000)
+    damaged_newer = lbin / f"agy.{damaged_newer_ns}.old"
+    damaged_newer.write_bytes(b"corrupt")
+    damaged_newer.chmod(0o644)
+    newest_backup.unlink()
     live_agy.chmod(0o755)
+    _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
+    assert aged_backup.is_file(), "valid older executable rollback must be retained when newer backup is non-executable"
+    assert not damaged_newer.exists()
+    # Executable newer rollback -> aged extra swept, newest executable rollback preserved
+    newest_backup.write_bytes(b"#!/bin/sh\necho newest\n")
+    newest_backup.chmod(0o755)
+    os.utime(newest_backup, (now_ts - 90 * 3600, now_ts - 90 * 3600))
     cres = _wbc56.clean_dev_caches(home_dir=fake_home, tmp_dir=tmp_path / "empty-tmp", dry_run=False, now=now_ts)
     assert live_agy.is_file() and newest_backup.is_file()
     assert not aged_backup.exists()
@@ -4238,12 +4251,11 @@ def test_r56_audit_fixes(tmp_path: Path):
         _g(rg, mrepo, menv, "worktree", "add", "-q", "-b", f"feat-{wi}", str(ow_dir / f"wt-{wi:02d}"), "main")
     import io as _io
     import contextlib as _cl
-    for run_idx in range(2):
-        buf = _io.StringIO()
-        with _inproc_env(menv), _cl.redirect_stdout(buf):
-            assert wbs_mod.main([]) == 0
-        out_s = buf.getvalue()
-        assert "deferred" not in out_s.lower(), f"run {run_idx} deferred in multi-worktree triage: {out_s}"
+    for cli_idx in range(2):
+        r_cli = subprocess.run([str(REPO / "bin" / "wb-status")], env=menv, capture_output=True, text=True)
+        assert r_cli.returncode == 0
+        out_s = r_cli.stdout
+        assert "deferred" not in out_s.lower(), f"run {cli_idx} deferred in multi-worktree CLI triage: {out_s}"
         for wi in range(14):
             assert f"wt-{wi:02d}" in out_s
 
