@@ -4325,3 +4325,159 @@ def test_r56_audit_fixes(tmp_path: Path):
             assert _ast.dump(_ast.parse(old_src), include_attributes=False) == _ast.dump(_ast.parse(new_src), include_attributes=False)
 
 
+def test_r57_workstation_hardening(tmp_path: Path):
+    import fcntl
+
+    env = _ec(tmp_path)
+    rg = REAL_GIT
+
+    # 1. vault-sync: split PULL_TIMEOUT_S (25) vs PUSH_TIMEOUT_S (180), and fail loudly on push timeout even under --quiet
+    vs_mod = _load_script("vs_r57", REPO / "bin" / "vault-sync")
+    assert getattr(vs_mod, "PULL_TIMEOUT_S", None) == 25
+    assert getattr(vs_mod, "PUSH_TIMEOUT_S", None) == 180
+    # Offline SSH ConnectTimeout (rc=128) remains offline even when allow_timeout=False
+    assert vs_mod._looks_offline(128, "ssh: connect to host github.com port 22: Connection timed out", allow_timeout=False)
+    assert not vs_mod._looks_offline(124, "timed out after 180s", allow_timeout=False)
+
+    bare_v = tmp_path / "vault-remote.git"
+    _init_bare(bare_v, env)
+    vdir = tmp_path / "vault"
+    vdir.mkdir()
+    _g(rg, vdir, env, "init", "-q", "-b", "main")
+    _g(rg, vdir, env, "config", "user.email", "t@e.com")
+    _g(rg, vdir, env, "config", "user.name", "T")
+    _g(rg, vdir, env, "remote", "add", "origin", str(bare_v))
+    (vdir / "note.md").write_text("hello\n", encoding="utf-8")
+    _gac(vdir, env, "seed", "note.md")
+    _g(rg, vdir, env, "push", "-q", "-u", "origin", "main")
+
+    (vdir / "big.png").write_bytes(b"x" * 64)
+    slow_git_bin = tmp_path / "slow-git-bin"
+    slow_git_bin.mkdir()
+    _stub(
+        slow_git_bin / "git",
+        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ]; then sleep 2; fi\ndone\nexec {str(rg)!r} \"$@\"\n",
+    )
+    vs_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{slow_git_bin}:{env['PATH']}", WB_VAULT_PUSH_TIMEOUT_S="1")
+    r_push_to = subprocess.run([str(REPO / "bin" / "vault-sync"), "--quiet"], env=vs_env, capture_output=True, text=True)
+    assert r_push_to.returncode == 1, f"expected push timeout to exit 1 under --quiet, got rc={r_push_to.returncode}"
+    assert "timed out" in r_push_to.stderr.lower() and "s" in r_push_to.stderr
+
+    # Genuine offline push (e.g. ConnectTimeout DNS/SSH rc=128) still exits 0 quietly
+    off_git_bin = tmp_path / "off-git-bin"
+    off_git_bin.mkdir()
+    _stub(
+        off_git_bin / "git",
+        f"#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = push ] || [ \"$a\" = pull ]; then\n    echo 'ssh: connect to host github.com port 22: Connection timed out' >&2\n    exit 128\n  fi\ndone\nexec {str(rg)!r} \"$@\"\n",
+    )
+    off_env = dict(env, VAULT_DIR=str(vdir), PATH=f"{off_git_bin}:{env['PATH']}")
+    r_off = subprocess.run([str(REPO / "bin" / "vault-sync"), "--quiet"], env=off_env, capture_output=True, text=True)
+    assert r_off.returncode == 0 and r_off.stdout == "" and r_off.stderr == ""
+
+    # 2. wb-clean: shared clean.lock serialization and --lock-fd verification
+    state_root = tmp_path / "wb-state"
+    lock_dir = state_root / "wb-clean"
+    lock_dir.mkdir(parents=True)
+    lock_path = lock_dir / "clean.lock"
+    c_env = dict(env, FACTORIO_WB_STATE=str(state_root), WB_CLEAN_TMP_DIR=str(tmp_path / "ctmp"))
+    (tmp_path / "ctmp").mkdir()
+
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # --auto mode skips cleanly (rc=0) when lock is busy
+        r_auto_busy = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--auto", "--quiet"],
+            env=c_env,
+            capture_output=True,
+            text=True,
+        )
+        assert r_auto_busy.returncode == 0
+
+        # Manual mode fails cleanly after bounded timeout when lock stays busy
+        r_man_busy = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--dry-run"],
+            env=dict(c_env, WB_CLEAN_LOCK_TIMEOUT="0.15"),
+            capture_output=True,
+            text=True,
+        )
+        assert r_man_busy.returncode != 0 and "lock" in (r_man_busy.stderr + r_man_busy.stdout).lower()
+
+        # Inherited --lock-fd and WB_CLEAN_LOCK_FD pointing to exact clean.lock inode succeed without deadlocking
+        r_inherited = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--dry-run", "--lock-fd", str(lf.fileno())],
+            env=c_env,
+            pass_fds=(lf.fileno(),),
+            capture_output=True,
+            text=True,
+        )
+        assert r_inherited.returncode == 0, r_inherited.stderr
+        r_env_fd = subprocess.run(
+            [str(REPO / "bin" / "wb-clean"), "--auto", "--quiet"],
+            env=dict(c_env, WB_CLEAN_LOCK_FD=str(lf.fileno())),
+            pass_fds=(lf.fileno(),),
+            capture_output=True,
+            text=True,
+        )
+        assert r_env_fd.returncode == 0, r_env_fd.stderr
+
+        # Spoofed --lock-fd pointing to a different file fails closed
+        wrong_file = tmp_path / "wrong.lock"
+        with open(wrong_file, "w", encoding="utf-8") as wf:
+            r_wrong_fd = subprocess.run(
+                [str(REPO / "bin" / "wb-clean"), "--dry-run", "--lock-fd", str(wf.fileno())],
+                env=c_env,
+                pass_fds=(wf.fileno(),),
+                capture_output=True,
+                text=True,
+            )
+            assert r_wrong_fd.returncode != 0
+
+    # 3. bootstrap-ubuntu.sh: never writes through symlinked ~/.bashrc or ~/.zshrc into dotfiles repo
+    df_repo = tmp_path / "dotfiles-sim"
+    df_repo.mkdir()
+    _g(rg, df_repo, env, "init", "-q", "-b", "main")
+    _g(rg, df_repo, env, "config", "user.email", "t@e.com")
+    _g(rg, df_repo, env, "config", "user.name", "T")
+    (df_repo / "zshrc").write_text("# managed zshrc delegating to env.sh\n", encoding="utf-8")
+    _gac(df_repo, env, "init", "zshrc")
+
+    bhome = tmp_path / "bhome"
+    bhome.mkdir()
+    (bhome / ".zshrc").symlink_to(df_repo / "zshrc")
+    (bhome / ".bashrc").write_text("# regular bashrc\n", encoding="utf-8")
+
+    bs_text = (REPO / "bootstrap-ubuntu.sh").read_text(encoding="utf-8")
+    start_marker = 'mkdir -p "$HOME/.local/bin"'
+    end_marker = 'export PATH="$HOME/.local/bin:$PATH"'
+    assert start_marker in bs_text and end_marker in bs_text
+    snippet = bs_text[bs_text.index(start_marker) : bs_text.rindex(end_marker) + len(end_marker)]
+    r_bs = subprocess.run(["bash", "-euo", "pipefail", "-c", snippet], env=dict(env, HOME=str(bhome)), capture_output=True, text=True)
+    assert r_bs.returncode == 0, r_bs.stderr
+    assert subprocess.check_output([rg, "-C", str(df_repo), "status", "--porcelain"], env=env, text=True) == ""
+    assert ".local/bin" in (bhome / ".bashrc").read_text(encoding="utf-8")
+
+    # 4. wb-status: surfaces os-maint.timer and last-maint.txt errors / pending_security_updates
+    shome = tmp_path / "shome"
+    (shome / ".local" / "state" / "dotfiles").mkdir(parents=True)
+    (shome / ".local" / "state" / "dotfiles" / "last-maint.txt").write_text(
+        "timestamp=2026-12-30T12:00:00+01:00\n"
+        "mode=auto\n"
+        "freed_kib=2048\n"
+        "pending_security_updates=3\n"
+        "errors=uv cache prune --ci failed\n",
+        encoding="utf-8",
+    )
+    wbs_mod = _load_script("wbs_r57", REPO / "bin" / "wb-status")
+    with _inproc_env(_ec(shome), {"HOME": str(shome)}):
+        d_lines = "\n".join(
+            wbs_mod.section_disk(
+                {"code_dir": str(tmp_path)},
+                {"vault-backup.timer": "active", "wb-clean.timer": "active", "os-maint.timer": "active"},
+            )
+        )
+    assert "os-maint.timer=active" in d_lines, d_lines
+    assert "security=3 pending" in d_lines, d_lines
+    assert "uv cache prune --ci failed" in d_lines, d_lines
+
+
+

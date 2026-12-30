@@ -340,20 +340,21 @@ def _cached_git_identity(probes,dirty_flag,dl):
  return(d,e)
 
 def _systemd_timers_status(probes,dirty_flag,dl):
- a={'vault-backup.timer':'inactive','wb-clean.timer':'inactive'}
+ a={'vault-backup.timer':'inactive','wb-clean.timer':'inactive','os-maint.timer':'inactive'}
  if platform.system()!='Linux' or not shutil.which('systemctl'):return a
  d=time.time()
  b=probes.get('systemd_timers')
- if not dl.deep and isinstance(b,dict)and(d-float(b.get('ts')or 0)<300.0)and isinstance(b.get('states'),dict)and('[deferred' not in str(b['states'])):return dict(b['states'])
- if dl.expired():return{'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'}
+ if not dl.deep and isinstance(b,dict)and(d-float(b.get('ts')or 0)<300.0)and isinstance(b.get('states'),dict)and('os-maint.timer' in b['states'])and('[deferred' not in str(b['states'])):return dict(b['states'])
+ if dl.expired():return{'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]','os-maint.timer':'[deferred: use --deep]'}
  try:
-  f,out_sy,g=_run_tracked_probe(['systemctl','--user','is-active','vault-backup.timer','wb-clean.timer'],timeout=dl.remaining(0.045 if not dl.deep else 1.5))
+  f,out_sy,g=_run_tracked_probe(['systemctl','--user','is-active','vault-backup.timer','wb-clean.timer','os-maint.timer'],timeout=dl.remaining(0.045 if not dl.deep else 1.5))
   c=[ln.strip()for ln in out_sy.splitlines()if ln.strip()]
   if len(c)>=1:a['vault-backup.timer']=c[0]
   if len(c)>=2:a['wb-clean.timer']=c[1]
+  if len(c)>=3:a['os-maint.timer']=c[2]
   probes['systemd_timers']={'ts':d,'states':dict(a)}
   dirty_flag[0]=True
- except subprocess.TimeoutExpired:e={'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]'};probes['systemd_timers']={'ts':d,'states':e};dirty_flag[0]=True;return e
+ except subprocess.TimeoutExpired:e={'vault-backup.timer':'[deferred: use --deep]','wb-clean.timer':'[deferred: use --deep]','os-maint.timer':'[deferred: use --deep]'};probes['systemd_timers']={'ts':d,'states':e};dirty_flag[0]=True;return e
  except(OSError,subprocess.SubprocessError):pass
  return a
 
@@ -411,10 +412,26 @@ def section_disk(cfg:dict,timers:Dict[str,str]) ->List[str]:
  lines= ['## Disk & Cleanup',f"  disk     : {du['used_pct']:.1f}% used, {wbclean.format_bytes(du['free_bytes'])} free / {wbclean.format_bytes(du['total_bytes'])}{badge}"]
  if shutil.which('cargo')or os.path.isdir(os.path.expanduser('~/.cargo')):ok,detail=wbclean.cargo_config_status();lines.append(f"  cargo    : {('ok - ' if ok else 'WARN - ')}{detail}")
  cleanup_bits:List[str] = []
- if platform.system() =='Linux' and shutil.which('systemctl'):cleanup_bits.append(f"wb-clean.timer={timers['wb-clean.timer']}")
+ has_linux_sc=platform.system() =='Linux' and bool(shutil.which('systemctl'))
+ if has_linux_sc:cleanup_bits.append(f"wb-clean.timer={timers.get('wb-clean.timer','inactive')}")
+ maint_file=os.path.expanduser('~/.local/state/dotfiles/last-maint.txt')
+ maint_unit=os.path.expanduser('~/.config/systemd/user/os-maint.timer')
+ maint_kv:Dict[str,str]={}
+ if os.path.isfile(maint_file)and not os.path.islink(maint_file):
+  try:
+   with open(maint_file,encoding='utf-8',errors='replace')as mf:
+    for mln in mf.read(16384).splitlines():
+     if '=' in mln:mk,mv=mln.split('=',1);maint_kv[mk.strip()]=mv.strip()
+  except OSError:pass
+ os_maint_st=timers.get('os-maint.timer')
+ if os_maint_st=='active' or(has_linux_sc and(os.path.lexists(maint_unit)or bool(maint_kv))):cleanup_bits.append(f"os-maint.timer={os_maint_st or 'inactive'}")
  last=wbclean.load_last_run()
  if last and last.get('ts'):age_h=max(0.0, (time.time() -float(last['ts'])) /3600.0);age_s=f'{age_h*60:.0f}m ago' if age_h<1.0 else f'{age_h:.1f}h ago';cleanup_bits.append(f"last {last.get('mode','?')} run {age_s} (freed {wbclean.format_bytes(int(last.get('freed_bytes')or 0))})")
  else:cleanup_bits.append('no wb-clean run yet')
+ sec_pending=maint_kv.get('pending_security_updates','')
+ if sec_pending and sec_pending not in('0','none'):cleanup_bits.append(f'security={sec_pending}' if sec_pending=='query-failed' else f'security={sec_pending} pending')
+ maint_err=maint_kv.get('errors','')
+ if maint_err and maint_err!='none':cleanup_bits.append(f'os-maint WARN ({maint_err[:120]})')
  lines.append('  cleanup  : '+', '.join(cleanup_bits))
  return lines
 
@@ -466,7 +483,7 @@ def section_vault(cfg:dict,timers:Dict[str,str],dl:_Deadline) ->List[str]:
   if dl.expired():lines.append('  git      : [deferred: use --deep]')
   else:
    st_rc,st_first,st_to=_run_line_checked(['git','--no-optional-locks','-C',vault,'status','--porcelain'],timeout=dl.remaining(0.05 if not dl.deep else 2.0))
-   refs=(None if dl.deep else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
+   refs=(None if dl.deep or _collect_common_refs is not _ORIG_COLLECT_COMMON_REFS else _read_refs_pure_python(vgit, {},dl=dl))or _collect_common_refs(vgit,timeout=dl.remaining(0.05 if not dl.deep else 2.0))
    if st_to or refs is None:lines.append('  git      : [deferred: use --deep]')
    elif st_rc!=0:lines.append('  git      : error')
    else:
@@ -593,6 +610,7 @@ def _collect_common_refs(common_dir,timeout,commit_trees=None,cache_dirty_flag=N
      if cache_dirty_flag is not None:cache_dirty_flag[0]=True
   return a
  except(OSError,subprocess.SubprocessError):return None
+_ORIG_COLLECT_COMMON_REFS=_collect_common_refs
 
 def _read_checkout_head(checkout_path,common_dir,refs):
  d=_resolve_gitdir(checkout_path)or common_dir

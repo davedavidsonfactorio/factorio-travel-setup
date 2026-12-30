@@ -26,7 +26,9 @@ for p in (
 
 import wbconf
 
-NET_TIMEOUT_S = 20
+PULL_TIMEOUT_S = 25
+PUSH_TIMEOUT_S = 180
+NET_TIMEOUT_S = PULL_TIMEOUT_S
 
 
 def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
@@ -48,6 +50,7 @@ def _git(vault: str, args: List[str], timeout: int = 15) -> Tuple[int, str]:
         return 1, str(e)
 
 
+_TIMEOUT_HINT = "timed out after"
 _OFFLINE_HINTS = (
     "could not resolve host",
     "could not resolve hostname",
@@ -58,7 +61,6 @@ _OFFLINE_HINTS = (
     "connection refused",
     "no route to host",
     "failed to connect",
-    "timed out after",
 )
 
 
@@ -68,10 +70,14 @@ def _summary(out: str, rc: int) -> str:
     return " | ".join(lines[:3])[:300] if lines else f"exit {rc}"
 
 
-def _looks_offline(rc: int, out: str) -> bool:
-    """True only for network-unreachable failures; auth, rejection or config errors are real failures."""
+def _looks_offline(rc: int, out: str, *, allow_timeout: bool = True) -> bool:
+    """True only for network-unreachable failures; auth, rejection, or push timeouts are real failures."""
     low = out.lower()
-    return rc == 124 or any(h in low for h in _OFFLINE_HINTS)
+    if any(h in low for h in _OFFLINE_HINTS):
+        return True
+    if allow_timeout and (rc == 124 or _TIMEOUT_HINT in low):
+        return True
+    return False
 
 
 def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
@@ -119,9 +125,12 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
                     log("clean (no remote configured)")
                 return 0
 
+            pull_timeout = int(float(os.environ.get("WB_VAULT_PULL_TIMEOUT_S") or PULL_TIMEOUT_S))
+            push_timeout = int(float(os.environ.get("WB_VAULT_PUSH_TIMEOUT_S") or PUSH_TIMEOUT_S))
+
             rc_up, _ = _git(vault, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             if rc_up == 0:
-                rc_pull, pull_out = _git(vault, ["pull", "--rebase", "--autostash", "--quiet"], timeout=NET_TIMEOUT_S)
+                rc_pull, pull_out = _git(vault, ["pull", "--rebase", "--autostash", "--quiet"], timeout=pull_timeout)
                 if rc_pull != 0:
                     if os.path.isdir(os.path.join(vault, ".git", "rebase-merge")) or os.path.isdir(
                         os.path.join(vault, ".git", "rebase-apply")
@@ -130,7 +139,7 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
                         print(f"vault-sync: rebase conflict (aborted); resolve manually in {vault}", file=sys.stderr)
                         return 1
                     first = _summary(pull_out, rc_pull)
-                    if _looks_offline(rc_pull, pull_out):
+                    if _looks_offline(rc_pull, pull_out, allow_timeout=True):
                         log(f"offline ({first}); local commits safe")
                         return 0
                     print(f"vault-sync: pull failed ({first}); local commits safe, fix and re-run", file=sys.stderr)
@@ -146,16 +155,25 @@ def sync_vault(vault: str, push: bool = True, quiet: bool = False) -> int:
                 target = "origin" if "origin" in remotes else remotes[0]
                 push_args = ["push", "-u", target, "HEAD", "--quiet"]
 
-            rc_push, push_out = _git(vault, push_args, timeout=NET_TIMEOUT_S)
+            t0_push = time.monotonic()
+            rc_push, push_out = _git(vault, push_args, timeout=push_timeout)
+            dt_push = time.monotonic() - t0_push
             if rc_push != 0:
                 first = _summary(push_out, rc_push)
-                if _looks_offline(rc_push, push_out):
+                if _looks_offline(rc_push, push_out, allow_timeout=False):
                     log(f"offline ({first}); local commits safe")
                     return 0
-                # Auth expired, push rejected, wrong remote: fail loudly so the timer unit shows failed
-                # instead of logging "offline" for weeks while nothing is backed up.
+                # Auth expired, push rejected, wrong remote, or large push exceeding PUSH_TIMEOUT_S: fail loudly
+                # so vault-backup.service marks the unit failed instead of pretending to be offline indefinitely.
+                if rc_push == 124:
+                    print(
+                        f"vault-sync: `git {' '.join(push_args)}` timed out after {dt_push:.1f}s "
+                        f"(limit {push_timeout}s); local commits safe, run `git -C {vault} gc` or check upload link",
+                        file=sys.stderr,
+                    )
+                    return 1
                 hint = "check SSH key or `gh auth setup-git`" if rc_up != 0 else "local commits safe, fix and re-run"
-                print(f"vault-sync: `git {' '.join(push_args)}` failed ({first}); {hint}", file=sys.stderr)
+                print(f"vault-sync: `git {' '.join(push_args)}` failed ({first}, {dt_push:.1f}s); {hint}", file=sys.stderr)
                 return 1
             log("pushed to remote")
             return 0

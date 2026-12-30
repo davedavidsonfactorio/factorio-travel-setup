@@ -63,10 +63,8 @@ fi
 # Ensure ~/.local/bin is in PATH now and for future shells (before /usr/bin so Orca IDE shadows GNOME's /usr/bin/orca)
 mkdir -p "$HOME/.local/bin"
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
-  if [ -f "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
-    printf '
-export PATH="$HOME/.local/bin:$PATH"
-' >> "$rc"
+  if [ -f "$rc" ] && [ ! -L "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
+    printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
   fi
 done
 export PATH="$HOME/.local/bin:$PATH"
