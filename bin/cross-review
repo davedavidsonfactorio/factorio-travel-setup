@@ -1695,22 +1695,43 @@ def _is_verdict_ok(review_text: str) -> bool:
 
 
 def _strip_fenced_code_blocks(text: str) -> List[str]:
+    raw_lines = (text or "").splitlines()
     out: List[str] = []
     in_fence = False
-    fence_marker = ""
-    for ln in (text or "").splitlines():
+    fence_ch = ""
+    fence_len = 0
+    fence_start = 0
+    saw_nonempty = False
+    for idx, ln in enumerate(raw_lines):
         s = ln.lstrip()
-        if s.startswith(("```", "~~~")):
-            mk = s[:3]
-            if not in_fence:
+        if not in_fence:
+            m_open = re.match(r"^(`{3,}|~{3,})([^\n]*)$", s)
+            if m_open:
+                info = m_open.group(2).strip().lower()
+                # Never suppress a top-level ```markdown wrapper around the entire review reply.
+                if not saw_nonempty and info in ("", "markdown", "md"):
+                    out.append("")
+                    continue
                 in_fence = True
-                fence_marker = mk
-            elif mk == fence_marker:
+                fence_ch = m_open.group(1)[0]
+                fence_len = len(m_open.group(1))
+                fence_start = idx
+                out.append("")
+                continue
+            if s:
+                saw_nonempty = True
+            out.append(ln)
+        else:
+            # Per CommonMark, a closing fence uses >= opening fence chars and has NO info string.
+            if re.match(rf"^{re.escape(fence_ch)}{{{fence_len},}}\s*$", s):
                 in_fence = False
-                fence_marker = ""
+                fence_ch = ""
+                fence_len = 0
             out.append("")
-            continue
-        out.append("" if in_fence else ln)
+    # Fail closed if a code fence never closed (e.g. truncated snippet): restore its lines so a
+    # later `### Blocker` heading can never be blanked out by an unclosed fence.
+    if in_fence:
+        out[fence_start:] = raw_lines[fence_start:]
     return out
 
 
@@ -2015,21 +2036,8 @@ def _annotate_r1_findings(
         prose_buf.clear()
         prose_start = None
 
-    in_fence = False
-    fence_mk = ""
-    for idx, raw_ln in enumerate(lines):
-        s_left = raw_ln.lstrip()
-        if s_left.startswith(("```", "~~~")):
-            mk = s_left[:3]
-            if not in_fence:
-                in_fence = True
-                fence_mk = mk
-            elif mk == fence_mk:
-                in_fence = False
-                fence_mk = ""
-            continue
-        if in_fence:
-            continue
+    stripped_lines = _strip_fenced_code_blocks(review_text)
+    for idx, raw_ln in enumerate(stripped_lines):
         s = raw_ln.strip()
         mr = _REV_SEC_RX.match(raw_ln)
         if mr:
@@ -2743,7 +2751,10 @@ def _load_cached_shard_outcomes(
         return None
     if not math.isfinite(cached_ts):
         return None
-    max_age_s = max(60.0, float(ttl_minutes) * 60.0)
+    ttl_s = max(60.0, float(ttl_minutes) * 60.0)
+    # Require 15m of remaining TTL headroom when ttl_minutes > 20m so multi-shard runs never
+    # finish with an already-expired min(contributing_shard_ts) marker.
+    max_age_s = (ttl_s - 900.0) if float(ttl_minutes) > 20.0 else ttl_s
     age_s = time.time() - cached_ts
     if cached_ts <= 0.0 or age_s < -5.0 or age_s > max_age_s:
         try:
