@@ -466,13 +466,7 @@ def _supersede(
                 _require(source[key] == dest[key], f"{path}: incompatible occupancy metadata {key}")
         if _signature(ref.row) != _signature(row):
             _require(allowed, f"{ref.manifest}: stale shared record for {path}")
-            if (
-                not reconcile_shared
-                and original is not None
-                and head_read is not None
-                and explicit_approved is not None
-                and ref.manifest not in explicit_approved
-            ):
+            if not reconcile_shared and original is not None and head_read is not None:
                 head_sub = head_read(ref.manifest)
                 _require(
                     head_sub is not None and original.get(ref.manifest) == head_sub,
@@ -582,13 +576,28 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
     if args.paths:
         unknown = approved - (refs.keys() - docs.keys())
         _require(not unknown, f"expected referenced asset paths, got {sorted(unknown)}")
-    targets.update(approved & docs.keys())
+    targets.update(explicit_approved & docs.keys())
+
+    approved_assets = {p for p in explicit_approved if not _kind(p)}
+    producer_manifests = {r.manifest for entries in refs.values() for r in entries if r.producer}
+    owner_approved_by_manifest = defaultdict(set)
+    for a_path in sorted(approved_assets):
+        prods = [r for r in refs.get(a_path, ()) if r.producer]
+        if prods:
+            owner_approved_by_manifest[_owner(a_path, prods, precedence).manifest].add(a_path)
+    if (args.paths or args.staged) and head_read is not None:
+        approved -= producer_manifests
+        for pm in sorted(producer_manifests):
+            if pm in original and head_read(pm) != original[pm]:
+                owned_for_pm = owner_approved_by_manifest.get(pm, set())
+                _require(bool(owned_for_pm), f"{pm}: unapproved pre-existing subordinate producer drift")
+                _verify_producer_only_approved_asset_changes(pm, original[pm], head_read, owned_for_pm)
+                approved.add(pm)
 
     # Each manifest depends on all its referenced paths. Even nested archive
     # manifests must be hashed only after all of their own entries are final.
     order = TopologicalSorter()
     sizes = defaultdict(int)
-    owner_approved_by_manifest = defaultdict(set)
     for path, entries in refs.items():
         for ref in entries:
             order.add(ref.manifest, path)
@@ -603,6 +612,7 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
             continue
         data = updates.get(path, original.get(path))
         if data is None:
+            _require(path in names, f"{path}: missing or gitignored referenced asset")
             data = read(path)
         digest = hashlib.sha256(data).hexdigest()
         entries = refs[path]
@@ -621,7 +631,7 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
                 ref.row.get("trimsheet") or ref.row.get("require_trim_streams") for ref in entries)
             try:
                 info = inspect_glb(data, trim, maximum)
-                owner_m = _supersede(
+                _supersede(
                     path,
                     entries,
                     docs,
@@ -635,8 +645,6 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
                     explicit_approved=explicit_approved,
                     reconcile_shared=bool(args.reconcile_shared),
                 )
-                if owner_m and path in explicit_approved:
-                    owner_approved_by_manifest[owner_m].add(path)
                 for ref in entries:
                     if allowed and not ref.producer:
                         for field in ("triangles", "triangle_count"):
@@ -651,7 +659,7 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
             if allowed:
                 targets.add(ref.manifest)
             _metadata(path, ref, digest, len(data), executable(path), allowed, docs, changed)
-            if allowed and ref.manifest not in explicit_approved and ref.manifest in original and ref.manifest in refs:
+            if allowed and ref.manifest not in approved and ref.manifest in original and ref.manifest in refs:
                 orig_m_sha = hashlib.sha256(original[ref.manifest]).hexdigest()
                 pin_mismatch = any(
                     "sha256" in mref.row and mref.row["sha256"].lower() != orig_m_sha
@@ -746,9 +754,8 @@ def _sync(args, root, blob):
     head = _entries(root) if not (disk or args.staged) or wbverify.resolve_commit_oid(str(root)) else {}
     index = _entries(root, True) if disk or args.staged else {}
     entries = index if args.staged else head
-    names = set(entries)
+    names = set(index) if disk else set(entries)
     if disk:
-        names.update(index)
         names.update(os.fsdecode(p) for p in _git(root, "ls-files", "-oz", "--exclude-standard").split(b"\0") if p)
 
     def read(path):

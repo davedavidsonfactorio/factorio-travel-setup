@@ -349,7 +349,38 @@ def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_d
     snap_sub = {p: (shared/p).read_bytes() for p in (OLD, OWNER, PINS)}
     sync(shared, "--write", "--paths", GLB, "--precedence", ORDER, error="subordinate producer drift")
     assert all((shared/p).read_bytes() == b for p, b in snap_sub.items())
+    # Even staging all three (GLB + OWNER + hand-edited OLD) must refuse and leave disk + index intact!
+    git(shared, "add", GLB, OWNER, OLD)
+    snap_staged = {p: (shared/p).read_bytes() for p in (OLD, OWNER, PINS, ".git/index")}
+    sync(shared, "--write", "--staged", "--precedence", ORDER, error="subordinate producer drift")
+    assert all((shared/p).read_bytes() == b for p, b in snap_staged.items())
+    git(shared, "reset", "-q", "HEAD")
     git(shared, "checkout", "--", OLD, OWNER, GLB)
+
+    # 1a-multi: Two approved GLBs in the same OWNER producer regenerate and sync cleanly in one pass.
+    owner_two = json.loads((shared/OWNER).read_bytes())
+    cit_row = dict(owner_two["files"][0], path=CITADEL, sha256=sha(shared/CITADEL))
+    owner_two["files"].append(cit_row)
+    save(shared/OWNER, owner_two)
+    pin(shared, OLD, OWNER, CITADEL, GLB)
+    commit(shared)
+    (shared/GLB).write_bytes(glb(x=9))
+    (shared/CITADEL).write_bytes(glb(x=10))
+    owner_two["files"][0]["sha256"] = sha(shared/GLB)
+    owner_two["files"][1]["sha256"] = sha(shared/CITADEL)
+    save(shared/OWNER, owner_two)
+    sync(shared, "--write", "--paths", GLB, CITADEL, "--precedence", ORDER)
+    sync(shared, "--check-working-tree")
+    commit(shared)
+
+    # 1a-ignored: Staged deletion replaced on disk by a gitignored asset fails working-tree check/sync.
+    (shared/".gitignore").write_text("assets/glb/citadel.glb\n")
+    git(shared, "rm", "--cached", "-q", CITADEL)
+    (shared/CITADEL).write_bytes(glb(x=11))
+    sync(shared, "--check-working-tree", error="gitignored")
+    git(shared, "reset", "-q", "HEAD")
+    (shared/".gitignore").unlink()
+    git(shared, "checkout", "--", CITADEL)
 
     # 1b. Staging GLB+OWNER alone refuses to bless unrelated pre-existing unstaged drift in OLD.
     (shared/OLD).write_text((shared/OLD).read_text() + "\n")

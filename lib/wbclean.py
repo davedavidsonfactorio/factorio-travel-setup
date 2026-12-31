@@ -901,7 +901,32 @@ def _is_disposable_ignored(wt_path: Path, rel_path: str) -> bool:
         return True
     clean_rel = norm.rstrip("/")
     if clean_rel == "target" or clean_rel.endswith("/target"):
-        return _has_valid_cachedir_tag(wt_path / clean_rel)
+        tgt_dir = wt_path / clean_rel
+        if not _has_valid_cachedir_tag(tgt_dir):
+            return False
+        crate_parent = wt_path if clean_rel == "target" else (wt_path / clean_rel).parent
+        strict_cargo = (crate_parent / "Cargo.toml").is_file()
+        try:
+            for directory, dirs, files in os.walk(tgt_dir, followlinks=False, onerror=_raise_walk_error):
+                for entry_name in dirs + files:
+                    ep = Path(directory) / entry_name
+                    if strict_cargo:
+                        _check_cache_entry(ep, tgt_dir)
+                    else:
+                        low = entry_name.lower()
+                        mode = ep.lstat().st_mode
+                        if stat.S_ISLNK(mode):
+                            if not ep.resolve(strict=True).is_relative_to(tgt_dir):
+                                return False
+                        elif not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                            return False
+                        elif low.startswith(".env") or low in {".git", "private", "captures", "secrets"}:
+                            return False
+                        elif not stat.S_ISDIR(mode) and (low.endswith(_PROTECTED_SUFFIXES) or ".tar." in low):
+                            return False
+        except (OSError, ValueError):
+            return False
+        return True
     return any(norm.startswith(pref) or f"/{pref}" in norm for pref in _DISPOSABLE_IGNORED_PREFIXES)
 
 
@@ -1242,10 +1267,17 @@ def git_worktree_merge_state(
 ) -> Tuple[bool, bool, str]:
     """Return (is_clean, is_merged, base_ref) for a git worktree."""
     p = Path(path)
-    cmd = ["git", "-C", str(p), "status", "--porcelain", "--untracked-files=all"]
+    env = wbconf.scrub_git_context_env()
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    gitdir = _resolve_worktree_gitdir_real(str(p))
+    if gitdir and any(os.path.lexists(os.path.join(gitdir, m)) for m in _SWEEP_ACTIVE_GIT_OPS):
+        return False, False, ""
+    if has_masked_or_sparse_checkout(p):
+        return False, False, ""
+    cmd = ["git", "--no-replace-objects", "-C", str(p), "status", "--porcelain", "--untracked-files=all"]
     if check_ignored:
         cmd.append("--ignored=matching")
-    st = subprocess.run(cmd, capture_output=True, text=True)
+    st = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if st.returncode != 0:
         return False, False, ""
     is_clean = True
@@ -1262,7 +1294,11 @@ def git_worktree_merge_state(
     base = _git_default_base(p, prefer_remote=require_remote)
     if not base:
         return is_clean, False, ""
-    anc = subprocess.run(["git", "-C", str(p), "merge-base", "--is-ancestor", "HEAD", base], capture_output=True)
+    anc = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(p), "merge-base", "--is-ancestor", "HEAD", base],
+        capture_output=True,
+        env=env,
+    )
     return is_clean, anc.returncode == 0, base
 
 

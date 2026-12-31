@@ -299,9 +299,13 @@ def _valid_shots_table(val: Any) -> bool:
                     isinstance(s_entry["stem"], str) and _CRATE_OR_TARGET_RX.fullmatch(s_entry["stem"])
                 ):
                     return False
-                if "res" in s_entry and s_entry["res"] not in SHOT_RESOLUTIONS:
+                if "res" in s_entry and (
+                    not isinstance(s_entry["res"], str) or s_entry["res"] not in SHOT_RESOLUTIONS
+                ):
                     return False
-                if "view" in s_entry and s_entry["view"] not in SHOT_VIEWS:
+                if "view" in s_entry and (
+                    not isinstance(s_entry["view"], str) or s_entry["view"] not in SHOT_VIEWS
+                ):
                     return False
             if "requires_export_globs" in rule and not _valid_str_list(
                 rule["requires_export_globs"], _valid_safe_rel_glob

@@ -270,12 +270,14 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
     ws_root = tmp_path / "orca" / "workspaces" / "demo"
     ws_root.mkdir(parents=True)
     wt_old = ws_root / "merged-old"
+    wt_masked_main = ws_root / "merged-masked"
     wt_recent = ws_root / "merged-recent"
     wt_dirty = ws_root / "merged-dirty"
     wt_env = ws_root / "merged-has-env"
     wt_unmerged = ws_root / "unmerged-work"
     for p, br in (
         (wt_old, "b-old"),
+        (wt_masked_main, "b-masked-main"),
         (wt_recent, "b-recent"),
         (wt_dirty, "b-dirty"),
         (wt_env, "b-env"),
@@ -287,6 +289,8 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
             check=True,
             capture_output=True,
         )
+    subprocess.run(["git", "-C", str(wt_masked_main), "update-index", "--assume-unchanged", "a.txt"], env=env, check=True)
+    (wt_masked_main / "a.txt").write_text("hidden main-merged edit\n", encoding="utf-8")
     # Verified Cargo target/ (with CACHEDIR.TAG) in wt_old is disposable; non-disposable ignored .env in wt_env blocks removal
     (wt_old / "target").mkdir()
     (wt_old / "target" / "CACHEDIR.TAG").write_text(
@@ -311,6 +315,7 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
     os.utime(wt_old / "target", (old_ts, old_ts))
     os.utime(wt_old / "target" / "CACHEDIR.TAG", (old_ts, old_ts))
     os.utime(wt_old / "target" / "a.o", (old_ts, old_ts))
+    os.utime(wt_masked_main, (old_ts, old_ts))
     os.utime(wt_recent, (rec_ts, rec_ts))
 
     rm_log = tmp_path / "orca-rm.log"
@@ -320,6 +325,17 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
             "id": f"r::{wt_old}",
             "path": str(wt_old),
             "displayName": "merged-old",
+            "hostId": "local",
+            "isMainWorktree": False,
+            "isPinned": False,
+            "isActive": False,
+            "lastActivityAt": int(old_ts * 1000),
+            "createdAt": int(old_ts * 1000),
+        },
+        {
+            "id": f"r::{wt_masked_main}",
+            "path": str(wt_masked_main),
+            "displayName": "merged-masked",
             "hostId": "local",
             "isMainWorktree": False,
             "isPinned": False,
@@ -411,11 +427,17 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
     finally:
         os.environ.pop("ORCA_PS_FAIL", None)
 
+    res_auto_main = wbclean.clean_orca_worktrees(
+        orca_bin=str(orca_stub), min_age_hours=24.0, auto_mode=True, dry_run=True, now=now
+    )
+    assert "merged-masked" not in [r["name"] for r in res_auto_main["removed"]]
+
     res = wbclean.clean_orca_worktrees(
         orca_bin=str(orca_stub), min_age_hours=24.0, dry_run=False, now=now
     )
     assert [r["name"] for r in res["removed"]] == ["merged-old"], res
     reasons = {s["name"]: s["reason"] for s in res["skipped"]}
+    assert reasons["merged-masked"] == "dirty/ignored-files"
     assert reasons["merged-recent"] == "recent"
     assert reasons["merged-dirty"] == "dirty/ignored-files"
     assert reasons["merged-has-env"] == "dirty/ignored-files"
