@@ -338,6 +338,19 @@ def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_d
     sync(shared, "--write", "--paths", GLB, "--precedence", ORDER, error="drift")
     git(shared, "checkout", "--", OWNER)
 
+    # 1a. Legitimately regenerated OWNER + updated GLB still refuses pre-existing subordinate OLD row/whitespace drift byte-for-byte.
+    (shared/GLB).write_bytes(glb(x=6))
+    owner_regen = json.loads((shared/OWNER).read_bytes())
+    owner_regen["files"][0]["sha256"] = sha(shared/GLB)
+    save(shared/OWNER, owner_regen)
+    old_hand_edit = json.loads((shared/OLD).read_bytes())
+    old_hand_edit["files"][0]["hand_note"] = "preserve-me"
+    save(shared/OLD, old_hand_edit)
+    snap_sub = {p: (shared/p).read_bytes() for p in (OLD, OWNER, PINS)}
+    sync(shared, "--write", "--paths", GLB, "--precedence", ORDER, error="subordinate producer drift")
+    assert all((shared/p).read_bytes() == b for p, b in snap_sub.items())
+    git(shared, "checkout", "--", OLD, OWNER, GLB)
+
     # 1b. Staging GLB+OWNER alone refuses to bless unrelated pre-existing unstaged drift in OLD.
     (shared/OLD).write_text((shared/OLD).read_text() + "\n")
     (shared/GLB).write_bytes(glb(x=7))

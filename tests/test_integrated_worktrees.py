@@ -349,10 +349,15 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     (pytest_cache_wt / ".pytest_cache/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     (pytest_cache_wt / ".pytest_cache/.gitignore").write_text("*\n")
     (pytest_cache_wt / ".pytest_cache/v/cache/nodeids").write_text("[]\n")
-    (pytest_cache_wt / "target/debug/incremental/demo-0123456789abcdef/s-1234-abcdef").mkdir(parents=True)
-    (pytest_cache_wt / "target/debug/incremental/demo-0123456789abcdef/s-1234-abcdef/dep-graph.bin").write_bytes(b"inc")
+    (pytest_cache_wt / "target/debug/incremental/demo-0dw22nyug9s2o/s-hpksp1mmw5-03tozcf-4p7lpo60").mkdir(parents=True)
+    (pytest_cache_wt / "target/debug/incremental/demo-0dw22nyug9s2o/s-hpksp1mmw5-03tozcf.lock").write_bytes(b"")
+    (pytest_cache_wt / "target/debug/incremental/demo-0dw22nyug9s2o/s-hpksp1mmw5-03tozcf-4p7lpo60/dep-graph.bin").write_bytes(b"inc")
     (pytest_cache_wt / "target/debug/build/demo-0123456789abcdef/out").mkdir(parents=True)
     (pytest_cache_wt / "target/debug/build/demo-0123456789abcdef/out/bindings.h").write_text("// ok\n")
+    (pytest_cache_wt / "target/debug/build/demo/6260b5482931703a/fingerprint").mkdir(parents=True)
+    (pytest_cache_wt / "target/debug/build/demo/6260b5482931703a/fingerprint/output-lib-demo").write_bytes(b"ok")
+    (pytest_cache_wt / "target/debug/build/demo/6260b5482931703a/out").mkdir(parents=True)
+    (pytest_cache_wt / "target/debug/build/demo/6260b5482931703a/out/libdemo-6260b5482931703a.rlib").write_bytes(b"ok")
 
     fake_build_wt = ws.add("fake-build-draft", "cache-base")
     (fake_build_wt / "target/debug/build/my-draft/out").mkdir(parents=True)
@@ -365,6 +370,14 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     fake_fp_rs_wt = ws.add("fake-fp-rs-draft", "cache-base")
     (fake_fp_rs_wt / "target/debug/.fingerprint/demo-0123456789abcdef").mkdir(parents=True)
     (fake_fp_rs_wt / "target/debug/.fingerprint/demo-0123456789abcdef/lib-draft.rs").write_text("pub fn keep() {}\n")
+
+    draft_lock_wt = ws.add("draft-cargo-lock", "cache-base")
+    (draft_lock_wt / "target/debug/drafts").mkdir(parents=True)
+    (draft_lock_wt / "target/debug/drafts/Cargo.lock").write_text("# precious draft lockfile\n")
+
+    draft_doc_png_wt = ws.add("draft-doc-png", "cache-base")
+    (draft_doc_png_wt / "target/debug/drafts/doc").mkdir(parents=True)
+    (draft_doc_png_wt / "target/debug/drafts/doc/logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 
     bad_pytest_cache_wt = ws.add("bad-pytest-cache", "cache-base")
     (bad_pytest_cache_wt / ".pytest_cache").mkdir(parents=True)
@@ -379,6 +392,7 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     assert src_tgt_wt.exists() and root_tgt_src_wt.exists()
     assert bad_pytest_cache_wt.exists() and nested_draft_wt.exists()
     assert fake_build_wt.exists() and fake_fp_wt.exists() and fake_fp_rs_wt.exists()
+    assert draft_lock_wt.exists() and draft_doc_png_wt.exists()
     assert not pytest_cache_wt.exists() and "clean-pytest-cache" in out
     assert "masked" in ws.sweep("--candidates", "masked-edit", success=False)
     assert masked_wt.exists()
@@ -407,16 +421,18 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     assert "active git operation" in ws.sweep("--candidates", "paused-rebase", success=False)
 
     # `refs/replace` fabricating ancestry on a divergent branch blocks the entire sweep!
-    div_wt = ws.add("divergent-replace", "cache-base")
+    div_wt = ws.add("divergent-branch", "cache-base")
     (div_wt / "unmerged.txt").write_text("do not lose\n")
     ws.git("add", "unmerged.txt", cwd=div_wt)
     ws.git("commit", "-qm", "divergent work", cwd=div_wt)
     div_oid = ws.git("rev-parse", "HEAD", cwd=div_wt)
-    anc_oid = ws.git("rev-parse", "cache-base")
-    ws.git("replace", div_oid, anc_oid)
-    assert "replace" in ws.sweep("--candidates", "divergent-replace", "--delete-branch", success=False)
+    tgt_oid = ws.git("rev-parse", "feat-integration")
+    fake_merge = ws.git("commit-tree", f"{tgt_oid}^{{tree}}", "-p", tgt_oid, "-p", div_oid, "-m", "fake-merge")
+    ws.git("replace", tgt_oid, fake_merge)
+    ws.git("merge-base", "--is-ancestor", div_oid, tgt_oid)
+    assert "replacement refs" in ws.sweep("--candidates", "divergent-branch", "--delete-branch", success=False)
     assert div_wt.exists()
-    ws.git("replace", "-d", div_oid)
+    ws.git("replace", "-d", tgt_oid)
 
     # Non-Cargo checkout (without Cargo.toml) refuses to treat root `target/` as disposable!
     ws.git("rm", "-q", "Cargo.toml", cwd=ws.target)

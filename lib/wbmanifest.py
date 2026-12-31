@@ -432,10 +432,24 @@ def _validate_geometry(path, row, info):
             check_budget(info.triangles, row[key])
 
 
-def _supersede(path, refs, docs, precedence, info, digest, allowed, changed):
+def _supersede(
+    path,
+    refs,
+    docs,
+    precedence,
+    info,
+    digest,
+    allowed,
+    changed,
+    *,
+    original=None,
+    head_read=None,
+    explicit_approved=None,
+    reconcile_shared=False,
+):
     producers = [ref for ref in refs if ref.producer]
     if not producers:
-        return
+        return None
     owner = _owner(path, producers, precedence)
     row = owner.row
     _require(row.get("sha256", "").lower() == digest,
@@ -452,10 +466,23 @@ def _supersede(path, refs, docs, precedence, info, digest, allowed, changed):
                 _require(source[key] == dest[key], f"{path}: incompatible occupancy metadata {key}")
         if _signature(ref.row) != _signature(row):
             _require(allowed, f"{ref.manifest}: stale shared record for {path}")
+            if (
+                not reconcile_shared
+                and original is not None
+                and head_read is not None
+                and explicit_approved is not None
+                and ref.manifest not in explicit_approved
+            ):
+                head_sub = head_read(ref.manifest)
+                _require(
+                    head_sub is not None and original.get(ref.manifest) == head_sub,
+                    f"{ref.manifest}: unapproved pre-existing subordinate producer drift",
+                )
             for key in _geometry(ref.row):
                 del ref.row[key]
             ref.row.update(_geometry(row))
             changed.add(ref.manifest)
+    return owner.manifest
 
 
 def _serialize(path, doc):
@@ -500,12 +527,14 @@ def _metadata(path, ref, digest, size, executable, allowed, docs, changed):
         changed.add(ref.manifest)
 
 
-def _verify_producer_only_approved_asset_changes(manifest, cur_doc, head_read, explicit_approved):
+def _verify_producer_only_approved_asset_changes(manifest, orig_bytes, head_read, owner_approved):
     head_bytes = head_read(manifest) if head_read is not None else None
-    _require(head_bytes is not None and isinstance(cur_doc, dict),
+    _require(head_bytes is not None and orig_bytes is not None and bool(owner_approved),
              f"{manifest}: unapproved pre-existing producer manifest drift")
+    cur_doc = _json(orig_bytes)
     head_doc = _json(head_bytes)
-    _require(isinstance(head_doc, dict) and isinstance(cur_doc.get("files"), list)
+    _require(isinstance(cur_doc, dict) and isinstance(head_doc, dict)
+             and isinstance(cur_doc.get("files"), list)
              and isinstance(head_doc.get("files"), list),
              f"{manifest}: unapproved pre-existing producer manifest drift")
 
@@ -518,9 +547,9 @@ def _verify_producer_only_approved_asset_changes(manifest, cur_doc, head_read, e
             norm_p = _safe(raw_p) if isinstance(raw_p, str) and raw_p else ""
             if norm_p and not norm_p.startswith("assets/") and manifest.startswith("assets/"):
                 cand = _safe(str(Path(manifest).parent / norm_p))
-                if cand in explicit_approved:
+                if cand in owner_approved:
                     norm_p = cand
-            if norm_p in explicit_approved:
+            if norm_p in owner_approved:
                 changed_approved[norm_p] = row
             else:
                 kept.append(row)
@@ -531,7 +560,7 @@ def _verify_producer_only_approved_asset_changes(manifest, cur_doc, head_read, e
     head_rest, head_app = _scrub(head_doc)
     _require(cur_rest == head_rest, f"{manifest}: unapproved pre-existing producer manifest drift")
     _require(any(cur_app.get(p, {}).get("sha256") != head_app.get(p, {}).get("sha256")
-                 for p in explicit_approved),
+                 for p in owner_approved),
              f"{manifest}: producer manifest edited without approved asset digest change")
 
 
@@ -559,6 +588,7 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
     # manifests must be hashed only after all of their own entries are final.
     order = TopologicalSorter()
     sizes = defaultdict(int)
+    owner_approved_by_manifest = defaultdict(set)
     for path, entries in refs.items():
         for ref in entries:
             order.add(ref.manifest, path)
@@ -591,8 +621,22 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
                 ref.row.get("trimsheet") or ref.row.get("require_trim_streams") for ref in entries)
             try:
                 info = inspect_glb(data, trim, maximum)
-                _supersede(path, entries, docs, precedence, info, digest,
-                           allowed or args.reconcile_shared, changed)
+                owner_m = _supersede(
+                    path,
+                    entries,
+                    docs,
+                    precedence,
+                    info,
+                    digest,
+                    allowed or args.reconcile_shared,
+                    changed,
+                    original=original,
+                    head_read=head_read,
+                    explicit_approved=explicit_approved,
+                    reconcile_shared=bool(args.reconcile_shared),
+                )
+                if owner_m and path in explicit_approved:
+                    owner_approved_by_manifest[owner_m].add(path)
                 for ref in entries:
                     if allowed and not ref.producer:
                         for field in ("triangles", "triangle_count"):
@@ -616,7 +660,10 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
                 if pin_mismatch:
                     if ref.producer:
                         _verify_producer_only_approved_asset_changes(
-                            ref.manifest, docs[ref.manifest], head_read, explicit_approved
+                            ref.manifest,
+                            original[ref.manifest],
+                            head_read,
+                            owner_approved_by_manifest.get(ref.manifest, set()),
                         )
                         approved.add(ref.manifest)
                     else:

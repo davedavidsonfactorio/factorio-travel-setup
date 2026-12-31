@@ -933,7 +933,11 @@ _CARGO_TOP_SUBDIRS = {
 }
 _CARGO_ARTIFACT_SUFFIXES = (
     ".rlib", ".rmeta", ".d", ".o", ".so", ".dylib", ".a", ".dll", ".lib", ".exe", ".pdb",
-    ".ll", ".s", ".bc", ".timestamp", ".cargo-ok", ".lock",
+    ".ll", ".s", ".bc", ".timestamp", ".cargo-ok",
+)
+_CARGO_BUILD_OUT_SUFFIXES = (
+    ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
+    ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".d", ".lock", ".spv",
 )
 
 
@@ -969,10 +973,28 @@ def _raise_walk_error(error):
     raise error
 
 
+_CARGO_CRATE_DIR_RX = re.compile(r"^[a-z0-9_][a-z0-9_-]*$")
+_CARGO_HEX16_RX = re.compile(r"^[0-9a-f]{12,16}$")
 _CARGO_PKG_HASH_DIR_RX = re.compile(r"^[a-z0-9_][a-z0-9_-]*-[0-9a-f]{12,16}$")
+_CARGO_INCREMENTAL_CRATE_DIR_RX = re.compile(r"^[a-z0-9_][a-z0-9_-]*-[a-z0-9]{10,20}$")
+_CARGO_INCREMENTAL_LOCK_RX = re.compile(r"^s-[a-z0-9_-]+\.lock$")
 _CARGO_FINGERPRINT_FILE_RX = re.compile(
-    r"^(?:invoked\.timestamp|(?:lib|bin|test|example|bench|doc|dep|run-build-script|build-script)-[a-z0-9_-]+(?:\.(?:json|bin|d))?)$"
+    r"^(?:invoked\.timestamp|(?:lib|bin|test|example|bench|doc|dep|output|run-build-script|build-script)-[a-z0-9_-]+(?:\.(?:json|bin|d))?)$"
 )
+
+
+def _cargo_profile_parts(rel_parts: Tuple[str, ...]) -> Optional[Tuple[str, ...]]:
+    if not rel_parts:
+        return ()
+    top = rel_parts[0]
+    if top in _CARGO_TOP_SUBDIRS or top.startswith("flycheck"):
+        return rel_parts
+    if "-" in top:
+        if len(rel_parts) == 1:
+            return rel_parts
+        if rel_parts[1] in _CARGO_TOP_SUBDIRS or rel_parts[1].startswith("flycheck"):
+            return rel_parts[1:]
+    return None
 
 
 def _is_recognized_cargo_target_entry(
@@ -980,63 +1002,114 @@ def _is_recognized_cargo_target_entry(
 ) -> bool:
     if not rel_parts:
         return True
-    top = rel_parts[0]
     if len(rel_parts) == 1 and not is_dir:
         return name in {"cachedir.tag", ".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".rustc_info.json"}
-    is_triple_top = "-" in top and (len(rel_parts) == 1 or rel_parts[1] in _CARGO_TOP_SUBDIRS)
-    if not (top in _CARGO_TOP_SUBDIRS or top.startswith("flycheck") or is_triple_top):
+    prof_parts = _cargo_profile_parts(rel_parts)
+    if not prof_parts:
+        return False
+    if "-" in rel_parts[0] and len(rel_parts) == 1:
+        return is_dir
+    p0 = prof_parts[0]
+    if p0 in {"doc", "criterion"}:
+        return is_dir or name.endswith(
+            (".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock")
+        )
+    if p0.startswith("flycheck") or p0 in {"rust-analyzer", "nextest"}:
+        return is_dir or name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
+    if p0 not in {"debug", "release", "tmp", "package", ".devtools"}:
         return False
     if is_dir:
-        return True
-    if name.startswith(".") and name not in {".cargo-lock", ".cargo-ok", ".rustc_info.json"}:
+        if len(prof_parts) == 1:
+            return True
+        sub = prof_parts[1]
+        if len(prof_parts) == 2:
+            return sub in {"deps", "examples", "native", ".fingerprint", "incremental", "build"}
+        pkg_seg = prof_parts[2].lower()
+        if sub == ".fingerprint":
+            return len(prof_parts) == 3 and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(pkg_seg))
+        if sub == "incremental":
+            if not _CARGO_INCREMENTAL_CRATE_DIR_RX.fullmatch(pkg_seg):
+                return False
+            return len(prof_parts) == 3 or (len(prof_parts) == 4 and prof_parts[3].lower().startswith("s-"))
+        if sub == "build":
+            if _CARGO_PKG_HASH_DIR_RX.fullmatch(pkg_seg):
+                return len(prof_parts) == 3 or (len(prof_parts) >= 4 and prof_parts[3] == "out")
+            if _CARGO_CRATE_DIR_RX.fullmatch(pkg_seg):
+                if len(prof_parts) == 3:
+                    return True
+                if not _CARGO_HEX16_RX.fullmatch(prof_parts[3].lower()):
+                    return False
+                if len(prof_parts) == 4:
+                    return True
+                if len(prof_parts) == 5:
+                    return prof_parts[4] in {"fingerprint", "run", "out"}
+                return prof_parts[4] == "out"
         return False
-    parents = rel_parts[:-1]
-    if ".fingerprint" in parents:
-        in_pkg_fingerprint = (
-            len(parents) >= 2
-            and parents[-2] == ".fingerprint"
-            and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(parents[-1].lower()))
+    if name.startswith(".") and name not in {
+        ".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".cargo-ok", ".rustc_info.json",
+    }:
+        return False
+    if len(prof_parts) == 2:
+        return (
+            name in {".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".rustc_info.json"}
+            or name.endswith(_CARGO_ARTIFACT_SUFFIXES)
+            or (is_exec and "." not in name)
         )
-        return in_pkg_fingerprint and bool(_CARGO_FINGERPRINT_FILE_RX.fullmatch(name))
-    if "incremental" in parents:
-        inc_idx = parents.index("incremental")
-        if (
-            len(parents) <= inc_idx + 2
-            or not _CARGO_PKG_HASH_DIR_RX.fullmatch(parents[inc_idx + 1].lower())
-            or not parents[inc_idx + 2].lower().startswith("s-")
-        ):
-            return False
-        return name in {"dep-graph.bin", "query-cache.bin", "work-products.bin"} or name.endswith(
-            (".o", ".lock", ".d", ".rmeta")
+    sub = prof_parts[1]
+    if len(prof_parts) == 3 and sub in {"deps", "examples", "native"}:
+        if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
+            return True
+        if sub == "deps" and is_exec and "." not in name and bool(re.search(r"-[0-9a-f]{16}$", name)):
+            return True
+        if sub == "examples" and is_exec and "." not in name:
+            return True
+        return False
+    pkg_seg = prof_parts[2].lower()
+    if sub == ".fingerprint":
+        return (
+            len(prof_parts) == 4
+            and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(pkg_seg))
+            and bool(_CARGO_FINGERPRINT_FILE_RX.fullmatch(name))
         )
-    if "build" in parents:
-        b_idx = parents.index("build")
-        if len(parents) <= b_idx + 1 or not _CARGO_PKG_HASH_DIR_RX.fullmatch(parents[b_idx + 1].lower()):
+    if sub == "incremental":
+        if not _CARGO_INCREMENTAL_CRATE_DIR_RX.fullmatch(pkg_seg):
             return False
-        if len(parents) >= b_idx + 3 and parents[b_idx + 2] == "out":
-            return name.endswith((
-                ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
-                ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".d", ".lock", ".spv",
-            ))
-        if len(parents) == b_idx + 2:
-            return (
-                name in {"output", "root-output", "stderr", "invoked.timestamp"}
-                or name.endswith(_CARGO_ARTIFACT_SUFFIXES)
-                or (name.startswith("build_script_") and "." not in name and is_exec)
-                or (name.startswith("build-script-") and "." not in name and is_exec)
+        if len(prof_parts) == 4:
+            return bool(_CARGO_INCREMENTAL_LOCK_RX.fullmatch(name))
+        if len(prof_parts) == 5 and prof_parts[3].lower().startswith("s-"):
+            return name in {"dep-graph.bin", "query-cache.bin", "work-products.bin"} or name.endswith(
+                (".o", ".lock", ".d", ".rmeta")
             )
         return False
-    if "doc" in parents or "criterion" in parents:
-        return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
-    if "rust-analyzer" in parents or "nextest" in parents:
-        return name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
-    if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
-        return True
-    if "." not in name and parents:
-        if parents[-1] == "deps" and is_exec and bool(re.search(r"-[0-9a-f]{16}$", name)):
-            return True
-        if parents[-1] in {"debug", "release", "examples"} and is_exec:
-            return True
+    if sub == "build":
+        if _CARGO_PKG_HASH_DIR_RX.fullmatch(pkg_seg):
+            if len(prof_parts) == 4:
+                return (
+                    name in {"output", "root-output", "stderr", "stdout", "invoked.timestamp"}
+                    or name.endswith(_CARGO_ARTIFACT_SUFFIXES)
+                    or ((name.startswith("build_script_") or name.startswith("build-script-")) and "." not in name and is_exec)
+                )
+            if len(prof_parts) >= 5 and prof_parts[3] == "out":
+                return name.endswith(_CARGO_BUILD_OUT_SUFFIXES)
+            return False
+        if len(prof_parts) >= 5 and _CARGO_CRATE_DIR_RX.fullmatch(pkg_seg) and _CARGO_HEX16_RX.fullmatch(prof_parts[3].lower()):
+            leaf_kind = prof_parts[4]
+            if len(prof_parts) == 5:
+                return name in {"output", "root-output", "stderr", "stdout", "invoked.timestamp"}
+            if len(prof_parts) == 6 and leaf_kind == "fingerprint":
+                return bool(_CARGO_FINGERPRINT_FILE_RX.fullmatch(name))
+            if len(prof_parts) == 6 and leaf_kind == "run":
+                return name in {"output", "root-output", "stderr", "stdout", "invoked.timestamp"}
+            if len(prof_parts) >= 6 and leaf_kind == "out":
+                if name.endswith(_CARGO_BUILD_OUT_SUFFIXES) or name.endswith(_CARGO_ARTIFACT_SUFFIXES):
+                    return True
+                if len(prof_parts) == 6 and is_exec and "." not in name:
+                    return (
+                        bool(re.search(r"-[0-9a-f]{16}$", name))
+                        or name.startswith("build_script_")
+                        or name.startswith("build-script-")
+                    )
+        return False
     return False
 
 
@@ -1069,8 +1142,10 @@ def _check_cache_entry(entry: Path, cache: Path) -> None:
         raise ValueError(f"protected cache artifact: {entry}")
     if cache_kind == "target":
         if not is_dir and (name.endswith(_PROTECTED_SUFFIXES) or ".tar." in name):
+            prof_parts = _cargo_profile_parts(rel_parts)
             in_doc_or_crit = (
-                ("doc" in rel_parts[:-1] or "criterion" in rel_parts[:-1])
+                bool(prof_parts)
+                and prof_parts[0] in {"doc", "criterion"}
                 and name.endswith((".png", ".svg", ".md"))
             )
             if not in_doc_or_crit:
@@ -1262,8 +1337,27 @@ def _is_integration_branch_name(branch: str) -> bool:
 def _git_clean_integration_target(
     path: Path, head_oid: str, branch_ref: str
 ) -> Optional[Tuple[str, str]]:
-    """Return (target_branch_ref, target_oid) if path is a sweep-safe strict ancestor of a live checked-out integration branch."""
+    """Return (target_branch_ref, target_oid) if path is a sweep-safe strict ancestor of a live configured integration branch."""
     if not head_oid or not branch_ref.startswith("refs/heads/") or _is_integration_branch_name(branch_ref):
+        return None
+    if not wbconf.is_trusted_repo(path):
+        return None
+    primary = resolve_primary_repo_root(path)
+    try:
+        if primary is not None and (primary / ".wb.toml").exists():
+            cfg_branch = wbconf.trusted_integration_branch(primary)
+            if (path / ".wb.toml").exists():
+                path_cfg = wbconf.trusted_integration_branch(path)
+                if path_cfg is not None and path_cfg != cfg_branch:
+                    return None
+        else:
+            cfg_branch = wbconf.trusted_integration_branch(path)
+    except ValueError:
+        return None
+    if not cfg_branch:
+        return None
+    expected_ref = cfg_branch if cfg_branch.startswith("refs/heads/") else f"refs/heads/{cfg_branch}"
+    if branch_ref == expected_ref:
         return None
     gitdir = _resolve_worktree_gitdir_real(str(path))
     common = wbconf.git_common_dir(path)
@@ -1326,10 +1420,10 @@ def _git_clean_integration_target(
             continue
         b_ref = fields.get("branch") or ""
         h_oid = fields.get("HEAD") or ""
-        if not (b_ref.startswith("refs/heads/") and h_oid and _is_integration_branch_name(b_ref)):
+        if not (b_ref == expected_ref and h_oid):
             continue
         w_p = Path(fields.get("worktree") or "")
-        if not w_p.is_absolute() or w_p.is_symlink() or not w_p.is_dir():
+        if not w_p.is_absolute() or w_p.is_symlink() or not w_p.is_dir() or not wbconf.is_trusted_repo(w_p):
             continue
         if os.path.realpath(w_p) == path_real:
             continue
