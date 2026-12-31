@@ -108,7 +108,7 @@ _BYTE_SLICE_RX = re.compile(
 )
 _BEGIN_COMPACTED_RX = re.compile(
     r"^# \[wb-shard begin-compacted path=(\".*\") kind=\"([a-z0-9_]+)\" "
-    r"part=(\d+)/(\d+) covered_sha256=\"([0-9a-f]{64})\"\]\n?$"
+    r"part=(\d+)/(\d+)(?: trailing_nl=([01]))? covered_sha256=\"([0-9a-f]{64})\"\]\n?$"
 )
 _END_COMPACTED_LINE = "# [wb-shard end-compacted]"
 _BEGIN_BINARY_RX = re.compile(
@@ -1460,7 +1460,8 @@ def compact_verified_generated_files(
         inv_sha = expected_sha
         known_paths = {e.path for e in ordered_entries}
         patches = _fetch_raw_patches(repo, diff_range_args, known_paths, env)
-        for entry in ordered_entries:
+        synth_mixed_patches: dict[str, str] = {}
+    for entry in ordered_entries:
             actual_patch_sha = _sha256_text(patches[entry.path].raw_text)
             if actual_patch_sha != entry.raw_patch_sha256:
                 raise ValueError(
@@ -1486,6 +1487,7 @@ def compact_verified_generated_files(
         manifest_verify_errors = ()
 
     blobs_to_read: list[str] = []
+    synth_mixed_patches: dict[str, str] = {}
     for entry in ordered_entries:
         cand_kind = _candidate_compaction_kind(entry.path)
         file_patch_cand = patches[entry.path]
@@ -1540,6 +1542,7 @@ def compact_verified_generated_files(
         tuple[RangeEntry, str, str, str | None, str | None]
     ] = []
 
+    synth_mixed_patches: dict[str, str] = {}
     for entry in ordered_entries:
         file_patch = patches[entry.path]
         cand_kind = _candidate_compaction_kind(entry.path)
@@ -1638,12 +1641,40 @@ def compact_verified_generated_files(
             ]
             if not probe_oids or any(oid not in has_nul_by_oid for oid in probe_oids):
                 raise RuntimeError(f"missing binary NUL-probe classification for {entry.path!r}")
-            all_nul_free = all(
-                not has_nul_by_oid[oid] and oid not in oversized_oids for oid in probe_oids
-            )
+            all_nul_free = all(not has_nul_by_oid[oid] for oid in probe_oids)
+            any_nul_free = any(not has_nul_by_oid[oid] for oid in probe_oids)
             if all_nul_free:
                 binary_fallback_manifest_paths.append(entry.path)
                 tentative_results.append((entry, "verbatim", file_patch.raw_text, None, None))
+            elif any_nul_free:
+                if any(
+                    not has_nul_by_oid[oid]
+                    and (oid in oversized_oids or blob_map is None or oid not in blob_map)
+                    for oid in probe_oids
+                ):
+                    raise RuntimeError(
+                        f"cannot verify oversized mixed binary/text transition for {entry.path!r}"
+                    )
+                assert blob_map is not None
+                hdr_lines = [
+                    f"diff --git a/{entry.path} b/{entry.path}\n",
+                    f"index {entry.oid_old}..{entry.oid_new}\n",
+                ]
+                if not _ZERO_OID_RX.fullmatch(entry.oid_old) and not has_nul_by_oid[entry.oid_old]:
+                    txt_old = blob_map[entry.oid_old].decode("utf-8", errors="surrogateescape")
+                    old_lns = txt_old.splitlines()
+                    hdr_lines.append(f"--- a/{entry.path}\n+++ /dev/null\n")
+                    hdr_lines.append(f"@@ -1,{max(1, len(old_lns))} +0,0 @@\n")
+                    hdr_lines.extend(f"-{ln}\n" for ln in old_lns)
+                else:
+                    txt_new = blob_map[entry.oid_new].decode("utf-8", errors="surrogateescape")
+                    new_lns = txt_new.splitlines()
+                    hdr_lines.append(f"--- /dev/null\n+++ b/{entry.path}\n")
+                    hdr_lines.append(f"@@ -0,0 +1,{max(1, len(new_lns))} @@\n")
+                    hdr_lines.extend(f"+{ln}\n" for ln in new_lns)
+                synth_diff = "".join(hdr_lines)
+                synth_mixed_patches[entry.path] = synth_diff
+                tentative_results.append((entry, "verbatim", synth_diff, None, None))
             else:
                 notice_text = _format_binary_notice(entry, file_patch.raw_text)
                 tentative_results.append((entry, "binary_notice", notice_text, None, None))
@@ -1665,6 +1696,10 @@ def compact_verified_generated_files(
         raw_sha = entry.raw_patch_sha256
         if entry.path in forced_text_patches:
             raw_patch_text = forced_text_patches[entry.path].raw_text
+            rendered_text = raw_patch_text
+            raw_sha = _sha256_text(raw_patch_text)
+        elif entry.path in synth_mixed_patches:
+            raw_patch_text = synth_mixed_patches[entry.path]
             rendered_text = raw_patch_text
             raw_sha = _sha256_text(raw_patch_text)
 
@@ -2461,9 +2496,17 @@ def _build_compacted_or_binary_chunks(
                 cur_part = []
                 cur_c = 0
                 cur_d = 0
-            step = max(128, max_part_chars // 2)
-            for start in range(0, len(raw_ln), step):
-                parts_lines.append([raw_ln[start : start + step]])
+            pos = 0
+            n_ch = len(raw_ln)
+            base_step = max(64, min(max_part_chars // 2, max_part_dense))
+            while pos < n_ch:
+                end_p = min(n_ch, pos + base_step)
+                seg = raw_ln[pos:end_p]
+                while _dense_token_count(seg) > max_part_dense and end_p - pos > 1:
+                    end_p = pos + max(1, (end_p - pos) // 2)
+                    seg = raw_ln[pos:end_p]
+                parts_lines.append([seg])
+                pos = end_p
             continue
         lc = len(raw_ln)
         ld = _dense_token_count(raw_ln)
@@ -2482,10 +2525,13 @@ def _build_compacted_or_binary_chunks(
     chunks: list[_ShardChunk] = []
     for p_idx, p_lines in enumerate(parts_lines, 1):
         part_body = "".join(p_lines)
+        has_nl_flag = "1" if part_body.endswith("\n") else "0"
+        body_nl = part_body if part_body.endswith("\n") else (part_body + "\n")
         wrapped = (
             f'# [wb-shard begin-compacted path={path_json} kind="{kind}" '
-            f'part={p_idx}/{total_parts} covered_sha256="{entry.covered_sha256}"]\n'
-            f"{part_body}"
+            f"part={p_idx}/{total_parts} trailing_nl={has_nl_flag} "
+            f'covered_sha256="{entry.covered_sha256}"]\n'
+            f"{body_nl}"
             f"{_END_COMPACTED_LINE}\n"
         )
         anchor = _make_hunk_anchor(
@@ -2637,6 +2683,7 @@ def verify_lossless_reconstruction(
                 c_path = json.loads(m_comp.group(1))
                 part_idx = int(m_comp.group(3))
                 part_tot = int(m_comp.group(4))
+                c_has_nl = m_comp.group(5) != "0"
                 idx += 1
                 c_lines: list[str] = []
                 while idx < n_lines:
@@ -2645,8 +2692,11 @@ def verify_lossless_reconstruction(
                         break
                     c_lines.append(lines[idx])
                     idx += 1
+                c_joined = "".join(c_lines)
+                if not c_has_nl and c_joined.endswith("\n"):
+                    c_joined = c_joined[:-1]
                 reconstructed_compacted.setdefault(c_path, []).append(
-                    (part_idx, part_tot, "".join(c_lines))
+                    (part_idx, part_tot, c_joined)
                 )
                 continue
 

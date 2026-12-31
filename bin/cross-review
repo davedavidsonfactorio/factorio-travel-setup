@@ -172,11 +172,13 @@ _INLINE_BLOCKER_RX = re.compile(
 _ANY_BLOCKER_WORD_RX = re.compile(r"\bblockers?\b", re.IGNORECASE)
 _EXPLICIT_NO_BLOCKER_LINE_RX = re.compile(
     r"^\s*(?:[-*+#>]|\d+[.)])?\s*(?:[*_`]*blockers?[*_`]*\s*[:\-—]\s*(?:none|n/?a|nil|0)\.?|"
-    r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+blockers?\b(?![^#\n]*\bblockers?\b).*)$",
+    r"(?:(?:i\s+found|found|there\s+(?:are|were)|saw|detected)\s+)?(?:0|no|zero)\s+blockers?\b"
+    r"(?![^\n]*\b(?:blockers?|except|but|however|although|other\s+than)\b).*)$",
     re.IGNORECASE,
 )
 _NONE_TEXT_RX = re.compile(
-    r"^\s*[-*+]?\s*(?:\[[A-Za-z0-9_.:#-]+\]\s*)?(?:none(?:\s+found\b[^;\n]*)?|n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$",
+    r"^\s*[-*+]?\s*(?:none(?:\s+found(?:\s+in\s+(?:this|what\s+this)\s+shard(?:\s+shows)?)?)?|"
+    r"n/?a|nil|0|0\s+blockers?|no\s+blockers?)\.?\s*$",
     re.IGNORECASE,
 )
 
@@ -1692,10 +1694,30 @@ def _is_verdict_ok(review_text: str) -> bool:
     return _first_verdict_kind(review_text) == "ok"
 
 
+def _strip_fenced_code_blocks(text: str) -> List[str]:
+    out: List[str] = []
+    in_fence = False
+    fence_marker = ""
+    for ln in (text or "").splitlines():
+        s = ln.lstrip()
+        if s.startswith(("```", "~~~")):
+            mk = s[:3]
+            if not in_fence:
+                in_fence = True
+                fence_marker = mk
+            elif mk == fence_marker:
+                in_fence = False
+                fence_marker = ""
+            out.append("")
+            continue
+        out.append("" if in_fence else ln)
+    return out
+
+
 def _has_unresolved_blocker(review_text):
  a=False;in_non_blk=False;sec_lines=[]
- for b in(review_text or '').splitlines():
-  e=b.strip();d=_BLOCKER_HEADING_RX.match(b)
+ for b in _strip_fenced_code_blocks(review_text):
+  e=b.strip();e_nofid=re.sub(r'^\s*[-*+]?\s*\[[A-Za-z0-9_.:#-]+\]\s*','',e);d=_BLOCKER_HEADING_RX.match(b)
   if d:
    if a and(not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines))):return True
    c=(d.group(1)or d.group(2)or '').strip()
@@ -1711,7 +1733,7 @@ def _has_unresolved_blocker(review_text):
    if _OTHER_HEADING_RX.match(b):
     if not sec_lines or not all((_NONE_TEXT_RX.match(x)for x in sec_lines)):return True
     a=False;sec_lines=[]
-   elif e:sec_lines.append(e)
+   elif e:sec_lines.append(e_nofid)
   elif in_non_blk and _OTHER_HEADING_RX.match(b):
    in_non_blk=False
   f=_INLINE_BLOCKER_RX.match(b)
@@ -1993,7 +2015,21 @@ def _annotate_r1_findings(
         prose_buf.clear()
         prose_start = None
 
+    in_fence = False
+    fence_mk = ""
     for idx, raw_ln in enumerate(lines):
+        s_left = raw_ln.lstrip()
+        if s_left.startswith(("```", "~~~")):
+            mk = s_left[:3]
+            if not in_fence:
+                in_fence = True
+                fence_mk = mk
+            elif mk == fence_mk:
+                in_fence = False
+                fence_mk = ""
+            continue
+        if in_fence:
+            continue
         s = raw_ln.strip()
         mr = _REV_SEC_RX.match(raw_ln)
         if mr:

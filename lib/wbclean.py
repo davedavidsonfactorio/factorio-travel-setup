@@ -1004,12 +1004,22 @@ def _is_recognized_cargo_target_entry(
         return name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
     if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
         return True
-    if name.endswith((".json", ".txt")) and (".fingerprint" in parents or "build" in parents):
+    in_pkg_fingerprint = len(parents) >= 2 and parents[-2] == ".fingerprint" and parents[-1] != ".fingerprint"
+    in_pkg_build = (
+        len(parents) >= 2
+        and parents[-2] == "build"
+        and bool(re.search(r"-[0-9a-f]{3,}$", parents[-1]))
+    )
+    if in_pkg_fingerprint and (name.endswith((".json", ".bin")) or "." not in name):
+        return True
+    if in_pkg_build and (
+        name in {"output", "root-output", "stderr", "invoked.timestamp"}
+        or (name.startswith("build_script_") and "." not in name)
+        or (name.startswith("build-script-") and "." not in name)
+    ):
         return True
     if "." not in name and parents:
-        if ".fingerprint" in parents or "build" in parents:
-            return True
-        if parents[-1] == "deps" and "-" in name:
+        if parents[-1] == "deps" and is_exec and bool(re.search(r"-[0-9a-f]{16}$", name)):
             return True
         if parents[-1] in {"debug", "release", "examples"} and is_exec:
             return True
