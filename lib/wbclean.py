@@ -902,28 +902,13 @@ def _is_disposable_ignored(wt_path: Path, rel_path: str) -> bool:
     clean_rel = norm.rstrip("/")
     if clean_rel == "target" or clean_rel.endswith("/target"):
         tgt_dir = wt_path / clean_rel
-        if not _has_valid_cachedir_tag(tgt_dir):
+        crate_parent = wt_path if clean_rel == "target" else tgt_dir.parent
+        if not (crate_parent / "Cargo.toml").is_file() or not _has_valid_cachedir_tag(tgt_dir):
             return False
-        crate_parent = wt_path if clean_rel == "target" else (wt_path / clean_rel).parent
-        strict_cargo = (crate_parent / "Cargo.toml").is_file()
         try:
             for directory, dirs, files in os.walk(tgt_dir, followlinks=False, onerror=_raise_walk_error):
                 for entry_name in dirs + files:
-                    ep = Path(directory) / entry_name
-                    if strict_cargo:
-                        _check_cache_entry(ep, tgt_dir)
-                    else:
-                        low = entry_name.lower()
-                        mode = ep.lstat().st_mode
-                        if stat.S_ISLNK(mode):
-                            if not ep.resolve(strict=True).is_relative_to(tgt_dir):
-                                return False
-                        elif not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-                            return False
-                        elif low.startswith(".env") or low in {".git", "private", "captures", "secrets"}:
-                            return False
-                        elif not stat.S_ISDIR(mode) and (low.endswith(_PROTECTED_SUFFIXES) or ".tar." in low):
-                            return False
+                    _check_cache_entry(Path(directory) / entry_name, tgt_dir)
         except (OSError, ValueError):
             return False
         return True

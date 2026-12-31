@@ -249,11 +249,17 @@ def test_assets_map_archive_and_unrelated_drift(repo):
 
 
 def test_add_new_uses_index(repo):
+    unpinned_existing = "assets/unpinned_notes.txt"
+    (repo/unpinned_existing).write_text("v1\n")
+    commit(repo)
+    (repo/unpinned_existing).write_text("v2\n")
     (repo/GLB).write_bytes(glb())
-    git(repo, "add", GLB)
+    git(repo, "add", GLB, unpinned_existing)
     (repo/GLB).write_bytes(b"bad")
     sync(repo, "--write", "--staged", "--add-new")
-    assert b"glb/keystone.glb" in git(repo, "show", ":"+PINS)
+    staged_pins = git(repo, "show", ":"+PINS)
+    assert b"glb/keystone.glb" in staged_pins
+    assert b"unpinned_notes.txt" not in staged_pins
     sync(repo, "--check-working-tree", error="GLB")
 
 
@@ -297,6 +303,19 @@ def test_reconcile_does_not_absorb_existing_pin_drift(shared):
     before = old.read_bytes()
     sync(shared, "--write", "--reconcile-shared", "--precedence", ORDER, error="sha256")
     assert old.read_bytes() == before
+    git(shared, "checkout", "--", OLD)
+    # Even an unpinned subordinate manifest with a hand-edited row field refuses --reconcile-shared byte-for-byte!
+    pin(shared, OWNER, CITADEL, GLB)
+    old_doc = json.loads(old.read_bytes())
+    old_doc["files"][0]["triangles"] = 999
+    save(old, old_doc)
+    commit(shared)
+    old_dirty = json.loads(old.read_bytes())
+    old_dirty["files"][0]["hand_added"] = "keep-me"
+    save(old, old_dirty)
+    unpinned_before = old.read_bytes()
+    sync(shared, "--write", "--reconcile-shared", "--precedence", ORDER, error="subordinate producer")
+    assert old.read_bytes() == unpinned_before
 
 
 def test_staged_multi_manifest_rollback(shared, monkeypatch):
@@ -372,6 +391,14 @@ def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_d
     sync(shared, "--write", "--paths", GLB, CITADEL, "--precedence", ORDER)
     sync(shared, "--check-working-tree")
     commit(shared)
+    # Mixed changed/unchanged two-GLB --paths rejects manual metadata edits on the unchanged GLB!
+    (shared/GLB).write_bytes(glb(x=12))
+    mixed_doc = json.loads((shared/OWNER).read_bytes())
+    mixed_doc["files"][0]["sha256"] = sha(shared/GLB)
+    mixed_doc["files"][1]["pivots"] = {"Keystone_Drum": [9, 9, 9]}
+    save(shared/OWNER, mixed_doc)
+    sync(shared, "--write", "--paths", GLB, CITADEL, "--precedence", ORDER, error="without approved asset digest change")
+    git(shared, "checkout", "--", OWNER, GLB)
 
     # 1a-ignored: Staged deletion replaced on disk by a gitignored asset fails working-tree check/sync.
     (shared/".gitignore").write_text("assets/glb/citadel.glb\n")

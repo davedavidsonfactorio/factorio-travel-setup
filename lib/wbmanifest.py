@@ -466,11 +466,11 @@ def _supersede(
                 _require(source[key] == dest[key], f"{path}: incompatible occupancy metadata {key}")
         if _signature(ref.row) != _signature(row):
             _require(allowed, f"{ref.manifest}: stale shared record for {path}")
-            if not reconcile_shared and original is not None and head_read is not None:
+            if original is not None and head_read is not None:
                 head_sub = head_read(ref.manifest)
                 _require(
                     head_sub is not None and original.get(ref.manifest) == head_sub,
-                    f"{ref.manifest}: unapproved pre-existing subordinate producer drift",
+                    f"{ref.manifest}: unapproved pre-existing subordinate producer drift (sha256/HEAD)",
                 )
             for key in _geometry(ref.row):
                 del ref.row[key]
@@ -521,7 +521,32 @@ def _metadata(path, ref, digest, size, executable, allowed, docs, changed):
         changed.add(ref.manifest)
 
 
-def _verify_producer_only_approved_asset_changes(manifest, orig_bytes, head_read, owner_approved):
+def _is_head_producer_manifest(manifest, head_bytes, names):
+    if not head_bytes or _kind(manifest) != "json" or Path(manifest).name == "ARCHIVE_MANIFEST.json":
+        return False
+    try:
+        doc = _json(head_bytes)
+    except ValueError:
+        return False
+    files = doc.get("files") if isinstance(doc, dict) else None
+    if not isinstance(files, list):
+        return False
+    for row in files:
+        r_dict = {"path": row} if isinstance(row, str) else row
+        if not isinstance(r_dict, dict):
+            continue
+        try:
+            if _resolve(manifest, r_dict, names).lower().endswith(".glb"):
+                return True
+        except ValueError:
+            for k in ("path", "file", "rel_path", "glb_file"):
+                v = r_dict.get(k)
+                if isinstance(v, str) and v.lower().endswith(".glb"):
+                    return True
+    return False
+
+
+def _verify_producer_only_approved_asset_changes(manifest, orig_bytes, head_read, owner_approved, names):
     head_bytes = head_read(manifest) if head_read is not None else None
     _require(head_bytes is not None and orig_bytes is not None and bool(owner_approved),
              f"{manifest}: unapproved pre-existing producer manifest drift")
@@ -531,19 +556,18 @@ def _verify_producer_only_approved_asset_changes(manifest, orig_bytes, head_read
              and isinstance(cur_doc.get("files"), list)
              and isinstance(head_doc.get("files"), list),
              f"{manifest}: unapproved pre-existing producer manifest drift")
+    lookup_names = set(names) | set(owner_approved)
 
     def _scrub(doc):
         out = {k: v for k, v in doc.items() if k != "files"}
         kept = []
         changed_approved = {}
         for row in doc["files"]:
-            raw_p = row.get("path") or row.get("file") or row.get("glb_file") or ""
-            norm_p = _safe(raw_p) if isinstance(raw_p, str) and raw_p else ""
-            if norm_p and not norm_p.startswith("assets/") and manifest.startswith("assets/"):
-                cand = _safe(str(Path(manifest).parent / norm_p))
-                if cand in owner_approved:
-                    norm_p = cand
+            r_dict = {"path": row} if isinstance(row, str) else row
+            _require(isinstance(r_dict, dict), f"{manifest}: unapproved pre-existing producer manifest drift")
+            norm_p = _resolve(manifest, r_dict, lookup_names)
             if norm_p in owner_approved:
+                _require(norm_p not in changed_approved, f"{manifest}: duplicate approved producer row {norm_p}")
                 changed_approved[norm_p] = row
             else:
                 kept.append(row)
@@ -553,12 +577,23 @@ def _verify_producer_only_approved_asset_changes(manifest, orig_bytes, head_read
     cur_rest, cur_app = _scrub(cur_doc)
     head_rest, head_app = _scrub(head_doc)
     _require(cur_rest == head_rest, f"{manifest}: unapproved pre-existing producer manifest drift")
-    _require(any(cur_app.get(p, {}).get("sha256") != head_app.get(p, {}).get("sha256")
-                 for p in owner_approved),
-             f"{manifest}: producer manifest edited without approved asset digest change")
+    _require(set(head_app).issubset(set(cur_app)), f"{manifest}: unapproved producer row removal")
+    saw_change = False
+    for p in set(cur_app) | set(head_app):
+        c_row = cur_app.get(p)
+        h_row = head_app.get(p)
+        if c_row != h_row:
+            c_sha = (c_row.get("sha256") if isinstance(c_row, dict) else None) or ""
+            h_sha = (h_row.get("sha256") if isinstance(h_row, dict) else None) or ""
+            _require(
+                bool(c_sha) and c_sha.lower() != h_sha.lower(),
+                f"{manifest}: producer manifest edited without approved asset digest change for {p}",
+            )
+            saw_change = True
+    _require(saw_change, f"{manifest}: producer manifest edited without approved asset digest change")
 
 
-def _plan(args, config, names, read, executable, approved, head_read=None):
+def _plan(args, config, names, read, executable, approved, head_read=None, new_paths=None):
     explicit_approved = set(approved)
     approved = set(approved)
     precedence = config.get("precedence", [])
@@ -572,7 +607,8 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
         original[path] = read(path)
         docs[path] = _parse_manifest(path, original[path], names, refs)
     if args.add_new:
-        _add_pins(docs, refs, approved, changed)
+        pin_candidates = (approved & set(new_paths)) if new_paths is not None else approved
+        _add_pins(docs, refs, pin_candidates, changed)
     if args.paths:
         unknown = approved - (refs.keys() - docs.keys())
         _require(not unknown, f"expected referenced asset paths, got {sorted(unknown)}")
@@ -580,6 +616,10 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
 
     approved_assets = {p for p in explicit_approved if not _kind(p)}
     producer_manifests = {r.manifest for entries in refs.values() for r in entries if r.producer}
+    if head_read is not None:
+        for m_cand in original:
+            if m_cand not in producer_manifests and _is_head_producer_manifest(m_cand, head_read(m_cand), names):
+                producer_manifests.add(m_cand)
     owner_approved_by_manifest = defaultdict(set)
     for a_path in sorted(approved_assets):
         prods = [r for r in refs.get(a_path, ()) if r.producer]
@@ -590,8 +630,8 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
         for pm in sorted(producer_manifests):
             if pm in original and head_read(pm) != original[pm]:
                 owned_for_pm = owner_approved_by_manifest.get(pm, set())
-                _require(bool(owned_for_pm), f"{pm}: unapproved pre-existing subordinate producer drift")
-                _verify_producer_only_approved_asset_changes(pm, original[pm], head_read, owned_for_pm)
+                _require(bool(owned_for_pm), f"{pm}: unapproved pre-existing subordinate producer drift (sha256/HEAD)")
+                _verify_producer_only_approved_asset_changes(pm, original[pm], head_read, owned_for_pm, names)
                 approved.add(pm)
 
     # Each manifest depends on all its referenced paths. Even nested archive
@@ -672,6 +712,7 @@ def _plan(args, config, names, read, executable, approved, head_read=None):
                             original[ref.manifest],
                             head_read,
                             owner_approved_by_manifest.get(ref.manifest, set()),
+                            names,
                         )
                         approved.add(ref.manifest)
                     else:
@@ -769,12 +810,16 @@ def _sync(args, root, blob):
         config = tomllib.loads(read(".wb.toml").decode()).get("manifests", {})
         _require(wbconf._valid_manifests_table(config), "invalid [manifests] in .wb.toml")
     approved = {_safe(p) for p in args.paths or []}
+    new_paths = None
     if args.staged:
         approved = {p for p in index if index[p] != head.get(p)}
+        new_paths = set(index) - set(head)
         for path in head.keys() - index.keys():
             _require(not _kind(path), f"{path}: staged manifest deletion")
     head_read = (lambda p: blob(head, p) if p in head else None)
-    original, updates, targets, count = _plan(args, config, names, read, executable, approved, head_read=head_read)
+    original, updates, targets, count = _plan(
+        args, config, names, read, executable, approved, head_read=head_read, new_paths=new_paths
+    )
     if args.write:
         _apply(root, original, updates, targets, head, index, blob, args.staged)
     print(f"{len(original)} manifests, {count} referenced paths checked, {len(updates)} updated")

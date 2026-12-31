@@ -91,6 +91,16 @@ def test_wb_clean_cargo_targets_and_lock_safety(tmp_path: Path):
     sys.path.insert(0, str(REPO / "lib"))
     import wbclean
 
+    # Tagged non-Cargo target containing a.o and draft.notes is NEVER disposable!
+    non_cargo_dir = tmp_path / "non-cargo-tagged"
+    (non_cargo_dir / "target").mkdir(parents=True)
+    (non_cargo_dir / "target" / "CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+    )
+    (non_cargo_dir / "target" / "a.o").write_bytes(b"obj")
+    (non_cargo_dir / "target" / "draft.notes").write_text("precious\n", encoding="utf-8")
+    assert wbclean._is_disposable_ignored(non_cargo_dir, "target/") is False
+
     now = _time.time()
     old_ts = now - 5 * 86400.0
     very_old_ts = now - 20 * 86400.0
@@ -261,6 +271,7 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
         ["git", "init", "-b", "main", str(repo)], env=env, check=True, capture_output=True
     )
     (repo / ".gitignore").write_text(".env\ntarget/\n", encoding="utf-8")
+    (repo / "Cargo.toml").write_text("[package]\nname = 'demo'\nversion = '0.1.0'\n", encoding="utf-8")
     (repo / "a.txt").write_text("base\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "."], env=env, check=True)
     subprocess.run(
@@ -292,11 +303,11 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
     subprocess.run(["git", "-C", str(wt_masked_main), "update-index", "--assume-unchanged", "a.txt"], env=env, check=True)
     (wt_masked_main / "a.txt").write_text("hidden main-merged edit\n", encoding="utf-8")
     # Verified Cargo target/ (with CACHEDIR.TAG) in wt_old is disposable; non-disposable ignored .env in wt_env blocks removal
-    (wt_old / "target").mkdir()
+    (wt_old / "target" / "debug" / "deps").mkdir(parents=True)
     (wt_old / "target" / "CACHEDIR.TAG").write_text(
         "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
     )
-    (wt_old / "target" / "a.o").write_bytes(b"X" * 1024)
+    (wt_old / "target" / "debug" / "deps" / "a.o").write_bytes(b"X" * 1024)
     (wt_dirty / "untracked.txt").write_text("keep me\n", encoding="utf-8")
     (wt_env / ".env").write_text("SECRET=1\n", encoding="utf-8")
     (wt_unmerged / "feat.txt").write_text("wip\n", encoding="utf-8")
@@ -314,7 +325,9 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
     os.utime(wt_old, (old_ts, old_ts))
     os.utime(wt_old / "target", (old_ts, old_ts))
     os.utime(wt_old / "target" / "CACHEDIR.TAG", (old_ts, old_ts))
-    os.utime(wt_old / "target" / "a.o", (old_ts, old_ts))
+    os.utime(wt_old / "target" / "debug", (old_ts, old_ts))
+    os.utime(wt_old / "target" / "debug" / "deps", (old_ts, old_ts))
+    os.utime(wt_old / "target" / "debug" / "deps" / "a.o", (old_ts, old_ts))
     os.utime(wt_masked_main, (old_ts, old_ts))
     os.utime(wt_recent, (rec_ts, rec_ts))
 
@@ -416,6 +429,16 @@ def test_wb_clean_orca_worktrees_and_cli_and_systemd(tmp_path: Path):
 
     sys.path.insert(0, str(REPO / "lib"))
     import wbclean
+
+    # Tagged non-Cargo target containing a.o and draft.notes is NEVER disposable!
+    non_cargo_dir = tmp_path / "non-cargo-tagged"
+    (non_cargo_dir / "target").mkdir(parents=True)
+    (non_cargo_dir / "target" / "CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+    )
+    (non_cargo_dir / "target" / "a.o").write_bytes(b"obj")
+    (non_cargo_dir / "target" / "draft.notes").write_text("precious\n", encoding="utf-8")
+    assert wbclean._is_disposable_ignored(non_cargo_dir, "target/") is False
 
     # Fail closed when `orca worktree ps` fails
     os.environ["ORCA_PS_FAIL"] = "1"
@@ -1550,6 +1573,16 @@ def test_wb_clean_orca_worktrees_prunes_clean_integration_ancestors(tmp_path: Pa
     if str(REPO / "lib") not in sys.path:
         sys.path.insert(0, str(REPO / "lib"))
     import wbclean
+
+    # Tagged non-Cargo target containing a.o and draft.notes is NEVER disposable!
+    non_cargo_dir = tmp_path / "non-cargo-tagged"
+    (non_cargo_dir / "target").mkdir(parents=True)
+    (non_cargo_dir / "target" / "CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+    )
+    (non_cargo_dir / "target" / "a.o").write_bytes(b"obj")
+    (non_cargo_dir / "target" / "draft.notes").write_text("precious\n", encoding="utf-8")
+    assert wbclean._is_disposable_ignored(non_cargo_dir, "target/") is False
 
     with _inproc_env(env):
         # Unattended auto_mode=True stays conservative (only prunes remote-main ancestors)
