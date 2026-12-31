@@ -331,7 +331,14 @@ def test_staged_multi_manifest_rollback(shared, monkeypatch):
 def test_rollback_preserves_concurrent_external_edit_and_blocks_unapproved_pin_drift(shared, monkeypatch):
     import wbmanifest
 
-    # 1. Staging GLB+OWNER alone refuses to bless unrelated pre-existing staged/working drift in OLD.
+    # 1. Unchanged GLB with unrelated producer drift is rejected by --write --paths GLB.
+    doc_drift = json.loads((shared/OWNER).read_bytes())
+    doc_drift["placements"] = ["unrelated-edit"]
+    save(shared/OWNER, doc_drift)
+    sync(shared, "--write", "--paths", GLB, "--precedence", ORDER, error="drift")
+    git(shared, "checkout", "--", OWNER)
+
+    # 1b. Staging GLB+OWNER alone refuses to bless unrelated pre-existing unstaged drift in OLD.
     (shared/OLD).write_text((shared/OLD).read_text() + "\n")
     (shared/GLB).write_bytes(glb(x=7))
     doc0 = json.loads((shared/OWNER).read_bytes())

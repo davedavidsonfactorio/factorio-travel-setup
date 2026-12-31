@@ -362,6 +362,10 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     (fake_fp_wt / "target/debug/.fingerprint/notes").mkdir(parents=True)
     (fake_fp_wt / "target/debug/.fingerprint/notes/draft.json").write_text('{"keep":true}\n')
 
+    fake_fp_rs_wt = ws.add("fake-fp-rs-draft", "cache-base")
+    (fake_fp_rs_wt / "target/debug/.fingerprint/demo-0123456789abcdef").mkdir(parents=True)
+    (fake_fp_rs_wt / "target/debug/.fingerprint/demo-0123456789abcdef/lib-draft.rs").write_text("pub fn keep() {}\n")
+
     bad_pytest_cache_wt = ws.add("bad-pytest-cache", "cache-base")
     (bad_pytest_cache_wt / ".pytest_cache").mkdir(parents=True)
     (bad_pytest_cache_wt / ".pytest_cache/backup.bin").write_bytes(b"user-backup")
@@ -374,7 +378,7 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     assert masked_wt.exists() and (masked_wt / "file").read_text() == "precious hidden edit\n"
     assert src_tgt_wt.exists() and root_tgt_src_wt.exists()
     assert bad_pytest_cache_wt.exists() and nested_draft_wt.exists()
-    assert fake_build_wt.exists() and fake_fp_wt.exists()
+    assert fake_build_wt.exists() and fake_fp_wt.exists() and fake_fp_rs_wt.exists()
     assert not pytest_cache_wt.exists() and "clean-pytest-cache" in out
     assert "masked" in ws.sweep("--candidates", "masked-edit", success=False)
     assert masked_wt.exists()

@@ -971,7 +971,7 @@ def _raise_walk_error(error):
 
 _CARGO_PKG_HASH_DIR_RX = re.compile(r"^[a-z0-9_][a-z0-9_-]*-[0-9a-f]{12,16}$")
 _CARGO_FINGERPRINT_FILE_RX = re.compile(
-    r"^(?:invoked\.timestamp|(?:lib|bin|test|example|bench|doc|dep|run-build-script|build-script)-[a-z0-9_.-]+(?:\.(?:json|bin))?)$"
+    r"^(?:invoked\.timestamp|(?:lib|bin|test|example|bench|doc|dep|run-build-script|build-script)-[a-z0-9_-]+(?:\.(?:json|bin|d))?)$"
 )
 
 
@@ -991,6 +991,13 @@ def _is_recognized_cargo_target_entry(
     if name.startswith(".") and name not in {".cargo-lock", ".cargo-ok", ".rustc_info.json"}:
         return False
     parents = rel_parts[:-1]
+    if ".fingerprint" in parents:
+        in_pkg_fingerprint = (
+            len(parents) >= 2
+            and parents[-2] == ".fingerprint"
+            and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(parents[-1].lower()))
+        )
+        return in_pkg_fingerprint and bool(_CARGO_FINGERPRINT_FILE_RX.fullmatch(name))
     if "incremental" in parents:
         inc_idx = parents.index("incremental")
         if (
@@ -1002,41 +1009,28 @@ def _is_recognized_cargo_target_entry(
         return name in {"dep-graph.bin", "query-cache.bin", "work-products.bin"} or name.endswith(
             (".o", ".lock", ".d", ".rmeta")
         )
-    if "build" in parents and "out" in parents:
+    if "build" in parents:
         b_idx = parents.index("build")
-        if (
-            len(parents) <= b_idx + 2
-            or not _CARGO_PKG_HASH_DIR_RX.fullmatch(parents[b_idx + 1].lower())
-            or parents[b_idx + 2] != "out"
-        ):
+        if len(parents) <= b_idx + 1 or not _CARGO_PKG_HASH_DIR_RX.fullmatch(parents[b_idx + 1].lower()):
             return False
-        return name.endswith((
-            ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
-            ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".d", ".lock", ".spv",
-        ))
+        if len(parents) >= b_idx + 3 and parents[b_idx + 2] == "out":
+            return name.endswith((
+                ".rs", ".c", ".h", ".hpp", ".cc", ".cpp", ".o", ".a", ".so", ".dylib",
+                ".dll", ".lib", ".def", ".bin", ".dat", ".json", ".d", ".lock", ".spv",
+            ))
+        if len(parents) == b_idx + 2:
+            return (
+                name in {"output", "root-output", "stderr", "invoked.timestamp"}
+                or name.endswith(_CARGO_ARTIFACT_SUFFIXES)
+                or (name.startswith("build_script_") and "." not in name and is_exec)
+                or (name.startswith("build-script-") and "." not in name and is_exec)
+            )
+        return False
     if "doc" in parents or "criterion" in parents:
         return name.endswith((".html", ".svg", ".css", ".js", ".woff2", ".ttf", ".png", ".json", ".txt", ".csv", ".lock"))
     if "rust-analyzer" in parents or "nextest" in parents:
         return name.endswith((".json", ".txt", ".lock", ".timestamp", *_CARGO_ARTIFACT_SUFFIXES))
     if name.endswith(_CARGO_ARTIFACT_SUFFIXES):
-        return True
-    in_pkg_fingerprint = (
-        len(parents) >= 2
-        and parents[-2] == ".fingerprint"
-        and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(parents[-1].lower()))
-    )
-    in_pkg_build = (
-        len(parents) >= 2
-        and parents[-2] == "build"
-        and bool(_CARGO_PKG_HASH_DIR_RX.fullmatch(parents[-1].lower()))
-    )
-    if in_pkg_fingerprint and bool(_CARGO_FINGERPRINT_FILE_RX.fullmatch(name)):
-        return True
-    if in_pkg_build and (
-        name in {"output", "root-output", "stderr", "invoked.timestamp"}
-        or (name.startswith("build_script_") and "." not in name and is_exec)
-        or (name.startswith("build-script-") and "." not in name and is_exec)
-    ):
         return True
     if "." not in name and parents:
         if parents[-1] == "deps" and is_exec and bool(re.search(r"-[0-9a-f]{16}$", name)):
