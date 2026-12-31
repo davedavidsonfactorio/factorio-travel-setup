@@ -2279,3 +2279,42 @@ def test_shard_cache_ttl_expiry_and_finding_provenance_resolution(tmp_path: Path
     )
     assert u_path == "" and u_dig == ""
 
+
+def test_mixed_text_to_nul_source_refuses_push_authorization(tmp_path: Path) -> None:
+    cr = _load_script("cr_nul_src_mod", REPO / "bin" / "cross-review")
+    import wbreview_shard as _ws
+    env = _env(
+        tmp_path,
+        {
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        },
+    )
+    repo = tmp_path / "code" / "nul-src"
+    repo.mkdir(parents=True)
+    subprocess.run([REAL_GIT, "init", "-q", "-b", "main", str(repo)], env=env, check=True)
+    (repo / ".gitattributes").write_text("*.rs -diff\n*.py -diff\n", encoding="utf-8")
+    (repo / "lib.rs").write_text("pub fn clean() -> i32 { 1 }\n", encoding="utf-8")
+    (repo / "tool.py").write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+    _gac(repo, env, "init")
+    base_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    common_dir = str((repo / ".git").resolve())
+
+    # Pure text edit under -diff still resolves target tree OID cleanly.
+    (repo / "lib.rs").write_text("pub fn clean() -> i32 { 2 }\n", encoding="utf-8")
+    _gac(repo, env, "pure text edit")
+    clean_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    clean_plan = _ws.plan_review_shards(str(repo), base_oid, clean_oid)
+    assert cr._resolve_clean_target_tree_oid(str(repo), common_dir, base_oid, clean_oid, clean_plan.ledger) != ""
+
+    # Mixed text -> NUL edit (even beyond 64 KiB or with #! prefix) must refuse tree OID binding.
+    (repo / "lib.rs").write_bytes(b"//" + (b"a" * 70000) + b"\n\x00pub fn hidden() {}\n")
+    (repo / "tool.py").write_bytes(b"#!/usr/bin/env python3\nprint('hidden')\x00\n")
+    _gac(repo, env, "nul transition")
+    nul_oid = _run_t([REAL_GIT, "-C", str(repo), "rev-parse", "HEAD"], env).stdout.strip()
+    nul_plan = _ws.plan_review_shards(str(repo), base_oid, nul_oid)
+    assert cr._resolve_clean_target_tree_oid(str(repo), common_dir, base_oid, nul_oid, nul_plan.ledger) == ""
+
+

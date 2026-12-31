@@ -2479,24 +2479,17 @@ def _resolve_clean_target_tree_oid(
     ):
         return ""
     nr_env = _git_no_replace_env()
-    suspicious_source_oids: List[str] = []
     for entry in ledger.entries:
-        if "\x00" in ledger.raw_patches_by_path.get(entry.path, ""):
+        raw_p = ledger.raw_patches_by_path.get(entry.path, "")
+        if "\x00" in raw_p:
             return ""
-        if entry.disposition == "binary_notice" and _is_reviewable_source_path(entry.path):
-            for oid in (entry.oid_old, entry.oid_new):
-                if oid and not re.fullmatch(r"0+", oid):
-                    suspicious_source_oids.append(oid)
-    if suspicious_source_oids:
-        cls_status: Dict[str, Any] = {}
-        cls_map = _classify_textual_blobs_batch(
-            repo, suspicious_source_oids, nr_env, _status_out=cls_status
+        is_synth_mixed = entry.status == "M" and (
+            "\n+++ /dev/null\n" in raw_p or "\n--- /dev/null\n" in raw_p
         )
-        if not cls_status.get("complete", True):
+        if (entry.disposition == "binary_notice" or is_synth_mixed) and _is_reviewable_source_path(
+            entry.path
+        ):
             return ""
-        for oid in suspicious_source_oids:
-            if oid not in cls_map or cls_map[oid] is False:
-                return ""
     head_proc = subprocess.run(
         ["git", "--no-replace-objects", "-C", repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         capture_output=True,
