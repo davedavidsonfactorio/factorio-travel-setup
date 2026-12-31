@@ -104,7 +104,7 @@ def test_sweep_exclusions_and_recursive_cache_guards(ws):
     protected.append(pending)
 
     clean = ws.add("clean")
-    for name in ("deps/libdemo.rlib", ".fingerprint/demo/lib.json"):
+    for name in ("deps/libdemo.rlib", ".fingerprint/demo-0123456789abcdef/lib-demo.json"):
         file = clean / "target/debug" / name
         file.parent.mkdir(parents=True)
         file.write_bytes(b"build")
@@ -349,10 +349,18 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     (pytest_cache_wt / ".pytest_cache/CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     (pytest_cache_wt / ".pytest_cache/.gitignore").write_text("*\n")
     (pytest_cache_wt / ".pytest_cache/v/cache/nodeids").write_text("[]\n")
-    (pytest_cache_wt / "target/debug/incremental/demo-123/s-abc").mkdir(parents=True)
-    (pytest_cache_wt / "target/debug/incremental/demo-123/s-abc/dep-graph.bin").write_bytes(b"inc")
-    (pytest_cache_wt / "target/debug/build/demo-123/out").mkdir(parents=True)
-    (pytest_cache_wt / "target/debug/build/demo-123/out/bindings.h").write_text("// ok\n")
+    (pytest_cache_wt / "target/debug/incremental/demo-0123456789abcdef/s-1234-abcdef").mkdir(parents=True)
+    (pytest_cache_wt / "target/debug/incremental/demo-0123456789abcdef/s-1234-abcdef/dep-graph.bin").write_bytes(b"inc")
+    (pytest_cache_wt / "target/debug/build/demo-0123456789abcdef/out").mkdir(parents=True)
+    (pytest_cache_wt / "target/debug/build/demo-0123456789abcdef/out/bindings.h").write_text("// ok\n")
+
+    fake_build_wt = ws.add("fake-build-draft", "cache-base")
+    (fake_build_wt / "target/debug/build/my-draft/out").mkdir(parents=True)
+    (fake_build_wt / "target/debug/build/my-draft/out/source.rs").write_text("pub fn keep() {}\n")
+
+    fake_fp_wt = ws.add("fake-fp-draft", "cache-base")
+    (fake_fp_wt / "target/debug/.fingerprint/notes").mkdir(parents=True)
+    (fake_fp_wt / "target/debug/.fingerprint/notes/draft.json").write_text('{"keep":true}\n')
 
     bad_pytest_cache_wt = ws.add("bad-pytest-cache", "cache-base")
     (bad_pytest_cache_wt / ".pytest_cache").mkdir(parents=True)
@@ -366,6 +374,7 @@ def test_sweep_guards_masked_edits_source_in_target_and_allows_pytest_cache(ws):
     assert masked_wt.exists() and (masked_wt / "file").read_text() == "precious hidden edit\n"
     assert src_tgt_wt.exists() and root_tgt_src_wt.exists()
     assert bad_pytest_cache_wt.exists() and nested_draft_wt.exists()
+    assert fake_build_wt.exists() and fake_fp_wt.exists()
     assert not pytest_cache_wt.exists() and "clean-pytest-cache" in out
     assert "masked" in ws.sweep("--candidates", "masked-edit", success=False)
     assert masked_wt.exists()
